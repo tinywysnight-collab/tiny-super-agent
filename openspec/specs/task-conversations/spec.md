@@ -94,13 +94,18 @@ The platform MUST display model request counts, deduplicated receipts received, 
 
 #### Scenario: Historical receipts and cache discounts
 
-- **WHEN** the workspace has GLM-5.4 receipts, receipts from a model with unknown pricing, and some calls that report cache hits
-- **THEN** each deduplicated receipt counts once. Known cached input uses the cached rate. Older receipts without cache details use the standard input rate for the estimate. Calls with unknown rates are excluded from the priced subtotal.
+- **WHEN** the workspace has receipts with configured connection rates, receipts from a model with unknown pricing, and some calls that report cache hits
+- **THEN** each deduplicated receipt counts once. Known cached input uses the cached rate. Receipts without cache details use any configured ordinary input rate for the estimate. Receipts predating rate attribution remain unpriced. Calls with unknown rates are excluded from the priced subtotal.
 
 #### Scenario: Look up weather for multiple cities in one message
 
 - **WHEN** the user asks for the weather in Shanghai and New York and the model requests two calls to the authorized weather tool in the same turn
 - **THEN** the Worker executes both calls, saves two receipts and returns the results together to the model with their respective call IDs. The reply appears in the original thread. Each tool call counts separately and the model response counts once.
+
+#### Scenario: Inspect cache coverage and historical costs
+
+- **WHEN** a thread contains calls made across a rate change and some receipts omit cache counts
+- **THEN** each receipt uses its original bound connection rates. Workspace, thread and per-model totals expose known cache-hit and cache-miss input tokens with partial coverage where applicable. Missing data is distinct from reported zero. Cost labels identify estimates and use provider-neutral text in both languages.
 
 ### Requirement: Workspace navigation consistent with the prototype
 

@@ -2,17 +2,13 @@
 
 Use this index to find a change's manual casebook and start an isolated workspace. The published casebook is a full copy of the `testcases.md` in its change directory. When a case cites a file such as `testcases/model_fixture.py`, resolve that path from the repository root. A casebook describes what to try. The change's `verification.md` records what actually ran.
 
-## Verified active changes
-
-- [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) covers rate edits, historical estimates and cache reporting in both languages.
-
-- [HTTP MCP connections](add-http-mcp-connections.md) covers discovery, per-member credentials, private PR reads, polling, approvals and conversation progress.
-- [Workspace skills](publish-agent-skills.md) covers ZIP preview and publication, explicit Agent upgrades and Worker reads.
-
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| configure-model-pricing-and-cache-usage | [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) | Rate edits, historical estimates and cache reporting in both languages |
+| add-http-mcp-connections | [HTTP MCP connections](add-http-mcp-connections.md) | Discovery, per-member credentials, private PR reads, polling, approvals and conversation progress |
+| publish-agent-skills | [Workspace skills](publish-agent-skills.md) | ZIP preview and publication, explicit Agent upgrades and Worker reads |
 | configure-model-connections-per-turn | [Per-turn model connections](configure-model-connections-per-turn.md) | Encrypted credentials, model selection, continuation and usage across providers |
 | remove-agent-tool-count-limit | [Large tool selections](remove-agent-tool-count-limit.md) | Save 46 tools, edit to 17 and reopen both configurations |
 | scope-github-tool-instructions | [Scoped execution instructions](scope-github-tool-instructions.md) | Tool guidance, selected skills, MCP server isolation and receipt-backed writes |

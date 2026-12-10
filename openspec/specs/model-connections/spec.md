@@ -38,3 +38,12 @@ The server MUST encrypt every API key entered or replaced in the model connectio
 
 - **WHEN** an administrator submits a provider key while the API master key is missing or malformed
 - **THEN** the save fails without persisting the submitted credential or replacing a previously usable key. The failure response and logs omit both secret values.
+
+### Requirement: Manually price a model connection
+
+Administrators SHALL be able to enter optional nonnegative USD prices per million ordinary input, cached input and output tokens. Saving a connection SHALL require no external pricing lookup. Blank means unknown and zero is a valid price.
+
+#### Scenario: Edit an existing connection
+
+- **WHEN** an administrator edits the connection name without changing rates
+- **THEN** the rates remain available when reopening the form, and intentionally clearing a rate removes it from the new revision.
