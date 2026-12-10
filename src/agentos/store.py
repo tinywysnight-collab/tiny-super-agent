@@ -20,7 +20,8 @@ from .execution_log import execution_log, record
 from .metering import Usage, measure
 
 Row = dict[str, Any]
-TOOL_NAMES = ("weather", "github_readme")
+TOOL_NAMES: tuple[str, ...] = ()
+RETIRED_TOOL_NAMES = ("weather", "github_readme")
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class WeatherObservation:
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.tools, v.model,
+                           (SELECT connection FROM version_model_connections m WHERE m.agent=v.agent AND m.version=v.version) AS model_connection,
                            (SELECT json_group_array(vs.release) FROM version_skills vs
                             WHERE vs.agent=v.agent AND vs.version=v.version) AS skill_ids,
                            (SELECT json_group_array(d.delegate) FROM version_delegates d
@@ -194,7 +196,16 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if "author" not in {c["name"] for c in db.execute("PRAGMA table_info(runs)")}:
                 migrate_submissions(db)
-            db.execute("PRAGMA user_version=2")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+                db.execute("""UPDATE versions SET tools=(
+                    SELECT json_group_array(value) FROM json_each(versions.tools)
+                    WHERE value NOT IN (?,?))
+                    WHERE EXISTS(SELECT 1 FROM json_each(versions.tools) WHERE value IN (?,?))""",
+                    RETIRED_TOOL_NAMES * 2)
+                db.execute("""UPDATE versions SET instructions='Help the user with their request.'
+                    WHERE agent='general' AND instructions=?""",
+                    ("Help the user with their request. For weather ask for the city if missing, then query current conditions.",))
+                db.execute("PRAGMA user_version=3")
             db.commit()
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
@@ -214,6 +225,8 @@ class Store:
                 WHEN NEW.created IS NULL BEGIN
                 UPDATE messages SET created=ROUND((julianday('now')-2440587.5)*86400,3) WHERE seq=NEW.seq;
                 END""")
+            if "price_revision" not in {c["name"] for c in db.execute("PRAGMA table_info(model_calls)")}:
+                db.execute("ALTER TABLE model_calls ADD COLUMN price_revision INTEGER REFERENCES model_connection_revisions(revision)")
             if "cached_input" not in {
                 c["name"] for c in db.execute("PRAGMA table_info(model_calls)")
             }:
@@ -241,6 +254,13 @@ class Store:
                 JOIN run_events e ON e.run=r.id AND e.kind='waiting'
                 WHERE w.task=t.id AND w.question=t.question_id AND w.member!=a.approver
                 AND json_extract(e.data,'$.question_id')=w.question""")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+                db.execute("""INSERT OR IGNORE INTO run_model_bindings(run,stage,model)
+                    SELECT r.id,CASE WHEN p.task IS NULL THEN 'agent' ELSE 'router' END,
+                           CASE WHEN p.task IS NULL THEN t.model ELSE ? END
+                    FROM runs r JOIN tasks t ON t.id=r.task LEFT JOIN pending_routes p ON p.task=t.id
+                    WHERE r.state IN ('queued','running','awaiting_children')""", (self.cfg.default_model,))
+                db.execute("PRAGMA user_version=4")
             if db.execute("SELECT 1 FROM users").fetchone():
                 return
             if not self.cfg.password:
@@ -259,8 +279,8 @@ class Store:
                 "INSERT INTO versions VALUES ('general',1,?,?,?, '')",
                 (
                     "General Agent",
-                    "Help the user with their request. For weather ask for the city if missing, then query current conditions.",
-                    json.dumps(["weather"]),
+                    "Help the user with their request.",
+                    json.dumps(TOOL_NAMES),
                 ),
             )
 
@@ -361,6 +381,8 @@ class Store:
         return {**user, "locale": locale}
 
     def agents(self, user: Row) -> list[Row]:
+        from .model_connections import resolve
+
         with self.connection() as db:
             rows = db.execute(
                 CURRENT_AGENTS + " ORDER BY a.rowid",
@@ -372,7 +394,7 @@ class Store:
                     "tools": json.loads(r["tools"]),
                     "delegate_ids": json.loads(r["delegate_ids"]),
                     "skill_ids": json.loads(r["skill_ids"]),
-                    "effective_model": r["model"] or self.cfg.default_model,
+                    "effective_model": resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
                 }
                 for r in rows
             ]
@@ -405,6 +427,15 @@ class Store:
     def save_agent(self, user: Row, data: Row, agent_id: str | None = None) -> Row:
         with self.connection(True) as db:
             current = one(db, CURRENT_AGENTS + " AND a.id=?", (user["ws"], agent_id)) if agent_id else None
+            connection = data.get("model_connection")
+            if current and "model_connection" not in data and current["model"] == data["model"]:
+                connection = current["model_connection"]
+            if connection:
+                linked = db.execute("""SELECT v.model FROM model_connections c JOIN model_connection_revisions v
+                    ON c.current_revision=v.revision WHERE c.id=? AND c.ws=?""", (connection,user["ws"])).fetchone()
+                if linked is None:
+                    raise Problem(422, "invalid_model_connection")
+                data = data | {"model": linked["model"], "model_connection": connection}
             previous = json.loads(current["delegate_ids"]) if current else []
             delegates = sorted(set(data.get("delegate_ids", previous)))
             if delegates:
@@ -440,6 +471,7 @@ class Store:
                 if (
                     current["instructions"] == data["instructions"]
                     and current["model"] == data["model"]
+                    and current["model_connection"] == connection
                     and set(json.loads(current["tools"])) == set(data["tools"])
                     and set(previous_skills) == set(skills)
                     and set(previous) == set(delegates)
@@ -472,6 +504,8 @@ class Store:
                     data["model"],
                 ),
             )
+            if connection:
+                db.execute("INSERT INTO version_model_connections VALUES (?,?,?)", (agent_id,version,connection))
             db.executemany("INSERT INTO version_skills VALUES (?,?,?)",
                            ((agent_id, version, release) for release in skills))
             db.executemany(
@@ -490,6 +524,8 @@ class Store:
         question: str | None = None,
         *, transaction: sqlite3.Connection | None = None, consent: bool = False,
     ) -> Row:
+        from .model_connections import bind, resolve
+
         with (nullcontext(transaction) if transaction is not None else self.connection(True)) as db:
             old = db.execute(
                 """SELECT t.*,r.input FROM runs r JOIN tasks t ON t.id=r.task
@@ -623,7 +659,7 @@ class Store:
                         user["id"],
                         av["id"],
                         av["version"],
-                        av["model"] or self.cfg.default_model,
+                        resolve(db,user["ws"],self.cfg.default_model,av["id"])["model"],
                         text[:90],
                         "queued",
                         time.time(),
@@ -645,6 +681,9 @@ class Store:
                 db.execute("""INSERT OR IGNORE INTO pr_approval_runs SELECT ?,scope.action
                     FROM run_events event JOIN pr_approval_runs scope ON scope.run=event.run
                     WHERE event.kind='waiting' AND json_extract(event.data,'$.question_id')=?""",(run,question))
+            stage = "router" if options else "agent"
+            setting = resolve(db, user["ws"], self.cfg.default_model, None if options else task["agent_id"])
+            bind(db, run, stage, setting)
             if options and not thread:
                 db.execute(
                     "INSERT INTO pending_routes VALUES (?,?,?)",
@@ -723,6 +762,7 @@ class Store:
     @staticmethod
     def _start(db: sqlite3.Connection, row: sqlite3.Row, now: float) -> Row:
         from .delegation import accepted_results, repository_history
+        from .model_connections import binding
 
         record(db, row["id"], "started", {"reclaimed": row["state"] == "running"})
         lease = uid()
@@ -785,7 +825,7 @@ class Store:
             history + [{"role": "user", "text": q["answer"]} for q in clarifications]
             if synthesis else repository_history(db, row["task"], through)
         )
-        return dict(row) | {
+        return dict(row) | binding(db, row["id"], "router" if pending_route else "agent") | {
             "delegated_assignment": history[0]["text"] if synthesis is None and repositories is not None else None,
             "forwarded_questions": json.loads(forwarded[0]) if forwarded and forwarded[0] else [],
             "dispatch_answers": {q["interrupt_id"]: q["answer"] for q in clarifications},
@@ -821,15 +861,22 @@ class Store:
         }
 
     def bind_route(self, run: Row, agent: Row) -> bool:
+        from .model_connections import bind, binding, resolve
+
         with self.connection(True) as db:
             if not self._holds_lease(db, run):
                 return False
+            setting = resolve(db, run["ws"], self.cfg.default_model, agent["id"])
+            for waiting in db.execute("""SELECT r.id FROM runs r WHERE r.task=? AND r.state IN ('running','queued')
+                AND NOT EXISTS(SELECT 1 FROM run_model_bindings b WHERE b.run=r.id AND b.stage='agent')""",(run["task"],)):
+                bind(db, waiting["id"], "agent", setting)
+            run.update(binding(db, run["id"], "agent"),agent_id=agent["id"],version=agent["version"])
             db.execute(
                 "UPDATE tasks SET agent_id=?,version=?,model=? WHERE id=?",
                 (
                     agent["id"],
                     agent["version"],
-                    agent["model"] or self.cfg.default_model,
+                    setting["model"],
                     run["task"],
                 ),
             )
@@ -1003,6 +1050,8 @@ class Store:
 
     def trace(self, run: Row, kind: str, data: Row) -> None:
         with self.connection(True) as db:
+            if kind == "model_request" and run.get("connection_id"):
+                data = data | {"connection_id": run["connection_id"], "connection_name": run["connection_name"]}
             record(db, run["id"], kind, data)
 
     def readme_question(self, run: Row, question_id: str) -> Row | None:
@@ -1036,8 +1085,8 @@ class Store:
     ) -> None:
         with self.connection(True) as db:
             cursor = db.execute(
-                "INSERT OR IGNORE INTO model_calls(id,run,model,input,output,cached_input) VALUES (?,?,?,?,?,?)",
-                (call_id, run["id"], model, inp, out, cached_input),
+                "INSERT OR IGNORE INTO model_calls(id,run,model,input,output,cached_input,price_revision) VALUES (?,?,?,?,?,?,?)",
+                (call_id, run["id"], model, inp, out, cached_input, run.get("revision")),
             )
 
             if cursor.rowcount:
@@ -1048,6 +1097,8 @@ class Store:
                     {
                         "model": model,
                         "call_id": call_id,
+                        **({"connection_id": run["connection_id"], "connection_name": run["connection_name"]}
+                           if run.get("connection_id") else {}),
                         "input": inp,
                         "output": out,
                         **(decision or {}),

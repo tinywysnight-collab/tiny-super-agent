@@ -11,6 +11,8 @@ from .store import Problem, Row, uid
 def create_children(
     db: sqlite3.Connection, run: Row, assignments: list[Row], candidates: list[Row], default_model: str
 ) -> None:
+    from .model_connections import bind, resolve
+
     by_id = {entry["id"]: entry for entry in candidates}
     if not assignments or any(
         part.get("agent_id") not in by_id
@@ -25,12 +27,13 @@ def create_children(
     children = []
     for position, part in enumerate(assignments):
         target = by_id[part["agent_id"]]
+        setting = resolve(db, run["ws"], default_model, target["id"])
         brief = part["brief"].strip()
         child, thread, child_run = uid(), uid(), uid()
         db.execute(
             """INSERT INTO tasks(id,thread_id,router_id,ws,owner,agent_id,version,model,title,status,created)
                SELECT ?,?,t.router_id,t.ws,t.owner,?,?,?,?,'queued',? FROM tasks t WHERE t.id=?""",
-            (child, thread, target["id"], target["version"], target["model"] or default_model,
+            (child, thread, target["id"], target["version"], setting["model"],
              brief[:90], time.time(), parent),
         )
         db.execute(
@@ -42,6 +45,7 @@ def create_children(
                VALUES (?,?,?,?,?,?,'queued')""",
             (child_run, child, run["ws"], run["author"], uid(), brief),
         )
+        bind(db, child_run, "agent", setting)
         db.execute(
             "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)", (child, child_run, brief),
         )
@@ -112,6 +116,8 @@ def child_finished(db: sqlite3.Connection, child: Row) -> None:
            VALUES (?,?,?,?,?,?,'queued')""",
         (synthesis, dispatch["task"], dispatch["ws"], dispatch["author"], uid(), dispatch["input"]),
     )
+    db.execute("""INSERT INTO run_model_bindings SELECT ?,stage,revision,model
+        FROM run_model_bindings WHERE run=? AND stage='agent' """,(synthesis,batch))
     db.execute("INSERT INTO pr_approval_runs SELECT ?,action FROM pr_approval_runs WHERE run=?", (synthesis,batch))
     db.execute("UPDATE delegation_batches SET synthesis_run=? WHERE dispatch_run=?", (synthesis, batch))
     db.execute("UPDATE tasks SET status='queued' WHERE id=? AND question_id IS NULL", (dispatch["task"],))

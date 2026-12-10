@@ -5,7 +5,7 @@ import json
 import sqlite3
 import time
 
-from .store import TOOL_NAMES, Problem, Row, Store, one
+from .store import RETIRED_TOOL_NAMES, Problem, Row, Store, one
 
 HEARTBEAT_TTL = 30.0
 
@@ -153,7 +153,7 @@ def _record_tools(db: sqlite3.Connection, digest: str, tools: list[Row]) -> str 
         if not isinstance(params, dict) or params.get("type") != "object":
             return "Invalid tool parameter schema"
         tool_id = tool["id"]
-        if tool_id in definitions or tool_id in (*TOOL_NAMES, "ask_user"):
+        if tool_id in definitions or tool_id in (*RETIRED_TOOL_NAMES, "ask_user"):
             return f"Tool ID conflict: {tool_id}"
         definitions[tool_id] = {k: tool[k] for k in ("id", "label", "description", "parameters")}
     manifest = json.dumps(definitions, sort_keys=True)

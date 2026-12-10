@@ -8,6 +8,8 @@ from test_workspace_delegation_graph import OWNER, SOURCE, define, delivery, no_
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 def mixed(*items):
     return {"tool_calls": [call for item in items for call in item["tool_calls"]]}

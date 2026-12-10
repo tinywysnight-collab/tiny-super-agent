@@ -157,7 +157,7 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
     if not login and urlsplit(srv["url"]).hostname == "api.githubcopilot.com":
         # Keep the token at its MCP resource when resolving the provider identity.
         try:
-            async with session(srv["url"], grant["access_token"]) as remote:
+            async with session(srv["url"], grant["access_token"]) as (remote, _guidance):
                 profile = await remote.call_tool("get_me", {})
                 if not profile.isError:
                     value = profile.structuredContent

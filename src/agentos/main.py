@@ -41,7 +41,6 @@ async def work(store: Store) -> None:
             store,
             ChatModel(http, plugins.definitions if plugins else None),
             adapter.call,
-            weather_lookup=adapter.weather,
         )
         identity = (service.worker_id, service.instance) if service else None
         async with asyncio.TaskGroup() as tasks:

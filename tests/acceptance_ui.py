@@ -75,7 +75,7 @@ def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY",Fernet.generate_key().decode())
     async def discover(url, token):
-        return [{"name":"read_pr","description":"Read","inputSchema":{"type":"object"}}]
+        return [{"name":"read_pr","description":"Read","inputSchema":{"type":"object"}}], None
     monkeypatch.setattr(mcp,"discover",discover)
     login(page,"connections")
     page.locator("#register-mcp [name=name]").fill("Demo GitHub")
@@ -300,6 +300,7 @@ def test_published_tool_reaches_open_forms_and_reconnecting_editor(browser, base
     page = context.new_page()
     tool = {"id": "demo_clock", "label": "Time zone converter", "description": "Convert time"}
     tools = {"tools": ["weather", "github_readme"], "definitions": [], "default_model": "test"}
+    tools["model_connections"] = [{"id": "draft-model", "name": "Draft", "model": "draft-model"}]
     page.context.route("**/api/tools", lambda route: route.fulfill(json=tools))
     sockets = []
 
@@ -322,7 +323,7 @@ def test_published_tool_reaches_open_forms_and_reconnecting_editor(browser, base
     for form in (create, edit):
         form.locator("[name=name]").fill("Draft name")
         form.locator("[name=instructions]").fill("Unsubmitted instructions")
-        form.locator("[name=model]").fill("draft-model")
+        form.locator("[name=model_connection]").select_option("draft-model")
         form.locator("[value=weather]").check()
         form.locator("[value=github_readme]").uncheck()
         expect(form.locator("[value=demo_clock]")).to_have_count(0)
@@ -338,7 +339,7 @@ def test_published_tool_reaches_open_forms_and_reconnecting_editor(browser, base
         expect(option).to_be_visible()
         expect(option).not_to_be_checked()
         expect(form.locator("[name=name]")).to_have_value("Draft name")
-        expect(form.locator("[name=model]")).to_have_value("draft-model")
+        expect(form.locator("[name=model_connection]")).to_have_value("draft-model")
         expect(form.locator("[name=instructions]")).to_have_value("Unsubmitted instructions")
         expect(form.locator("[value=weather]")).to_be_checked()
         expect(form.locator("[value=github_readme]")).not_to_be_checked()
@@ -505,6 +506,7 @@ def test_panel_tracks_selected_thread_and_siblings(page, store):
     expect(page.locator("#composer")).to_have_value("keep this draft")
 
 
+@pytest.mark.usefixtures("demo_tools")
 def test_failed_selection_and_late_receipt_labels(page, store):
     owner = {"ws": "workspace", "id": "owner"}
     store.save_agent(
@@ -892,6 +894,7 @@ def test_agent_rename_across_windows_preserves_selection_and_history(browser, ba
     assert typed.value.json()["agent_id"] == "general"
 
 
+@pytest.mark.usefixtures("demo_tools")
 def test_configured_delegates_survive_language_switch_and_publish(page, store):
     owner = {"id": "owner", "ws": "workspace"}
     github = store.save_agent(owner, {
@@ -927,6 +930,7 @@ def test_configured_delegates_survive_language_switch_and_publish(page, store):
     assert revised["delegate_ids"] == [github["id"]]
 
 
+@pytest.mark.usefixtures("demo_tools")
 def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     owner = {"id": "owner", "ws": "workspace"}
     repo = store.save_agent(owner, {
@@ -1514,6 +1518,7 @@ def test_thread_timeline_promotes_updated_conversation(page, store):
     assert stamps.evaluate_all("items => items.map(time => time.dateTime)") == originals
 
 
+@pytest.mark.usefixtures("demo_tools")
 def test_mention_rows_use_initials_and_names_only(page, store):
     page.set_viewport_size({"width": 390, "height": 844})
     owner = {"id": "owner", "ws": "workspace"}
@@ -1713,3 +1718,62 @@ def test_thread_reply_preview_and_sender(page, store, width):
     expect(page.locator("article.external .message-sender")).to_have_text("PR 更新")
     reply.get_by_role("button", name="收起").click()
     expect(reply.get_by_role("button", name="展开全文")).to_have_attribute("aria-expanded", "false")
+
+
+def test_model_connection_editor(page, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    login(page, "models")
+    form = page.locator(".model-connection").first
+    form.locator("[name=name]").fill("Local Qwen")
+    form.locator("[name=base_url]").fill("http://localhost:9000/v1")
+    form.locator("[name=model]").fill("qa-qwen")
+    form.locator("[name=api_key]").fill("qa-disposable")
+    form.get_by_text("Pricing (optional)", exact=False).click()
+    form.locator("[name=input_rate]").fill("1.4")
+    form.locator("[name=cached_rate]").fill("0")
+    form.locator("[name=default]").check()
+    form.get_by_role("button").click()
+    page.get_by_text("Local Qwen · qa-qwen", exact=False).first.click()
+    expect(page.locator(".model-connection").first.locator("[name=api_key]")).to_have_value("")
+    form.get_by_text("Pricing (optional)", exact=False).click()
+    expect(form.locator("[name=input_rate]")).to_have_value("1.4")
+    expect(form.locator("[name=cached_rate]")).to_have_value("0")
+    expect(form.locator("[name=output_rate]")).to_have_value("")
+    expect(page.get_by_text("API key configured", exact=False)).to_be_visible()
+    page.goto("/#edit/general")
+    choice = page.locator("[name=model_connection]")
+    choice.select_option(label="Local Qwen · qa-qwen")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.goto("/#edit/general")
+    expect(choice.locator("option:checked")).to_have_text("Local Qwen · qa-qwen")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+    expect(choice.locator("option:checked")).to_have_text("Local Qwen · qa-qwen")
+    choice.select_option("")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.goto("/#edit/general")
+    expect(choice.locator("option:checked")).to_contain_text("工作区默认")
+
+
+def test_cache_receipts_in_thread_and_workspace(page, store):
+    task = enqueue(store, "Inspect cache coverage")
+    run = store.claim()
+    store.model_call(run, "known", "sample", 120, 10, 0)
+    store.model_call(run, "unknown", "sample", 80, 5)
+    store.finish(run, "completed", "Done")
+    login(page, "thread/" + task["thread_id"])
+    for view in ("thread/" + task["thread_id"], "tasks"):
+        page.goto("/#" + view)
+        metrics = page.locator(".metrics").first
+        expect(metrics.get_by_text("Cache-hit input tokens").locator("..")).to_contain_text("0 · Partially reported")
+        expect(metrics.get_by_text("Cache-miss input tokens").locator("..")).to_contain_text("120 · Partially reported")
+        row = page.get_by_role("row").filter(has=page.get_by_role("cell", name="sample", exact=True))
+        expect(row).to_contain_text("Unpriced")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("columnheader", name="缓存命中输入 token")).to_be_visible()

@@ -7,6 +7,8 @@ import pytest
 from agentos.main import main
 from agentos.store import Problem, Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 @pytest.fixture
 def collaboration(tmp_path):

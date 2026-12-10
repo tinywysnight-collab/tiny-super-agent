@@ -10,6 +10,9 @@ import pytest
 from agentos.runtime import Adapter, ChatModel
 from agentos.worker_plugins import WorkerPlugins, WorkerService
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
+
 FILENAME = "agentos_timezone-1.0.0-py3-none-any.whl"
 ARGS = {
     "time": "2026-01-12 09:00",

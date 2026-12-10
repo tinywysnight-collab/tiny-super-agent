@@ -25,6 +25,8 @@ titles = {17: "Fix checkout totals", 18: "Update documentation"}
 clock_path = None
 permissions = {17: {"alice"}, 18: {"alice", "bob", "sam"}}
 writes = set()
+merged = set()
+prefixes = {"east": "E-", "west": "W-"}
 comments = {17: [], 18: []}
 heads = {17: "commit-17", 18: "commit-18"}
 commit_history = {n: [sha] for n, sha in heads.items()}
@@ -58,7 +60,9 @@ def add_comment(number, body, who):
 async def change(request: Request):
     data = await request.form()
     op, number, who = data["op"], int(data["number"]), str(data["who"])
-    if op == "comment":
+    if op in prefixes:
+        prefixes[op] = str(data["text"])
+    elif op == "comment":
         add_comment(number, str(data["text"]), who)
     elif op == "commit":
         heads[number] = secrets.token_hex(4)
@@ -100,7 +104,7 @@ def github(request: Request, feed: str, number: int):
     if request.url.path.endswith("/comments"):
         since = request.query_params.get("since", "")
         return [c for c in comments[number] if c["updated_at"] >= since] if feed == "issues" else []
-    return {"title": titles[number], "head": {"sha": heads[number]}}
+    return {"title": titles[number], "head": {"sha": heads[number]}, "merged": number in merged}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -115,11 +119,14 @@ def controls(request: Request):
         + '<form method="post" action="/fixture/change"><label>Operation <select name="op">'
         + "".join(
             f"<option>{op}</option>"
-            for op in ("comment", "commit", "allow", "deny", "write", "tool", "expire", "advance")
+            for op in ("comment", "commit", "allow", "deny", "write", "tool", "expire", "advance", "east", "west")
         )
         + '</select></label> PR <select name="number"><option>17</option><option>18</option></select>'
         + ' Identity <select name="who"><option>alice</option><option>bob</option><option>sam</option></select>'
         + ' Comment <input name="text"> Seconds <input type="number" name="seconds" value="60"><button>Apply</button></form>'
+        + f"<p>Anonymous inventory: /east, /west. Stock P-17: 12 units. Prefixes: {escape(str(prefixes))}. "
+        + "To change a prefix select east or west and enter its new value in Comment.</p>"
+        + f"<p>Merged PRs: {sorted(merged)}. Open PRs: {sorted(titles.keys() - merged)}.</p>"
         + f"<p>Fixture clock: {clock()}</p><pre>"
         + escape(str(ledger))
         + "</pre>"
@@ -135,6 +142,8 @@ def reset():
     codes.clear()
     extra_tools.clear()
     writes.clear()
+    merged.clear()
+    prefixes.update(east="E-", west="W-")
     permissions.update({17: {"alice"}, 18: {"alice", "bob", "sam"}})
     for number in titles:
         heads[number] = f"commit-{number}"
@@ -223,7 +232,7 @@ async def rpc(mode: str, request: Request):
     key = request.headers.get("authorization", "").removeprefix("Bearer ")
     who = (
         "anonymous"
-        if mode == "anonymous"
+        if mode == "anonymous" or mode in prefixes
         else tokens.get(key)
         if mode == "bearer"
         else grants.get(key)
@@ -245,8 +254,20 @@ async def rpc(mode: str, request: Request):
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "demo", "version": "1.0"},
         }
+        if prefixes.get(mode):
+            result["instructions"] = f"For numeric product IDs use prefix {prefixes[mode]} on this server."
+    elif method == "tools/list" and mode in prefixes:
+        result = {"tools": [{"name": "lookup_stock", "description": f"Look up stock in Warehouse {mode.title()}",
+                             "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}},
+                                             "required": ["code"]}}]}
+    elif method == "tools/call" and mode in prefixes:
+        code = params["arguments"]["code"]
+        found = params["name"] == "lookup_stock" and code in {"P-17", prefixes[mode] + "17"}
+        ledger.append({"server": mode, "tool": params["name"], "code": code})
+        result = {"isError": not found, "content": [{"type": "text", "text":
+                  f"{code}: 12 units" if found else "Unknown product"}]}
     elif method == "tools/list":
-        names = ["read_pr", "read_diff", "post_comment", *extra_tools]
+        names = ["read_pr", "read_diff", "post_comment", "merge_pull_request", *extra_tools]
         i = int(params.get("cursor", 0))
         result = {
             "tools": [
@@ -272,10 +293,18 @@ async def rpc(mode: str, request: Request):
         ledger.append({"user": who, "tool": params["name"], "args": args})
         number = args.get("number")
         denied = who != "anonymous" and who not in permissions.get(number, ())
-        if params["name"] == "post_comment":
-            denied = denied or who not in writes or key.endswith("-read")
+        output = titles.get(number, "Public test PR")
+        if params["name"] == "read_diff":
+            output = "Changed file: billing.py. Round the checkout total to two decimal places."
+        if params["name"] in {"post_comment", "merge_pull_request"}:
+            denied = (denied or who not in writes or args.get("repo") != "demo/billing"
+                      or (mode == "bearer" and not key.endswith("-write")))
             if not denied:
-                add_comment(number, args.get("body", "Review"), who)
+                if params["name"] == "merge_pull_request":
+                    merged.add(number)
+                    output = f"Merged demo/billing PR {number}."
+                else:
+                    add_comment(number, args.get("body", "Review"), who)
         result = {
             "isError": denied,
             "content": [
@@ -283,7 +312,7 @@ async def rpc(mode: str, request: Request):
                     "type": "text",
                     "text": "Access denied"
                     if denied
-                    else titles.get(args.get("number"), "Public test PR"),
+                    else output,
                 }
             ],
         }

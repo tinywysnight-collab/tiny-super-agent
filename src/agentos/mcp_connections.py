@@ -30,7 +30,7 @@ def endpoint(value: str) -> str:
 
 
 @asynccontextmanager
-async def session(url: str, token: str | None) -> AsyncIterator[ClientSession]:
+async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSession, str | None]]:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with (
@@ -38,8 +38,8 @@ async def session(url: str, token: str | None) -> AsyncIterator[ClientSession]:
             streamable_http_client(url, http_client=http) as (read, write, _),
             ClientSession(read, write) as client,
         ):
-            await client.initialize()
-            yield client
+            initialized = await client.initialize()
+            yield client, initialized.instructions
     except Exception as exc:
         pending: list[BaseException] = [exc]
         while pending:
@@ -55,16 +55,16 @@ async def session(url: str, token: str | None) -> AsyncIterator[ClientSession]:
         raise Problem(502, "mcp_request_failed") from exc
 
 
-async def discover(url: str, token: str | None) -> list[Row]:
+async def discover(url: str, token: str | None) -> tuple[list[Row], str | None]:
     entries: list[Row] = []
-    async with session(url, token) as client:
+    async with session(url, token) as (client, guidance):
         cursor = None
         while True:
             page = await client.list_tools(cursor=cursor)
             entries.extend(tool.model_dump() for tool in page.tools)
             cursor = page.nextCursor
             if not cursor:
-                return entries
+                return entries, guidance
 
 
 def server(store: Store, ws: str, server_id: str) -> Row:
@@ -95,23 +95,36 @@ def list_servers(store: Store, user: Row) -> list[Row]:
 def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row]:
     with store.connection() as db:
         rows = db.execute(
-            """SELECT t.*,s.name AS server_name,s.url,s.auth,s.github
+            """SELECT t.*,s.name AS server_name,s.url,s.auth,s.github,g.instructions
             FROM mcp_tools t JOIN mcp_servers s ON s.id=t.server
+            LEFT JOIN mcp_server_guidance g ON g.server=s.id
             WHERE s.ws=? AND (t.active OR ?) ORDER BY s.name,t.name""",
             (ws, include_removed),
         )
-        return [
-            dict(r)
-            | {"label": f"{r['server_name']} · {r['name']}", "parameters": json.loads(r["schema"])}
-            for r in rows
-        ]
+        definitions = []
+        for row in rows:
+            label = f"{row['server_name']} · {row['name']}"
+            description = row["description"]
+            if row["instructions"]:
+                description += f"\nUsage for {label}: {row['instructions']}"
+            definitions.append(dict(row) | {
+                "label": label,
+                "description": description,
+                "parameters": json.loads(row["schema"]),
+            })
+        return definitions
 
 
-def replace_catalog(store: Store, server_id: str, tools: list[Row]) -> None:
+def replace_catalog(
+    store: Store, server_id: str, tools: list[Row], guidance: str | None = None
+) -> None:
     with store.connection(True) as db:
         db.execute(
             """INSERT INTO mcp_catalog_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
         )
+        db.execute("DELETE FROM mcp_server_guidance WHERE server=?", (server_id,))
+        if guidance:
+            db.execute("INSERT INTO mcp_server_guidance VALUES (?,?)", (server_id, guidance))
         db.execute("UPDATE mcp_tools SET active=0 WHERE server=?", (server_id,))
         for tool in tools:
             db.execute(
@@ -206,7 +219,7 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
     member = mcp_execution_member(run)
     token = await token_for(store, srv, member)
     try:
-        async with session(srv["url"], token) as client:
+        async with session(srv["url"], token) as (client, _):
             if run.get("approval_scope") and entry["name"] in {"add_issue_comment", "post_comment"}:
 
                 def reserve() -> None:

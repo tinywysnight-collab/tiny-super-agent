@@ -4,11 +4,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+from demo_tools import Adapter
 from fastapi.testclient import TestClient
 
 from agentos.api import create_app
-from agentos.runtime import Adapter, ModelReply, Worker
+from agentos.runtime import ModelReply, Worker
 from agentos.store import Settings, Store, WeatherObservation
+
+pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 @pytest.fixture
@@ -152,7 +155,7 @@ async def test_interleaving_and_pinned_version(store, client):
     assert len(result["calls"]) == 1 and result["calls"][0]["name"] == "weather"
     assert all("make." not in m["text"] for m in result["messages"])
     assert len(client.get("/api/tasks").json()) == 2
-    assert model.inputs[-1][0] == "test-model"
+    assert model.inputs[-1][0] == "other"
     assert client.post("/api/logout").is_success
     login(client)
     assert detail(a)["usage"] == result["usage"]
@@ -454,8 +457,9 @@ def test_usage_cost(store, client):
     store.tool_call(run, "weather", {}, {}, "completed")
     usage = client.get("/api/usage").json()
     assert usage["model_calls"] == 2 and usage["tool_calls"] == 1
-    assert usage["estimated_usd"] == pytest.approx(0.001612)
-    assert usage["priced_calls"] == 1
+    assert usage["estimated_usd"] is None
+    assert usage["cached_input"] == 200 and usage["uncached_input"] == 800
+    assert usage["priced_calls"] == 0
     assert client.get("/api/threads/" + task["thread_id"]).json()["usage"] == usage
 
 
@@ -470,8 +474,8 @@ def test_legacy_receipt_pricing_after_migration(store, client):
         db.execute("ALTER TABLE model_calls DROP COLUMN cached_input")
     store.initialize()
     usage = client.get("/api/threads/" + task["thread_id"]).json()["usage"]
-    assert usage["estimated_usd"] == pytest.approx(0.00184)
-    assert usage["models"][0]["cached_input"] == 0
+    assert usage["estimated_usd"] is None
+    assert usage["models"][0]["cached_input"] is None
 
 
 def test_explicit_agent_id_and_text_mention_resolve_independently(client):

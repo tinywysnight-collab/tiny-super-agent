@@ -190,6 +190,6 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     async def refresh_tools(server_id: str, user: Annotated[Row, Depends(admin)]) -> Row:
         srv = await asyncio.to_thread(mcp.server, store, user["ws"], server_id)
         token = await mcp.token_for(store, srv, user["id"])
-        entries = await mcp.discover(srv["url"], token)
-        await asyncio.to_thread(mcp.replace_catalog, store, server_id, entries)
+        entries, guidance = await mcp.discover(srv["url"], token)
+        await asyncio.to_thread(mcp.replace_catalog, store, server_id, entries, guidance)
         return {"tools": len(entries)}

@@ -11,6 +11,8 @@ from agentos.deep_model import BusinessToolError, MeteredChatModel
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 def claimed(tmp_path):
     store = Store(Settings(tmp_path / "workspace.db", password="test", default_model="alias"))

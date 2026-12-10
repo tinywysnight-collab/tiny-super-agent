@@ -134,9 +134,23 @@ Thread messages SHALL prominently identify the member, responding Agent or exter
 - **THEN** the accepted member response and the child Agent's question or result have separate sender rows with avatars and timestamps. The Delegated tasks panel applies the same disclosure rules independently, using the most recent visible child question, answer or result across assignments.
 - **AND** the question input, choices and child-thread link remain usable with the preview collapsed.
 
-
 #### Scenario: Follow an active review in the conversation
 
 - **WHEN** a member opens or reloads a thread with an active run
 - **THEN** a status row above the composer shows the assigned Agent, three dots, and the current execution stage in the selected language. The row distinguishes queued work, model waits, active tools and waits for delegated work. Elapsed time derives from persisted event timestamps.
 - **AND** the dots respect reduced-motion preferences and disappear on a question, completion or failure. The execution log retains the underlying events.
+
+### Requirement: Scope discovered MCP guidance to its server
+
+The workspace SHALL retain optional server usage instructions from successful MCP discovery alongside the tool catalog. Model-facing guidance SHALL identify its server and apply only to that server's tools selected for the executing Agent. Servers that omit instructions SHALL remain usable through their selected tool descriptions and schemas.
+
+#### Scenario: Isolate guidance across servers and selections
+
+- **WHEN** two registered servers provide different conventions and an Agent has selected a tool from just one
+- **THEN** the model receives the selected tool definition and its server's convention, with no guidance from the unselected server
+- **AND** an Agent with tools from both receives each convention scoped to its originating tools.
+
+#### Scenario: Refresh or remove optional guidance
+
+- **WHEN** a successful discovery refresh changes a server's instructions and a subsequent refresh omits them
+- **THEN** a new run after each refresh uses the updated or absent guidance respectively, and the selected tool remains callable through its own definition.

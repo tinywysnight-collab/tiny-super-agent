@@ -1,9 +1,13 @@
 from pathlib import Path
 
 import httpx
+import pytest
+from demo_tools import Adapter
 
-from agentos.runtime import Adapter, ChatModel, Worker
+from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
+
+pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
@@ -37,12 +41,12 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
     store.model_call(run, "b", "unknown-rate", 100, 20)
     store.finish(run, "completed", "ok")
     usage = store.thread(owner, current["thread_id"])["usage"]
-    assert (usage["model_requests"], usage["model_calls"], usage["priced_calls"]) == (2, 2, 1)
+    assert (usage["model_requests"], usage["model_calls"], usage["priced_calls"]) == (2, 2, 0)
     assert not usage["partial"]
     by_model = {m["model"]: (m["requests"], m["calls"], m["priced_calls"]) for m in usage["models"]}
     assert by_model == {
         "requested-alias": (1, 0, 0),
-        "glm-5.4": (0, 1, 1),
+        "glm-5.4": (0, 1, 0),
         "unknown-rate": (1, 1, 0),
     }
 
@@ -53,10 +57,10 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
         db.execute("DELETE FROM run_events WHERE run=?", (legacy_run["id"],))
     legacy = store.thread(owner, old["thread_id"])["usage"]
     assert not legacy["requests_complete"]
-    assert (legacy["model_requests"], legacy["model_calls"], legacy["priced_calls"]) == (0, 1, 1)
+    assert (legacy["model_requests"], legacy["model_calls"], legacy["priced_calls"]) == (0, 1, 0)
     all_usage = store.workspace_usage(owner)
     assert not all_usage.requests_complete
-    assert (all_usage.model_requests, all_usage.model_calls, all_usage.priced_calls) == (3, 3, 2)
+    assert (all_usage.model_requests, all_usage.model_calls, all_usage.priced_calls) == (3, 3, 0)
     assert all_usage.partial  # A legacy receipt cannot cover another run's missing response.
     assert {t["id"]: t["usage"] for t in store.tasks(owner)}[current["id"]] == usage
 

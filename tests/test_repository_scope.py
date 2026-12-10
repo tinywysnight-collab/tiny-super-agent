@@ -3,6 +3,8 @@ import pytest
 from agentos.runtime import ModelReply, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 @pytest.fixture
 def workspace(tmp_path):

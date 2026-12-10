@@ -1,4 +1,5 @@
-import { copy } from "./strings.js?v=3";
+import { copy } from "./strings.js?v=5";
+import { modelPage, modelSelector } from "./models.js?v=2";
 import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=2";
 import { skillPage, previewContents, skillChoices } from "./skills.js";
 let mcpServers = [];
@@ -470,6 +471,9 @@ const usd = (n) =>
 function tokenCount(usage) {
   return fmt(usage.total) + (usage.partial ? " · " + t("partial") : "");
 }
+function cacheCount(count, partial) {
+  return fmt(count) + (count != null && partial ? " · " + t("partial") : "");
+}
 function requestCount(count, complete) {
   if (complete) return fmt(count);
   return count ? fmt(count) + " · " + t("partial") : t("unknown");
@@ -583,6 +587,8 @@ function stats(u) {
       [t("pricedReceipts"), fmt(u.priced_calls)],
       [t("toolCountLabel"), fmt(u.tool_calls)],
       ["Tokens", tokenCount(u)],
+      [t("cacheHit"), cacheCount(u.cached_input, u.cache_partial)],
+      [t("cacheMiss"), cacheCount(u.uncached_input, u.cache_partial)],
       [t("estCost"), cost(u)],
     ]
       .map(
@@ -608,6 +614,8 @@ function modelTable(u) {
           t("modelReceipts"),
           t("pricedReceipts"),
           t("input"),
+          t("cacheHit"),
+          t("cacheMiss"),
           t("output"),
           t("estCost"),
         ]
@@ -628,6 +636,10 @@ function modelTable(u) {
               "</td><td>" +
               fmt(m.input) +
               "</td><td>" +
+              cacheCount(m.cached_input, m.cache_partial) +
+              "</td><td>" +
+              cacheCount(m.uncached_input, m.cache_partial) +
+              "</td><td>" +
               fmt(m.output) +
               "</td><td>" +
               usd(m.estimated_usd) +
@@ -641,7 +653,7 @@ function modelTable(u) {
     " " +
     (u.requests_complete ? "" : t("legacyRequests") + " ") +
     t("priceNote") +
-    ' <a href="https://docs.z.ai/guides/overview/pricing" target="_blank" rel="noreferrer">Z.AI ↗</a></p>'
+    "</p>"
   );
 }
 function catalogTable() {
@@ -974,6 +986,7 @@ function executionLog(d) {
       labels[v.mode],
       labels[v.stage],
       e.kind === "readme_source" && labels["readme_" + v.source],
+      v.connection_name,
       v.model,
       v.agent || v.agent_id || v.selected_id,
       v.version && "v" + v.version,
@@ -1193,6 +1206,7 @@ function body() {
     return routerBody(a);
   }
   if (view === "skills") return skillPage(skillReleases, user.plugin_admin, t, esc, icon);
+  if (view === "models" && user.plugin_admin) return modelPage(catalog, t, esc);
   if (view === "connections") return connectionPage({ servers: mcpServers, admin: user.plugin_admin, t, esc });
   if (view === "tasks")
     return (
@@ -1268,11 +1282,8 @@ function body() {
       esc(a?.instructions) +
       "</textarea></label><label>" +
       t("model") +
-      '<input name="model" placeholder="' +
-      esc(catalog.default_model) +
-      '" value="' +
-      esc(a?.model) +
-      '"></label><fieldset id="tool-choices"><legend>' +
+      modelSelector(a, catalog, t, esc) +
+      '</label><fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools) +
@@ -1387,7 +1398,7 @@ function draw() {
       ? "router"
       : view;
   const navItems = ["router", "tasks", "agents"];
-  if (user.plugin_admin) navItems.push("plugins");
+  if (user.plugin_admin) navItems.push("plugins", "models");
   navItems.push("connections", "skills");
   const nav = navItems
     .map(
@@ -1545,7 +1556,7 @@ async function load() {
     draw();
     return;
   }
-  if (p === "plugins" && !user.plugin_admin) {
+  if (["plugins","models"].includes(p) && !user.plugin_admin) {
     location.replace("#router");
     return;
   }
@@ -2000,6 +2011,18 @@ root.addEventListener("submit", async (e) => {
   pending = true;
   notice.hidden = true;
   try {
+    if (f.matches(".model-connection")) {
+      const id = f.dataset.id;
+      v.default = f.elements.default.checked;
+      for (const key of ["input_rate", "cached_rate", "output_rate"]) {
+        v[key] = v[key] === "" ? null : Number(v[key]);
+      }
+      if (!v.api_key) delete v.api_key;
+      await api("model-connections" + (id ? "/" + encodeURIComponent(id) : ""), id ? "PUT" : "POST", v);
+      f.reset();
+      await load();
+      return;
+    }
     if (f.id === "skill-upload") {
       const picker = f.elements.archive;
       const file = picker.files[0];
@@ -2060,11 +2083,15 @@ root.addEventListener("submit", async (e) => {
       v.delegate_ids = new FormData(f).getAll("delegate_ids");
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
-      const bound = agents.find(a => a.id === id)?.skill_ids || [];
+      const boundAgent = agents.find(a => a.id === id);
+      const bound = boundAgent?.skill_ids || [];
+      v.model = v.model_connection === "legacy" ? boundAgent?.model : "";
+      if (!v.model_connection || v.model_connection === "legacy") v.model_connection = null;
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
+          : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
           : field.value !== field.defaultValue);
       const nameOnly = id && !configChanged;
       const agent = await api(

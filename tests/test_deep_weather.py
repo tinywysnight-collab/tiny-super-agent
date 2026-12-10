@@ -2,10 +2,13 @@ import json
 
 import httpx
 import pytest
+from demo_tools import Adapter
 from test_deep_worker import instruction, reply
 
-from agentos.runtime import Adapter, ChatModel, Worker
+from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
+
+pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 def lookup(city, call_id):

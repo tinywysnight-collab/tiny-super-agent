@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS mcp_servers(
     url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
     client_id TEXT, client_secret BLOB, callback TEXT, UNIQUE(ws,name)
 );
+CREATE TABLE IF NOT EXISTS mcp_server_guidance(
+    server TEXT PRIMARY KEY REFERENCES mcp_servers, instructions TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mcp_oauth_settings(
     server TEXT PRIMARY KEY REFERENCES mcp_servers, issuer TEXT NOT NULL, scope TEXT NOT NULL
 );
@@ -156,3 +159,27 @@ CREATE TABLE IF NOT EXISTS version_skills (
     PRIMARY KEY(agent, version, release), FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
 );
 COMMIT;
+
+CREATE TABLE IF NOT EXISTS model_connections(
+    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, current_revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_connection_revisions(
+    revision INTEGER PRIMARY KEY, connection TEXT NOT NULL REFERENCES model_connections,
+    name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, secret BLOB
+);
+CREATE TABLE IF NOT EXISTS workspace_model_defaults(
+    ws TEXT PRIMARY KEY REFERENCES workspaces, connection TEXT NOT NULL REFERENCES model_connections
+);
+CREATE TABLE IF NOT EXISTS version_model_connections(
+    agent TEXT NOT NULL, version INTEGER NOT NULL, connection TEXT NOT NULL REFERENCES model_connections,
+    PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions
+);
+CREATE TABLE IF NOT EXISTS run_model_bindings(
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, stage TEXT NOT NULL, revision INTEGER REFERENCES model_connection_revisions,
+    model TEXT NOT NULL, PRIMARY KEY(run,stage)
+);
+
+CREATE TABLE IF NOT EXISTS model_revision_prices(
+    revision INTEGER PRIMARY KEY REFERENCES model_connection_revisions(revision),
+    input_rate REAL, cached_rate REAL, output_rate REAL
+);

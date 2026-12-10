@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import mcp_connections
+from . import mcp_connections, model_connections
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
 from .plugin_api import mount_plugin_routes
@@ -44,8 +44,9 @@ class AgentName(Payload):
 
 
 class Definition(AgentName):
+    model_connection: Id | None = None
     instructions: Text
-    tools: list[str] = Field(max_length=16)
+    tools: list[str]
     model: str = Field(default="", max_length=180)
     skill_ids: list[Id] = Field(default_factory=list)
     delegate_ids: list[Id] = Field(default_factory=list)
@@ -120,6 +121,7 @@ def create_app(store: Store) -> FastAPI:
     mount_plugin_routes(app, rollouts, auth)
     mount_mcp_routes(app, store, auth)
     mount_skills(app, store, auth)
+    model_connections.mount(app, store, auth)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:
@@ -183,10 +185,14 @@ def create_app(store: Store) -> FastAPI:
     def tools(user: Annotated[Row, Depends(auth)]) -> Row:
         definitions = rollouts.catalog() if user["ws"] == "workspace" else []
         definitions.extend(mcp_connections.catalog(store, user["ws"]))
+        with store.connection() as db:
+            choices = model_connections.catalog(db, user["ws"])
+            default = model_connections.resolve(db, user["ws"], store.cfg.default_model)
         return {
+            "model_connections": choices,
             "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
             "definitions": definitions,
-            "default_model": store.cfg.default_model,
+            "default_model": default["model"],
         }
 
     @app.get("/api/agents")
@@ -203,7 +209,7 @@ def create_app(store: Store) -> FastAPI:
 
     @app.put("/api/agents/{agent}")
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
-        omitted = {"delegate_ids", "skill_ids"} - body.model_fields_set
+        omitted = {"delegate_ids", "skill_ids", "model_connection"} - body.model_fields_set
         return store.save_agent(user, body.model_dump(exclude=omitted), agent)
 
     @app.get("/api/usage")

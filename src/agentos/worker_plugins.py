@@ -17,7 +17,7 @@ else:
 
 import httpx
 
-from .store import TOOL_NAMES, Row, uid
+from .store import RETIRED_TOOL_NAMES, Row, uid
 
 LOG = logging.getLogger(__name__)
 HOST = Path(__file__).with_name("plugin_host.py")
@@ -102,7 +102,7 @@ class WorkerPlugins:
         )
         for definition in definitions:
             name = definition["id"]
-            if name in (*TOOL_NAMES, "ask_user") or (
+            if name in (*RETIRED_TOOL_NAMES, "ask_user") or (
                 name in self.locations and self.locations[name][0] != digest
             ):
                 raise ValueError(f"Tool ID already registered: {name}")

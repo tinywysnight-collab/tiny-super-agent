@@ -161,7 +161,7 @@ class MeteredChatModel(BaseChatModel):
         usage = data.get("usage") or {}
         inp, out = usage.get("prompt_tokens"), usage.get("completion_tokens")
         cached = (usage.get("prompt_tokens_details") or {}).get(
-            "cached_tokens", usage.get("prompt_cache_hit_tokens")
+            "cached_tokens", usage.get("cached_tokens", usage.get("prompt_cache_hit_tokens"))
         )
         raw = data["choices"][0]["message"]
         raw_calls = raw.get("tool_calls") or []

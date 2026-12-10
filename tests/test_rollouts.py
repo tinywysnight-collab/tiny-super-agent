@@ -165,7 +165,7 @@ def test_deployment_plugins_can_only_be_granted_in_deployment_workspace(fleet):
     author = {"id": "other", "ws": "other-workspace"}
     with pytest.raises(Problem, match="invalid_tool"):
         fleet.store.save_agent(author, data)
-    assert fleet.store.save_agent(author, data | {"tools": ["weather"]})["version"] == 1
+    assert fleet.store.save_agent(author, data | {"tools": []})["version"] == 1
 
 
 def test_worker_offline_before_upload_does_not_block_first_online_worker(fleet, monkeypatch):

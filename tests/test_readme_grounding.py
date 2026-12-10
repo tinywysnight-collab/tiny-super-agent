@@ -3,9 +3,13 @@ import json
 
 import httpx
 import pytest
+from demo_tools import Adapter
 
-from agentos.runtime import Adapter, ChatModel, Worker
+from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
+
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 SOURCE = "https://github.com/example/service/blob/release/docs/README.md"
 TEXT = "## Startup\nRun `make serve` in the project directory."

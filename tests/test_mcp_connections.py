@@ -16,7 +16,7 @@ def test_admin_discovers_and_agent_selects_workspace_tools(tmp_path, monkeypatch
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
 
     async def discover(endpoint, token):
-        return [{"name": "read_pr", "description": "Read a PR", "inputSchema": {"type": "object"}}]
+        return [{"name": "read_pr", "description": "Read a PR", "inputSchema": {"type": "object"}}], None
 
     monkeypatch.setattr(mcp, "discover", discover)
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
@@ -63,6 +63,35 @@ def test_admin_discovers_and_agent_selects_workspace_tools(tmp_path, monkeypatch
         api.post("/api/login", json={"username": "other", "password": "test"})
         assert api.post(f"/api/mcp/servers/{server}/refresh").status_code == 403
         assert api.get("/api/mcp/servers").json()[0]["connected"] is False
+
+
+def test_save_large_tool_selection(tmp_path, monkeypatch):
+    from agentos import mcp_connections as mcp
+
+    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store.initialize()
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+        login(api)
+        server = api.post("/api/mcp/servers", json={
+            "name": "Catalog", "url": "http://localhost/mcp", "auth": "anonymous",
+        }).raise_for_status().json()
+        mcp.replace_catalog(store, server["id"], [
+            {"name": f"lookup_{i}", "inputSchema": {"type": "object"}} for i in range(46)
+        ], None)
+        tools = [item["id"] for item in api.get("/api/tools").json()["definitions"]]
+        assert len(tools) == 46
+        cfg = {"name": "Catalog Assistant", "instructions": "Help with tools.", "tools": tools}
+        agent = api.post("/api/agents", json=cfg).raise_for_status().json()
+
+        def saved():
+            return next(a for a in api.get("/api/agents").json() if a["id"] == agent["id"])
+
+        assert set(saved()["tools"]) == set(tools)
+        api.put("/api/agents/" + agent["id"], json=cfg | {"tools": tools[:17]}).raise_for_status()
+        updated = saved()
+        assert updated["version"] == agent["version"] + 1
+        assert set(updated["tools"]) == set(tools[:17])
 
 
 @pytest.fixture
@@ -132,7 +161,7 @@ async def test_actual_discovery_call_and_oauth_callback(provider, tmp_path, monk
         assert api.post("/api/mcp/callback", json=params).status_code == 404
         refreshed = api.post(prefix + "/refresh")
         assert refreshed.is_success, refreshed.text
-        assert refreshed.json() == {"tools": 3}
+        assert refreshed.json() == {"tools": 4}
         entries = mcp.catalog(store, "workspace")
         item = next(e for e in entries if e["name"] == "read_pr")
         run = {"ws": "workspace", "author": "owner", "tools": [item["id"]]}
@@ -583,4 +612,82 @@ async def test_two_track_schedules_takeover_and_external_publication(
         with pytest.raises(Problem, match="mcp_access_denied"):
             await mcp.invoke(store, store.claim(), write, args)
         assert [x["body"] for x in mcp_fixture.comments[17]].count("Review published") == 1
+        await http.post("/reset")
+
+
+async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, monkeypatch):
+    import json
+
+    import httpx
+    from test_deep_worker import instruction, reply
+
+    from agentos import mcp_connections as mcp
+    from agentos.runtime import ChatModel, Worker
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    store = Store(Settings(tmp_path / "scoped.db", password="testing-secret"))
+    store.initialize()
+    owner = {"ws": "workspace", "id": "owner"}
+    async with httpx.AsyncClient(base_url=provider) as http:
+        await http.post("/reset")
+        with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+            login(api)
+            for endpoint in ("east", "west", "bearer"):
+                github = endpoint == "bearer"
+                server = api.post("/api/mcp/servers", json={
+                    "name": endpoint, "url": provider + "/" + endpoint,
+                    "auth": "bearer" if github else "anonymous", "github": github,
+                }).raise_for_status().json()["id"]
+                if github:
+                    mcp.set_credential(store, server, "owner", {"access_token": "alice-read"})
+                api.post(f"/api/mcp/servers/{server}/refresh").raise_for_status()
+        catalog = mcp.catalog(store, "workspace")
+        tools = {r["name"]: r["id"] for r in catalog if r["server"] == server}
+        east = next(r for r in catalog if r["server_name"] == "east")
+        cfg = {"name": "Operator", "instructions": "Handle the requested operation.",
+               "model": "", "tools": [east["id"], tools["read_diff"], tools["merge_pull_request"]]}
+        agent = store.save_agent(owner, cfg)
+        target = {"repo": "demo/billing", "number": 17}
+        run_id = 0
+
+        async def turn(text, model_responses):
+            nonlocal run_id
+            run_id += 1
+            thread = store.enqueue(owner, text, str(run_id), agent=agent["id"])["thread_id"]
+            responses = iter(model_responses)
+            requests = []
+            def respond(request):
+                requests.append(json.loads(request.content))
+                return reply(next(responses))
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                assert await Worker(store, ChatModel(client), None).once()
+            return requests[0], store.thread(owner, thread)
+
+        payload, review = await turn("Review in thread", [
+            instruction(tools["read_diff"], target, "read"), {"content": "Reviewed in thread."}])
+        assert [call["remote_name"] for call in review["calls"]] == ["read_diff"]
+        definitions = {t["function"]["name"]: t["function"]["description"] for t in payload["tools"]}
+        assert "prefix E-" in definitions[east["id"]]
+        assert "prefix W-" not in str(payload)
+        _, denied = await turn("Merge PR 17", [instruction(tools["merge_pull_request"], target, "denied")])
+        assert denied["calls"][0]["status"] == "failed"
+        assert denied["messages"][-1]["text"] == "mcp_access_denied"
+        await http.post("/fixture/change", data={"op": "write", "who": "alice", "number": 17})
+        mcp.set_credential(store, server, "owner", {"access_token": "alice-write"})
+        _, done = await turn("Merge PR 17", [
+            instruction(tools["merge_pull_request"], target, "merged"), {"content": "Merged PR 17."}])
+        assert done["calls"][0]["status"] == "completed" and "Merged" in str(done["calls"][0]["result"])
+        state = await http.get("/repos/demo/billing/pulls/17", headers={"Authorization": "Bearer alice-read"})
+        assert state.json()["merged"]
+        store.save_agent(owner, cfg | {"tools": [tools["read_diff"]]}, agent["id"])
+        payload, unavailable = await turn("Merge PR 17", [{"content": "Merge tool unavailable."}])
+        assert tools["merge_pull_request"] not in str(payload["tools"]) and not unavailable["calls"]
+        # An old version can retain a selection that has disappeared from discovery.
+        # Its server should no longer contribute tool definitions on a subsequent run.
+        store.save_agent(owner, cfg, agent["id"])
+        mcp.replace_catalog(store, east["server"], [], "No longer selected")
+        payload, _ = await turn("List available tools", [{"content": "Ready."}])
+        assert east["id"] not in str(payload["tools"])
+        assert "No longer selected" not in str(payload)
         await http.post("/reset")

@@ -4,22 +4,24 @@ import sqlite3
 
 from pydantic import BaseModel
 
-# Integer nanodollars per token: $1.40, $0.26 and $4.40 per million.
-RATES = {"glm-5.4": (1400, 260, 4400)}
+
+class CacheUsage(BaseModel):
+    cached_input: int | None
+    uncached_input: int | None
+    cache_partial: bool
 
 
-class ModelUsage(BaseModel):
+class ModelUsage(CacheUsage):
     model: str
     requests: int
     calls: int
     input: int | None
     output: int | None
-    cached_input: int
     priced_calls: int
     estimated_usd: float | None
 
 
-class Usage(BaseModel):
+class Usage(CacheUsage):
     model_requests: int
     requests_complete: bool
     model_calls: int
@@ -29,7 +31,7 @@ class Usage(BaseModel):
     priced_calls: int
     estimated_usd: float | None
     models: list[ModelUsage]
-    pricing_basis: str = "zai-list-usd-2026-12-08"
+    pricing_basis: str = "connection-rates-usd-per-million"
 
 
 def measure(
@@ -45,44 +47,44 @@ def measure(
         scope = "r.ws=? AND r.task IN (SELECT task FROM effective_task_members WHERE member=?)"
         args: tuple[str | None, ...] = workspace_member
     elif include_children:
-        scope = "(r.task=? OR r.task IN (SELECT child_task FROM delegation_links WHERE parent_task=?))"
+        scope = (
+            "(r.task=? OR r.task IN (SELECT child_task FROM delegation_links WHERE parent_task=?))"
+        )
         args = (task, task)
     else:
         scope = "r.task=?"
         args = (task,)
     rows = db.execute(
         f"""WITH scoped_runs AS (SELECT r.id FROM runs r WHERE {scope}),
-        observations AS (
-            SELECT m.model, 1 AS receipt, 0 AS request, m.input, m.output, m.cached_input
+        receipts AS (
+            SELECT m.*, MIN(m.input, m.cached_input) AS hits,
+                   m.input - COALESCE(MIN(m.input,m.cached_input),0) AS ordinary,
+                   p.input_rate,p.cached_rate,p.output_rate
             FROM model_calls m JOIN scoped_runs r ON r.id=m.run
+            LEFT JOIN model_revision_prices p ON p.revision=m.price_revision
+        ), observations AS (
+            SELECT model, 1 AS receipt, 0 AS request, input, output, hits,
+                   input-hits AS misses,
+                   CASE WHEN price_revision IS NOT NULL AND input IS NOT NULL AND output IS NOT NULL THEN
+                       (CASE WHEN ordinary=0 THEN 0 ELSE ordinary*input_rate END
+                       + CASE WHEN COALESCE(hits,0)=0 THEN 0 ELSE hits*cached_rate END
+                       + CASE WHEN output=0 THEN 0 ELSE output*output_rate END) / 1000000.0
+                   END AS estimate
+            FROM receipts
             UNION ALL
-            SELECT json_extract(e.data,'$.model'), 0, 1, NULL, NULL, NULL
+            SELECT json_extract(e.data,'$.model'), 0, 1, NULL, NULL, NULL, NULL, NULL
             FROM run_events e JOIN scoped_runs r ON r.id=e.run WHERE e.kind='model_request'
         )
         SELECT model,SUM(receipt) AS calls,SUM(request) AS requests,SUM(input) AS inp,SUM(output) AS out,
-        SUM(COALESCE(cached_input,0)) AS cached,
-        COUNT(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) AS known,
-        SUM(CASE WHEN output IS NOT NULL THEN input END) AS priced_input,
-        SUM(CASE WHEN input IS NOT NULL THEN output END) AS priced_output,
-        SUM(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN MIN(input,COALESCE(cached_input,0)) END) AS priced_cached
+        SUM(hits) AS cached,SUM(misses) AS uncached,COUNT(hits) AS cache_reports,
+        COUNT(estimate) AS priced,SUM(estimate) AS cost,
+        COUNT(CASE WHEN input IS NOT NULL AND output IS NOT NULL THEN 1 END) AS known
         FROM observations GROUP BY model ORDER BY model""",
         args,
     )
     models = []
-    cost = 0
     partial = False
     for row in rows:
-        rate = RATES.get(row["model"].lower())
-        priced = row["known"] if rate else 0
-        value = None
-        if rate and priced:
-            cached = row["priced_cached"]
-            value = (
-                (row["priced_input"] - cached) * rate[0]
-                + cached * rate[1]
-                + row["priced_output"] * rate[2]
-            )
-            cost += value
         partial |= row["known"] < row["calls"]
         models.append(
             ModelUsage(
@@ -92,8 +94,10 @@ def measure(
                 input=row["inp"],
                 output=row["out"],
                 cached_input=row["cached"],
-                priced_calls=priced,
-                estimated_usd=None if value is None else value / 1e9,
+                uncached_input=row["uncached"],
+                cache_partial=0 < row["cache_reports"] < row["calls"],
+                priced_calls=row["priced"],
+                estimated_usd=row["cost"],
             )
         )
     requests = sum(m.requests for m in models)
@@ -125,7 +129,18 @@ def measure(
         total=sum((m.input or 0) + (m.output or 0) for m in models) if known_tokens else None,
         partial=known_tokens and (partial or coverage["missing_receipt_runs"] > 0),
         priced_calls=known_calls,
-        estimated_usd=cost / 1e9
+        cached_input=sum(m.cached_input or 0 for m in models)
+        if any(m.cached_input is not None for m in models)
+        else None,
+        uncached_input=sum(m.uncached_input or 0 for m in models)
+        if any(m.uncached_input is not None for m in models)
+        else None,
+        cache_partial=any(m.cached_input is not None for m in models)
+        and (
+            any(m.cache_partial or (m.calls and m.cached_input is None) for m in models)
+            or coverage["missing_receipt_runs"] > 0
+        ),
+        estimated_usd=sum(m.estimated_usd or 0 for m in models)
         if known_calls or (requests_complete and not requests and not calls)
         else None,
         models=models,

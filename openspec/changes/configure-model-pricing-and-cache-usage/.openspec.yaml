@@ -1,0 +1,13 @@
+schema: spec-driven
+created: 2026-12-10
+goal: Let workspace administrators optionally enter or edit USD rates per
+  million uncached input, cached input, and output tokens on each model
+  connection. Preserve existing rates on unrelated edits. Treat an unset rate as
+  unknown and an explicit zero as free. Never fetch pricing when saving a
+  connection. Remove hardcoded GLM-5.4 rates, pricing identifiers, and
+  provider-specific pricing copy and links from the English and Simplified
+  Chinese UI. Estimate costs using the rates applicable at request time,
+  preserving historical estimates across later edits; label usage without
+  applicable rates as unpriced. Show cache-hit and cache-miss input token counts
+  from provider usage in task and per-model statistics, distinguishing reported
+  zero, partial coverage, and unreported data.

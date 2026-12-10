@@ -158,6 +158,8 @@ async def test_worker_uses_bound_skill_after_upgrade(workspace):
             "read_skill",
             "read_skill",
         ]
+        system = observed[0]["messages"][0]["content"]
+        assert '"name": "demo-brief"' in system
         prompt = str(observed[0]["messages"])
         assert (
             "Prepare demo closings" in prompt

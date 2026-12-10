@@ -1,0 +1,11 @@
+schema: spec-driven
+created: 2026-12-10
+goal: "Let administrators configure multiple OpenAI-compatible model
+  connections, including a workspace default, and let each Agent select a
+  connection or inherit that default. Resolve and record the current effective
+  Agent model connection at the start of every new conversation turn, including
+  follow-ups in existing threads. Keep it fixed for the turn. Preserve
+  conversation history, bound tool permissions and approval identity.
+  Acceptance: Qwen reviews a PR, the user switches the Agent to GLM, and the
+  next request in the same thread uses GLM with the earlier review in context.
+  Usage records identify the model for each turn."

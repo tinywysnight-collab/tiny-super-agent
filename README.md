@@ -2,6 +2,16 @@
 
 A Python workspace for configuring agents, dispatching asynchronous tasks, and collaborating in invitation-only threads. The interface starts in English and supports 简体中文.
 
+## Model connections
+
+The workspace administrator can open **Model connections**, add an OpenAI-compatible API base URL and model ID, and optionally enter a provider API key. Select **Workspace default** to use the connection for automatic routing and Agents that inherit the default. In **Agents**, create or edit an Agent and choose its connection in the model selector. Changes apply without restarting the API or Workers.
+
+Workspace administrators can edit three optional USD rates per million tokens under Model connections. New turns use the saved rates for their cost estimates. Blank rates are unknown, and zero represents a free token category. Usage shows reported cache-hit and cache-miss input tokens. Separate cache-write charges are outside the estimate.
+
+Provide the same stable `AGENTOS_CREDENTIAL_KEY` to the API and Workers outside the database. The API encrypts web-entered keys with Fernet before writing to SQLite. An empty replacement field preserves the configured key when editing the same endpoint. Enter the provider key again when changing the URL. Deployment-managed credentials continue to serve legacy model names and the initial workspace default.
+
+Each accepted message binds the current Agent model for that turn. A later reply in the same thread can use another provider and receives the thread context. The thread keeps its bound instructions, skills, tool permissions and approval identity. The execution log displays the connection and the model for each request and receipt.
+
 ## Run locally
 
 Install Python 3.12+ and uv. From the project root:
@@ -23,7 +33,7 @@ In a second terminal from the same directory, start the single-slot Worker:
 uv run agentos worker
 ```
 
-The Worker uses the OpenAI-compatible Z.AI Coding endpoint `https://api.z.ai/api/coding/paas/v4` and model `glm-5.4`. Store the API key as a single line in `.secrets/zai-key` or set `AGENTOS_MODEL_KEY_FILE` to a private file. `AGENTOS_MODEL_KEY` or `ZAI_API_KEY` can also supply the key. Set `AGENTOS_MODEL_URL` and `AGENTOS_MODEL` to override the endpoint and workspace default. Keep the same default model in the API and Worker environments. Public GitHub README reads and Open-Meteo weather lookups require outbound HTTPS. Agent versions only grant the tools selected in their definition.
+The Worker uses the OpenAI-compatible Z.AI Coding endpoint `https://api.z.ai/api/coding/paas/v4` and model `glm-5.4`. Store the API key as a single line in `.secrets/zai-key` or set `AGENTOS_MODEL_KEY_FILE` to a private file. `AGENTOS_MODEL_KEY` or `ZAI_API_KEY` can also supply the key. Set `AGENTOS_MODEL_URL` and `AGENTOS_MODEL` to override the endpoint and workspace default. Keep the same default model in the API and Worker environments. New workspaces start with General Agent and an empty business-tool selection. Agent versions only grant the tools selected in their definition.
 
 Use the Agent editor to change a display name. A name-only save sends `PATCH /api/agents/{id}` with `{"name": "..."}` and keeps the current execution version. Clients can also send a full definition with `PUT /api/agents/{id}`. Changing instructions, model, enabled tools or selected workspace subagents publishes a new execution version. Existing tasks keep their bound ID and version and show the current name. Published messages and routing events keep their original text.
 
@@ -95,24 +105,11 @@ Publish a standard Python wheel with one or more entries in `[project.entry-poin
 
 If you deploy behind a reverse proxy, forward WebSocket upgrades on `/api/events` to the API.
 
-## Try the two agents
+## Try the General Agent
 
-1. Log in. Switch to 简体中文 in the account menu. In Agents, create a GitHub reader and enable **GitHub README**. Save its instructions and open its detail page.
-2. From Router, send “查一下天气” to General Agent. While it waits for the city, send a second message asking for setup steps in a public GitHub README. Router selects a registered agent from its instructions and tools. To choose one yourself, type @ and pick its name. Open either task card to continue its thread.
-3. In the GitHub thread, ask for a detail from the README snapshot already retrieved. Compare the answer with the original tool receipt and check that the tool call count stays the same.
-4. Open the weather thread and reply “上海”. Compare each answer with its tool receipt and model usage. Enter a draft and change language. Sign out and sign back in to retrieve both threads.
-5. The historical browser-only prototype is separately available at `/demo/` when running from the source checkout.
-
-To try both tools in one reply, start a thread with an Agent version that has **GitHub README** and **Weather** enabled. Ask it to read a public repository, then say “Use the saved README to give me the startup command, and check the temperature in Shanghai.” Check the quoted passage and its source alongside the weather receipt. Asking it to get a fresh copy from GitHub produces a new README receipt. A document-related turn may use a metered model call to choose the source. An unrelated request goes directly to the Agent.
-
-If the source is unclear, answer the question in the same thread. If a second tool fails after the README passage was verified, the thread keeps the passage and source alongside the failure reason. A failed run that reports a missing checkpoint answer also accepts a new message on the same thread.
-
-### Delegate a request to workspace agents
-
-1. Create a GitHub reader with the **GitHub README** tool and a Weather agent with **Current weather**. Create a Project agent, give it instructions to coordinate demo preparation, and select the reader and Weather agent under **Subagents**. Selections refer to existing agents. Changing the selection publishes a new Project agent version. New and existing agents initially have an empty selection.
-2. In Router, mention the Project agent and ask “Prepare a demo using the installation instructions in the public pallets/flask README and the current weather at the venue.” The Project agent can choose the configured specialists and assign work to each one. An agent can answer simple requests itself.
-3. Open the project thread. **Delegated tasks** shows each assignment, its agent, its status and a link to details. The GitHub reader can finish while Weather waits for the venue city, even with one Worker. Answer “上海” in the Weather question's reply field on the project thread. Other members can see who answered and what they wrote, including after a refresh while Weather is working. The Project agent replies in the original conversation with the installation finding, its README source and the observed weather.
-4. Open **Usage by assignment** to inspect each agent's share of the total. The child detail links show its tool receipts and execution log. Thread members see progress and published answers across windows.
+1. Sign in, open Router and send a message to General Agent. An ordinary conversation works with an empty business-tool selection.
+2. To use a remote service, discover the MCP server in Connections, then select individual tools in the Agent editor. Published wheel tools and selected skill releases are also available.
+3. To delegate, create a specialist, select it under the parent Agent's **Subagents**, and give the parent a task within the specialist's scope. Open **Delegated tasks** and **Usage by assignment** to inspect the result and receipts.
 
 ## Verification
 
@@ -140,20 +137,7 @@ With the API, Worker, valid model key and Chrome available, point the browser ac
 uv run python tests/acceptance.py http://127.0.0.1:5184
 ```
 
-With Chrome, uv and a valid model key, run the live checks from the project root. Each starts its own API and Workers on a free local port, with a temporary workspace database, checkpoint directory and plugin environments.
-
-```sh
-uv run python tests/acceptance_tool_wheels.py --builtins-only
-uv run python tests/acceptance_tool_wheels.py
-uv run python tests/acceptance_tool_wheels.py --workspace-delegation
-```
-
-The first command waits for the weather Agent to ask for a city, replaces its Worker, completes an independent GitHub task, then replies “上海” in the original thread. It checks the question ID, per-run model receipts and a single Shanghai weather receipt. The second command uploads the example wheel, observes 1/2 then 2/2 Workers ready and sends the same time conversion request to a new version and an older thread. Only the authorized version executes the wheel. A third Worker then installs it and completes a queued task.
-
-The third command creates a Project agent with two selected specialists in the editor. It verifies that one Worker handles a README read while Weather waits, replaces that Worker, answers the city question from the Project thread and reconciles the final summary with the tool receipts and usage totals.
-
-For the live sharing check, start another fresh test workspace with an API and Worker, provision its second account, and set `AGENTOS_PASSWORD` and `AGENTOS_MEMBER_PASSWORD` to the two test passwords. Run `uv run python tests/acceptance_shared_live.py http://127.0.0.1:5184 teammate`. It opens two owner windows and one collaborator window and checks a real Shanghai weather reply.
-
+The browser check logs in, inspects the initial Agent and tool catalog, and checks a conversation against its model receipt. The earlier weather and public README adapters are historical test fixtures.
 
 ### Workspace branding
 

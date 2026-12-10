@@ -8,6 +8,9 @@ from agentos.delegation_graph import grounded_summary
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
+
 OWNER = {"id": "owner", "ws": "workspace"}
 SOURCE = "https://github.com/pallets/flask/blob/main/README.md"
 

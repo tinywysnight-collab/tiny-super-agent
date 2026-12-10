@@ -8,6 +8,8 @@ from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 def reply(message):
     return httpx.Response(200, json={"choices": [{"message": message}]})

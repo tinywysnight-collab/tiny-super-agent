@@ -4,6 +4,8 @@ import pytest
 from agentos.runtime import ModelReply, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 async def test_retry_failed_selection_uses_original_candidate_snapshot(tmp_path):
     store = Store(Settings(tmp_path / "db", password="test"))

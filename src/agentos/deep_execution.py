@@ -1,6 +1,7 @@
 """Run a bound Agent version on a lease-private branch of its thread checkpoint."""
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import closing
@@ -152,6 +153,8 @@ async def execute_graph(
     remote = {item["id"]: item for item in await asyncio.to_thread(
         mcp.catalog, store, run["ws"], include_removed=True) if item["id"] in run["tools"]}
 
+    enabled = [name for name in run["tools"] if name not in remote or remote[name]["active"]]
+
     async def business_call(name: str, args: Row, call_id: str, model_id: str | None) -> object:
         if run.get("approval_scope") and not approved_tool(run["approval_scope"], remote.get(name), args):
             raise BusinessToolError("action_outside_approval")
@@ -236,15 +239,12 @@ async def execute_graph(
                             clarifications)
         if candidates or results else None
     )
-    instructions = (
-        execution_instructions(run["instructions"])
-        + "\nWhen asking the user to choose between specific alternatives, pass the labels "
-        "in ask_user's options argument. For an open-ended question, supply only the question text."
-    )
+    instructions = execution_instructions(run["instructions"])
     selected_skills = await asyncio.to_thread(skills.bound, store, run)
     if selected_skills:
-        instructions += "\nAvailable skills (use read_skill for relevant instructions and referenced files):\n" + "\n".join(
-            f"{s['name']} v{s['version']} — {s['description']}" for s in selected_skills
+        instructions += "\nSelected skills (pass the exact name to read_skill):\n" + json.dumps(
+            [{k: skill[k] for k in ("name", "version", "description")} for skill in selected_skills],
+            ensure_ascii=False,
         )
 
     async def read_skill(name: str, path: str, model_id: str, call_id: str) -> str:
@@ -318,7 +318,7 @@ async def execute_graph(
             graph = build_graph(
                 model,
                 instructions,
-                run["tools"],
+                enabled,
                 chat.plugins | remote,
                 business_call,
                 saver,

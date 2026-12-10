@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 from agentos.api import create_app
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 def test_versioned_delegate_configuration_through_api(tmp_path):
     store = Store(Settings(tmp_path / "workspace.db", password="testing"))

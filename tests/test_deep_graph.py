@@ -15,6 +15,8 @@ from test_worker_plugins import ARGS, FILENAME, wheel
 from agentos.deep_graph import ask_user, build_graph, wire_name
 from agentos.worker_plugins import WorkerPlugins
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 async def ignore_framework_receipt(*args):
     pass

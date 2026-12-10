@@ -9,6 +9,8 @@ from test_workspace_delegation_graph import OWNER, SOURCE, define, delivery
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
+pytestmark = pytest.mark.usefixtures("demo_tools")
+
 
 @pytest.mark.parametrize("needs_second_question", [False, True])
 async def test_parent_reads_repository_supplied_after_dispatch(tmp_path, needs_second_question):

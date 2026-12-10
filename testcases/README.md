@@ -4,6 +4,8 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Verified active changes
 
+- [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) covers rate edits, historical estimates and cache reporting in both languages.
+
 - [HTTP MCP connections](add-http-mcp-connections.md) covers discovery, per-member credentials, private PR reads, polling, approvals and conversation progress.
 - [Workspace skills](publish-agent-skills.md) covers ZIP preview and publication, explicit Agent upgrades and Worker reads.
 
@@ -11,6 +13,10 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| configure-model-connections-per-turn | [Per-turn model connections](configure-model-connections-per-turn.md) | Encrypted credentials, model selection, continuation and usage across providers |
+| remove-agent-tool-count-limit | [Large tool selections](remove-agent-tool-count-limit.md) | Save 46 tools, edit to 17 and reopen both configurations |
+| scope-github-tool-instructions | [Scoped execution instructions](scope-github-tool-instructions.md) | Tool guidance, selected skills, MCP server isolation and receipt-backed writes |
+| retire-demo-tools | [Retired demo tools](retire-demo-tools.md) | Fresh workspaces, upgrades and the one-time conversation reset |
 | build-agent-workspace-mvp | [Workspace MVP](build-agent-workspace-mvp.md) | Login, configuration, asynchronous weather and README tasks, usage, cost and localization |
 | share-workspace-messages | [Sharing and live messages](share-workspace-messages.md) | Private work, invitations, two accounts, multiple windows and reconnect |
 | close-successful-thread-invite | [Invitation feedback](close-successful-thread-invite.md) | Correct an invalid username, close the dialog on success and continue the thread |
