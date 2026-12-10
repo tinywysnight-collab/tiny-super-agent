@@ -4,6 +4,8 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
+- [Validate delegation inputs](validate-delegation-inputs.md) covers declined assignments, parent continuation and self-contained child work.
+
 - [Page large tool results](page-large-tool-results.md) covers reading a later diff hunk, source receipts and execution-log diagnostics.
 
 ## Archived changes

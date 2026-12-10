@@ -87,7 +87,7 @@ async def test_parent_checks_child_installation_claim_against_readme(
             return delivery({"content": "Install with pip install invented-package. " + SOURCE})
         if last["role"] == "user":
             return delivery(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": github["id"], "brief": "Find the README installation steps."}
+                {"agent_id": github["id"], "brief": "Find the README installation steps.", "required_tools": ["github_readme"]}
             ]}, "jobs"))
         return delivery({"content": json.dumps({"sections": [SOURCE]})})
 
@@ -159,8 +159,8 @@ async def test_async_delegation_resumes_original_parent_after_children(workspace
         if model == "project":
             if last["role"] != "tool":
                 return delivery(instruction("delegate_to_agents", {"assignments": [
-                    {"agent_id": weather["id"], "brief": "Check venue weather."},
-                    {"agent_id": github["id"], "brief": "Read pallets/flask installation steps."},
+                    {"agent_id": weather["id"], "brief": "Check venue weather.", "required_tools": ["weather"]},
+                    {"agent_id": github["id"], "brief": "Read pallets/flask installation steps.", "required_tools": ["github_readme"]},
                 ]}, "batch"))
             synthesis_inputs.append(last["content"])
             assert not payload.get("tools")
@@ -238,7 +238,7 @@ async def test_delegated_brief_cannot_introduce_repository(workspace):
         payload = json.loads(request.content)
         if payload["model"] == "project":
             return delivery(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": github["id"], "brief": "Read https://github.com/example/unrequested"},
+                {"agent_id": github["id"], "brief": "Read https://github.com/example/unrequested", "required_tools": ["github_readme"]},
             ]}, "batch"))
         return delivery(instruction("github_readme", {"repo": "example/unrequested"}, "read"))
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -257,7 +257,7 @@ async def test_multiple_delegation_calls_become_one_batch(workspace):
         calls = []
         for specialist, brief in [(github, "Read the README."), (weather, "Check the weather.")]:
             message = instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": specialist["id"], "brief": brief},
+                {"agent_id": specialist["id"], "brief": brief, "required_tools": specialist["tools"]},
             ]}, "call-" + specialist["id"])
             calls.extend(message["tool_calls"])
         return delivery({"tool_calls": calls})
@@ -274,7 +274,7 @@ async def test_model_cannot_assign_agent_outside_parent_list(workspace):
     root = store.enqueue(OWNER, "Delegate this", "unknown", agent=project["id"])
     def provider(request):
         return delivery(instruction("delegate_to_agents", {"assignments": [
-            {"agent_id": other["id"], "brief": "Do something."},
+            {"agent_id": other["id"], "brief": "Do something.", "required_tools": []},
         ]}, "forbidden"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -310,7 +310,7 @@ async def test_parent_preserves_its_saved_readme_when_delegating_remaining_work(
             if last.get("tool_call_id") == "assign":
                 return delivery({"content": "Shanghai 19°C."})
             return delivery(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": weather["id"], "brief": "Check Shanghai weather."},
+                {"agent_id": weather["id"], "brief": "Check Shanghai weather.", "required_tools": ["weather"]},
             ]}, "assign"))
         if last["role"] == "user":
             return delivery(instruction("weather", {"city": "Shanghai"}, "reading"))

@@ -25,8 +25,8 @@ def project(queue):
     task = store.enqueue(user, "README for pallets/flask and venue weather", "project", agent=parent)
     run = store.claim()
     assignments = [
-        {"agent_id": "general", "brief": "Find the venue weather"},
-        {"agent_id": github, "brief": "Read the startup steps from pallets/flask"},
+        {"agent_id": "general", "brief": "Find the venue weather", "required_tools": []},
+        {"agent_id": github, "brief": "Read the startup steps from pallets/flask", "required_tools": ["github_readme"]},
     ]
     return task, run, assignments
 
@@ -85,7 +85,7 @@ def test_replayed_dispatch_and_interleaved_supplements(queue):
 def test_atomic_validation_and_last_child_wakes_parent_once(queue):
     store, user = queue
     task, run, assignments = project(queue)
-    bad = assignments + [{"agent_id": "not-permitted", "brief": "Invalid"}]
+    bad = assignments + [{"agent_id": "not-permitted", "brief": "Invalid", "required_tools": []}]
     with pytest.raises(Problem, match="invalid_delegation"):
         dispatch(store, run, bad)
     with store.connection() as db:

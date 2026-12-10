@@ -19,6 +19,7 @@ from . import mcp_connections as mcp
 from . import skills
 from .deep_graph import build_graph, wire_name
 from .deep_model import BusinessToolError, MeteredChatModel
+from .delegation import AssignmentUnavailable, prepare_assignment
 from .delegation_graph import WorkspaceDelegation, child_answer, grounded_summary, synthesis_context
 from .pr_actions import approved_tool
 from .pr_tracking import track
@@ -83,6 +84,11 @@ def seed_messages(history: list[Row]) -> list[BaseMessage]:
                 for item in results
             )
     return messages
+
+
+def _parent_work(reason: str) -> str:
+    return (f"{reason}: Continue the original task yourself in this thread using your saved "
+            "evidence and authorized tools. The children cannot provide this work.")
 
 
 def graph_input(run: Row) -> dict[str, list[BaseMessage]] | Command[str]:
@@ -153,8 +159,8 @@ async def execute_graph(
         ):
             raise BusinessToolError("superseded")
 
-    remote = {item["id"]: item for item in await asyncio.to_thread(
-        mcp.catalog, store, run["ws"], include_removed=True) if item["id"] in run["tools"]}
+    catalog = await asyncio.to_thread(mcp.catalog, store, run["ws"], include_removed=True)
+    remote = {entry["id"]: entry for entry in catalog if entry["id"] in run["tools"]}
 
     enabled = [name for name in run["tools"] if name not in remote or remote[name]["active"]]
 
@@ -236,6 +242,11 @@ async def execute_graph(
     direct: list[Row] = list(run.get("dispatch_receipts", ()))
     clarifications = run.get("dispatch_clarifications", ())
     candidates = await asyncio.to_thread(store.delegate_candidates, run) if results is None else []
+    for candidate in candidates:
+        candidate["remote_tool_names"] = {
+            entry["id"]: entry["label"] for entry in catalog
+            if entry["active"] and entry["id"] in candidate["tools"]
+        }
     delegation = (
         WorkspaceDelegation(candidates, results, run["locale"], direct, model.json_reply,
                             [wire_name(tool) for tool in run["tools"]] if run["dispatch_answers"] else [],
@@ -336,37 +347,45 @@ async def execute_graph(
             if run["interrupt_id"] and "github_readme" in run["tools"]:
                 prior = await graph.aget_state(config)
                 workflow.partial = pending_readme(prior.values["messages"])
-            result = await graph.ainvoke(inputs, config, durability="sync")
-            checkpoint = await saver.aget_tuple(config)
-            if checkpoint is None:
-                raise RuntimeError("Deep Agents did not persist the executed thread")
-            ref = {"lease": run["lease"], "checkpoint_id": checkpoint.checkpoint["id"]}
-            pending = result.get("__interrupt__", ())
-            input_seq = None
-            options = None
-            if pending:
-                # A batch can pause on a second question before a model sees the
-                # supplements. Keep the previous input cursor until they reach
-                # the root checkpoint. Previously answered questions keep their IDs.
-                delivered = {message.id for message in result["messages"]}
-                if any(message.id not in delivered for message in supplements):
+            while True:
+                result = await graph.ainvoke(inputs, config, durability="sync")
+                checkpoint = await saver.aget_tuple(config)
+                if checkpoint is None:
+                    raise RuntimeError("Deep Agents did not persist the executed thread")
+                ref = {"lease": run["lease"], "checkpoint_id": checkpoint.checkpoint["id"]}
+                pending = result.get("__interrupt__", ())
+                input_seq = None
+                # Keep the cursor until all supplemental messages reach the checkpoint.
+                delivered = {item.id for item in result["messages"]}
+                if pending and any(m.id not in delivered for m in supplements):
                     input_seq = run["checkpoint_input_seq"]
                 planning = next((p for p in pending if isinstance(p.value, dict)
                                  and p.value.get("type") == "workspace_delegation"), None)
-                if planning:
-                    questions = [
-                        {"id": item.id, "text": item.value["text"] if isinstance(item.value, dict) else str(item.value),
-                         "options": item.value.get("options", []) if isinstance(item.value, dict) else []}
-                        for item in pending if item.id != planning.id
-                    ]
-                    try:
-                        await asyncio.to_thread(
-                            store.delegate, run, planning.value["assignments"], checkpoint_ref=ref,
-                            interrupt_id=planning.id, checkpoint_input_seq=input_seq, questions=questions,
-                        )
-                    except Problem as exc:
-                        raise BusinessToolError(exc.code) from exc
-                    return
+                if planning is None:
+                    break
+                questions = [
+                    {"id": item.id, "text": item.value["text"] if isinstance(item.value, dict) else str(item.value),
+                     "options": item.value.get("options", []) if isinstance(item.value, dict) else []}
+                    for item in pending if item.id != planning.id
+                ]
+                try:
+                    await prepare_assignment(store, run, planning.value["assignments"])
+                    await asyncio.to_thread(
+                        store.delegate, run, planning.value["assignments"], checkpoint_ref=ref,
+                        interrupt_id=planning.id, checkpoint_input_seq=input_seq, questions=questions,
+                    )
+                except AssignmentUnavailable as exc:
+                    if delegation is None:
+                        raise
+                    delegation.keep_with_parent = True
+                    await asyncio.to_thread(store.trace, run, "delegation_declined", {"reason": exc.code})
+                    inputs = Command(resume={planning.id: _parent_work(exc.code)})
+                    continue
+                except Problem as exc:
+                    raise BusinessToolError(exc.code) from exc
+                return
+            options = None
+            if pending:
                 prompt = pending[0].value
                 text = prompt["text"] if isinstance(prompt, dict) else str(prompt)
                 options = prompt.get("options") if isinstance(prompt, dict) else None

@@ -1,11 +1,77 @@
 """Commit configured child tasks and resume their parent from accepted outcomes."""
 
+import asyncio
 import json
 import sqlite3
 import time
 
+import httpx
+
 from .execution_log import record
-from .store import Problem, Row, uid
+from .store import Problem, Row, Store, mcp_execution_member, uid
+
+
+class AssignmentUnavailable(Problem):
+    """Return the batch to the parent while its checkpoint and evidence are available."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(409, reason)
+
+
+def required_servers(
+    db: sqlite3.Connection, run: Row, assignments: list[Row], candidates: list[Row],
+) -> set[str]:
+    from .pr_actions import approved_tool
+
+    by_id = {entry["id"]: entry for entry in candidates}
+    if not assignments or any(
+        part.get("agent_id") not in by_id or not isinstance(part.get("brief"), str)
+        or not part["brief"].strip() for part in assignments
+    ):
+        raise Problem(422, "invalid_delegation")
+    servers: set[str] = set()
+    for part in assignments:
+        if "/large_tool_results/" in part["brief"]:
+            raise AssignmentUnavailable("delegation_parent_file")
+        required = part.get("required_tools")
+        if not isinstance(required, list) or not all(isinstance(t, str) for t in required):
+            raise AssignmentUnavailable("delegation_requirements_missing")
+        if not set(required).issubset(by_id[part["agent_id"]]["tools"]):
+            raise AssignmentUnavailable("delegation_tool_unavailable")
+        for tool in set(required):
+            remote = db.execute(
+                """SELECT t.active,t.name,s.id,s.github,s.auth,
+                          EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.server=s.id AND c.member=?) AS connected
+                   FROM mcp_tools t JOIN mcp_servers s ON s.id=t.server WHERE t.id=? AND s.ws=?""",
+                (mcp_execution_member(run), tool, run["ws"]),
+            ).fetchone()
+            scope = run.get("approval_scope")
+            if scope and not approved_tool(scope, dict(remote) if remote else None,
+                                           {"repo": scope["repo"], "number": scope["number"]}):
+                raise AssignmentUnavailable("delegation_tool_unavailable")
+            if remote:
+                if not remote["active"]:
+                    raise AssignmentUnavailable("delegation_tool_unavailable")
+                if remote["auth"] != "anonymous":
+                    if not remote["connected"]:
+                        raise AssignmentUnavailable("delegation_connection_required")
+                    servers.add(remote["id"])
+    return servers
+
+
+async def prepare_assignment(store: Store, run: Row, assignments: list[Row]) -> None:
+    from . import mcp_connections as mcp
+
+    def check() -> set[str]:
+        with store.connection() as db:
+            return required_servers(db, run, assignments, store._delegate_candidates(db, run))
+
+    for server_id in await asyncio.to_thread(check):
+        srv = await asyncio.to_thread(mcp.server, store, run["ws"], server_id)
+        try:
+            await mcp.token_for(store, srv, mcp_execution_member(run))
+        except (Problem, httpx.HTTPError) as exc:
+            raise AssignmentUnavailable("delegation_connection_required") from exc
 
 
 def create_children(
@@ -13,14 +79,8 @@ def create_children(
 ) -> None:
     from .model_connections import bind, resolve
 
+    required_servers(db, run, assignments, candidates)
     by_id = {entry["id"]: entry for entry in candidates}
-    if not assignments or any(
-        part.get("agent_id") not in by_id
-        or not isinstance(part.get("brief"), str)
-        or not part["brief"].strip()
-        for part in assignments
-    ):
-        raise Problem(422, "invalid_delegation")
     batch = run["id"]
     parent = run["task"]
     db.execute("INSERT INTO delegation_batches(dispatch_run,parent_task) VALUES (?,?)", (batch, parent))

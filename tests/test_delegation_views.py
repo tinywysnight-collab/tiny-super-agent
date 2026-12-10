@@ -20,7 +20,7 @@ def test_root_members_follow_children_questions_usage_and_revisions(tmp_path):
         project = store.save_agent(owner, base | {"name": "Project", "delegate_ids": [git, "general"]})
         root = store.enqueue(owner, "Research", "start", agent=project["id"])
         parent = store.claim()
-        store.delegate(parent, [{"agent_id": git, "brief": "Repo?"}, {"agent_id": "general", "brief": "City?"}],
+        store.delegate(parent, [{"agent_id": git, "brief": "Repo?", "required_tools": []}, {"agent_id": "general", "brief": "City?", "required_tools": []}],
                        checkpoint_ref={"lease": parent["lease"]}, interrupt_id="interrupt")
         a, b = store.claim(), store.claim()
         store.model_call(a, "receipt-a", "glm-5.4", 2, 3)

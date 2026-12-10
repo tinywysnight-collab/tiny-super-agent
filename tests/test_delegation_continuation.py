@@ -38,7 +38,7 @@ async def test_parent_reads_repository_supplied_after_dispatch(tmp_path, needs_s
             return delivery({"content": '{"routes":[{"agent_id":null}]}'})
         if last["role"] == "user":
             return delivery(mixed(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": notes["id"], "brief": "Draft an introduction."}
+                {"agent_id": notes["id"], "brief": "Draft an introduction.", "required_tools": []}
             ]}, "notes"), instruction("ask_user", {"text": question}, "repo-choice")))
         if last["role"] == "tool" and "text" in last["content"] and SOURCE in last["content"]:
             quotes = [[], [actual_step]] if needs_second_question else [[actual_step]]

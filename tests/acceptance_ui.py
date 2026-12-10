@@ -946,8 +946,8 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     store.invite(owner, thread, "teammate")
     run = store.claim()
     store.delegate(run, [
-        {"agent_id": "general", "brief": "Check venue weather"},
-        {"agent_id": repo["id"], "brief": "Read the README"},
+        {"agent_id": "general", "brief": "Check venue weather", "required_tools": []},
+        {"agent_id": repo["id"], "brief": "Read the README", "required_tools": ["github_readme"]},
     ], checkpoint_ref={"lease": run["lease"], "checkpoint_id": "demo"}, interrupt_id="demo")
     weather = store.claim()
     store.finish(weather, "waiting", "Which city?\nName the venue.\nInclude the city.\nOr choose below.",
@@ -1777,3 +1777,19 @@ def test_cache_receipts_in_thread_and_workspace(page, store):
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.get_by_role("columnheader", name="缓存命中输入 token")).to_be_visible()
+
+
+def test_thread_shows_why_parent_kept_the_assignment(page, store):
+    thread = enqueue(store, "Review the fixture change")["thread_id"]
+    run = store.claim()
+    store.trace(run, "delegation_declined", {"reason": "delegation_parent_file"})
+    store.finish(run, "completed", "Reviewed the saved material.")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    log.locator("summary").first.click()
+    expect(log).to_contain_text("Work retained by parent")
+    expect(log).to_contain_text("The saved file belongs to the parent thread")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(log).to_contain_text("原助手继续处理")
+    expect(log).to_contain_text("子助手无法读取父会话的文件")

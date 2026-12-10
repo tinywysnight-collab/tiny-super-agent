@@ -23,9 +23,9 @@ async def test_mixed_question_preserves_jobs_and_routes_original_question(tmp_pa
     weather = define(store, "Weather", ["weather"])
     project = define(store, "Project", delegates=[git["id"], weather["id"]])
     root = store.enqueue(OWNER, "Check the venue weather and prepare my notes.", "init", agent=project["id"])
-    jobs = [{"agent_id": git["id"], "brief": "Prepare the independent notes."}]
+    jobs = [{"agent_id": git["id"], "brief": "Prepare the independent notes.", "required_tools": []}]
     if existing_weather:
-        jobs.append({"agent_id": weather["id"], "brief": "Check the venue weather."})
+        jobs.append({"agent_id": weather["id"], "brief": "Check the venue weather.", "required_tools": ["weather"]})
     question = {"text": "Which city hosts the demo?", "options": ["上海", "Paris"]}
 
     def respond(r):
@@ -33,7 +33,7 @@ async def test_mixed_question_preserves_jobs_and_routes_original_question(tmp_pa
         model, last = data["model"], data["messages"][-1]
         if model == "project" and data.get("response_format"):
             return delivery({"content": json.dumps({"routes": [
-                {"agent_id": weather["id"], "brief": "Check the venue weather using the answer."}
+                {"agent_id": weather["id"], "brief": "Check the venue weather using the answer.", "required_tools": ["weather"]}
             ]})})
         if model == "project" and last["role"] == "user":
             return delivery(mixed(instruction("ask_user", question, "q"),
@@ -78,7 +78,7 @@ async def test_mixed_authorized_direct_read_and_delegation(tmp_path):
             return delivery({"content": "Notes ready."})
         if data["messages"][-1]["role"] == "user":
             return delivery(mixed(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": helper["id"], "brief": "Prepare notes."}
+                {"agent_id": helper["id"], "brief": "Prepare notes.", "required_tools": []}
             ]}, "jobs"), instruction("github_readme", {"repo": "pallets/flask"}, "read")))
         return delivery({"content": "Notes ready. Run make start. " + SOURCE})
 
@@ -116,7 +116,7 @@ async def test_unrelated_parent_question_and_child_results_resume_together(tmp_p
         if model == "project" and last["role"] == "user":
             return delivery(mixed(instruction("ask_user", {"text": "Demo title?", "options": ["DEMO BRAVO"]}, "format"),
                                   instruction("delegate_to_agents", {"assignments": [
-                                      {"agent_id": weather["id"], "brief": "Check Shanghai weather."}
+                                      {"agent_id": weather["id"], "brief": "Check Shanghai weather.", "required_tools": ["weather"]}
                                   ]}, "jobs")))
         if model == "weather" and last["role"] == "user":
             return delivery(instruction("weather", {"city": "Shanghai"}, "reading"))
@@ -171,7 +171,7 @@ async def test_parent_uses_own_tool_on_new_answer_after_child_finishes(tmp_path)
             return delivery({"content": '{"routes":[{"agent_id":null}]}'})
         if last["role"] == "user":
             return delivery(mixed(instruction("delegate_to_agents", {"assignments": [
-                {"agent_id": notes["id"], "brief": "Prepare demo notes."}
+                {"agent_id": notes["id"], "brief": "Prepare demo notes.", "required_tools": []}
             ]}, "work"), instruction("ask_user", {"text": "What city?"}, "city")))
         if last.get("tool_call_id") != "lookup":
             assert any(m.get("tool_call_id") == "city" and m["content"] == "上海" for m in data["messages"])
@@ -213,7 +213,7 @@ async def test_parent_keeps_member_choice_with_a_text_only_child(tmp_path):
         if data["messages"][-1]["role"] == "user":
             return delivery(mixed(instruction("ask_user", {"text": "Which format?"}, "format"),
                                   instruction("delegate_to_agents", {"assignments": [
-                                      {"agent_id": writer["id"], "brief": "Draft the abstract."}
+                                      {"agent_id": writer["id"], "brief": "Draft the abstract.", "required_tools": []}
                                   ]}, "draft")))
         return delivery({"content": "Agent abstract: A short abstract."})
 

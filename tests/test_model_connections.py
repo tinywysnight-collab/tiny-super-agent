@@ -157,7 +157,7 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
     assert route["connection_id"] == glm["id"]
     assert store.delegate(
         route,
-        [{"agent_id": child["id"], "brief": "Analyze"}],
+        [{"agent_id": child["id"], "brief": "Analyze", "required_tools": []}],
         checkpoint_ref={"checkpoint_id": "c", "lease": route["lease"]},
         interrupt_id="i",
     )

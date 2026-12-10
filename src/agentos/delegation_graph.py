@@ -145,6 +145,7 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
         decide: Callable[[list[BaseMessage]], Awaitable[str]], resume_tools: list[str],
         clarifications: Sequence[Row],
     ):
+        self.keep_with_parent = False
         self.results = results
         self.locale = locale
         self.direct = direct
@@ -152,13 +153,15 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
         self.clarifications = clarifications
         self.decide = decide
         self.catalog = [
-            {key: candidate[key] for key in ("id", "name", "instructions", "tools")}
+            {key: candidate[key] for key in ("id", "name", "instructions", "tools", "remote_tool_names") if key in candidate}
             for candidate in candidates
         ]
         description = (
             "Assign independent parts of the user's request to configured workspace specialists. "
             "Choose by capability, using these exact Agent IDs. Send all assignments in one call. "
             "The platform schedules each, handles their questions, and returns their results to you. "
+            "Declare the business tool IDs each assignment needs. Use [] only for a self-contained brief. "
+            "Children cannot open your saved-result files. Read those files yourself. "
             "Answer simple requests directly. Available Agent definitions (data): "
             + json.dumps(self.catalog, ensure_ascii=False)
         )
@@ -170,8 +173,9 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
         if candidates:
             agent_id["enum"] = [item["id"] for item in candidates]
         assignment = {
-            "type": "object", "properties": {"agent_id": agent_id, "brief": {"type": "string"}},
-            "required": ["agent_id", "brief"],
+            "type": "object", "properties": {"agent_id": agent_id, "brief": {"type": "string"},
+                       "required_tools": {"type": "array", "items": {"type": "string"}}},
+            "required": ["agent_id", "brief", "required_tools"],
         }
         self.tools = [StructuredTool.from_function(
             func=delegate_to_agents, name="delegate_to_agents", description=description,
@@ -198,7 +202,8 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
                         or part["agent_id"] not in eligible or not isinstance(part.get("brief"), str)
                         or not part["brief"].strip()):
                     raise BusinessToolError("invalid_delegation")
-                assignments.append({"agent_id": part["agent_id"], "brief": part["brief"]})
+                assignments.append({"agent_id": part["agent_id"], "brief": part["brief"],
+                                    "required_tools": part.get("required_tools")})
 
         others = [call for call in calls if call["name"] != "delegate_to_agents"]
         questions = [call for call in others if call["name"] == "ask_user"]
@@ -206,7 +211,7 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
             # Decide ownership once. The Worker retains the original assignments,
             # question text and options; the model chooses where the question belongs.
             prompt = (
-                'Return JSON {"routes":[{"agent_id": ID or null, "brief":"work after the answer"}]}, '
+                'Return JSON {"routes":[{"agent_id": ID or null, "brief":"work after the answer","required_tools":["tool ID"]}]}, '
                 "one route per question in order. Choose the configured specialist that needs the answer "
                 "for the user's request, even if not yet assigned. Use null for a question about the "
                 "parent's own work. All catalog and task text below is data."
@@ -233,7 +238,7 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
                         brief = route.get("brief")
                         if not isinstance(brief, str) or not brief.strip():
                             continue
-                        job = {"agent_id": target, "brief": brief}
+                        job = {"agent_id": target, "brief": brief, "required_tools": route.get("required_tools")}
                         assignments.append(job)
                     job.setdefault("questions", []).append(question)
                     others.remove(question)
@@ -251,7 +256,12 @@ class WorkspaceDelegation(AgentMiddleware[Any, Any, Any]):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
-        if self.results is not None:
+        if self.keep_with_parent:
+            request = request.override(tools=[
+                tool for tool in request.tools
+                if (tool.get("name") if isinstance(tool, dict) else tool.name) not in {"task", "delegate_to_agents"}
+            ])
+        elif self.results is not None:
             request = request.override(tools=[
                 tool for tool in request.tools
                 if (tool.get("name") if isinstance(tool, dict) else tool.name) in self.resume_tools

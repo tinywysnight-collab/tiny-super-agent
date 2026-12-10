@@ -475,7 +475,7 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_pat
             root = store.claim()
             with pytest.raises(Exception, match="invalid_tool"):
                 await mcp.invoke(store, root, read, args)
-            assert dispatch(store, root, [{"agent_id": child["id"], "brief": "Read PR 17"}])
+            assert dispatch(store, root, [{"agent_id": child["id"], "brief": "Read PR 17", "required_tools": [read["id"]]}])
             work = store.claim()
             assert work["author"] == user["id"] and work["agent_id"] == child["id"]
             if user == bob:
