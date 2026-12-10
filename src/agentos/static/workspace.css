@@ -1689,7 +1689,7 @@ td a:hover {
   font-size: .875rem;
 }
 .review-request p { color: var(--color-text-muted); margin: 4px 0 8px; }
-.review-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 .review-actions button {
   display: inline-flex;
   align-items: center;
