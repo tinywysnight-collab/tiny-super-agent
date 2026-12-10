@@ -71,7 +71,7 @@ Publishing a tracking task SHALL trigger an immediate read using the publisher's
 
 - **WHEN** a publisher asks a general Agent to track a PR and later asks for updates every ten minutes in that thread
 - **THEN** the first sync is due immediately and the initial interval is one minute. The second request changes the original schedule to ten minutes. Asking to continue tracking keeps ten minutes. Only the publisher or current Sync owner can change the interval.
-- **AND** new commits and comments appear once in the corresponding thread with their source. An unchanged poll adds no message or model call. The schedule survives a Worker replacement.
+- **AND** new commits and comments appear once in the corresponding thread with their source. An unchanged poll adds no message or model call. The schedule survives a Worker replacement. Issue-comment and inline-review-comment feeds resume from independent persisted update timestamps. The Worker commits both positions with the complete poll batch.
 
 ### Requirement: Recover a paused tracking task
 
@@ -95,6 +95,12 @@ Ordinary comments SHALL sync as conversation entries. An explicit Agent mention 
 - **THEN** members see the source comment, proposed action, target PR and result destination. No Agent work is dispatched until approval. Ignoring ends the request.
 - **WHEN** an eligible member approves
 - **THEN** the Agent runs once as that approver. Missing Execution authorization prompts that member to connect. Two simultaneous approvals cannot create two runs. Publishing to the PR requires explicit approval of that destination and provider write permission. Approval for a thread-only review does not authorize an external write.
+
+#### Scenario: A teammate clarifies an approved review
+
+- **WHEN** a member approves a review and a different thread member answers the Agent's clarification
+- **THEN** the thread attributes the answer to its author. The review continues with the original approver's Execution connection and the approved destination.
+- **AND** if that connection is unavailable, the review waits for the original approver to reconnect. Resuming on another Worker preserves the same approval.
 
 ### Requirement: Resume authorized work on any Worker
 
@@ -127,3 +133,10 @@ Thread messages SHALL prominently identify the member, responding Agent or exter
 - **WHEN** a member reads a child assignment in the parent thread's Delegated tasks section
 - **THEN** the accepted member response and the child Agent's question or result have separate sender rows with avatars and timestamps. The Delegated tasks panel applies the same disclosure rules independently, using the most recent visible child question, answer or result across assignments.
 - **AND** the question input, choices and child-thread link remain usable with the preview collapsed.
+
+
+#### Scenario: Follow an active review in the conversation
+
+- **WHEN** a member opens or reloads a thread with an active run
+- **THEN** a status row above the composer shows the assigned Agent, three dots, and the current execution stage in the selected language. The row distinguishes queued work, model waits, active tools and waits for delegated work. Elapsed time derives from persisted event timestamps.
+- **AND** the dots respect reduced-motion preferences and disappear on a question, completion or failure. The execution log retains the underlying events.

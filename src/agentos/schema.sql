@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS pr_tracks(
     UNIQUE(ws,router,repo,number)
 );
 CREATE INDEX IF NOT EXISTS pr_tracks_due ON pr_tracks(pause,next_due);
+CREATE TABLE IF NOT EXISTS pr_comment_cursors(
+    track INTEGER NOT NULL REFERENCES pr_tracks, feed TEXT NOT NULL,
+    updated_at REAL NOT NULL, PRIMARY KEY(track,feed)
+);
 CREATE TABLE IF NOT EXISTS pr_seen(
     track INTEGER NOT NULL REFERENCES pr_tracks, identity TEXT NOT NULL, PRIMARY KEY(track,identity)
 );

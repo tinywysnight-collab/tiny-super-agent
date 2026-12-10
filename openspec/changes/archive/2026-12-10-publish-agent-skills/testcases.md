@@ -32,7 +32,7 @@ zip -q invalid.zip SKILL.md helper.py
 ### SK-02 — Reject a package without changing the catalog
 
 1. As owner select invalid.zip and click Preview. Expect a message that only non-executable Markdown and text files are supported, no confirmation control and no additional release.
-2. In the editor session attempt to POST the same file to /api/skills/preview with the workspace request header. Expect HTTP 403. Switch the owner interface to Simplified Chinese and check the upload and error labels.
+2. In the editor session attempt to POST the same file to /api/skills/preview with the workspace request header. Expect HTTP 403. At a desktop viewport of 1280 by 720, verify the upload error is visible inside the skill form and leave it there. Click the center of the owner's account button with the mouse, select Simplified Chinese, and check the upload and error labels. The notice must leave the account menu accessible.
 3. Return to English and refresh Skills. Record that v1 remains the only entry and no script was installed.
 
 ### SK-03 — Select and upgrade explicitly

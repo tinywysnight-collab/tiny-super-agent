@@ -13,7 +13,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from .pr_tracking import _cipher
-from .store import Problem, Row, Store, one, uid
+from .store import Problem, Row, Store, mcp_execution_member, one, uid
 
 
 def endpoint(value: str) -> str:
@@ -203,7 +203,8 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
     if entry["id"] not in run["tools"] or not entry["active"]:
         raise Problem(403, "invalid_tool")
     srv = await asyncio.to_thread(server, store, run["ws"], entry["server"])
-    token = await token_for(store, srv, run["author"])
+    member = mcp_execution_member(run)
+    token = await token_for(store, srv, member)
     try:
         async with session(srv["url"], token) as client:
             if run.get("approval_scope") and entry["name"] in {"add_issue_comment", "post_comment"}:
@@ -223,7 +224,7 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
             reply = await client.call_tool(entry["name"], args)
     except Problem as exc:
         if exc.code == "mcp_connection_required":
-            await asyncio.to_thread(invalidate, store, srv["id"], run["author"], token=token)
+            await asyncio.to_thread(invalidate, store, srv["id"], member, token=token)
         raise
     if reply.isError:
         if any(

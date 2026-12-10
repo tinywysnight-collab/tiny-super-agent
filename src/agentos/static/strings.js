@@ -1,5 +1,6 @@
 export const copy = {
   en: {
+    waitingForModel: "Waiting for the model", usingTool: "Using {tool}",
     expandReply: "Show more", collapseReply: "Show less", prUpdate: "PR update", githubComment: "Comment",
     mcp_access_denied: "The provider denied access for this account.",
     mcp_tool_failed: "The remote tool reported an error.",
@@ -233,6 +234,7 @@ export const copy = {
     emptyAgent: "No agents available.",
   },
   "zh-CN": {
+    waitingForModel: "正在等待模型回复", usingTool: "正在调用{tool}",
     expandReply: "展开全文", collapseReply: "收起", prUpdate: "PR 更新", githubComment: "评论",
     mcp_access_denied: "此账号没有对应的服务权限。",
     mcp_tool_failed: "远程工具报告错误。",

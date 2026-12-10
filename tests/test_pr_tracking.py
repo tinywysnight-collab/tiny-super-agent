@@ -110,6 +110,64 @@ async def test_poller_uses_personal_sync_token_and_keeps_due_time(tmp_path, monk
         track(store, run, "https://other.example/example/project/pull/17", 2)
 
 
+async def test_independent_comment_cursors_survive_failure_and_worker_handoff(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store = Store(Settings(tmp_path / "db", password="test"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = store.enqueue(owner, "Track this PR", "start", agent="general")["thread_id"]
+    run = store.claim()
+    save_sync_token(store, owner, "fixture-token")
+    track(store, run, URL)
+    marks = {"issues": 1000, "pulls": 2000}
+    queries = {}
+    fail_inline = False
+
+    def provider(request):
+        path = request.url.path
+        if path.endswith("/commits"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/17"):
+            return httpx.Response(200, json={"head": {"sha": "head"}, "title": "Demo"})
+        feed = path.split("/")[-3]
+        since = request.url.params.get("since")
+        queries[feed] = datetime.fromisoformat(since).timestamp() if since else None
+        if feed == "pulls" and fail_inline:
+            return httpx.Response(503)
+        stamp = datetime.fromtimestamp(marks[feed], UTC).isoformat()
+        return httpx.Response(200, json=[{"updated_at": stamp, "id": 1,
+            "html_url": URL, "body": f"{feed}-{marks[feed]}", "user": {"login": "alice"}}])
+
+    async def poll():
+        with store.connection(True) as db:
+            db.execute("UPDATE pr_tracks SET next_due=0")
+        assert await GitHubPoller(store, http).once()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+        # Existing tracks begin at the last fully committed poll.
+        with store.connection(True) as db:
+            db.execute("UPDATE pr_tracks SET last_sync=500")
+        await poll()
+        assert queries == {"issues": 499, "pulls": 499}
+        marks["issues"] = 1100
+        fail_inline = True
+        await poll()
+        assert queries == {"issues": 999, "pulls": 1999}
+        assert not any("issues-1100" in m["text"] for m in store.thread(owner, thread)["messages"])
+        fail_inline = False
+        await poll()
+        assert queries == {"issues": 999, "pulls": 1999}
+        await poll()
+        assert queries == {"issues": 1099, "pulls": 1999}
+    texts = [m["text"] for m in store.thread(owner, thread)["messages"]]
+    for value in ("issues-1000", "issues-1100", "pulls-2000"):
+        assert sum(value in text for text in texts) == 1
+
+
 async def test_takeover_and_approval_bind_distinct_members(tmp_path, monkeypatch):
     from agentos.pr_actions import approved_tool, decide, takeover
     from agentos.pr_tracking import GitHubPoller, save_sync_token, track

@@ -80,6 +80,11 @@ def uid() -> str:
     return uuid4().hex
 
 
+def mcp_execution_member(run: Row) -> str:
+    scope = run.get("approval_scope")
+    return str(scope["approver"] if scope else run["author"])
+
+
 def password_hash(password: str, salt: str) -> str:
     return hashlib.scrypt(
         password.encode(), salt=bytes.fromhex(salt), n=2**15, r=8, p=1, maxmem=64 << 20
@@ -229,6 +234,13 @@ class Store:
                 db.execute("ALTER TABLE agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
                 db.execute("""UPDATE agents SET display_name=(SELECT name FROM versions
                               WHERE agent=agents.id ORDER BY version DESC LIMIT 1)""")
+            # Restore the approver on consent waits still open from an older Worker.
+            db.execute("""UPDATE mcp_waits AS w SET member=a.approver
+                FROM tasks t JOIN runs r ON r.task=t.id
+                JOIN pr_approval_runs ar ON ar.run=r.id JOIN pr_actions a ON a.message=ar.action
+                JOIN run_events e ON e.run=r.id AND e.kind='waiting'
+                WHERE w.task=t.id AND w.question=t.question_id AND w.member!=a.approver
+                AND json_extract(e.data,'$.question_id')=w.question""")
             if db.execute("SELECT 1 FROM users").fetchone():
                 return
             if not self.cfg.password:
@@ -785,7 +797,7 @@ class Store:
             "engine_inputs": [dict(m) for m in inputs],
             "candidates": json.loads(pending_route["candidates"]) if pending_route else [],
             "route_prompt": pending_route["input"] if pending_route else None,
-            "approval_scope": (dict(scope) if (scope := db.execute("""SELECT a.message,a.destination,p.repo,p.number FROM pr_approval_runs ar
+            "approval_scope": (dict(scope) if (scope := db.execute("""SELECT a.message,a.destination,a.approver,p.repo,p.number FROM pr_approval_runs ar
                 JOIN pr_actions a ON a.message=ar.action JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
                 (row["id"],)).fetchone()) else None),
             "declined_mcp_server": (decline[0] if (decline := db.execute("""SELECT server FROM mcp_waits
@@ -932,7 +944,7 @@ class Store:
             self._publish_outcome(db, run, state, text, question_options, readme_origin)
             if auth_server and state == "waiting":
                 db.execute("""INSERT INTO mcp_waits SELECT question_id,id,?,? FROM tasks WHERE id=?""",
-                           (auth_server, run["author"], run["task"]))
+                           (auth_server, mcp_execution_member(run), run["task"]))
 
     @staticmethod
     def _publish_outcome(

@@ -25,15 +25,15 @@ Use the [manual end-to-end cases](testcases.md). Start each behavioral change wi
 ## 5. Track pull requests and approve work
 
 - [x] 5.1 Add bilingual personal Sync and Execution connection settings, purpose-scoped credential lookup, refresh and disconnect. Test independent secrets for a single member and disallow cross-purpose fallback. See MCP-09.
-- [x] 5.2 Add tracking from Router or the task publishing UI, reusing an existing tracked PR in the session. Implement persistent scheduling, GitHub read adapters, incremental ingestion and provider delays. Verify immediate sync, a built-in tool available on every Agent, a one-minute default, explicit changes and preservation when the argument is omitted, deduplication and Worker handoff. Document the GitHub Sync credential setup. See MCP-10.
+- [x] 5.2 Add tracking from Router or the task publishing UI, reusing an existing tracked PR in the session. Implement persistent scheduling, GitHub read adapters, incremental ingestion and provider delays. Verify immediate sync, a built-in tool available on every Agent, a one-minute default, explicit changes and preservation when the argument is omitted, deduplication, independent comment-feed cursors and Worker handoff. Document the GitHub Sync credential setup. See MCP-10.
 - [x] 5.3 Provide the paused-sync card and atomic takeover using a current member's own Sync connection. Test lost access, failed candidates, simultaneous claims and cursor-based catch-up with two tasks. See MCP-11.
-- [x] 5.4 Add source-linked approval cards, manual referral, ignore and one-time authorized dispatch. Test delegated execution identity, external write approval, connection expiry and provider denial. Exercise bilingual actions and document the acceptance fixture controls. See MCP-12.
+- [x] 5.4 Add source-linked approval cards, manual referral, ignore and one-time authorized dispatch. Test delegated execution identity, external write approval, connection expiry and provider denial. Preserve the approver's Execution identity when a teammate answers an ordinary clarification. Exercise bilingual actions and document the acceptance fixture controls. See MCP-12.
 
-- [x] 5.5 Identify each thread message sender, distinguish compact PR sync events from attributed comments and clarify review controls and expand the latest record by default and provide three-line previews for earlier long assistant replies in thread messages and parent-side delegated task cards in both locales. See MCP-13.
+- [x] 5.5 Identify each thread message sender, distinguish compact PR sync events from attributed comments and clarify review controls and expand the latest record by default and provide three-line previews for earlier long assistant replies in thread messages and parent-side delegated task cards in both locales. Show live run progress above the thread composer. See MCP-13.
 
 ## 6. Verify the integrated workflows
 
-- [ ] 6.1 Run repository checks and browser journeys on a fresh workspace with a replacement Worker. Exercise GitHub OAuth, PAT and PR tracking on a disposable repository, recording live results separately from fixture checks or external blockers. See MCP-01 through MCP-12.
+- [x] 6.1 Run repository checks and browser journeys on a fresh workspace with a replacement Worker. Exercise GitHub OAuth, PAT and PR tracking on a disposable repository, recording live results separately from fixture checks or external blockers. See MCP-01 through MCP-12.
 
 ## Workflow follow-up
 

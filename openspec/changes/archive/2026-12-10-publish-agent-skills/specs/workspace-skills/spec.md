@@ -1,3 +1,9 @@
+# Workspace skills
+
+## Purpose
+
+Workspace administrators can publish reusable text procedures, and Agent authors can select the exact releases their assistants may read.
+
 ## ADDED Requirements
 
 ### Requirement: Preview and publish text skills
@@ -13,6 +19,7 @@ A plugin administrator SHALL be able to upload a ZIP containing one SKILL.md wit
 
 - **WHEN** an upload includes an executable, an unsafe path or lacks required metadata
 - **THEN** the UI reports the error and offers no publish action for the upload. Missing manifests, invalid folder layouts and unsupported files have distinct localized messages.
+- **AND** the upload error is visible within the form. The member can use the account menu with a pointer and switch languages while the error is displayed.
 
 #### Scenario: Preview a skill compressed with macOS Finder
 

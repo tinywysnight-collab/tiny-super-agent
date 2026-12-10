@@ -359,6 +359,31 @@ def test_visible_login_error_switches_language(page):
     expect(notice).to_have_text("用户名或密码不正确。")
 
 
+def test_thread_live_progress_follows_execution(page, store):
+    task = enqueue(store, "Read the project")
+    login(page, "thread/" + task["thread_id"])
+    progress = page.locator(".thread-dock .run-progress")
+    expect(progress).to_contain_text("Queued")
+    run = store.claim()
+    store.trace(run, "model_request", {"model": "glm-5.4"})
+    expect(progress).to_contain_text("Waiting for the model")
+    expect(progress.locator(".progress-dots i")).to_have_count(3)
+    page.reload()
+    expect(progress).to_contain_text("Waiting for the model")
+    elapsed = progress.locator("time")
+    initial = elapsed.inner_text()
+    expect(elapsed).not_to_have_text(initial)
+    store.model_call(run, "one", "glm-5.4", 5, 1)
+    store.trace(run, "tool_request", {"name": "github_readme"})
+    expect(progress).to_contain_text("GitHub README")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(progress).to_contain_text("正在调用")
+    store.finish(run, "waiting", "Which repository?")
+    expect(page.locator("#messages")).to_contain_text("Which repository?")
+    expect(progress).to_have_count(0)
+
+
 def test_thread_translates_each_failed_run_after_retry(page, store):
     code = "model_http_503"
     english = "Model service returned HTTP 503"
@@ -1513,6 +1538,7 @@ def test_mention_rows_use_initials_and_names_only(page, store):
 def test_skill_preview_publish_and_choose_bound_release(page, store):
     from test_skills import package
 
+    page.set_viewport_size({"width": 1280, "height": 720})
     login(page, "skills")
     picker = page.locator("#skill-zip")
     picker.set_input_files({"name":"demo.zip","mimeType":"application/zip","buffer":package(extra="__MACOSX/demo-brief/._SKILL.md")})
@@ -1545,6 +1571,9 @@ def test_skill_preview_publish_and_choose_bound_release(page, store):
     page.get_by_role("button", name="Preview skill").click()
     expect(page.locator("#notice")).to_contain_text("Only non-executable Markdown")
     expect(page.get_by_role("button", name="Publish skill")).to_have_count(0)
+    page.locator("#account-toggle").click(timeout=3000)
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#skill-upload [role=alert]")).to_contain_text("无执行权限")
 
 
 def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, store, monkeypatch):

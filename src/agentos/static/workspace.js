@@ -1,4 +1,4 @@
-import { copy } from "./strings.js?v=2";
+import { copy } from "./strings.js?v=3";
 import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=2";
 import { skillPage, previewContents, skillChoices } from "./skills.js";
 let mcpServers = [];
@@ -789,6 +789,53 @@ function replyChoices(questionId, options) {
     options.map((label) => '<button type="submit" form="compose" formnovalidate>' +
       esc(label) + '</button>').join("") + '</div>';
 }
+function runProgress(d) {
+  if (!["queued", "running", "awaiting_children"].includes(d.status)) return "";
+  const run = d.execution_log?.at(-1);
+  const events = run?.events || [];
+  let label = t(d.status);
+  let since = events[0]?.created;
+  if (d.status === "awaiting_children") {
+    since = events.findLast(e => e.kind === "delegated")?.created ?? since;
+  } else if (d.status === "running") {
+    let model;
+    let activeTools = [];
+    for (const event of events) {
+      if (event.kind === "started") { activeTools = []; model = null; since = event.created; }
+      if (event.kind === "model_request") model = event;
+      if (event.kind === "model_response") { model = null; since = event.created; }
+      if (event.kind === "tool_request") activeTools.push(event);
+      if (event.kind === "tool_result") {
+        const index = activeTools.findIndex(item => item.data.name === event.data.name);
+        if (index >= 0) activeTools.splice(index, 1);
+        since = event.created;
+      }
+    }
+    if (model) { label = t("waitingForModel"); since = model.created; }
+    else if (activeTools.length) {
+      const tool = activeTools[0];
+      label = t("usingTool").replace("{tool}", () => toolLabel(tool.data.name));
+      since = tool.created;
+    }
+  }
+  return '<div class="run-progress"><span class="message-avatar" aria-hidden="true">' + icon("agent") +
+    '</span><span role="status"><b>' + esc(agentName(d)) + '</b> ' + esc(label) +
+    '</span><span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span>' +
+    (since == null ? "" : '<time data-since="' + esc(since) + '"></time>') + '</div>';
+}
+
+let progressClock;
+function startProgressClock() {
+  const clock = root.querySelector(".run-progress time");
+  if (!clock) return;
+  function tick() {
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(clock.dataset.since)));
+    clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  }
+  tick();
+  progressClock = setInterval(tick, 1000);
+}
+
 function childQuestionKey(child) {
   return "child/" + child.thread_id + "/" + child.question_id;
 }
@@ -1297,7 +1344,7 @@ function body() {
         .join("") || t("noCalls")) +
       "</details>" +
       executionLog(d) +
-      '</div></div><div class="thread-dock"><div id="invite-confirmation" role="status">' +
+      '</div></div><div class="thread-dock">' + runProgress(d) + '<div id="invite-confirmation" role="status">' +
       esc(inviteConfirmation()) + '</div>' +
       (d.assignment_closed && d.parent_thread_id
         ? '<a class="parent-continue" href="#thread/' + esc(d.parent_thread_id) + '">' + t("continueParent") + ' →</a>'
@@ -1324,7 +1371,9 @@ const phoneViewport = matchMedia("(max-width: 640px)");
 phoneViewport.addEventListener("change", () => setPhonePanel(""));
 
 function draw() {
+  clearInterval(progressClock);
   replySizes.disconnect();
+  if (root.contains(notice)) document.body.append(notice);
   if (!notice.hidden) notice.textContent = errorText(notice.dataset.code);
   document.documentElement.lang = locale;
   if (!user) {
@@ -1432,6 +1481,8 @@ function draw() {
     "</main>" +
     inspector +
     "</div></div></div>";
+  $("#skill-upload")?.append(notice);
+  startProgressClock();
   setPhonePanel(phonePanel || "");
 
   if (view === "plugins" && user.plugin_admin) {

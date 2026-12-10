@@ -22,7 +22,7 @@ The platform MUST provide a general-purpose Agent with weather lookup enabled an
 
 ### Requirement: Tool authorization and results backed by tool calls
 
-Execution MUST grant business tools by the executing task's bound Agent version and check each call. Built-in general-purpose subagents inherit the caller's tool scope. Delegated workspace Agents use their own bound version, model and tools, and their child task owns the receipts. The parent gains no tool grants. Weather requires a real query for the specified city. The GitHub assistant can read only the specified public repository and must cite its README.
+Execution MUST check each business tool call against the executing task's bound Agent version. Built-in general-purpose subagents inherit the caller's tool scope. Delegated workspace Agents use their own version, model and tools and own their child receipts. The parent gains no tool grants. Weather requires a real query for the specified city. The built-in GitHub README tool reads only the specified public repository and its assistant must cite the README.
 
 #### Scenario: Weather lookup and tool-call evidence
 
@@ -238,3 +238,18 @@ The Agent SHALL keep normal conversation available when the optional README sour
 - **AND** when one city has a measured temperature and another has only location choices, the reply retains the verified reading, identifies the unresolved city, and reports no temperature for that city until its location and forecast are established
 - **AND** a reading for one requested city cannot support a temperature for another city that was never looked up, and a location chosen by the Agent alone does not settle a location question for the member
 - **AND** the run remains visibly incomplete or failed with a safe diagnostic, without delivering an unverified result or charging for an unexecuted tool
+
+### Requirement: Select individual MCP tools on an Agent version
+
+Agent authors SHALL be able to select individual tools grouped by MCP server when creating or editing an Agent. New selections SHALL follow the existing execution version lifecycle. The Worker SHALL check each tool against the executing Agent version before contacting the server.
+
+#### Scenario: Create and edit a remote tool selection
+
+- **WHEN** an author creates a PR Reader with only a PR read tool, starts a thread, and edits the Agent to enable a diff tool
+- **THEN** the old thread retains only the read tool and a new thread also offers the diff tool. Neither thread may call an unchecked comment tool.
+- **AND** registering another tool leaves it unchecked. Tools with the same remote name on different servers remain separately selectable, and the save API rejects an unknown or foreign tool ID.
+
+#### Scenario: Inspect an authorized remote call
+
+- **WHEN** an enabled MCP tool runs for a user directly or through a delegated workspace Agent
+- **THEN** the tool evidence identifies the server, tool, executing task, run and outcome. The task's business tool count reflects actual invocations. A grant to the child does not enable the tool on its parent.
