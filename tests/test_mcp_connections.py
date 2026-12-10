@@ -277,8 +277,10 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
             ) == (0 if decline else 1)
 
 
-async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monkeypatch, reconnect):
     import httpx
+    from mcp_fixture import ledger
     from test_deep_worker import instruction, reply
     from test_skills import package, publish
 
@@ -349,6 +351,7 @@ async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monk
             responses = iter(
                 [
                     instruction("read_skill", {"name": "demo-brief"}, "procedure"),
+                    instruction("ask_user", {"text": "Which file should I review?"}, "clarify"),
                     instruction(tool_id, {"repo": "demo/billing", "number": 17}, "diff"),
                     {"content": "Reviewed in thread."},
                 ]
@@ -361,10 +364,36 @@ async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monk
                 transport=httpx.MockTransport(lambda req: reply(next(responses)))
             ) as model:
                 assert await Worker(store, ChatModel(model), unavailable).once()
+                question = store.thread(owner, thread)["question_id"]
+                assert question
+                if reconnect:
+                    mcp.forget(store, srv, bob["id"])
+                store.enqueue(owner, "Review the README.", "clarification", thread=thread, question=question)
+                ledger.clear()
+                assert await Worker(store, ChatModel(model), unavailable).once()
+                if reconnect:
+                    waiting = store.thread(bob, thread)
+                    assert waiting["status"] == "waiting"
+                    assert waiting["mcp_servers"][0]["pending_question"] == waiting["question_id"]
+                    assert store.thread(owner, thread)["mcp_servers"][0]["pending_question"] is None
+                    assert not any(e.get("tool") == "read_diff" for e in ledger)
+                    # A workspace upgraded during consent may still name the clarifying member.
+                    with store.connection(True) as db:
+                        db.execute("UPDATE mcp_waits SET member=? WHERE question=?", (owner["id"], waiting["question_id"]))
+                    store.initialize()
+                    assert store.thread(bob, thread)["mcp_servers"][0]["pending_question"] == waiting["question_id"]
+                    api.post("/api/login", json={"username": "teammate", "password": "test"}).raise_for_status()
+                    api.put(url + "/credential", json={"token": "bob-read"}).raise_for_status()
+                    api.post(url + "/resume", json={"thread": thread, "question": waiting["question_id"]}).raise_for_status()
+                    assert await Worker(store, ChatModel(model), unavailable).once()
+            assert [e["user"] for e in ledger if e.get("tool") == "read_diff"] == ["bob"]
             detail = store.thread(owner, thread)
+            clarification = next(m for m in detail["messages"] if m["text"] == "Review the README.")
+            assert clarification["author_id"] == owner["id"]
             assert (
                 detail["status"] == "completed"
                 and detail["pr_actions"][0]["approver"] == "teammate"
+                and detail["pr_actions"][0]["destination"] == "thread"
             )
             assert [(c["name"], c["status"]) for c in detail["calls"]] == [
                 ("read_skill", "completed"),

@@ -4,6 +4,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Verified active changes
 
+- [HTTP MCP connections](add-http-mcp-connections.md) covers discovery, per-member credentials, private PR reads, polling, approvals and conversation progress.
 - [Workspace skills](publish-agent-skills.md) covers ZIP preview and publication, explicit Agent upgrades and Worker reads.
 
 ## Archived changes

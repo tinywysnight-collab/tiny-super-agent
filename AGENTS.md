@@ -4,6 +4,8 @@
 
 Use [PRD.md](PRD.md) for product scope, [ARCHITECTURE.md](ARCHITECTURE.md) for component boundaries, and [GUIDELINE.md](GUIDELINE.md) for collaboration and review.
 
+Keep a dated [project discussion log](DISCUSSIONS.md) for voice and text conversations. Record the user's question or request, the answer or decision, what actually happened, and any open work. Append later corrections and outcomes so a returning reader can follow the sequence. Link the relevant change, test or commit when available. Keep credentials and private conversation payloads out of the repository.
+
 Use `explore → new → ff → apply → verify → archive` for OpenSpec changes in this project. Run `openspec list` to find an existing change and resume at its current step.
 
 Write all OpenSpec artifacts in English, including main specs, active and archived change documents, casebooks, metadata descriptions and verification reports. Use English for headings, examples, sample messages and place names (such as Shanghai and Singapore). For a localization test, describe the language, input and expected localized behavior in English. Reuse the exact English requirement and scenario titles wherever a delta refers to the same requirement or scenario in the main spec. Preserve identifiers, historical inputs' meaning, observed outcomes and references when translating.

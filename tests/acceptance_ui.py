@@ -359,6 +359,31 @@ def test_visible_login_error_switches_language(page):
     expect(notice).to_have_text("用户名或密码不正确。")
 
 
+def test_thread_live_progress_follows_execution(page, store):
+    task = enqueue(store, "Read the project")
+    login(page, "thread/" + task["thread_id"])
+    progress = page.locator(".thread-dock .run-progress")
+    expect(progress).to_contain_text("Queued")
+    run = store.claim()
+    store.trace(run, "model_request", {"model": "glm-5.4"})
+    expect(progress).to_contain_text("Waiting for the model")
+    expect(progress.locator(".progress-dots i")).to_have_count(3)
+    page.reload()
+    expect(progress).to_contain_text("Waiting for the model")
+    elapsed = progress.locator("time")
+    initial = elapsed.inner_text()
+    expect(elapsed).not_to_have_text(initial)
+    store.model_call(run, "one", "glm-5.4", 5, 1)
+    store.trace(run, "tool_request", {"name": "github_readme"})
+    expect(progress).to_contain_text("GitHub README")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(progress).to_contain_text("正在调用")
+    store.finish(run, "waiting", "Which repository?")
+    expect(page.locator("#messages")).to_contain_text("Which repository?")
+    expect(progress).to_have_count(0)
+
+
 def test_thread_translates_each_failed_run_after_retry(page, store):
     code = "model_http_503"
     english = "Model service returned HTTP 503"
@@ -497,7 +522,7 @@ def test_failed_selection_and_late_receipt_labels(page, store):
     expect(card).to_contain_text("Agent selection failed")
     card.click()
     expect(page.locator("#thread-agent")).to_have_text("Agent selection failed")
-    expect(page.locator("#messages .assistant small")).to_have_text("Agent selection failed")
+    expect(page.locator("#messages .assistant .message-sender")).to_have_text("Agent selection failed")
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.locator("#thread-agent")).to_have_text("Agent 选派失败")
@@ -587,7 +612,7 @@ def test_invited_accounts_and_windows_share_replies(base, browser, store):
         expect(messages.locator("div")).to_have_text(
             ["Weather today", "Which city?", "Shanghai", "Sunny in Shanghai"]
         )
-        expect(messages.locator("small")).to_have_text(
+        expect(messages.locator(".message-sender")).to_have_text(
             ["owner", "General Agent", "river", "General Agent"]
         )
     expect(second.locator("#composer")).to_have_value("Keep my draft")
@@ -637,7 +662,7 @@ def test_socket_reconnect_fetches_missed_updates(page, store):
     assert held, "No subscription was opened after the initial socket closed"
     expect(page.locator("#messages .assistant")).to_have_count(0)
     held[0].connect_to_server()
-    expect(page.locator("#messages .assistant small")).to_have_text("General Agent")
+    expect(page.locator("#messages .assistant .message-sender")).to_have_text("General Agent")
     expect(page.locator("#messages .assistant div")).to_have_text("Result while offline")
     expect(page.locator("#messages .assistant time")).to_be_visible()
     expect(page.locator("#composer")).to_have_value("Local only")
@@ -921,9 +946,10 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
         {"agent_id": repo["id"], "brief": "Read the README"},
     ], checkpoint_ref={"lease": run["lease"], "checkpoint_id": "demo"}, interrupt_id="demo")
     weather = store.claim()
-    store.finish(weather, "waiting", "Which city?", question_options=["Shanghai", "London"])
+    store.finish(weather, "waiting", "Which city?\nName the venue.\nInclude the city.\nOr choose below.",
+                 question_options=["Shanghai", "London"])
     readme = store.claim()
-    store.finish(readme, "waiting", "Which repository?")
+    store.finish(readme, "waiting", "Which repository?\nGive the owner.\nGive the name.\nOr paste the URL.")
     context = browser.new_context(base_url=base)
     page = context.new_page()
     other = browser.new_page(base_url=base)
@@ -934,13 +960,18 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     repo_card = page.locator("[data-child-thread]").filter(has_text="Read the README")
     expect(other.get_by_role("button", name="Shanghai")).to_be_visible()
     expect(weather_card).to_contain_text("Which city?")
+    expect(weather_card.get_by_role("button", name="Show more")).to_have_attribute("aria-expanded", "false")
     expect(repo_card).to_contain_text("Which repository?")
+    expect(repo_card.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
+    repo_card.get_by_role("button", name="Show less").click()
+    expect(repo_card.get_by_role("textbox")).to_be_visible()
     expect(page.locator("#thread-index .task-card")).to_have_count(1)
     page.locator("#composer").fill("Parent draft")
     repo_card.get_by_role("textbox").fill("pallets/flask")
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+    expect(repo_card.get_by_role("button", name="展开全文")).to_have_attribute("aria-expanded", "false")
     expect(repo_card.get_by_role("textbox")).to_have_value("pallets/flask")
     expect(page.locator("#composer")).to_have_value("Parent draft")
     with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
@@ -964,12 +995,23 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     expect(other.locator(f'[data-child-thread="{readme["thread_id"]}"] .child-answer')).to_contain_text("pallets/flask")
     expect(page.locator("#composer")).to_have_value("Parent draft")
     store.finish(store.claim(), "completed", "Shanghai has an observation.")
-    store.finish(store.claim(), "completed", "The README cites the installation guide.")
+    store.finish(store.claim(), "completed", "The README cites the installation guide.\nFirst step.\nSecond step.\nThird step.\nLast step.")
     expect(other.locator("[data-child-thread]").filter(has_text="Read the README")).to_contain_text(
         "The README cites the installation guide."
     )
     expect(other_weather).to_contain_text("Shanghai has an observation.")
     expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
+    expect(other_weather.get_by_role("button", name="Show more")).to_have_count(0)
+    expect(repo_card.locator(".child-result .message-sender")).to_have_text("Repository")
+    expect(repo_card.locator(".child-answer .message-sender")).to_contain_text("teammate")
+    result = repo_card.locator(".child-result .message-body")
+    expect(repo_card.get_by_role("button", name="收起")).to_have_attribute("aria-expanded", "true")
+    repo_card.get_by_role("button", name="收起").click()
+    assert result.evaluate("e => Math.abs(e.clientHeight - 3 * parseFloat(getComputedStyle(e).lineHeight)) < 2")
+    repo_card.get_by_role("button", name="展开全文").press("Enter")
+    expect(repo_card.get_by_role("button", name="收起")).to_have_attribute("aria-expanded", "true")
+    assert result.evaluate("e => e.scrollHeight === e.clientHeight")
+    repo_card.get_by_role("button", name="收起").click()
     repo_card.get_by_role("link").click()
     expect(page.locator("#messages .user").last).to_contain_text("pallets/flask")
     expect(page.locator("#composer")).to_have_count(0)
@@ -1496,6 +1538,7 @@ def test_mention_rows_use_initials_and_names_only(page, store):
 def test_skill_preview_publish_and_choose_bound_release(page, store):
     from test_skills import package
 
+    page.set_viewport_size({"width": 1280, "height": 720})
     login(page, "skills")
     picker = page.locator("#skill-zip")
     picker.set_input_files({"name":"demo.zip","mimeType":"application/zip","buffer":package(extra="__MACOSX/demo-brief/._SKILL.md")})
@@ -1528,6 +1571,9 @@ def test_skill_preview_publish_and_choose_bound_release(page, store):
     page.get_by_role("button", name="Preview skill").click()
     expect(page.locator("#notice")).to_contain_text("Only non-executable Markdown")
     expect(page.get_by_role("button", name="Publish skill")).to_have_count(0)
+    page.locator("#account-toggle").click(timeout=3000)
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#skill-upload [role=alert]")).to_contain_text("无执行权限")
 
 
 def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, store, monkeypatch):
@@ -1560,6 +1606,11 @@ def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, stor
         poller=GitHubPoller(store,unused)
         claimed=poller.claim()
         poller.finish(claimed,[("issues:1:initial","sam: @Agent review the change\nhttps://github.com/demo/billing/pull/17#issuecomment-1")],None,0,True)
+    expect(page.locator("article.external .message-sender")).to_have_text("sam")
+    expect(page.locator("article.external.github-comment .message-source")).to_have_text("GitHub comment")
+    expect(page.get_by_role("link", name="View comment")).to_have_attribute("href", re.compile("#issuecomment-1$"))
+    expect(page.locator(".review-actions button svg")).to_have_count(3)
+    expect(page.locator("article.external .message-body")).to_contain_text("@Agent review the change")
     expect(page.locator("article.external")).to_contain_text("demo/billing #17")
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
@@ -1569,9 +1620,96 @@ def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, stor
     page.get_by_role("button",name="Approve review in thread").click()
     expect(page.locator("article.external")).to_contain_text("teammate")
     assert store.claim()["author"]==store.login("teammate","test-only",None)[1]["id"]
+    with httpx.Client() as client:
+        poller = GitHubPoller(store, client)
+        with store.connection(True) as db:
+            db.execute("UPDATE pr_tracks SET next_due=0")
+        poller.finish(poller.claim(), [("issues:2:new", "pat: Looks good.\nhttps://github.com/demo/billing/pull/17#issuecomment-2")], None, 0, True)
+    comment = page.locator(".github-comment").filter(has_text="Looks good.")
+    comment.get_by_role("button", name="Request agent review").click()
+    expect(comment.get_by_role("button", name="Approve review in thread")).to_be_visible()
+    comment.get_by_role("button", name="Ignore").click()
+    expect(comment).to_contain_text("Ignored")
+    assert store.claim() is None
     page.reload()
     expect(page.get_by_role("button",name="View conversation only")).to_have_count(0)
     outsider=browser.new_page(base_url=base)
     login(outsider,"thread/"+thread,"outsider")
     expect(outsider.locator("#composer")).to_have_count(0)
     expect(outsider.get_by_text("Summary from owner")).to_have_count(0)
+
+
+def test_pr_thread_reload_with_previous_review_module_in_browser_cache(page, store):
+    task = enqueue(store, "Track the PR")
+    run = store.claim()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+                   (run["task"], run["id"], "Update from GitHub"))
+    store.finish(run, "completed", "Summary ready")
+
+    # The previous module at this URL expected the complete thread as its first argument.
+    page.route(re.compile(r"/assets/mcp\.js$"), lambda route: route.fulfill(
+        content_type="text/javascript",
+        body="""
+        export function connectionPage() { return ""; }
+        export function threadConnections() { return ""; }
+        export function trackingCards() { return ""; }
+        export function reviewCard(thread, message) {
+          return thread.pr_actions?.find(action => action.message === message.seq) || "";
+        }
+        """,
+    ))
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    page.goto("/#thread/" + task["thread_id"])
+    page.reload()
+    expect(page.locator("#messages .sync-event")).to_contain_text("Update from GitHub")
+    expect(page.locator("#notice")).to_be_hidden()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_thread_reply_preview_and_sender(page, store, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    task = enqueue(store, "Outline the review")
+    owner = {"id": "owner", "ws": "workspace"}
+    run = store.claim()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+                   (run["task"], run["id"], "docs: update the guide · " + "a" * 40 + "\nhttps://github.com/demo/billing/pull/17"))
+    store.finish(run, "completed", "First line\nSecond line\nThird line\nFourth line\nLast line")
+    login(page, "thread/" + task["thread_id"])
+    expect(page.locator("article.user .message-sender")).to_have_text("owner")
+    expect(page.locator("article.sync-event .message-sender")).to_have_text("PR update")
+    expect(page.locator(".sync-event .message-source")).to_have_text("GitHub sync")
+    expect(page.locator(".sync-event code")).to_have_text("aaaaaaa")
+    expect(page.get_by_role("link", name="View pull request")).to_have_attribute("href", "https://github.com/demo/billing/pull/17")
+    reply = page.locator("article.assistant").first
+    expect(reply.locator(".message-sender")).to_have_text("General Agent")
+    more = reply.get_by_role("button", name="Show more")
+    expect(reply.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
+    reply.get_by_role("button", name="Show less").click()
+    expect(more).to_have_attribute("aria-expanded", "false")
+    body = reply.locator(".message-body")
+    assert body.evaluate("el => Math.abs(el.clientHeight - 3 * parseFloat(getComputedStyle(el).lineHeight)) < 2")
+    more.focus()
+    more.press("Enter")
+    expect(reply.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded","true")
+    assert body.evaluate("el => el.scrollHeight === el.clientHeight")
+    store.enqueue(owner, "Explain the next step", "long-second", thread=task["thread_id"])
+    store.finish(store.claim(), "completed", "A wrapped sentence with no explicit newline. " * 20)
+    second = page.locator("article.assistant").nth(1)
+    expect(second.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
+    expect(reply.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
+    store.enqueue(owner, "Acknowledge", "ack", thread=task["thread_id"])
+    store.finish(store.claim(), "completed", "Done.")
+    expect(page.locator("article.assistant").last).to_contain_text("Done.")
+    expect(page.locator("article.assistant").last.get_by_role("button")).to_have_count(0)
+    expect(second.get_by_role("button", name="Show more")).to_have_attribute("aria-expanded", "false")
+    expect(reply.get_by_role("button", name="Show less")).to_be_visible()
+    if width == 390:
+        page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("article.external .message-sender")).to_have_text("PR 更新")
+    reply.get_by_role("button", name="收起").click()
+    expect(reply.get_by_role("button", name="展开全文")).to_have_attribute("aria-expanded", "false")

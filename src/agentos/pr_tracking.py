@@ -6,6 +6,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -199,6 +200,12 @@ def track(
         return {"pr_url": f"https://github.com/{repo}/pull/{number}", **dict(row)}
 
 
+@dataclass
+class PollBatch:
+    events: list[tuple[str, str]]
+    cursors: dict[str, float]
+
+
 class GitHubPoller:
     def __init__(self, store: Store, http: httpx.AsyncClient):
         self.store = store
@@ -221,9 +228,12 @@ class GitHubPoller:
                 "UPDATE pr_tracks SET lease=?,lease_until=? WHERE id=?",
                 (lease, now + 120, row["id"]),
             )
-            return dict(row) | {"lease": lease, "poll_started": poll_clock()}
+            cursors = dict(db.execute(
+                "SELECT feed,updated_at FROM pr_comment_cursors WHERE track=?", (row["id"],)
+            ))
+            return dict(row) | {"lease": lease, "poll_started": poll_clock(), "cursors": cursors}
 
-    async def read(self, row: Row) -> list[tuple[str, str]]:
+    async def read(self, row: Row) -> PollBatch:
         grant = sync_grant(row["credential"])
         try:
             return await self.read_events(row, grant["access_token"])
@@ -236,7 +246,7 @@ class GitHubPoller:
         )
         return await self.read_events(row, token)
 
-    async def read_events(self, row: Row, token: str) -> list[tuple[str, str]]:
+    async def read_events(self, row: Row, token: str) -> PollBatch:
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
         repo, number = row["repo"], row["number"]
         root = f"{github_api()}/repos/{repo}"
@@ -265,13 +275,16 @@ class GitHubPoller:
                 events.append(
                     (f"head:{rev}", f"{commit['commit']['message']}\n{url}/commits/{rev}")
                 )
-        since = (
-            datetime.fromtimestamp(row["last_sync"] - 1, UTC).isoformat()
-            if row["last_sync"] is not None
-            else None
-        )
+        cursors: dict[str, float] = {}
         for feed in ("issues", "pulls"):
+            cursor = row["cursors"].get(feed, row["last_sync"])
+            since = datetime.fromtimestamp(cursor - 1, UTC).isoformat() if cursor is not None else None
             async for comment in self.pages(f"{root}/{feed}/{number}/comments", headers, since):
+                updated = datetime.fromisoformat(comment["updated_at"])
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=UTC)
+                stamp = updated.timestamp()
+                cursor = max(cursor, stamp) if cursor is not None else stamp
                 identity = f"{feed}:{comment['id']}:{comment['updated_at']}"
                 events.append(
                     (
@@ -279,7 +292,8 @@ class GitHubPoller:
                         f"{comment['user']['login']}: {comment['body']}\n{comment['html_url']}",
                     )
                 )
-        return events
+            cursors[feed] = cursor if cursor is not None else row["poll_started"]
+        return PollBatch(events, cursors)
 
     async def pages(
         self, url: str, headers: dict[str, str], since: str | None = None
@@ -306,6 +320,7 @@ class GitHubPoller:
         pause: str | None,
         delay: float,
         success: bool,
+        cursors: dict[str, float] | None = None,
     ) -> None:
         now = time.time()
         with self.store.connection(True) as db:
@@ -334,6 +349,12 @@ class GitHubPoller:
                             (message_id, row["id"], state),
                         )
                     record(db, row["source_run"], "pr_update", {"source": identity})
+            if success and cursors:
+                db.executemany(
+                    """INSERT INTO pr_comment_cursors(track,feed,updated_at) VALUES(?,?,?)
+                       ON CONFLICT(track,feed) DO UPDATE SET updated_at=excluded.updated_at""",
+                    [(row["id"], feed, cursor) for feed, cursor in cursors.items()],
+                )
             if pause:
                 record(db, row["source_run"], "pr_sync_paused", {"reason": pause})
             db.execute(
@@ -352,12 +373,12 @@ class GitHubPoller:
         row = await asyncio.to_thread(self.claim)
         if row is None:
             return False
-        events: list[tuple[str, str]] = []
+        batch = PollBatch([], {})
         pause = None
         delay = 0.0
         success = False
         try:
-            events = await self.read(row)
+            batch = await self.read(row)
             success = True
         except httpx.HTTPStatusError as exc:
             headers = exc.response.headers
@@ -374,7 +395,7 @@ class GitHubPoller:
             pause = "sync_connection_required"
         except (httpx.RequestError, ValueError, KeyError):
             pass
-        await asyncio.to_thread(self.finish, row, events, pause, delay, success)
+        await asyncio.to_thread(self.finish, row, batch.events, pause, delay, success, batch.cursors)
         return True
 
     async def serve(self, stop: asyncio.Event) -> None:

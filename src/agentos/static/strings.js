@@ -1,5 +1,7 @@
 export const copy = {
   en: {
+    waitingForModel: "Waiting for the model", usingTool: "Using {tool}",
+    expandReply: "Show more", collapseReply: "Show less", prUpdate: "PR update", githubComment: "Comment",
     mcp_access_denied: "The provider denied access for this account.",
     mcp_tool_failed: "The remote tool reported an error.",
     mcp_request_failed: "The MCP request failed.",
@@ -22,7 +24,7 @@ export const copy = {
     githubPreset: "Use GitHub settings", connectGithub: "Connect GitHub", reconnectGithub: "Reconnect GitHub",
     reconnectAccount: "Reconnect account",
     trackingPaused: "Sync paused", tracking: "Tracking", minutes: "min", lastSync: "Last sync",
-    takeOver: "Resume with my Sync connection", sendToAgent: "Send to Agent", approvalRequired: "Review requested",
+    takeOver: "Resume with my Sync connection", requestReview: "Request agent review", reviewHere: "Review in thread", reviewOnPr: "Review and post to PR", sourceComment: "GitHub comment", sourceSync: "GitHub sync", viewComment: "View comment", viewPr: "View pull request", approvalRequired: "Review requested",
     reviewDest: "Choose where the Agent may publish its review.", reviewThread: "Approve review in thread",
     reviewPublish: "Approve review and post to PR", ignoreAction: "Ignore", ignored: "Ignored", approved: "Approved",
     sync_connection_required: "Connect a read-only token in GitHub Sync connection.", sync_access_required: "Your Sync connection needs access to this PR.",
@@ -232,6 +234,8 @@ export const copy = {
     emptyAgent: "No agents available.",
   },
   "zh-CN": {
+    waitingForModel: "正在等待模型回复", usingTool: "正在调用{tool}",
+    expandReply: "展开全文", collapseReply: "收起", prUpdate: "PR 更新", githubComment: "评论",
     mcp_access_denied: "此账号没有对应的服务权限。",
     mcp_tool_failed: "远程工具报告错误。",
     mcp_request_failed: "MCP 请求失败。",
@@ -254,7 +258,7 @@ export const copy = {
     invalid_skill_selection: "每项技能请选择一个已发布版本。", skill_file_unavailable: "此技能文件不可用。",
     reconnectAccount: "重新连接账号",
     trackingPaused: "同步已暂停", tracking: "跟踪中", minutes: "分钟", lastSync: "上次同步",
-    takeOver: "使用我的同步连接恢复", sendToAgent: "交给 Agent", approvalRequired: "等待批准审查",
+    takeOver: "使用我的同步连接恢复", requestReview: "请求助手审查", reviewHere: "在会话审查", reviewOnPr: "审查并发布到 PR", sourceComment: "GitHub 评论", sourceSync: "GitHub 同步", viewComment: "查看原评论", viewPr: "查看 PR", approvalRequired: "等待批准审查",
     reviewDest: "请选择允许 Agent 发布审查结果的位置。", reviewThread: "批准审查并回复到会话",
     reviewPublish: "批准审查并发布到 PR", ignoreAction: "忽略", ignored: "已忽略", approved: "已批准",
     sync_connection_required: "请在 GitHub 同步连接中配置只读令牌。", sync_access_required: "你的同步连接需要拥有此 PR 的读取权限。",
