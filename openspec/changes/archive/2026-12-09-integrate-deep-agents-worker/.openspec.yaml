@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-09
+goal: Integrate Deep Agents in the Python Worker. Use a weather follow-up to verify same-thread resumption after restart and the existing time zone wheel to verify
+  tool authorization and call receipts. Attribute model usage to the original task/run. Enable default engine tools and list only business tools in configuration. Defer task planning and cross-task memory.

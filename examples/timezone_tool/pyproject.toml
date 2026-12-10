@@ -1,0 +1,12 @@
+[project]
+name = "agentos-timezone"
+version = "1.0.0"
+description = "A read-only Super Agent tool for converting between IANA time zones"
+requires-python = ">=3.12"
+
+[project.entry-points."agentos.tools"]
+convert_timezone = "agentos_timezone:tool"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

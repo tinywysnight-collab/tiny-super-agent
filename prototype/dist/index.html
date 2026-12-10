@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#163e35"><title>Super Agent · 会话工作台</title>
+<link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./phase1.css"><link rel="stylesheet" href="./agents.css">
+<script defer src="./app.js"></script><script defer src="./agents.js"></script><script defer src="./phase1.js"></script>
+</head>
+<body>
+<div class="workspace">
+  <aside class="rail" id="rail" aria-label="主会话导航">
+    <div class="wordmark"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>Super <span>Agent</span></div>
+    <button class="new-chat" data-action="new"><span class="icon" data-icon="plus"></span>新建会话</button>
+    <nav aria-label="工作空间导航"><button class="session" id="demoNav" data-action="demo"><span data-icon="threads"></span><span>任务</span></button><a class="session demo-nav" id="agentNav" href="#agents"><span data-icon="agent"></span><span>Agent</span></a><h2 class="eyebrow">我的会话</h2><a class="session" id="routerNav" href="#router/sources"><span data-icon="chat"></span><span>跨渠道 Router</span></a><div id="sessions"></div></nav>
+    <div class="profile"><span class="avatar person">林</span><div><strong>林晓</strong><small>个人工作空间</small></div></div>
+  </aside>
+  <div class="shell">
+    <header class="topbar"><div class="crumb"><button class="icon-btn mobile-menu" data-action="menu" aria-label="打开会话导航"><span data-icon="menu"></span></button><span class="desktop-only" data-icon="layout"></span><span class="desktop-only">工作空间</span><i class="desktop-only">/</i><b>会话工作台</b></div><div class="header-tools"><span class="local"><i></i> 本地演示</span><button class="icon-btn task-toggle" data-action="tasks" aria-label="打开任务线程"><span data-icon="threads"></span></button></div></header>
+    <main id="agentWorkspace" class="demo-view" aria-label="Agent 管理" hidden><div id="agentPage"></div></main>
+    <main id="phase1" class="demo-view" aria-label="任务" hidden>
+      <header class="demo-heading">
+        <div><a id="backToTasks" href="#tasks" hidden>← 任务列表</a><div class="catalog-heading"><h1 id="workspaceTitle">任务</h1><span id="taskCount">0</span></div></div>
+        <details id="demoTools"><summary>演示工具</summary>
+          <div class="demo-tools-menu">
+            <a href="#phase1/github" data-surface="github">模拟 GitHub</a>
+            <a href="#phase1/telegram" data-surface="telegram">模拟 Telegram</a>
+            <button id="dispatchPair" type="button">运行双来源示例</button>
+          </div>
+        </details>
+      </header>
+      <section id="taskCatalog" aria-label="任务列表">
+        <table><thead><tr><th scope="col">任务 / 来源</th><th scope="col">状态</th><th scope="col">累计 tokens <small>模拟</small></th><th scope="col"><span class="sr-only">对话</span></th></tr></thead><tbody id="taskRows"></tbody></table>
+        <p id="emptyCatalog" class="list-empty" hidden>暂无任务。在会话中交办任务，或从演示工具模拟一个来源事件。</p>
+      </section>
+      <div class="tracking-grid" id="trackingGrid" hidden>
+        <section class="tracking-index" id="sourceIndex"><header><h2 id="indexTitle"></h2><a id="newOrigin" class="quick" hidden></a></header><div id="trackingList"></div></section>
+        <section class="tracking-detail" aria-label="当前任务对话">
+          <div id="detailHeader"></div>
+          <div id="detailMessages" role="log" aria-label="任务会话记录"></div>
+          <form id="originCreate" class="tracking-form" hidden>
+            <label id="createLabel" for="originTitle"></label><input id="originTitle" required maxlength="140" autocomplete="off">
+            <label id="descriptionLabel" for="originBody">PR 描述</label><textarea id="originBody" rows="3" maxlength="1800"></textarea>
+            <button id="createSubmit" class="new-chat"></button>
+          </form>
+          <form id="threadReply" class="tracking-form" hidden>
+            <label id="replyLabel" for="replyBody">继续对话</label><div id="replyChoices" class="choices" hidden><button type="button" class="quick" data-audience="销售">给销售看</button><button type="button" class="quick" data-audience="研发">给研发看</button></div>
+            <textarea id="replyBody" rows="2" maxlength="1800" required></textarea><button id="replySubmit" class="new-chat">发送</button>
+          </form>
+        </section>
+      </div>
+      <details class="activity" id="routerActivity" hidden><summary>模拟 Router 运行记录</summary><ol id="demoEvents"></ol></details>
+    </main>
+    <div class="content" id="chatWorkspace">
+      <main class="conversation" aria-label="当前对话">
+        <div class="hero"><div id="heroText"></div><canvas id="art" width="520" height="240" aria-hidden="true"></canvas></div>
+        <div id="feed" class="feed" role="log" aria-label="对话记录"></div>
+        <div class="compose-area">
+          <div id="choices"></div>
+          <form id="form" class="composer"><textarea id="input" rows="2" maxlength="2000" aria-label="撰写消息"></textarea>
+            <div class="compose-tools"><button type="button" class="sample" id="sample" data-action="sample"><span data-icon="fileplus"></span>示例任务</button><div class="send-group"><small>Enter 发送</small><button id="send" type="submit" class="send" aria-label="发送消息"><span data-icon="send"></span></button></div></div>
+          </form>
+        </div>
+      </main>
+      <aside class="inspector" id="inspector" aria-label="任务线程"><div class="panel-head"><div class="heading-icon"><span data-icon="threads"></span><h2>任务线程</h2></div><button class="icon-btn close-panel" data-action="close" aria-label="关闭任务面板"><span data-icon="close"></span></button><span id="panelCount"></span></div>
+        <div id="tasksFilter"></div><div id="threadList"></div><div class="map"><h3>会话关系</h3><div id="tree"></div></div>
+      </aside>
+    </div>
+  </div>
+</div>
+<button id="backdrop" data-action="close" aria-label="关闭侧栏" hidden></button>
+<div id="notice" class="sr-only" role="status"></div>
+</body></html>

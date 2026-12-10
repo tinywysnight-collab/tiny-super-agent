@@ -1,0 +1,89 @@
+# tool-plugin-management Specification
+
+## Purpose
+
+Operators can distribute a trusted Python tool package once to the entire Worker pool, check what each Worker instance actually loaded, and let workspace members configure and use the target version once all Workers eligible to claim tasks can execute it.
+
+## Requirements
+
+### Requirement: Plugin administrator uploads tool packages
+
+In the first VM or local-process release, one configured existing account MUST be able to upload Python wheels, inspect per-Worker installs and retry failures on the tool management page. Each target Worker automatically fetches the same wheel, installs it in its plugin environment and loads it while the API and Workers stay running. The server authorizes management operations by the signed-in identity. The management UI supports English and Simplified Chinese.
+
+#### Scenario: Upload once and see the deployment targets
+
+- **WHEN** two Workers are serving on one machine with separate IDs and Python plugin environments and the plugin administrator uploads a wheel containing a time-zone conversion tool once
+- **THEN** the management page shows the package name, version, both target Workers and the ready count. Installation progress updates automatically. Switching languages keeps the same rollout in view.
+
+#### Scenario: An ordinary account requests administrative operations directly
+
+- **WHEN** an ordinary signed-in account opens the workspace or directly requests a package upload, installation diagnostics or an installation retry
+- **THEN** the workspace hides the management entry point and the server rejects those administrative requests, leaving packages, installation tasks and the tool catalog unchanged. The account can still select published tools.
+
+### Requirement: Publish when all target Workers are ready
+
+The platform MUST publish a version to the catalog only when at least one Worker is online and eligible to claim new tasks and every Worker still eligible to claim new tasks has actually loaded the tool definitions and entry points for that version. In the scenarios below, eligibility means the platform actually permits the Worker to claim new tasks. Delivery of the artifact or successful installation reports progress but does not establish readiness for publication.
+
+#### Scenario: The final Worker loads the wheel successfully
+
+- **WHEN** both target Workers receive the same wheel, A has loaded it, and B has installed it but has yet to load its entry point
+- **THEN** the management page shows one Worker ready and the ordinary tool catalog still lists only the existing tools. Once B also loads the wheel successfully, the management page shows 2/2 ready and each tool from the package appears once in the catalog.
+
+#### Scenario: A target Worker fails installation or goes offline
+
+- **WHEN** A is ready and B fails to load the wheel or goes offline before reporting readiness
+- **THEN** B remains on the list of targets awaiting readiness after an installation failure or a temporary disconnect, and publication continues to wait. For a load failure, the administrator can inspect the reason and retry B individually. When B recovers and loads successfully, publication completes without reinstalling on A.
+
+#### Scenario: A Worker goes offline before upload
+
+- **WHEN** A's heartbeat had already expired before upload, A could not claim tasks and no other Worker was online, and B later comes online and loads the wheel successfully
+- **THEN** the target count at upload is zero. B becomes a target and completes the rollout. Even if A resumes heartbeats with its original instance ID, it must catch up on the tools before claiming another task.
+
+#### Scenario: Retry an installation and handle a late report
+
+- **WHEN** the administrator retries a failed installation and a success or failure report for the previous attempt arrives after the retry starts
+- **THEN** the state of the new installation attempt stays unchanged. Repeated reports for the current attempt receive the same decision, and each package is published once.
+
+#### Scenario: Different wheels declare the same tool ID
+
+- **WHEN** A has registered a tool for the original package, B fails to download that package, and B then loads a different wheel that declares the same ID and the server rejects that load
+- **THEN** the rejected package does not reserve the local tool ID on B. After a retry, B can load the original package. Its rollout reaches 2/2 and the original entry point executes.
+
+#### Scenario: The entry point cannot accept the argument dictionary
+
+- **WHEN** the asynchronous function exported by the wheel cannot accept the tool argument dictionary as a single positional argument
+- **THEN** the Worker reports that the package failed to load, and the tool catalog does not publish its tools.
+
+#### Scenario: Switch the display language of an installation error
+
+- **WHEN** the management page shows an AgentOS-generated reason for an installation failure and the administrator switches to English or Simplified Chinese
+- **THEN** the visible reason switches to the selected language. Tool IDs, package names and third-party diagnostics retain their original text.
+
+#### Scenario: A Worker leaving service finishes its current task
+
+- **WHEN** A has loaded the target version and can claim tasks, while B is finishing a task it claimed earlier and the platform has revoked B's eligibility to claim new tasks
+- **THEN** the catalog can publish the tool. B can finish its existing task but is denied any new task claim.
+
+#### Scenario: Installation has completed and no Worker can claim tasks
+
+- **WHEN** a pending release has a successful load report, but all Workers have stopped accepting tasks when the platform checks the publication conditions
+- **THEN** the release stays pending. Once a Worker that has loaded the target version becomes eligible to claim tasks again, the platform rechecks the publication conditions.
+
+#### Scenario: No Worker is serving at upload time
+
+- **WHEN** the plugin administrator uploads a package while no Workers are serving, and the first Worker subsequently comes online
+- **THEN** the upload shows a waiting-for-Workers status and the new tools are absent from the catalog. The first Worker automatically fetches and loads the package. Its tools become selectable once the publication conditions are met.
+
+### Requirement: Load required tools before accepting work
+
+A new or returning Worker MUST obtain and load all currently published tools before claiming workspace tasks. A Worker that joins during a rollout must also obtain that batch of tools before it can claim a task.
+
+#### Scenario: Scale up or recover after publication
+
+- **WHEN** the time-zone tool has been published and a third Worker with a separate Python environment comes online for the first time, or a Worker restarts and rejoins
+- **THEN** the Worker automatically checks for and loads any missing tools. It claims zero tasks before it is ready. Once ready, it can accept a task and complete a real time-zone conversion. Existing users can continue selecting the published tools.
+
+#### Scenario: A new Worker comes online during a rollout
+
+- **WHEN** only one of the two original target Workers is ready and a third Worker comes online
+- **THEN** the new Worker automatically synchronizes with the current rollout and remains in the preparing state until it has loaded both the published tools and the tools in this release. The readiness of the two original targets can still be checked.

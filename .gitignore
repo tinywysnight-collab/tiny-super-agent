@@ -1,0 +1,14 @@
+.venv/
+.agentos/
+.secrets/
+.env
+.env.*
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+dist/
+!prototype/dist/
+.idea/
+.DS_Store

@@ -1,0 +1,7 @@
+schema: spec-driven
+created: 2026-12-09
+goal: >-
+  Allow an Agent's display name to change independently. Internal references keep a stable agent_id, and a rename alone does not create an execution configuration version.
+  Lists, @ mention candidates and historical thread headings show the new name. Original messages and operation logs preserve their text at the time, and waiting tasks keep the original Agent ID and execution version.
+  Delivery agreement: after this change and integrate-deep-agents-worker both pass acceptance, provide a clean test workspace initialized with only the built-in General Agent and
+  0 tasks. Keep acceptance data in a separate acceptance database.

@@ -1,0 +1,2133 @@
+import { copy } from "./strings.js";
+import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js";
+import { skillPage, previewContents, skillChoices } from "./skills.js";
+let mcpServers = [];
+let skillReleases = [];
+
+const root = document.querySelector("#app");
+const notice = document.querySelector("#notice");
+const inviteDialog = document.querySelector("#invite-dialog");
+let lastInvitee = "";
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (ch) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        ch
+      ],
+  );
+let locale = localStorage.getItem("workspace-language") || "en",
+  user = null,
+  explicit = false;
+let agents = [],
+  tasks = [],
+  catalog = {},
+  detail = null,
+  revision = 0,
+  pending = false;
+let events = null;
+let reconnectTimer;
+let loading = false;
+let composing = false;
+let needsRefresh = false;
+let refreshing = false;
+let releases = null;
+let pluginTimer;
+let pluginRequest = 0;
+let catalogDirty = false;
+let refreshingCatalog = false;
+const iconPaths = {
+  inbox: "M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5",
+  upload: "M12 16V3m-5 5 5-5 5 5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  pull: "M6 5v14 M18 19v-7a5 5 0 0 0-5-5h-2 M14 4l-3 3 3 3 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M18 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
+  plus: "M12 5v14M5 12h14",
+  layout: "M3 5h18v14H3z M9 5v14",
+  menu: "M3 6h18M3 12h18M3 18h18",
+  chat: "M4 4h16v12H9l-5 4z",
+  close: "m6 6 12 12M18 6 6 18",
+  people: "M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M10 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M17 3.5a4 4 0 0 1 0 7.5 M20 21v-2a4 4 0 0 0-3-3.9",
+  personPlus: "M15 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1 M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M18 8v6 M15 11h6",
+  threads: "M5 3v12a3 3 0 0 0 3 3h6M5 7h9 M15 4h6v6h-6z M15 15h6v6h-6z",
+  agent: "M12 2.5 21 8v9l-9 5-9-5V8z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5",
+  contract: "M5 3h9l5 5v13H5z M14 3v6h5 M8.5 13h7M8.5 16.5h5",
+  fileplus: "M5 3h9l5 5v13H5z M14 3v6h5 M8.5 14h7M12 10.5v7",
+  plug: "M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  send: "m3 4 18 8-18 8 3-7 9-1-9-1z",
+  file: "M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8M8 16h6",
+  chevron: "m9 5 7 7-7 7",
+  back: "m14 5-7 7 7 7",
+  mail: "M3 5h18v14H3z M3 6l9 7 9-7",
+  bubble: "M4 4h16v13h-9l-6 4v-4H4z",
+};
+const icon = (name) =>
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
+  iconPaths[name] +
+  '"/></svg>';
+
+const drafts = new Map();
+const mentions = new Map();
+// Keep uncertain submissions for this signed-in user's tab until acknowledged.
+const submissions = new Map();
+const submissionKey = () =>
+  JSON.stringify(["agentos-submissions", user.ws, user.id]);
+function saveSubmissions() {
+  if (submissions.size)
+    sessionStorage.setItem(submissionKey(), JSON.stringify([...submissions]));
+  else sessionStorage.removeItem(submissionKey());
+}
+function restoreSubmissions() {
+  for (const [route, submission] of JSON.parse(
+    sessionStorage.getItem(submissionKey()) || "[]",
+  )) {
+    submissions.set(route, submission);
+    drafts.set(route, submission.body.text);
+    if (submission.mention) {
+      const mention = submission.mention;
+      // Older saved submissions retained the ID and name but omitted the text offset.
+      mentions.set(route, {
+        ...mention,
+        start: mention.start ?? submission.body.text.indexOf("@" + mention.name),
+      });
+    }
+  }
+}
+function clearComposerSession() {
+  submissions.clear();
+  saveSubmissions();
+  drafts.clear();
+  mentions.clear();
+}
+let panelFilter = "all";
+function agentName(a) {
+  if (a.routing_failed) return t("routing_failed");
+  return a.routing ? t("routing") : a.agent_name;
+}
+function taskTime(stamp, label, compact = false) {
+  const date = new Date(stamp * 1000);
+  const full = date.toLocaleString(locale, { dateStyle: "medium", timeStyle: "medium" });
+  const today = new Date();
+  const options = { hour: "2-digit", minute: "2-digit" };
+  if (!compact || date.toDateString() !== today.toDateString()) {
+    options.month = "short";
+    options.day = "numeric";
+    if (date.getFullYear() !== today.getFullYear()) options.year = "numeric";
+  }
+  const description = esc(t(label) + " · " + full);
+  return '<time datetime="' + date.toISOString() + '" title="' + description +
+    '" aria-label="' + description + '">' + esc(date.toLocaleString(locale, options)) + '</time>';
+}
+function messageTime(stamp, source) {
+  if (stamp == null) return "";
+  const label = source === "publication" ? "taskPublished" : source === "event" ? "estimatedTime" : "sentAt";
+  const prefix = source === "publication" || source === "event" ? t(label) + " · " : "";
+  return '<span class="message-time">' + prefix + taskTime(stamp, label) + '</span>';
+}
+function card(a, compact = false) {
+  const preview = a.preview_state === "failed" ? errorText(a.preview) : a.preview;
+  return (
+    '<a class="task-card" href="#thread/' +
+    esc(a.thread_id) +
+    '"><div class="card-title">' +
+    icon("file") +
+    "<b>" +
+    esc(a.title) +
+    '</b></div><span class="pill ' +
+    esc(a.status) +
+    '">' +
+    t(a.status) +
+    "</span>" +
+    (preview ? "<p>" + esc(preview) + "</p>" : "") +
+    '<small class="publication">' + t("published") + ' · ' + taskTime(a.created, "published") + '</small>' +
+    "<footer>" +
+    esc(agentName(a)) +
+    (compact ? "" : "<span>" + t("openChat") + " ›</span>") +
+    "</footer></a>"
+  );
+}
+function threadMembers(thread) {
+  const rows = thread.members.map(({ id, username }) => {
+    const creator = id === thread.owner ? '<small class="member-role">' + t("creator") + "</small>" : "";
+    return '<li><span class="member-avatar" aria-hidden="true">' +
+      esc([...username][0].toUpperCase()) + '</span><span class="member-name">' +
+      esc(username) + "</span>" + creator + "</li>";
+  });
+  return '<details id="thread-members" class="panel-group" open><summary>' +
+    icon("people") + t("threadMembers") + ' <small>' + rows.length +
+    '</small></summary><div class="members-body"><ul>' + rows.join("") + "</ul>" +
+    (thread.can_invite
+      ? '<button type="button" id="invite-thread">' + icon("personPlus") + t("inviteMember") + "</button>"
+      : "") + "</div></details>";
+}
+function renderPanel() {
+  // The detail and list endpoints can straddle a Worker update. Use the open thread's
+  // snapshot for both its header and its card; siblings still come from the task list.
+  const lastReply = detail?.messages.findLast((m) => m.role === "assistant");
+  const panelTasks = tasks.map((task) =>
+    detail?.thread_id === task.thread_id &&
+    path() === "thread/" + task.thread_id
+      ? {
+          ...detail,
+          preview: lastReply?.text,
+          preview_state: lastReply?.run_state,
+        }
+      : task,
+  );
+  const filtered = panelTasks.filter(
+    (a) => panelFilter === "all" || a.status === panelFilter,
+  );
+  return (
+    '<div class="inspector" id="conversation-panels">' +
+    (detail && path() === "thread/" + detail.thread_id ? threadMembers(detail) : "") +
+    '<details id="thread-index" class="panel-group"' +
+    (path().startsWith("thread/") ? "" : " open") + '><summary>' +
+    icon("threads") +
+    t("threadPanel") +
+    " <small>" +
+    tasks.length +
+    '</small></summary><div class="segments">' +
+    ["all", "waiting", "completed"]
+      .map(
+        (k) =>
+          '<button data-filter="' +
+          k +
+          '" aria-pressed="' +
+          (k === panelFilter) +
+          '">' +
+          t(k === "all" ? "every" : k) +
+          "</button>",
+      )
+      .join("") +
+    "</div>" +
+    (filtered.length
+      ? filtered.map((a) => card(a, true)).join("")
+      : '<p class="thread-empty">' + icon("inbox") +
+        t(!tasks.length ? "noTasks" : panelFilter === "waiting" ? "noWaitingTasks" : "noCompletedTasks") +
+        "</p>") +
+    '</details><details id="conversation-tree" class="tree panel-group"><summary>' +
+    icon("layout") + t("chatMap") +
+    "</summary><strong>" +
+    icon("agent") +
+    " Super Agent</strong>" +
+    [...tasks].sort((a, b) => (b.last_activity_at ?? b.created) - (a.last_activity_at ?? a.created))
+      .map(
+        (a) =>
+          '<a href="#thread/' +
+          esc(a.thread_id) +
+          '">' +
+          '<span class="tree-title">' + esc(a.title) + '</span>' +
+          taskTime(a.last_activity_at ?? a.created, "lastActivity", true) +
+          "</a>",
+      )
+      .join("") +
+    "</details></div>"
+  );
+}
+function routerBody(a) {
+  const direct = path().startsWith("start/") && a;
+  if (direct && !drafts.has(path())) {
+    drafts.set(path(), "@" + a.name + " ");
+    mentions.set(path(), { id: a.id, name: a.name, start: 0 });
+  }
+  const day = (stamp) =>
+    new Date(stamp * 1000).toLocaleDateString(locale, {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+  const feed = (path() === "new-task" ? [] : tasks)
+    .slice()
+    .reverse()
+    .map(
+      (task, index, rows) =>
+        (!index || day(task.created) !== day(rows[index - 1].created)
+          ? '<div class="chat-day">' + day(task.created) + "</div>"
+          : "") +
+        '<div class="exchange"><div class="user-turn"><small>' +
+        esc(task.creator_name) +
+        " · " +
+        taskTime(task.created, "published", true) +
+        "</small><div>" +
+        esc(task.prompt || task.title) +
+        '</div></div><div class="router-turn"><i>' +
+        icon("agent") +
+        "</i><div><strong>Super Agent</strong> " + taskTime(task.routing_time ?? task.created, "routingTime", true) + "<p>" +
+        ((task.routing || task.routing_failed ? "" : t("assigned") + " ") +
+          esc(agentName(task))) +
+        "</p>" +
+        card(task) +
+        "</div></div></div>",
+    )
+    .join("");
+  return (
+    '<div class="hero"><span class="super-icon">' +
+    icon("agent") +
+    "</span><div><h1>Super Agent</h1><p>" +
+    t(path() === "new-task" ? "newTask" : "mainChat") +
+    '</p></div><canvas width="520" height="240" aria-hidden="true"></canvas></div><div class="feed"><div class="timeline">' +
+    (feed ||
+      '<div class="welcome">' +
+        icon("chat") +
+        "<h2>" +
+        t("welcomeTask") +
+        "</h2><p>" +
+        t("mentionHint") +
+        "</p></div>") +
+    '</div></div><div class="compose-dock"><form id="compose" class="router-compose"><textarea id="composer" aria-label="' +
+    t("taskPrompt") +
+    '" maxlength="10000" required placeholder="' +
+    t("routerPrompt") +
+    '">' +
+    esc(drafts.get(path()) || "") +
+    '</textarea><div class="toolbar"><button type="button" id="mention" aria-label="' +
+    t("mentionAgent") +
+    '">@ <span>' +
+    t("agent") +
+    "</span></button>" +
+    sendButton() +
+    '</div><div id="suggestions" hidden></div></form></div>'
+  );
+}
+function hasSelectedMention(text, mention) {
+  const token = "@" + mention.name;
+  return mention.start >= 0 && text.startsWith(token, mention.start) &&
+    !/^[\p{L}\p{N}_@]/u.test(text.slice(mention.start + token.length));
+}
+function updateDraft(input) {
+  const route = path();
+  const previous = drafts.get(route) || "";
+  const mention = mentions.get(route);
+  if (mention && input.value !== previous) {
+    // An edit before the selected token moves it along with the untouched suffix.
+    const shifted = mention.start + input.value.length - previous.length;
+    if (input.selectionEnd <= shifted &&
+        input.value.slice(shifted) === previous.slice(mention.start)) {
+      mention.start = shifted;
+    }
+    if (!hasSelectedMention(input.value, mention)) mentions.delete(route);
+  }
+  drafts.set(route, input.value);
+}
+function suggestions() {
+  const input = $("#composer"),
+    menu = $("#suggestions");
+  if (!menu) return;
+  const m = input.value
+    .slice(0, input.selectionStart)
+    .match(/(?<![\p{L}\p{N}_@])@([^@\n]*)$/u);
+  if (!m || m[1].endsWith(" ")) {
+    menu.hidden = true;
+    return;
+  }
+  const found = agents.filter((a) =>
+    a.name.toLowerCase().includes(m[1].toLowerCase()),
+  );
+  menu.innerHTML = found
+    .map(
+      (a) =>
+        '<button type="button" data-mention="' +
+        esc(a.id) +
+        '"><span class="member-avatar" aria-hidden="true">' +
+        esc([...a.name.trim()][0]?.toLocaleUpperCase(locale)) +
+        '</span><b title="' + esc(a.name) + '">' +
+        esc(a.name) +
+        "</b></button>",
+    )
+    .join("");
+  menu.hidden = !found.length;
+}
+
+const t = (key) => (copy[locale] || copy.en)[key] || key;
+const path = () => location.hash.slice(1) || "router";
+const $ = (selector) => root.querySelector(selector);
+function inviteConfirmation() {
+  return lastInvitee ? t("invited").replace("{name}", () => lastInvitee) : "";
+}
+function errorText(code) {
+  const match = /^(model_http|tool_http)_(\d+)$/.exec(code);
+  return match ? t(match[1]) + " " + match[2] : t(code);
+}
+function report(err) {
+  notice.dataset.code = err.message;
+  notice.textContent = errorText(err.message);
+  notice.hidden = false;
+}
+async function api(url, method = "GET", body) {
+  const identity = user;
+  const file = body instanceof File;
+  let r;
+  try {
+    r = await fetch("/api/" + url, {
+      method,
+      headers: {
+        "Content-Type": file ? "application/octet-stream" : "application/json",
+        "X-Workspace-Request": "1",
+      },
+      body: file ? body : body && JSON.stringify(body),
+    });
+  } catch {
+    throw Error("network");
+  }
+  const data = await r.json();
+  if (!r.ok) {
+    if (r.status === 401 && user && user === identity) {
+      endSession();
+    }
+    throw Object.assign(Error(data.error || "network"), { status: r.status });
+  }
+  return data;
+}
+function lang() {
+  return (
+    '<select aria-label="' +
+    t("language") +
+    '" id="locale"><option value="en" ' +
+    (locale === "en" ? "selected" : "") +
+    '>English</option><option value="zh-CN" ' +
+    (locale === "zh-CN" ? "selected" : "") +
+    ">简体中文</option></select>"
+  );
+}
+/** @type {import("./usage-types").Usage | null} */
+let summary = null;
+let taskFilter = "all";
+const fmt = (n) =>
+  n == null ? t("unknown") : Number(n).toLocaleString(locale);
+const usd = (n) =>
+  n == null
+    ? t("unpriced")
+    : new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 6,
+        minimumFractionDigits: 2,
+      }).format(n);
+function tokenCount(usage) {
+  return fmt(usage.total) + (usage.partial ? " · " + t("partial") : "");
+}
+function requestCount(count, complete) {
+  if (complete) return fmt(count);
+  return count ? fmt(count) + " · " + t("partial") : t("unknown");
+}
+/** @param {import("./usage-types").Usage} u */
+function cost(u) {
+  return (
+    usd(u.estimated_usd) +
+    (u.priced_calls > 0 &&
+    (u.priced_calls < u.model_calls || u.model_requests > u.model_calls)
+      ? " · " + t("partial")
+      : "")
+  );
+}
+function drawArt(canvas) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const colors = getComputedStyle(canvas);
+  const paint = face => colors.getPropertyValue("--color-illustration-" + face).trim();
+  ctx.clearRect(0, 0, 520, 240);
+  const project = (x, y, z) => [
+    290 + (x - y) * 30,
+    160 + (x + y) * 14 - z * 32,
+  ];
+  function polygon(points, fill, stroke) {
+    ctx.beginPath();
+    points.forEach(([x, y, z], i) =>
+      ctx[i ? "lineTo" : "moveTo"](...project(x, y, z)),
+    );
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.55;
+    ctx.stroke();
+  }
+  function block(x, y, z, w, h) {
+    const a = x + w,
+      b = y + w,
+      t = z + h;
+    polygon(
+      [
+        [x, b, z],
+        [a, b, z],
+        [a, b, t],
+        [x, b, t],
+      ],
+      paint("left"),
+      paint("edge"),
+    );
+    polygon(
+      [
+        [a, y, z],
+        [a, b, z],
+        [a, b, t],
+        [a, y, t],
+      ],
+      paint("right"),
+      paint("edge"),
+    );
+    polygon(
+      [
+        [x, y, t],
+        [a, y, t],
+        [a, b, t],
+        [x, b, t],
+      ],
+      paint("top"),
+      paint("edge"),
+    );
+    for (let v = 0.45; v < w; v += 0.45) {
+      ctx.lineWidth = 0.8;
+      ctx.strokeStyle = paint("grid");
+      for (const p of [
+        [
+          [x + v, y, t],
+          [x + v, b, t],
+        ],
+        [
+          [x, y + v, t],
+          [a, y + v, t],
+        ],
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(...project(...p[0]));
+        ctx.lineTo(...project(...p[1]));
+        ctx.stroke();
+      }
+    }
+  }
+  block(-2.4, -1.3, 0, 2.3, 0.55);
+  block(-2.15, -1.05, 0.55, 1.8, 1.45);
+  block(-1.95, -0.85, 2, 1.4, 1.05);
+  block(0.25, -1.4, 0, 1.9, 0.55);
+  block(0.47, -1.18, 0.55, 1.45, 1.1);
+  block(-2.3, 1.5, 0, 1.7, 0.55);
+  block(-2.08, 1.72, 0.55, 1.25, 0.65);
+}
+
+function brand() {
+  return '<div class="brand"><img src="/assets/images/super-agent.svg" alt=""><b>Super Agent</b></div>';
+}
+/** @param {import("./usage-types").Usage | null} u */
+function stats(u) {
+  if (!u) return "";
+  return (
+    '<div class="metrics">' +
+    [
+      [t("modelRequests"), requestCount(u.model_requests, u.requests_complete)],
+      [t("modelReceipts"), fmt(u.model_calls)],
+      [t("pricedReceipts"), fmt(u.priced_calls)],
+      [t("toolCountLabel"), fmt(u.tool_calls)],
+      ["Tokens", tokenCount(u)],
+      [t("estCost"), cost(u)],
+    ]
+      .map(
+        ([k, v]) =>
+          "<div><small>" + esc(k) + "</small><b>" + esc(v) + "</b></div>",
+      )
+      .join("") +
+    "</div>"
+  );
+}
+/** @param {import("./usage-types").Usage | null} u */
+function modelTable(u) {
+  if (!u) return "";
+  return (
+    (u.models.length
+      ? "<h2>" +
+        t("byModel") +
+        "</h2>" +
+        '<div class="tablewrap"><table><thead><tr>' +
+        [
+          t("model"),
+          t("modelRequests"),
+          t("modelReceipts"),
+          t("pricedReceipts"),
+          t("input"),
+          t("output"),
+          t("estCost"),
+        ]
+          .map((h) => "<th>" + h + "</th>")
+          .join("") +
+        "</tr></thead><tbody>" +
+        u.models
+          .map(
+            (m) =>
+              "<tr><td>" +
+              esc(m.model) +
+              "</td><td>" +
+              requestCount(m.requests, u.requests_complete) +
+              "</td><td>" +
+              fmt(m.calls) +
+              "</td><td>" +
+              fmt(m.priced_calls) +
+              "</td><td>" +
+              fmt(m.input) +
+              "</td><td>" +
+              fmt(m.output) +
+              "</td><td>" +
+              usd(m.estimated_usd) +
+              "</td></tr>",
+          )
+          .join("") +
+        "</tbody></table></div>"
+      : "") +
+    '<p class="basis">' +
+    t("requestBasis") +
+    " " +
+    (u.requests_complete ? "" : t("legacyRequests") + " ") +
+    t("priceNote") +
+    ' <a href="https://docs.z.ai/guides/overview/pricing" target="_blank" rel="noreferrer">Z.AI ↗</a></p>'
+  );
+}
+function catalogTable() {
+  const rows = tasks.filter(
+    (a) => taskFilter === "all" || a.status === taskFilter,
+  );
+  return (
+    '<div class="listhead"><h2>' +
+    t("tasks") +
+    " <small>" +
+    tasks.length +
+    '</small></h2><select id="task-filter" aria-label="' +
+    t("status") +
+    '">' +
+    ["all", "waiting", "awaiting_children", "running", "queued", "completed", "failed"]
+      .map(
+        (k) =>
+          "<option " +
+          (taskFilter === k ? "selected" : "") +
+          ' value="' +
+          k +
+          '">' +
+          t(k) +
+          "</option>",
+      )
+      .join("") +
+    '</select></div><div class="tablewrap"><table><thead><tr>' +
+    [
+      t("task"),
+      t("status"),
+      t("modelRequests"),
+      t("modelReceipts"),
+      t("pricedReceipts"),
+      t("toolCountLabel"),
+      "Tokens",
+      t("estCost"),
+    ]
+      .map((x) => "<th>" + x + "</th>")
+      .join("") +
+    "</tr></thead><tbody>" +
+    rows
+      .map(
+        (a) =>
+          '<tr data-task-row><td><a href="#thread/' +
+          esc(a.thread_id) +
+          '">' +
+          esc(a.title) +
+          "</a><small>" +
+          esc(t("createdBy").replace("{name}", () => a.creator_name)) + " · " +
+          esc(agentName(a)) +
+          '</small><small>' + t("published") + ' · ' + taskTime(a.created, "published") +
+          '</small></td><td><span class="pill ' +
+          esc(a.status) +
+          '">' +
+          t(a.status) +
+          "</span></td><td>" +
+          requestCount(a.usage.model_requests, a.usage.requests_complete) +
+          "</td><td>" +
+          fmt(a.usage.model_calls) +
+          "</td><td>" +
+          fmt(a.usage.priced_calls) +
+          "</td><td>" +
+          fmt(a.usage.tool_calls) +
+          "</td><td>" +
+          tokenCount(a.usage) +
+          "</td><td>" +
+          cost(a.usage) +
+          "</td></tr>",
+      )
+      .join("") +
+    "</tbody></table>" +
+    (!rows.length
+      ? '<p class="empty">' + t(tasks.length ? "noMatch" : "noTasks") + "</p>"
+      : "") +
+    "</div>"
+  );
+}
+function loginView() {
+  return (
+    '<main class="login">' +
+    brand() +
+    "<section><h1>" +
+    t("loginTitle") +
+    "</h1><p>" +
+    t("loginHelp") +
+    '</p><form id="login"><label>' +
+    t("username") +
+    '<input name="username" autocomplete="username" required></label><label>' +
+    t("password") +
+    '<input name="password" type="password" autocomplete="current-password" required></label><button id="login-submit">' +
+    t("signIn") +
+    "</button></form>" +
+    lang() +
+    "</section></main>"
+  );
+}
+function title(name, sub = "") {
+  return "<h1>" + esc(name) + "</h1>" + (sub ? "<p>" + esc(sub) + "</p>" : "");
+}
+function taskRows() {
+  return (
+    tasks
+      .map(
+        (a) =>
+          '<a class="row" data-task-row href="#thread/' +
+          esc(a.thread_id) +
+          '"><strong>' +
+          esc(a.title) +
+          "</strong><span>" +
+          t(a.status) +
+          " · " +
+          esc(tokenCount(a.usage)) +
+          "</span></a>",
+      )
+      .join("") || "<p>" + t("noTasks") + "</p>"
+  );
+}
+function sendButton() {
+  return (
+    '<button type="submit" id="send" aria-label="' +
+    t("send") +
+    '" title="' +
+    t("send") +
+    '">' +
+    icon("send") +
+    "</button>"
+  );
+}
+function compose(key) {
+  return (
+    '<form id="compose"><textarea id="composer" required maxlength="10000" placeholder="' +
+    t(key) +
+    '">' +
+    esc(drafts.get(path()) || "") +
+    '</textarea><div class="toolbar"><small>' +
+    t("sendHint") +
+    "</small>" +
+    sendButton() +
+    "</div></form>"
+  );
+}
+function replyChoices(questionId, options) {
+  return '<div class="reply-choices" role="group" aria-label="' + t("replyChoices") +
+    '" data-question="' + esc(questionId) + '">' +
+    options.map((label) => '<button type="submit" form="compose" formnovalidate>' +
+      esc(label) + '</button>').join("") + '</div>';
+}
+function childQuestionKey(child) {
+  return "child/" + child.thread_id + "/" + child.question_id;
+}
+function childAssignments(children) {
+  if (!children?.length) return "";
+  const cards = children.map((child) => {
+    const question = child.question_id;
+    const answer = child.accepted_reply;
+    const label = t("replyToChild").replace("{name}", () => child.agent_name);
+    const preview = child.status === "failed" ? errorText(child.preview) : child.preview;
+    return '<article class="child-assignment" data-child-thread="' + esc(child.thread_id) +
+      '"><div class="child-heading"><a href="#thread/' + esc(child.thread_id) + '">' + icon("threads") +
+      '<span>' + esc(child.agent_name) + '</span>' + icon("chevron") + '</a><span class="pill ' +
+      esc(child.status) + '">' + esc(t(child.status)) + '</span></div><strong>' + esc(child.title) + '</strong>' +
+      (answer ? '<p class="child-answer"><strong>' + esc(t("childAnswerBy").replace("{name}", () => answer.author_name)) +
+        '</strong> ' + messageTime(answer.created, answer.time_source) + ' ' + esc(answer.text) + '</p>' : '') +
+      (question
+        ? '<form class="child-reply" data-question-id="' + esc(question) + '"><label>' +
+          esc(child.question_text) + messageTime(child.preview_time, child.preview_time_source) +
+          '<input aria-label="' + esc(label) + '" name="answer" maxlength="10000" value="' +
+          esc(drafts.get(childQuestionKey(child)) || "") + '" placeholder="' + esc(t("customReply")) +
+          '"></label><div class="child-actions"><button class="child-send" type="submit">' + t("send") + '</button>' +
+          (child.question_options || []).map((option) =>
+            '<button class="child-option" type="submit" value="' + esc(option) + '">' + esc(option) + '</button>').join("") +
+          '</div></form>'
+        : preview ? '<p class="child-result">' + esc(preview) + ' ' +
+          messageTime(child.preview_time, child.preview_time_source) + '</p>' : '') +
+      '</article>';
+  });
+  return '<details open id="delegated-tasks" class="delegated-tasks"><summary>' +
+    t("delegatedTasks") + ' <small>' + children.length + '</small></summary>' + cards.join("") + '</details>';
+}
+function assignmentUsage(d) {
+  if (!d.children?.length || !d.own_usage) return "";
+  return '<details class="diagnostic" id="assignment-usage"><summary>' + t("assignmentUsage") +
+    '</summary><h3>' + t("parentAgent") + ' · ' + esc(agentName(d)) + '</h3>' + stats(d.own_usage) +
+    d.children.map((child) => '<h3><a href="#thread/' + esc(child.thread_id) + '">' +
+      esc(child.agent_name) + ' · ' + esc(child.title) + '</a></h3>' + stats(child.usage)).join("") + '</details>';
+}
+function executionLog(d) {
+  const labels =
+    locale === "zh-CN"
+      ? {
+          run: "执行",
+          legacy:
+            "这次执行开始时尚未启用详细日志。下方仅展示已有回执和最终状态。",
+          receipt: "查看工具回执",
+          details: "事件数据",
+          queued: "任务入队",
+          started: "Worker 领取任务",
+          assigned: "Router 选定 Agent",
+          model_request: "请求模型",
+          model_response: "收到模型响应",
+          readme_source: "README 来源选择",
+          readme_saved: "使用已读 README",
+          readme_fresh: "从 GitHub 重新读取",
+          readme_none: "继续普通对话",
+          readme_clarify: "等待确认 README 来源",
+          tool_request: "开始调用工具",
+          tool_result: "工具返回",
+          explicit: "指定 Agent",
+          automatic: "从工作区候选中自动选择",
+          sole_candidate: "工作区只有一个候选",
+          resumed: "沿用子会话绑定的 Agent",
+          delegated: "已委派",
+          synthesis: "汇总结果",
+          router: "路由选择",
+          agent: "任务执行",
+          select: "选择 Agent",
+          ask: "向用户追问",
+          finish: "生成回复",
+          tool: "请求工具",
+          tools: "请求多项工具",
+          invalid: "工具指令未通过校验",
+          invalid_arguments: "参数不是有效的 JSON 对象",
+          invalid_call_id: "调用 ID 缺失或重复",
+          tool_not_enabled: "工具未获授权",
+        }
+      : {
+          run: "Run",
+          legacy:
+            "Detailed logging was unavailable when this run began. Available receipts and the final status are shown.",
+          receipt: "View tool receipt",
+          details: "Event data",
+          queued: "Task queued",
+          started: "Worker claimed run",
+          assigned: "Router selected agent",
+          model_request: "Model requested",
+          model_response: "Model responded",
+          readme_source: "README source selection",
+          readme_saved: "Use the saved README",
+          readme_fresh: "Read a fresh copy from GitHub",
+          readme_none: "Continue the conversation",
+          readme_clarify: "Await README source choice",
+          tool_request: "Tool started",
+          tool_result: "Tool returned",
+          explicit: "Specified agent",
+          automatic: "Choose from workspace agents",
+          sole_candidate: "Only available agent",
+          resumed: "Continue with the bound agent",
+          delegated: "Delegated",
+          synthesis: "Consolidate results",
+          router: "Routing",
+          agent: "Task execution",
+          select: "Select agent",
+          ask: "Ask for input",
+          finish: "Produce answer",
+          tool: "Request tool",
+          tools: "Request multiple tools",
+          invalid: "Tool instruction rejected",
+          invalid_arguments: "Arguments are not a valid JSON object",
+          invalid_call_id: "Missing or duplicate call ID",
+          tool_not_enabled: "Tool is not enabled",
+        };
+  const receipt = (id) =>
+    '<button type="button" class="receipt-link" data-receipt="' +
+    esc(id) +
+    '">' +
+    labels.receipt +
+    " ↗</button>";
+  function eventRow(e, key) {
+    const v = e.data;
+    const info = [
+      labels[v.mode],
+      labels[v.stage],
+      e.kind === "readme_source" && labels["readme_" + v.source],
+      v.model,
+      v.agent || v.agent_id || v.selected_id,
+      v.version && "v" + v.version,
+      v.tools?.length ? t("tools") + " · " + v.tools.map(toolLabel).join(", ") : "",
+      v.name,
+      labels[v.action],
+      v.status && t(v.status),
+      v.error,
+      v.candidates?.join(", "),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      "<li><time>" +
+      esc(new Date(e.created * 1000).toLocaleTimeString(locale)) +
+      "</time><div><strong>" +
+      esc(labels[e.kind] || t(e.kind)) +
+      "</strong> " +
+      esc(info) +
+      (v.receipt ? receipt(v.receipt) : "") +
+      (v.requests || [])
+        .map(
+          (r) =>
+            '<div class="trace-request"><code>' +
+            esc(r.name) +
+            "</code> " +
+            esc(Object.values(r.arguments || {}).join(", ")) +
+            " " +
+            esc(labels[r.issue] || "") +
+            "</div>",
+        )
+        .join("") +
+      (Object.keys(v).length
+        ? '<details class="event-data" id="event-' +
+          esc(key) +
+          '"><summary>' +
+          labels.details +
+          "</summary><pre>" +
+          esc(JSON.stringify(v, null, 2)) +
+          "</pre></details>"
+        : "") +
+      "</div></li>"
+    );
+  }
+  return (
+    '<details class="diagnostic" id="execution-log"><summary>' +
+    t("executionLog") +
+    "</summary>" +
+    d.execution_log
+      .map(
+        (r, i) =>
+          '<div class="trace-run"><h3>' +
+          labels.run +
+          " " +
+          (i + 1) +
+          " <small>" +
+          esc(t(r.state)) +
+          " · " +
+          esc(r.run.slice(0, 8)) +
+          "</small></h3>" +
+          (r.legacy
+            ? "<p>" +
+              labels.legacy +
+              "</p>" +
+              r.model_receipts
+                .map(
+                  (m) => "<div>" + esc(m.model) + " · " + esc(m.id) + "</div>",
+                )
+                .join("") +
+              d.calls
+                .filter((c) => c.run === r.run)
+                .map((c) => esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) + " " + receipt(c.seq))
+                .join(" ") +
+              (r.error ? "<p><code>" + esc(r.error) + "</code></p>" : "")
+            : "") +
+          "<ol>" +
+          r.events.map((e, i) => eventRow(e, r.run + "-" + i)).join("") +
+          "</ol></div>",
+      )
+      .join("") +
+    "</details>"
+  );
+}
+
+function installErrorText(worker) {
+  const message = copy[locale]?.[worker.diagnostic?.code];
+  if (!message) return worker.error;
+  return message.replace(/\{(\w+)\}/g, (_, name) => {
+    const value = worker.diagnostic.params[name];
+    if (name === "stage")
+      return t(value === "environment creation" ? "worker_create_environment" : "worker_install_package");
+    return value;
+  });
+}
+function releaseCards() {
+  if (!releases?.length) return "<p>" + t(releases ? "noReleases" : "loading") + "</p>";
+  return releases.map((release) => {
+    const workers = release.workers.map((worker) =>
+      '<li data-worker-id="' + esc(worker.id) + '"><div class="worker-line"><code>' +
+      esc(worker.id) + ' <small title="' + esc(t("workerInstance") + " " + worker.instance) +
+      '">#' + esc(worker.instance.slice(0, 8)) + '</small></code><span>' +
+      esc(t("worker_" + worker.state)) +
+      (worker.online ? "" : " · " + t("workerOffline")) + "</span>" +
+      (worker.state === "failed"
+        ? '<button type="button" data-retry-worker="' + esc(worker.id) + '">' +
+          t("retryWorker") + "</button>" : "") + "</div>" +
+      (worker.target ? "" : "<small>" + t("outsideProgress") + "</small>") +
+      (worker.error ? '<small class="worker-error">' + esc(installErrorText(worker)) + "</small>" : "") +
+      "</li>"
+    ).join("");
+    return '<section class="plugin-release" data-release-digest="' + esc(release.digest) +
+      '"><div class="release-heading"><h3>' + esc(release.name) + ' <small>v' +
+      esc(release.version) + '</small></h3><span class="release-state" data-state="' +
+      esc(release.state) + '">' + esc(t("release_" + release.state)) + '</span></div>' +
+      '<p data-plugin-progress>' + esc(release.ready) + "/" + esc(release.total) + " " +
+      t("workersReady") + "</p>" + (workers ? "<ul>" + workers + "</ul>" : "") + "</section>";
+  }).join("");
+}
+async function refreshPlugins() {
+  const list = $("#plugin-releases");
+  if (!list || !user?.plugin_admin || path() !== "plugins") return;
+  clearTimeout(pluginTimer);
+  const request = ++pluginRequest;
+  const current = () => request === pluginRequest && list.isConnected && path() === "plugins";
+  try {
+    const data = await api("plugins");
+    if (current() && JSON.stringify(data.releases) !== JSON.stringify(releases)) {
+      releases = data.releases;
+      list.innerHTML = releaseCards();
+    }
+  } catch (err) {
+    if (current()) report(err);
+  } finally {
+    if (current()) pluginTimer = setTimeout(refreshPlugins, 1000);
+  }
+}
+function toolLabel(id) {
+  return catalog.definitions?.find((tool) => tool.id === id)?.label || t(id);
+}
+function toolCheckbox(id, checked) {
+  const description = catalog.definitions?.find(tool => tool.id === id)?.description || "";
+  return '<label class="check" title="' + esc(description) + '"><input type="checkbox" name="tools" value="' + esc(id) +
+    '"' + (checked ? " checked" : "") + ">" + esc(toolLabel(id)) + "</label>";
+}
+function toolChoices(selected = []) {
+  const sources = new Map();
+  for (const id of catalog.tools) {
+    const source = catalog.definitions?.find(tool => tool.id === id)?.server_name || "";
+    if (!sources.has(source)) sources.set(source, []);
+    sources.get(source).push(toolCheckbox(id, selected.includes(id)));
+  }
+  return [...sources].map(([source, boxes]) => source
+    ? '<fieldset><legend>' + esc(source) + '</legend>' + boxes.join("") + '</fieldset>'
+    : boxes.join("")).join("");
+}
+function delegateCheckbox(agent, checked) {
+  return '<label class="check"><input type="checkbox" name="delegate_ids" value="' +
+    esc(agent.id) + '"' + (checked ? " checked" : "") + '><span>' +
+    esc(agent.name) + '</span></label>';
+}
+function refreshDelegateChoices(latest) {
+  const options = $("#delegate-choices");
+  if (!options) return;
+  const current = path().split("/")[1];
+  const candidates = latest.filter((agent) => agent.id !== current);
+  const existing = new Map(Array.from(options.querySelectorAll("input"), (input) => [input.value, input]));
+  for (const agent of candidates) {
+    const input = existing.get(agent.id);
+    if (input) {
+      input.nextElementSibling.textContent = agent.name;
+      existing.delete(agent.id);
+    } else {
+      options.insertAdjacentHTML("beforeend", delegateCheckbox(agent, false));
+    }
+  }
+  for (const input of existing.values()) input.closest("label").remove();
+  options.querySelector(".empty-delegates").hidden = candidates.length > 0;
+}
+async function refreshToolChoices() {
+  if (!catalogDirty || refreshingCatalog || loading || !$("#definition")) return;
+  const active = revision;
+  refreshingCatalog = true;
+  catalogDirty = false;
+  try {
+    const latest = await api("tools");
+    const options = $("#tool-choices");
+    if (!options || active !== revision || root.dataset.view !== path()) return;
+    catalog = latest;
+    const shown = new Map(Array.from(options.querySelectorAll("input"), input => [input.value, input]));
+    for (const [id, input] of shown) if (!catalog.tools.includes(id)) input.closest("label").remove();
+    for (const id of catalog.tools) {
+      if (shown.has(id)) continue;
+      const source = catalog.definitions?.find(tool => tool.id === id)?.server_name;
+      let group = options;
+      if (source) {
+        group = [...options.querySelectorAll("fieldset")].find(el => el.querySelector("legend").textContent === source);
+        if (!group) {
+          group = document.createElement("fieldset");
+          group.innerHTML = "<legend>" + esc(source) + "</legend>";
+          options.append(group);
+        }
+      }
+      group.insertAdjacentHTML("beforeend", toolCheckbox(id, false));
+    }
+    for (const group of options.querySelectorAll("fieldset")) if (!group.querySelector("input")) group.remove();
+  } catch (err) {
+    if (active === revision) report(err);
+  } finally {
+    refreshingCatalog = false;
+    if (catalogDirty) refreshToolChoices();
+  }
+}
+function body() {
+  const [view, id] = path().split("/");
+  const a = agents.find((x) => x.id === id);
+  if (["router", "start", "new-task"].includes(view)) {
+    return routerBody(a);
+  }
+  if (view === "skills") return skillPage(skillReleases, user.plugin_admin, t, esc, icon);
+  if (view === "connections") return connectionPage({ servers: mcpServers, admin: user.plugin_admin, t, esc });
+  if (view === "tasks")
+    return (
+      title(t("tasks"), t("tasksIntro")) +
+      stats(summary) +
+      catalogTable() +
+      modelTable(summary)
+    );
+  if (view === "plugins" && user.plugin_admin)
+    return title(t("plugins"), t("pluginIntro")) +
+      '<form id="upload-wheel"><label id="wheel-drop" for="plugin-wheel">' +
+      icon("upload") + '<span id="wheel-filename"></span><span id="wheel-browse"></span>' +
+      '<input id="plugin-wheel" name="wheel" type="file" accept=".whl" required aria-describedby="wheel-message">' +
+      '</label><p id="wheel-message" role="status"></p><button type="submit" disabled>' +
+      t("uploadWheel") + '</button></form><h2>' +
+      t("releases") + '</h2><div id="plugin-releases">' + releaseCards() + '</div>';
+  if (view === "agents")
+    return (
+      title(t("agents"), t("agentIntro")) +
+      '<a class="btn" id="new-agent" href="#new">' +
+      t("newAgent") +
+      "</a>" +
+      agents
+        .map(
+          (x) =>
+            '<a class="row" href="#agent/' +
+            esc(x.id) +
+            '"><strong>' +
+            esc(x.name) +
+            "</strong><span>v" +
+            x.version +
+            " · " +
+            esc(x.effective_model) +
+            "</span></a>",
+        )
+        .join("")
+    );
+  if (view === "agent" && a)
+    return (
+      title(a.name, "v" + a.version + " · " + a.effective_model) +
+      "<section><h2>" +
+      t("instructions") +
+      "</h2><p>" +
+      esc(a.instructions) +
+      "</p><h2>" +
+      t("enabled") +
+      "</h2><p>" +
+      esc(a.tools.map(toolLabel).join(", ") || t("noTools")) +
+      "</p><h2>" + t("skills") + "</h2><p>" +
+      esc(skillReleases.filter(r => a.skill_ids?.includes(r.id)).map(r => r.name + " v" + r.version).join(", ") || t("noSkills")) +
+      "</p><h2>" + t("subagents") + "</h2><p>" +
+      esc(agents.filter((sub) => a.delegate_ids?.includes(sub.id)).map((sub) => sub.name).join(", ") || t("noSubagents")) +
+      '</p><a class="btn" id="start-agent" href="#start/' +
+      esc(id) +
+      '">' +
+      t("start") +
+      '</a> <a href="#edit/' +
+      esc(id) +
+      '">' +
+      t("edit") +
+      "</a></section>"
+    );
+  if (view === "new" || (view === "edit" && a))
+    return (
+      title(t(view === "new" ? "newAgent" : "edit")) +
+      '<form id="definition"><label>' +
+      t("name") +
+      '<input name="name" required maxlength="180" value="' +
+      esc(a?.name) +
+      '"></label><label>' +
+      t("instructions") +
+      '<textarea required name="instructions">' +
+      esc(a?.instructions) +
+      "</textarea></label><label>" +
+      t("model") +
+      '<input name="model" placeholder="' +
+      esc(catalog.default_model) +
+      '" value="' +
+      esc(a?.model) +
+      '"></label><fieldset id="tool-choices"><legend>' +
+      t("tools") +
+      "</legend>" +
+      toolChoices(a?.tools) +
+      "</fieldset>" + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
+      '<fieldset id="delegate-choices"><legend>'  + t("subagents") +
+      '</legend><p class="field-hint">' + t("chooseSubagents") +
+      '</p><small class="empty-delegates"' + (agents.some((sub) => sub.id !== id) ? ' hidden' : '') + '>' +
+      t("noCandidates") + '</small>' +
+      agents.filter((sub) => sub.id !== id).map((sub) => delegateCheckbox(sub, a?.delegate_ids?.includes(sub.id))).join("") +
+      '</fieldset><button id="save-agent">' +
+      t("save") +
+      "</button></form>"
+    );
+  if (view === "thread" && detail?.thread_id !== id)
+    return '<p>' + t("not_found") + '</p><a href="#router">' + t("routerBack") + '</a>';
+  if (view === "thread") {
+    const d = detail,
+      u = d.usage;
+    const failedReasons = new Map((d.execution_log || [])
+      .filter(run => run.error).map(run => [run.run, run.error]));
+    const question = d.question_id && d.question_options?.length
+      ? d.messages.findLast((m) => m.role === "assistant")
+      : null;
+    return (
+      '<div class="thread-scroll"><div class="thread-content">' +
+      (d.parent_thread_id
+        ? '<a href="#thread/' + esc(d.parent_thread_id) + '">← ' + t("parentThread") + '</a>'
+        : '<a href="#router">← ' + t("routerBack") + '</a>') +
+      title(d.title) + threadConnections(d, t, esc) + trackingCards(d, t, esc) +
+      '<p><strong id="thread-agent">' +
+      (esc(agentName(d)) +
+        (d.routing || d.routing_failed ? "" : " · v" + d.version)) +
+      '</strong> · <span data-thread-status="' +
+      esc(d.status) +
+      '">' +
+      t(d.status) +
+      '</span> · <button type="button" class="receipt-link" id="jump-log">' +
+      t("executionLog") +
+      '</button></p><section id="messages">' +
+      d.messages
+        .map(
+          (m) =>
+            '<article class="' +
+            esc(m.role) +
+            '"><small>' +
+            esc(m.role === "external" ? "GitHub" : m.role === "user" ? m.author_name : agentName(d)) +
+            "</small> " + messageTime(m.created, m.time_source) + "<div>" +
+            esc(
+              m.role === "assistant" && failedReasons.get(m.run) === m.text
+                ? errorText(m.text)
+                : m.text,
+            ) +
+            "</div>" + (m === question ? replyChoices(d.question_id, d.question_options) : "") +
+            reviewCard(d, m, t, esc) + "</article>",
+        )
+        .join("") +
+      "</section>" + childAssignments(d.children) +
+      "<h2>" +
+      t(d.children?.length ? "totalTaskUsage" : "usage") +
+      '</h2><div id="usage" data-total="' +
+      esc(u.total) +
+      '">' +
+      stats(u) +
+      modelTable(u) + assignmentUsage(d) +
+      '</div><details class="diagnostic" id="calls"><summary>' +
+      t("calls") +
+      "</summary>" +
+      (d.calls
+        .map(
+          (c) =>
+            '<details id="receipt-' +
+            esc(c.seq) +
+            '"><summary>' +
+            esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) +
+            " · " +
+            t(c.status) +
+            "</summary><pre>" +
+            esc(
+              JSON.stringify({ arguments: c.args, result: c.result }, null, 2),
+            ) +
+            "</pre></details>",
+        )
+        .join("") || t("noCalls")) +
+      "</details>" +
+      executionLog(d) +
+      '</div></div><div class="thread-dock"><div id="invite-confirmation" role="status">' +
+      esc(inviteConfirmation()) + '</div>' +
+      (d.assignment_closed && d.parent_thread_id
+        ? '<a class="parent-continue" href="#thread/' + esc(d.parent_thread_id) + '">' + t("continueParent") + ' →</a>'
+        : compose(question ? "customReply" : "reply")) +
+      "</div>"
+    );
+  }
+  return "<p>" + t("loading") + "</p>";
+}
+function phoneButton(panel, target, label, glyph) {
+  return '<button type="button" id="mobile-' + panel + '" class="phone-control" aria-controls="' +
+    target + '" aria-expanded="false" aria-label="' + t(label) + '">' + icon(glyph) +
+    (panel === "threads" ? '<span>' + t(label) + '</span>' : "") + '</button>';
+}
+function setPhonePanel(panel) {
+  const frame = $(".frame");
+  if (!frame) return;
+  frame.dataset.phonePanel = panel;
+  for (const button of frame.querySelectorAll(".phone-control")) {
+    button.setAttribute("aria-expanded", button.id === "mobile-" + panel);
+  }
+}
+const phoneViewport = matchMedia("(max-width: 640px)");
+phoneViewport.addEventListener("change", () => setPhonePanel(""));
+
+function draw() {
+  if (!notice.hidden) notice.textContent = errorText(notice.dataset.code);
+  document.documentElement.lang = locale;
+  if (!user) {
+    root.innerHTML = loginView();
+    return;
+  }
+  const view = path().split("/")[0];
+  const current = ["agent", "edit", "new"].includes(view)
+    ? "agents"
+    : ["thread", "start", "new-task"].includes(view)
+      ? "router"
+      : view;
+  const navItems = ["router", "tasks", "agents"];
+  if (user.plugin_admin) navItems.push("plugins");
+  navItems.push("connections", "skills");
+  const nav = navItems
+    .map(
+      (k, i) =>
+        '<a class="navitem ' +
+        (current === k ? "active" : "") +
+        '" id="' +
+        k +
+        '-link" href="#' +
+        k +
+        '"><i>' +
+        icon(k === "skills" ? "file" : ["chat", "threads", "agent", "plug"][i] || "plug") +
+        "</i>" +
+        t(k) +
+        "</a>",
+    )
+    .join("");
+  const recent = tasks
+    .slice(0, 8)
+    .map(
+      (a) =>
+        '<a class="recent" href="#thread/' +
+        esc(a.thread_id) +
+        '">' +
+        esc(a.title) +
+        "</a>",
+    )
+    .join("");
+  const inspector = current === "router" ? renderPanel() : "";
+  const sameView = root.dataset.view === path();
+  const phonePanel = sameView && $(".frame")?.dataset.phonePanel;
+  const previousWheel = sameView && $("#plugin-wheel");
+  const detailStates = sameView
+    ? Array.from(root.querySelectorAll("details[id]"), (el) => [el.id, el.open])
+    : [];
+  const focusedPanel = sameView && document.activeElement?.matches(".panel-group > summary")
+    ? document.activeElement.parentElement.id
+    : null;
+  const menuOpen = sameView && $("aside")?.hidden === false;
+  root.dataset.view = path();
+  const prevFeed = sameView ? $(".feed, .thread-scroll") : null;
+  const previousLast = sameView ? $("#messages article:last-child") : null;
+  const atLastMessage =
+    previousLast &&
+    prevFeed &&
+    Math.abs(
+      previousLast.getBoundingClientRect().bottom -
+        prevFeed.getBoundingClientRect().bottom,
+    ) < 12;
+  const follow =
+    !prevFeed ||
+    prevFeed.scrollHeight - prevFeed.scrollTop - prevFeed.clientHeight < 40;
+  const scrollTop = prevFeed?.scrollTop || 0;
+  const typing = sameView && document.activeElement?.matches("#composer, .child-reply input") ? document.activeElement : null;
+  const childEditing = typing?.closest("[data-child-thread]")?.dataset.childThread;
+  const caret = typing && [typing.selectionStart, typing.selectionEnd];
+  root.innerHTML =
+    '<div class="frame"><div class="rail">' +
+    phoneButton("menu", "workspace-menu", "menu", "menu") +
+    brand() +
+    (view === "router" || view === "thread"
+      ? phoneButton("threads", "conversation-panels", "threadPanel", "threads") : "") +
+    '<div id="workspace-menu"><a class="btn dispatch" href="#new-task">＋ ' +
+    t("newTask") +
+    "</a><nav>" +
+    nav +
+    '</nav><div class="rail-history"><h3>' +
+    t("conversations") +
+    "</h3>" +
+    recent +
+    '</div><div class="account"><button id="account-toggle"><b class="avatar">' +
+    esc(user.username.slice(0, 1).toUpperCase()) +
+    "</b>" +
+    esc(user.username) +
+    " ▾</button><aside" + (menuOpen ? "" : " hidden") + ">" +
+    lang() +
+    '<button id="sync-settings">' + t("syncConnection") + '</button><button id="logout">' +
+    t("signOut") +
+    '</button></aside></div></div></div><div class="shell"><header>' +
+    t("workspace") +
+    " <i>/</i> <b>" +
+    t(current) +
+    '</b></header><div class="columns"><main class="view ' +
+    esc(view) +
+    '">' +
+    body() +
+    "</main>" +
+    inspector +
+    "</div></div></div>";
+  setPhonePanel(phonePanel || "");
+
+  if (view === "plugins" && user.plugin_admin) {
+    if (previousWheel) $("#plugin-wheel").replaceWith(previousWheel);
+    updateWheelSelection($("#plugin-wheel"));
+    refreshPlugins();
+  }
+  for (const [id, open] of detailStates) {
+    const item = document.getElementById(id);
+    if (item) item.open = open;
+  }
+  if (focusedPanel) document.querySelector("#" + focusedPanel + " > summary")?.focus({ preventScroll: true });
+  const canvas = $(".hero canvas");
+  if (canvas) drawArt(canvas);
+  const feed = $(".feed");
+  if (feed) feed.scrollTop = follow ? feed.scrollHeight : scrollTop;
+  const threadScroll = $(".thread-scroll");
+  if (threadScroll) {
+    threadScroll.scrollTop = scrollTop;
+    const last = $("#messages article:last-child");
+    if (last && (!sameView || atLastMessage)) {
+      threadScroll.scrollTop +=
+        last.getBoundingClientRect().bottom -
+        threadScroll.getBoundingClientRect().bottom;
+    } else if (sameView && follow)
+      threadScroll.scrollTop = threadScroll.scrollHeight;
+  }
+  if (view === "new-task" && !sameView)
+    $("#composer")?.focus({ preventScroll: true });
+  if (caret) {
+    const field = childEditing ? $('[data-child-thread="' + CSS.escape(childEditing) + '"] .child-reply input') : $("#composer");
+    if (field) {
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(...caret);
+      if (!childEditing) suggestions();
+    }
+  }
+}
+async function readThread(p) {
+  if (!p.startsWith("thread/")) return null;
+  try {
+    return await api("threads/" + encodeURIComponent(p.slice(7)));
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+async function load() {
+  const n = ++revision,
+    p = path();
+  if (!user) {
+    draw();
+    return;
+  }
+  if (p === "plugins" && !user.plugin_admin) {
+    location.replace("#router");
+    return;
+  }
+  clearTimeout(pluginTimer);
+  if (p !== root.dataset.view) {
+    $("#compose")?.remove();
+    $("#thread-members")?.remove();
+  }
+  loading = true;
+  try {
+    const [aa, tt, cc, dd, meter, connections, skills] = await Promise.all([
+      api("agents"),
+      api("tasks"),
+      api("tools"),
+      readThread(p),
+      p === "tasks" ? api("usage") : null,
+      p === "connections" ? api("mcp/servers") : [],
+      /^(skills|agent|new|edit)(\/|$)/.test(p) ? api("skills") : [],
+    ]);
+    if (n !== revision || p !== path() || !user) return;
+    skillReleases = skills;
+    mcpServers = connections;
+    summary = meter;
+    agents = aa;
+    tasks = tt;
+    catalog = cc;
+    detail = dd;
+    draw();
+  } finally {
+    if (n === revision) {
+      loading = false;
+      refreshShared();
+      refreshToolChoices();
+    }
+  }
+}
+root.addEventListener("compositionstart", (e) => {
+  if (e.target.matches("#composer, .child-reply input")) composing = true;
+});
+root.addEventListener("compositionend", () => {
+  composing = false;
+  refreshShared();
+});
+root.addEventListener("beforeinput", ({ target }) => {
+  if (target.id !== "composer" || root.dataset.view !== path()) return;
+  const mention = mentions.get(path());
+  if (mention && target.selectionStart !== target.selectionEnd &&
+      target.selectionStart < mention.start + mention.name.length + 1 &&
+      target.selectionEnd > mention.start) {
+    mentions.delete(path());
+  }
+});
+root.addEventListener("input", (e) => {
+  if (e.target.matches(".child-reply input") && root.dataset.view === path()) {
+    const card = e.target.closest("[data-child-thread]");
+    const key = childQuestionKey({ thread_id: card.dataset.childThread, question_id: e.target.form.dataset.questionId });
+    drafts.set(key, e.target.value);
+  }
+  if (e.target.id === "composer" && root.dataset.view === path()) {
+    updateDraft(e.target);
+    suggestions();
+  }
+});
+root.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const menu = $("#suggestions");
+  if (menu && !menu.hidden && (e.target.id === "composer" || menu.contains(e.target))) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const option = e.target.closest("[data-mention]");
+      const next = e.key === "ArrowDown"
+        ? option?.nextElementSibling || menu.firstElementChild
+        : option?.previousElementSibling || menu.lastElementChild;
+      next.focus();
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      menu.hidden = true;
+      $("#composer").focus();
+      return;
+    }
+  }
+  const panel = $(".frame")?.dataset.phonePanel;
+  if (e.key === "Escape" && panel) {
+    setPhonePanel("");
+    $("#mobile-" + panel).focus();
+    return;
+  }
+  if (e.target.matches(".child-reply input") && e.key === "Enter") {
+    e.preventDefault();
+    if (!e.repeat) e.target.form.requestSubmit();
+    return;
+  }
+  if (e.target.id !== "composer") return;
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (!e.repeat && e.target.value.trim()) e.target.form.requestSubmit();
+  }
+});
+function updateWheelSelection(input) {
+  const file = input.files[0];
+  $("#wheel-filename").textContent = file ? file.name : t("dropWheel");
+  $("#wheel-browse").textContent = t(file ? "replaceWheel" : "browseWheel");
+  $("#wheel-message").textContent = input.dataset.invalid ? t("invalidWheelSelection") : "";
+  input.form.querySelector("button").disabled = input.disabled || !file;
+}
+
+function selectWheel(input, files) {
+  if (files.length !== 1 || !files[0].name.toLowerCase().endsWith(".whl")) {
+    input.value = "";
+    input.dataset.invalid = "true";
+  } else {
+    delete input.dataset.invalid;
+    if (files !== input.files) input.files = files;
+  }
+  updateWheelSelection(input);
+}
+
+for (const type of ["dragover", "dragleave", "drop"]) {
+  root.addEventListener(type, (event) => {
+    const zone = event.target.closest("#wheel-drop");
+    if (!zone || !event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    const input = zone.querySelector("input");
+    if (input.disabled) return;
+    if (type === "dragover") {
+      event.dataTransfer.dropEffect = "copy";
+      zone.dataset.dragging = "true";
+    } else if (type === "drop") {
+      delete zone.dataset.dragging;
+      selectWheel(input, event.dataTransfer.files);
+    } else if (!zone.contains(event.relatedTarget)) {
+      delete zone.dataset.dragging;
+    }
+  });
+}
+
+root.addEventListener("change", async (e) => {
+  if (e.target.id === "plugin-wheel") {
+    selectWheel(e.target, e.target.files);
+    return;
+  }
+  if (e.target.id === "task-filter") {
+    taskFilter = e.target.value;
+    draw();
+    return;
+  }
+  if (e.target.id !== "locale") return;
+  const next = e.target.value,
+    form = $("#definition"),
+    saved = form ? new FormData(form) : null;
+  try {
+    if (user) await api("preferences", "POST", { locale: next });
+    else explicit = true;
+    locale = next;
+    localStorage.setItem("workspace-language", locale);
+    if ($("aside")) $("aside").hidden = true;
+    if ($(".frame")?.dataset.phonePanel === "menu") setPhonePanel("");
+    draw();
+    if (saved) {
+      for (const el of $("#definition").elements) {
+        if (el.type === "checkbox")
+          el.checked = saved.getAll(el.name).includes(el.value);
+        else if (el.name) el.value = saved.get(el.name) || "";
+      }
+    }
+  } catch (err) {
+    report(err);
+  }
+});
+root.addEventListener("click", async (e) => {
+  const phoneControl = e.target.closest(".phone-control");
+  if (phoneControl) {
+    const opening = phoneControl.getAttribute("aria-expanded") !== "true";
+    setPhonePanel(opening ? phoneControl.id.slice("mobile-".length) : "");
+    if (opening && e.detail === 0) {
+      const target = document.getElementById(phoneControl.getAttribute("aria-controls"));
+      target.querySelector("a, summary")?.focus({ preventScroll: true });
+    }
+    return;
+  }
+  const link = e.target.closest('a[href^="#"]');
+  if ($(".frame")?.dataset.phonePanel === "menu" && (link || !e.target.closest("#workspace-menu"))) {
+    setPhonePanel("");
+  }
+  if (link && link.hash !== location.hash && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
+    $("#compose")?.remove();
+  const retry = e.target.closest("[data-retry-worker]");
+  if (retry && user?.plugin_admin && path() === "plugins") {
+    const digest = retry.closest("[data-release-digest]").dataset.releaseDigest;
+    retry.disabled = true;
+    notice.hidden = true;
+    try {
+      await api("plugins/" + encodeURIComponent(digest) + "/retry/" +
+        encodeURIComponent(retry.dataset.retryWorker), "POST");
+      await refreshPlugins();
+    } catch (err) {
+      if (retry.isConnected) report(err);
+    } finally {
+      retry.disabled = false;
+    }
+    return;
+  }
+  if (e.target.closest("#invite-thread")) {
+    if (!detail?.can_invite || path() !== "thread/" + detail.thread_id) return;
+    lastInvitee = "";
+    $("#invite-confirmation").textContent = "";
+    inviteDialog.dataset.thread = detail.thread_id;
+    inviteDialog.innerHTML =
+      '<form id="invite-member"><div class="invite-heading"><h2 id="invite-title">' +
+      t("inviteMember") +
+      '</h2><button type="button" id="invite-close" aria-label="' +
+      t("close") + '">' + icon("close") + '</button></div><label>' +
+      t("workspaceUsername") +
+      '<input name="username" required maxlength="180" autocomplete="off"></label>' +
+      '<p id="invite-status" role="status"></p><button>' + t("invite") + '</button></form>';
+    inviteDialog.showModal();
+    inviteDialog.querySelector("[name=username]").focus();
+    return;
+  }
+  if (e.target.closest(".dispatch") && path() === "new-task") {
+    $("#composer")?.focus();
+  }
+  const filter = e.target.closest("[data-filter]");
+  if (filter) {
+    panelFilter = filter.dataset.filter;
+    draw();
+    return;
+  }
+  const input = $("#composer");
+  if (e.target.closest("#mention")) {
+    const pos = input.selectionStart;
+    input.setRangeText(
+      (pos && !/\s/.test(input.value[pos - 1]) ? " " : "") + "@",
+      pos,
+      input.selectionEnd,
+      "end",
+    );
+    input.focus();
+    updateDraft(input);
+    suggestions();
+    return;
+  }
+  const item = e.target.closest("[data-mention]");
+  if (item) {
+    const agent = agents.find((a) => a.id === item.dataset.mention);
+    const end = input.selectionStart;
+    const start = input.value.lastIndexOf("@", end - 1);
+    input.setRangeText(
+      "@" + agent.name + " ",
+      start,
+      end,
+      "end",
+    );
+    mentions.set(path(), { id: agent.id, name: agent.name, start });
+    input.focus();
+    drafts.set(path(), input.value);
+    suggestions();
+    return;
+  }
+  if (e.target.id === "jump-log") {
+    const log = $("#execution-log");
+    log.open = true;
+    log.scrollIntoView();
+    return;
+  }
+  const receipt = e.target.closest("[data-receipt]");
+  if (receipt) {
+    const target = $("#receipt-" + receipt.dataset.receipt);
+    if (target) {
+      $("#calls").open = true;
+      target.open = true;
+      target.scrollIntoView({ block: "center" });
+    }
+    return;
+  }
+  if (e.target.closest("#account-toggle")) $("aside").hidden = !$("aside").hidden;
+  const decision = e.target.closest("[data-review],[data-takeover]");
+  if (decision) {
+    decision.disabled = true;
+    try {
+      if (decision.dataset.takeover)
+        await api("pr-tracking/" + decision.dataset.takeover + "/takeover", "POST");
+      else await api("pr-actions/" + decision.dataset.message,"POST", {
+        action: decision.dataset.review, destination: decision.dataset.destination });
+      await load();
+    } catch (err) { report(err); } finally { decision.disabled = false; }
+    return;
+  }
+  const control = e.target.closest("[data-mcp-action]");
+  if (control) {
+    const server = control.dataset.server, action = control.dataset.mcpAction;
+    const item = detail?.mcp_servers?.find(s => s.id === server);
+    const context = {thread: path().startsWith("thread/") ? detail.thread_id : "", question: item?.pending_question || null};
+    control.disabled = true;
+    try {
+      const resource = "mcp/servers/" + encodeURIComponent(server) + "/";
+      if (action === "disconnect") await api(resource + "credential", "DELETE");
+      else if (action === "authorize") {
+        const result = await api(resource + action, "POST", context);
+        location.assign(result.url);
+        return;
+      } else await api(resource + action, "POST", context);
+      await load();
+    } catch (err) { report(err); } finally { control.disabled = false; }
+    return;
+  }
+  if (e.target.closest("[data-github-preset]")) {
+    const form = $("#register-mcp");
+    form.elements.name.value = "GitHub";
+    form.elements.url.value = "https://api.githubcopilot.com/mcp/";
+    form.elements.github.checked = true;
+    form.elements.auth.value = "oauth";
+    form.elements.auth.dispatchEvent(new Event("change", { bubbles: true }));
+    form.elements.client_id.focus();
+    return;
+  }
+  if (e.target.closest("#sync-settings,[data-sync-settings]")) {
+    const dialog = document.querySelector("#sync-dialog");
+    try {
+      const { connected } = await api("connections/github/sync");
+      dialog.innerHTML = '<form><div class="invite-heading"><h2 id="sync-title">' +
+        t("syncConnection") + '</h2><button type="button" data-close aria-label="' +
+        t("close") + '">' + icon("close") + '</button></div><p>' +
+        t(connected ? "syncConnected" : "syncMissing") + '</p><label>' + t("syncToken") +
+        '<input type="password" required autocomplete="off" name="token"></label><label>' + t("syncRefresh") +
+        '<input type="password" name="refresh" autocomplete="off"></label><button>' + t("syncSave") + '</button>' + (connected ? '<button type="button" data-disconnect>' +
+        t("syncDisconnect") + '</button>' : "") + '<p role="status"></p></form>';
+      dialog.querySelector("[data-close]").onclick = () => dialog.close();
+      const change = async (method) => {
+        try {
+          await api("connections/github/sync", method, method === "PUT" ?
+            { token: dialog.querySelector("[name=token]").value, refresh_token: dialog.querySelector("[name=refresh]").value || null } : undefined);
+          dialog.close();
+        } catch (err) {
+          dialog.querySelector('[role="status"]').textContent = errorText(err.message);
+        }
+      };
+      dialog.querySelector("form").onsubmit = (event) => { event.preventDefault(); change("PUT"); };
+      if (connected) dialog.querySelector("[data-disconnect]").onclick = () => change("DELETE");
+      dialog.onclose = () => dialog.replaceChildren();
+      dialog.showModal();
+    } catch (err) { report(err); }
+  }
+  if (e.target.id === "logout") {
+    try {
+      await api("logout", "POST");
+      if (user) endSession();
+    } catch (err) {
+      report(err);
+    }
+  }
+});
+inviteDialog.addEventListener("click", (e) => {
+  if (e.target.closest("#invite-close")) inviteDialog.close();
+});
+inviteDialog.addEventListener("close", () => {
+  if (!inviteDialog.open) inviteDialog.replaceChildren();
+});
+inviteDialog.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const thread = inviteDialog.dataset.thread;
+  if (!inviteDialog.open || path() !== "thread/" + thread) return;
+  const form = e.target;
+  const username = form.elements.username.value.trim();
+  const button = form.querySelector("button:not([type=button])");
+  const status = form.querySelector("#invite-status");
+  button.disabled = true;
+  status.textContent = "";
+  try {
+    await api("threads/" + thread + "/members", "POST", { username });
+    if (!inviteDialog.open || !form.isConnected || path() !== "thread/" + thread) return;
+    inviteDialog.close();
+    lastInvitee = username;
+    $("#invite-confirmation").textContent = inviteConfirmation();
+  } catch (err) {
+    status.textContent = errorText(err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+const childRepliesInFlight = new Set();
+async function answerChild(form, choice) {
+  const p = path();
+  if (root.dataset.view !== p || !form.isConnected) return;
+  const thread = form.closest("[data-child-thread]").dataset.childThread;
+  const child = detail?.children?.find(item => item.thread_id === thread);
+  if (!child?.question_id || child.question_id !== form.dataset.questionId) return;
+  const text = choice || form.elements.answer.value.trim();
+  const key = childQuestionKey(child);
+  if (!text || childRepliesInFlight.has(key)) return;
+  let submission = submissions.get(key);
+  if (!submission || submission.body.text !== text) {
+    submission = { body: { text, question_id: child.question_id, request_id: crypto.randomUUID() } };
+    submissions.set(key, submission);
+    saveSubmissions();
+  }
+  notice.hidden = true;
+  childRepliesInFlight.add(key);
+  try {
+    await api("threads/" + encodeURIComponent(thread) + "/messages", "POST", submission.body);
+    if (!user || submissions.get(key) !== submission) return;
+    submissions.delete(key);
+    drafts.delete(key);
+    saveSubmissions();
+    if (path() === p) await load();
+  } catch (err) {
+    if (!user || path() !== p) return;
+    if (err.status === 409) {
+      submissions.delete(key);
+      drafts.delete(key);
+      saveSubmissions();
+      await load();
+    }
+    report(err);
+  } finally {
+    childRepliesInFlight.delete(key);
+  }
+}
+root.addEventListener("change", (e) => {
+  if (e.target.matches("#register-mcp [name=auth]")) {
+    const fields = e.target.form.querySelector("[data-oauth]");
+    fields.disabled = fields.hidden = e.target.value !== "oauth";
+  }
+});
+root.addEventListener("change", e => {
+  if (e.target.id === "skill-zip") {
+    $("#skill-preview").replaceChildren();
+    $("#skill-filename").textContent = e.target.files[0]?.name || t("dropSkill");
+  }
+});
+root.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (e.target.matches(".child-reply")) {
+    await answerChild(e.target, e.submitter?.value);
+    return;
+  }
+  if (pending) return;
+  const f = e.target,
+    v = Object.fromEntries(new FormData(f)),
+    p = path();
+  pending = true;
+  notice.hidden = true;
+  try {
+    if (f.id === "skill-upload") {
+      const picker = f.elements.archive;
+      const file = picker.files[0];
+      if (!file) return;
+      const publish = e.submitter?.name === "publish";
+      const preview = f.querySelector("#skill-preview");
+      const endpoint = publish ? "skills/publish?digest=" + encodeURIComponent(e.submitter.value) : "skills/preview";
+      preview.replaceChildren();
+      const bundle = await api(endpoint, "POST", file);
+      if (publish) await load();
+      else if (f.isConnected && picker.files[0] === file) preview.innerHTML = previewContents(bundle, t, esc);
+      return;
+    }
+    if (f.id === "register-mcp") {
+      await api("mcp/servers", "POST", { ...v, github: f.elements.github.checked });
+      await load();
+      return;
+    }
+    if (f.matches(".mcp-credential")) {
+      const server = f.dataset.server;
+      const prefix = "mcp/servers/" + encodeURIComponent(server) + "/";
+      await api(prefix + "credential", "PUT", { token: v.token });
+      f.reset();
+      const item = detail?.mcp_servers?.find(s => s.id === server);
+      if (path().startsWith("thread/") && item?.pending_question)
+        await api(prefix + "resume", "POST", { thread: detail.thread_id, question: item.pending_question });
+      await load();
+      return;
+    }
+    if (f.id === "login") {
+      user = await api("login", "POST", {
+        ...v,
+        locale: explicit ? locale : null,
+      });
+      restoreSubmissions();
+      locale = user.locale;
+      localStorage.setItem("workspace-language", locale);
+      explicit = false;
+      connectEvents();
+      await load();
+    }
+    if (f.id === "upload-wheel" && user?.plugin_admin && p === "plugins") {
+      const input = f.elements.wheel;
+      if (input.disabled || !input.files.length) return;
+      input.disabled = true;
+      updateWheelSelection(input);
+      try {
+        await api("plugins?filename=" + encodeURIComponent(v.wheel.name), "POST", v.wheel);
+        input.value = "";
+        await refreshPlugins();
+      } finally {
+        input.disabled = false;
+        if (input.isConnected) updateWheelSelection(input);
+      }
+    }
+    if (f.id === "definition") {
+      v.tools = new FormData(f).getAll("tools");
+      v.delegate_ids = new FormData(f).getAll("delegate_ids");
+      const id = p.split("/")[1];
+      v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
+      const bound = agents.find(a => a.id === id)?.skill_ids || [];
+      const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model], [name=tools], [name=delegate_ids]"))
+        .some((field) => field.type === "checkbox"
+          ? field.checked !== field.defaultChecked
+          : field.value !== field.defaultValue);
+      const nameOnly = id && !configChanged;
+      const agent = await api(
+        id ? "agents/" + id : "agents",
+        nameOnly ? "PATCH" : id ? "PUT" : "POST",
+        nameOnly ? { name: v.name } : v,
+      );
+      location.hash = "agent/" + agent.id;
+    }
+    if (f.id === "compose") {
+      if (root.dataset.view !== p) return;
+      const choice = e.submitter?.closest("[data-question]");
+      if (choice && choice.dataset.question !== detail?.question_id) return;
+      const draft = $("#composer").value;
+      const text = choice ? e.submitter.textContent : draft.trim();
+      if (!text) return;
+      const isReply = p.startsWith("thread/");
+      const url = isReply ? "threads/" + p.slice(7) + "/messages" : "tasks";
+      const selected = mentions.get(p);
+      const mention =
+        !isReply && selected && hasSelectedMention(draft, selected)
+          ? selected
+          : null;
+      let submission = submissions.get(p);
+      if (
+        !submission ||
+        submission.body.text !== text ||
+        submission.body.agent_id !== mention?.id ||
+        (choice && submission.body.question_id !== choice.dataset.question)
+      ) {
+        const body = { text, request_id: crypto.randomUUID() };
+        if (isReply) body.question_id = detail.question_id;
+        if (mention) body.agent_id = mention.id;
+        submission = {
+          body,
+          ...(choice ? { choiceDraft: draft } : {}),
+          mention: mention && {
+            ...mention,
+            start: mention.start - (draft.length - draft.trimStart().length),
+          },
+        };
+        submissions.set(p, submission);
+        saveSubmissions();
+      }
+      let task;
+      try {
+        task = await api(url, "POST", submission.body);
+      } catch (err) {
+        // Application rejections (such as a stale question) can be corrected and sent anew.
+        if (
+          user &&
+          err.status >= 400 &&
+          err.status < 500 &&
+          err.status !== 408
+        ) {
+          submissions.delete(p);
+          saveSubmissions();
+        }
+        throw err;
+      }
+      if (!user || submissions.get(p) !== submission) return;
+      submissions.delete(p);
+      saveSubmissions();
+      if (!choice) {
+        if (drafts.get(p) !== draft) return;
+        if (submission.choiceDraft) drafts.set(p, submission.choiceDraft);
+        else drafts.delete(p);
+        mentions.delete(p);
+      }
+      if (path() !== p) return;
+      if (p === "router" || isReply) await load();
+      else location.hash = "thread/" + task.thread_id;
+    }
+  } catch (err) {
+    report(err);
+  } finally {
+    pending = false;
+    refreshShared();
+  }
+});
+window.addEventListener("hashchange", () => {
+  lastInvitee = "";
+  inviteDialog.close();
+  composing = false;
+  notice.hidden = true;
+  load().catch(report);
+});
+async function refreshShared() {
+  if (!needsRefresh || !user || pending || refreshing || loading || composing) return;
+  const p = path(),
+    n = revision;
+  needsRefresh = false;
+  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit"].includes(p.split("/")[0])) return;
+  refreshing = true;
+  try {
+    if ($("#definition")) {
+      const latest = await api("agents");
+      if (user && n === revision && p === path()) {
+        agents = latest;
+        refreshDelegateChoices(latest);
+      }
+      return;
+    }
+    const [latestAgents, rows, threadDetail, meter] = await Promise.all([
+      api("agents"),
+      api("tasks"),
+      readThread(p),
+      p === "tasks" ? api("usage") : null,
+    ]);
+    if (!user || n !== revision || p !== path()) return;
+    if (composing || pending) {
+      needsRefresh = true;
+      return;
+    }
+    if (
+      JSON.stringify(latestAgents) === JSON.stringify(agents) &&
+      JSON.stringify(rows) === JSON.stringify(tasks) &&
+      JSON.stringify(threadDetail) === JSON.stringify(detail) &&
+      JSON.stringify(meter) === JSON.stringify(summary)
+    )
+      return;
+    agents = latestAgents;
+    tasks = rows;
+    detail = threadDetail;
+    summary = meter;
+    draw();
+  } catch (err) {
+    if (n === revision && p === path()) report(err);
+  } finally {
+    refreshing = false;
+    refreshShared();
+  }
+}
+function endSession() {
+  lastInvitee = "";
+  clearComposerSession();
+  const previous = events;
+  events = null;
+  previous?.close();
+  clearTimeout(reconnectTimer);
+  clearTimeout(pluginTimer);
+  releases = null;
+  catalogDirty = false;
+  inviteDialog.close();
+  user = null;
+  tasks = [];
+  detail = null;
+  explicit = loading = composing = needsRefresh = false;
+  revision++;
+  location.hash = "router";
+  draw();
+}
+function connectEvents() {
+  if (!user || events) return;
+  const socket = new WebSocket("/api/events");
+  events = socket;
+  let catalogRevision;
+  let taskRevision;
+  socket.onmessage = ({data}) => {
+    if (events !== socket) return;
+    const message = JSON.parse(data);
+    const next = message.catalog_revision ?? 0;
+    if (next !== catalogRevision) {
+      catalogRevision = next;
+      catalogDirty = true;
+      refreshToolChoices();
+    }
+    if (Number.isInteger(message.revision) && message.revision !== taskRevision) {
+      taskRevision = message.revision;
+      needsRefresh = true;
+      refreshShared();
+    }
+  };
+  socket.onclose = ({code}) => {
+    if (events !== socket) return;
+    events = null;
+    if (code === 1008) {
+      endSession();
+      return;
+    }
+    reconnectTimer = setTimeout(async () => {
+      try {
+        const identity = await api("me");
+        if (user && user.id !== identity.id) {
+          location.reload();
+          return;
+        }
+      } catch {
+        // After a disconnect the next subscription reads the durable snapshot.
+      }
+      connectEvents();
+    }, 1000);
+  };
+}
+try {
+  user = await api("me");
+  restoreSubmissions();
+  locale = user.locale;
+  connectEvents();
+} catch (err) {
+  if (err.message !== "login_required") report(err);
+}
+await load().catch(report);

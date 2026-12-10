@@ -1,0 +1,1577 @@
+"""Run with pytest tests/acceptance_ui.py to check the bilingual workspace in Chrome."""
+
+import os
+import re
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+import uvicorn
+from playwright.sync_api import expect, sync_playwright
+
+from agentos.api import create_app
+from agentos.rollouts import Rollouts
+from agentos.store import Settings, Store
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(Settings(database=tmp_path / "workspace.db", password="test-only"))
+    store.initialize()
+    return store
+
+
+@pytest.fixture
+def base(store, monkeypatch):
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    # Bind once so parallel browser suites never race for a free port.
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(create_app(store), log_level="error"))
+        running = pool.submit(server.run, sockets=[listener])
+        try:
+            while not server.started:
+                if running.done():
+                    running.result()
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            running.result(timeout=10)
+
+
+@pytest.fixture
+def browser():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel=os.getenv("AGENTOS_BROWSER", "chrome"))
+        yield browser
+        browser.close()
+
+
+@pytest.fixture
+def page(base, browser):
+    return browser.new_page(base_url=base)
+
+
+def login(page, destination, username="owner"):
+    page.goto("/#" + destination)
+    page.locator("[name=username]").fill(username)
+    page.locator("[name=password]").fill("test-only")
+    page.locator("#login-submit").click()
+
+
+def enqueue(store, text):
+    return store.enqueue({"ws": "workspace", "id": "owner"}, text, text, agent="general")
+
+
+def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    import agentos.mcp_connections as mcp
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY",Fernet.generate_key().decode())
+    async def discover(url, token):
+        return [{"name":"read_pr","description":"Read","inputSchema":{"type":"object"}}]
+    monkeypatch.setattr(mcp,"discover",discover)
+    login(page,"connections")
+    page.locator("#register-mcp [name=name]").fill("Demo GitHub")
+    page.locator("#register-mcp [name=url]").fill("http://127.0.0.1:5190/bearer")
+    page.locator("#register-mcp [name=auth]").select_option("bearer")
+    page.locator("#register-mcp [name=github]").check()
+    page.locator("#register-mcp button[type=submit]").click()
+    page.locator(".mcp-credential input").fill("alice-read")
+    page.locator(".mcp-credential button").click()
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(page.locator(".view")).to_contain_text("Tools 1")
+    page.goto("/#new")
+    page.get_by_label("Demo GitHub · read_pr").check()
+    page.locator("[name=name]").fill("MCP Reader")
+    page.locator("[name=instructions]").fill("Read PRs")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    owner={"id":"owner","ws":"workspace"}
+    agent=next(a for a in store.agents(owner) if a["name"]=="MCP Reader")
+    thread=store.enqueue(owner,"Read PR 17","web-mcp",agent=agent["id"])["thread_id"]
+    page.goto("/#thread/"+thread)
+    page.locator(".thread-content details:has([data-mcp-action=disconnect]) summary").click()
+    page.locator("[data-mcp-action=disconnect]").click()
+    expect(page.get_by_role("button",name="View conversation only")).to_be_visible()
+    page.get_by_role("button",name="View conversation only").click()
+    page.reload()
+    expect(page.get_by_role("button",name="View conversation only")).to_have_count(0)
+    expect(page.locator("#composer")).to_be_visible()
+
+def test_question_choices_and_custom_answer(page, store):
+    user = {"ws": "workspace", "id": "owner"}
+    thread = enqueue(store, "Plan a visit")["thread_id"]
+    options = ["A · 中山公园", "B · <外滩>", "C · 徐家汇"]
+    store.finish(store.claim(), "waiting", "Where?", question_options=options)
+    login(page, "thread/" + thread)
+    group = page.get_by_role("group", name="Suggested replies")
+    expect(group.get_by_role("button")).to_have_text(options)
+    page.reload()
+    expect(group.get_by_role("button")).to_have_text(options)
+    question = store.thread(user, thread)["question_id"]
+    page.locator("#composer").fill("Keep this draft")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    group = page.get_by_role("group", name="建议回复")
+    expect(group.get_by_role("button")).to_have_text(options)
+    expect(page.locator("#composer")).to_have_value("Keep this draft")
+    def lose_confirmation(route):
+        assert route.fetch().ok
+        route.abort("failed")
+
+    page.route("**/messages", lose_confirmation, times=1)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")) as sent:
+        group.get_by_role("button", name=options[1]).press("Enter")
+    assert sent.value.post_data_json["question_id"] == question
+    assert sent.value.post_data_json["text"] == options[1]
+    expect(page.locator("#notice")).to_be_visible()
+    page.reload()
+    expect(page.locator("#composer")).to_have_value(options[1])
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")) as retried:
+        page.locator("#composer").press("Enter")
+    assert retried.value.post_data_json == sent.value.post_data_json
+    expect(page.locator("#messages .user").last).to_contain_text(options[1])
+    expect(group).to_have_count(0)
+    expect(page.locator("#composer")).to_have_value("Keep this draft")
+
+    store.finish(store.claim(), "waiting", "Which day?", question_options=["Monday", "Friday"])
+    expect(group.get_by_role("button")).to_have_text(["Monday", "Friday"])
+    question = store.thread(user, thread)["question_id"]
+    page.locator("#composer").fill("我想下周六去")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")) as custom:
+        page.locator("#composer").press("Enter")
+    assert custom.value.post_data_json["question_id"] == question
+    expect(group).to_have_count(0)
+    store.finish(store.claim(), "completed", "Here is your list:\nA. One\nB. Two")
+    expect(page.locator("#messages .assistant").last).to_contain_text("B. Two")
+    expect(page.locator("#messages button")).to_have_count(0)
+    assert [m["text"] for m in store.thread(user, thread)["messages"] if m["role"] == "user"] == [
+        "Plan a visit", options[1], "我想下周六去",
+    ]
+
+
+def test_expired_choice_cannot_answer_from_another_window(browser, base, store):
+    ctx = browser.new_context(base_url=base)
+    first = ctx.new_page()
+    second = ctx.new_page()
+    thread = enqueue(store, "Pick a city")["thread_id"]
+    store.finish(store.claim(), "waiting", "City?", question_options=["上海", "杭州"])
+    login(first, "thread/" + thread)
+    expect(first.get_by_role("button", name="上海")).to_be_visible()
+    second.goto("/#thread/" + thread)
+    second.locator("#composer").fill("My draft")
+    held = []
+    second.route("**/messages", lambda route: held.append(route))
+    with second.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")):
+        second.get_by_role("button", name="杭州").click()
+    first.get_by_role("button", name="上海").click()
+    expect(first.locator("#messages .user").last).to_contain_text("上海")
+    (stale,) = held
+    response = stale.fetch()
+    assert response.status == 409
+    stale.fulfill(response=response)
+    expect(second.locator("#messages .user").last).to_contain_text("上海")
+    expect(second.get_by_role("group", name="Suggested replies")).to_have_count(0)
+    expect(second.locator("#composer")).to_have_value("My draft")
+    assert store.claim()["input"] == "上海"
+    assert store.claim() is None
+
+
+def test_plugin_admin_upload_progress_and_retry(page):
+    release = {
+        "digest": "abc", "name": "demo-clock", "version": "1.0", "state": "installing",
+        "ready": 1, "total": 2, "workers": [
+            {"id": "worker-a", "instance": "12345678-a", "target": True,
+             "state": "ready", "online": True},
+            {"id": "worker-b", "instance": "87654321-b", "target": True,
+             "state": "pending", "online": True},
+        ],
+    }
+    uploads = []
+    retries = []
+    filename = "demo_clock-1.0-py3-none-any.whl"
+
+    def management(route):
+        request = route.request
+        if request.method == "GET":
+            route.fulfill(json={"releases": [release] if uploads else []})
+        elif "/retry/" in request.url:
+            retries.append(urlsplit(request.url).path)
+            release["workers"][1].update(state="pending", error=None)
+            route.fulfill(json=release)
+        else:
+            uploads.append((urlsplit(request.url).query, request.post_data_buffer))
+            route.fulfill(json=release)
+
+    page.route("**/api/plugins**", management)
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "router")
+    page.locator("#mobile-menu").click()
+    page.locator("#plugins-link").click(timeout=5000)
+    upload = page.locator("#upload-wheel")
+    upload.locator("input[type=file]").set_input_files(
+        {"name": filename, "mimeType": "application/octet-stream", "buffer": b"wheel bytes"}
+    )
+    upload.get_by_role("button", name="Upload wheel").click()
+    row = page.locator("[data-release-digest=abc]")
+    expect(row).to_contain_text("demo-clock")
+    expect(row).to_contain_text("1.0")
+    expect(row.locator("[data-plugin-progress]")).to_contain_text("1/2")
+    assert uploads == [("filename=" + filename, b"wheel bytes")]
+    release["workers"][1].update(state="failed", error="Tool entry point is missing")
+    worker = row.locator("[data-worker-id=worker-b]")
+    expect(worker).to_contain_text("Tool entry point is missing")
+    page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(upload.locator("button[type=submit]")).to_have_text("上传 wheel")
+    worker.get_by_role("button", name="重试").click()
+    expect(worker.get_by_role("button")).to_have_count(0)
+    assert retries == ["/api/plugins/abc/retry/worker-b"]
+    release.update(ready=2, state="published")
+    release["workers"][1]["state"] = "ready"
+    expect(row.locator("[data-plugin-progress]")).to_contain_text("2/2")
+    expect(row).to_contain_text("已发布")
+    # After a restart the original target and its replacement share a stable Worker ID.
+    release["workers"][0].update(state="drained", online=False)
+    release["workers"].append({"id": "worker-a", "instance": "abcdef01-new", "target": False,
+                               "state": "ready", "online": True})
+    expect(row.locator("[data-worker-id=worker-a]")).to_have_count(2)
+    expect(row.locator("[data-worker-id=worker-a]").first).to_contain_text("12345678")
+    expect(row.locator("[data-worker-id=worker-a]").last).to_contain_text("abcdef01")
+    expect(row.locator("[data-worker-id=worker-a]").last).to_contain_text("未计入本次进度")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_plugin_management_is_hidden_from_an_ordinary_member(page, store):
+    store.add_member("author", "test-only")
+    diagnostics = []
+    page.on("request", lambda r: diagnostics.append(r.url) if "/api/plugins" in r.url else None)
+    login(page, "plugins", "author")
+    expect(page.locator("#composer")).to_be_visible()
+    expect(page.locator("#plugins-link, #upload-wheel")).to_have_count(0)
+    assert diagnostics == []
+
+
+def test_worker_diagnostics_follow_the_selected_language(page, store):
+    fleet = Rollouts(store)
+    for name in ("a", "b", "c", "d", "e"):
+        fleet.register(name, name)
+    release = fleet.upload("clock", "1.0", "clock-1.0-py3-none-any.whl", b"test")
+    digest = release["digest"]
+    tool = {
+        "id": "clock", "label": "Clock", "description": "Time", "parameters": {"type": "object"},
+    }
+    fleet.report("a", "a", digest, [tool], None)
+    fleet.report("b", "b", digest, [tool | {"label": "Another clock"}], None)
+    fleet.report("c", "c", digest, None, "Invalid agentos.tools entry clock (TypeError)")
+    external = "Provider XYZ: <clock> is unavailable"
+    fleet.report("d", "d", digest, None, external)
+    fleet.report("e", "e", digest, None, "Plugin wheel installation failed (exit 2)")
+    login(page, "plugins")
+    errors = page.locator(".worker-error")
+    english = [
+        "Tool definitions differ between Workers", "Invalid agentos.tools entry clock (TypeError)",
+        external, "Plugin wheel installation failed (exit 2)",
+    ]
+    expect(errors).to_have_text(english)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(errors).to_have_text([
+        "各 Worker 的工具定义不一致", "agentos.tools 入口 clock 无效（TypeError）",
+        external, "安装插件包失败（退出码 2）",
+    ])
+    if not page.locator("#locale").is_visible():
+        page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    expect(errors).to_have_text(english)
+
+
+def test_published_tool_reaches_open_forms_and_reconnecting_editor(browser, base, store):
+    store.add_member("author", "test-only")
+    context = browser.new_context(base_url=base)
+    page = context.new_page()
+    tool = {"id": "demo_clock", "label": "Time zone converter", "description": "Convert time"}
+    tools = {"tools": ["weather", "github_readme"], "definitions": [], "default_model": "test"}
+    page.context.route("**/api/tools", lambda route: route.fulfill(json=tools))
+    sockets = []
+
+    def subscribe(socket):
+        sockets.append(socket)
+        socket.send('{"revision":0,"catalog_revision":1}' if tool["id"] in tools["tools"]
+                    else '{"revision":0}')
+
+    page.context.route_web_socket("**/api/events", subscribe)
+    writes = []
+    page.context.on("request", lambda r: writes.append(r.url)
+                    if "/api/agents" in r.url and r.method != "GET" else None)
+    login(page, "new", "author")
+    create = page.locator("#definition")
+    expect(create).to_be_visible()
+    editor = page.context.new_page()
+    editor.goto("/#edit/general")
+    edit = editor.locator("#definition")
+    expect(edit).to_be_visible()
+    for form in (create, edit):
+        form.locator("[name=name]").fill("Draft name")
+        form.locator("[name=instructions]").fill("Unsubmitted instructions")
+        form.locator("[name=model]").fill("draft-model")
+        form.locator("[value=weather]").check()
+        form.locator("[value=github_readme]").uncheck()
+        expect(form.locator("[value=demo_clock]")).to_have_count(0)
+    create.locator("[value=weather]").focus()
+    edit.locator("[name=instructions]").focus()
+    assert len(sockets) == 2
+    sockets[1].close(code=1000)
+    tools["tools"].append(tool["id"])
+    tools["definitions"].append(tool)
+    sockets[0].send('{"revision":0,"catalog_revision":1}')
+    for form in (create, edit):
+        option = form.get_by_role("checkbox", name=tool["label"])
+        expect(option).to_be_visible()
+        expect(option).not_to_be_checked()
+        expect(form.locator("[name=name]")).to_have_value("Draft name")
+        expect(form.locator("[name=model]")).to_have_value("draft-model")
+        expect(form.locator("[name=instructions]")).to_have_value("Unsubmitted instructions")
+        expect(form.locator("[value=weather]")).to_be_checked()
+        expect(form.locator("[value=github_readme]")).not_to_be_checked()
+    expect(create.locator("[value=weather]")).to_be_focused()
+    expect(edit.locator("[name=instructions]")).to_be_focused()
+    assert not writes
+    context.close()
+
+
+def test_visible_login_error_switches_language(page):
+    page.goto("/")
+    page.locator("[name=username]").fill("owner")
+    page.locator("[name=password]").fill("wrong")
+    page.locator("#login-submit").click()
+    notice = page.locator("#notice")
+    expect(notice).to_have_text("The username or password is incorrect.")
+    page.locator("#locale").select_option("zh-CN")
+    expect(notice).to_have_text("用户名或密码不正确。")
+
+
+def test_thread_translates_each_failed_run_after_retry(page, store):
+    code = "model_http_503"
+    english = "Model service returned HTTP 503"
+    chinese = "模型服务返回 HTTP 503"
+    task = enqueue(store, code)
+    store.finish(store.claim(), "failed", code)
+    login(page, "thread/" + task["thread_id"])
+    replies = page.locator("#messages .assistant div")
+    expect(replies).to_have_text(english)
+    expect(page.locator("#messages .user div")).to_have_text(code)
+
+    page.locator("#composer").fill("Continue")
+    page.locator("#composer").press("Enter")
+    status = page.locator("[data-thread-status]")
+    expect(status).to_have_attribute("data-thread-status", "queued")
+    expect(replies).to_have_text(english)
+    expect(page.locator(".inspector .task-card p")).to_have_text(english)
+    run = store.claim()
+    expect(status).to_have_attribute("data-thread-status", "running")
+
+    page.locator("#router-link").click()
+    card = page.locator(".timeline .task-card")
+    expect(card.locator("p")).to_have_text(english)
+    card.click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(replies).to_have_text(chinese)
+
+    store.finish(run, "completed", code)
+    expect(status).to_have_attribute("data-thread-status", "completed")
+    expect(replies).to_have_text([chinese, code])
+    expect(page.locator(".inspector .task-card p")).to_have_text(code)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    expect(replies).to_have_text([english, code])
+
+
+def test_verified_partial_reply_and_localized_failure_survive_refresh(page, store):
+    task = enqueue(store, "Read the README and check the weather")
+    passage = "Run make serve.\nhttps://github.com/example/service/blob/main/README.md"
+    run = store.claim()
+    store.trace(run, "readme_source", {"source": "saved"})
+    store.finish(run, "failed", "incomplete_tool_result", partial_text=passage)
+    login(page, "thread/" + task["thread_id"])
+    replies = page.locator("#messages .assistant div")
+    expect(replies).to_have_text([passage, "The agent did not obtain all requested tool results."])
+    expect(page.locator("#execution-log")).to_contain_text("Use the saved README", timeout=2000)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    page.reload()
+    expect(replies).to_have_text([passage, "助手未能取得所有请求的工具结果。"])
+    expect(page.locator("#execution-log")).to_contain_text("使用已读 README")
+    expect(page.locator("[data-thread-status]")).to_have_attribute("data-thread-status", "failed")
+
+
+def test_partial_usage_in_task_row_and_thread(page, store):
+    enqueue(store, "partial weather")
+    run = store.claim()
+    store.model_call(run, "one", "glm-5.4", 100, None)
+    store.finish(run, "completed", "Done")
+    login(page, "tasks")
+    row = page.locator("[data-task-row]").filter(has_text="partial weather")
+    expect(row).to_contain_text("100 · Partially reported")
+    row.get_by_role("link").click()
+    expect(page.locator("#usage")).to_contain_text("100 · Partially reported")
+
+
+def test_workspace_usage_only_requested_on_task_list(page, store):
+    usage_views = []
+
+    def record_usage(request):
+        if urlsplit(request.url).path == "/api/usage":
+            usage_views.append(page.url.split("#")[-1])
+
+    page.on("request", record_usage)
+    enqueue(store, "Meter scope")
+    login(page, "router")
+    card = page.locator(".timeline .task-card").filter(has_text="Meter scope")
+    expect(card).to_contain_text("Queued")
+    run = store.claim()
+    expect(card).to_contain_text("Running")
+    assert not usage_views
+
+    page.locator("#tasks-link").click()
+    expect(page.locator(".metrics")).to_be_visible()
+    assert usage_views
+    initial_count = len(usage_views)
+    store.model_call(run, "first", "glm-5.4", 100, 23)
+    expect(page.locator(".metrics")).to_contain_text("123")
+    assert len(usage_views) > initial_count
+
+    page.locator("[data-task-row]").get_by_role("link").click()
+    expect(page.locator("#usage .metrics")).to_contain_text("123")
+    store.model_call(run, "second", "glm-5.4", 100, 11)
+    expect(page.locator("#usage .metrics")).to_contain_text("234")
+    assert set(usage_views) == {"tasks"}
+
+
+def test_panel_tracks_selected_thread_and_siblings(page, store):
+    first = enqueue(store, "selected task")
+    other = enqueue(store, "sibling task")
+    login(page, "thread/" + first["thread_id"])
+    page.locator("#thread-index > summary").click()
+    selected = page.locator(".inspector .task-card").filter(has_text="selected task")
+    sibling = page.locator(".inspector .task-card").filter(has_text="sibling task")
+    expect(selected).to_contain_text("Queued")
+    job = store.claim()
+    store.finish(job, "completed", "first result")
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed"
+    )
+    expect(selected).to_contain_text("Completed")
+    expect(selected).to_contain_text("first result")
+    page.locator("#composer").fill("keep this draft")
+    job = store.claim()
+    assert job["thread_id"] == other["thread_id"]
+    store.finish(job, "waiting", "Which city?")
+    expect(sibling).to_contain_text("Which city?")
+    expect(page.locator("#composer")).to_have_value("keep this draft")
+
+
+def test_failed_selection_and_late_receipt_labels(page, store):
+    owner = {"ws": "workspace", "id": "owner"}
+    store.save_agent(
+        owner, {"name": "Reader", "instructions": "read", "tools": ["github_readme"], "model": ""}
+    )
+    store.enqueue(owner, "Read the README", "auto")
+    store.finish(store.claim(), "failed", "model_http_503")
+    old = enqueue(store, "Weather")
+    job = store.claim()
+    store.finish(job, "completed", "Done")
+    assert not store.tool_call(job, "weather", {}, {"city": "late"}, "completed")
+
+    login(page, "router")
+    card = page.locator(".timeline .task-card").filter(has_text="Read the README")
+    expect(card).to_contain_text("Agent selection failed")
+    card.click()
+    expect(page.locator("#thread-agent")).to_have_text("Agent selection failed")
+    expect(page.locator("#messages .assistant small")).to_have_text("Agent selection failed")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#thread-agent")).to_have_text("Agent 选派失败")
+    page.goto("/#thread/" + old["thread_id"])
+    page.locator("#calls > summary").click()
+    expect(page.locator("#calls details > summary")).to_contain_text("回执已过期")
+
+
+def test_invited_accounts_and_windows_share_replies(base, browser, store):
+    owner = browser.new_context(base_url=base)
+    first = owner.new_page()
+    second = owner.new_page()
+    colleague = browser.new_page(base_url=base)
+    login(first, "router")
+    expect(first.locator("#composer")).to_be_visible()
+    second.goto("/#router")
+    expect(second.locator("#composer")).to_be_visible()
+    private = enqueue(store, "Private agenda")
+    store.finish(store.claim(), "completed", "Private result")
+    first.locator("#composer").fill("Weather today")
+    first.locator("#composer").press("Enter")
+    card = second.locator(".timeline .task-card").filter(has_text="Weather today")
+    expect(card).to_have_count(1)
+    card.click()
+    roster = second.locator("#thread-members")
+    expect(roster).to_be_visible()
+    expect(roster.get_by_role("listitem")).to_have_count(1)
+    expect(roster.get_by_role("listitem")).to_contain_text("owner")
+    expect(roster.get_by_text("Creator", exact=True)).to_be_visible()
+    expect(roster.get_by_role("button", name="Invite a teammate").locator("svg")).to_be_visible()
+    expect(second.locator(".shell header #invite-thread")).to_have_count(0)
+    assert roster.bounding_box()["y"] < second.locator("#thread-index").bounding_box()["y"]
+
+    store.add_member("river", "test-only")
+    login(colleague, "router", "river")
+    expect(colleague.locator("#composer")).to_be_visible()
+    expect(colleague.locator(".timeline .task-card")).to_have_count(0)
+    assert colleague.request.get("/api/threads/" + private["thread_id"]).status == 404
+    colleague.goto("/#thread/" + private["thread_id"])
+    expect(colleague.locator(".view.thread")).to_contain_text("This item could not be found.")
+    expect(colleague.locator("#thread-members")).to_have_count(0)
+    colleague.locator("#router-link").click()
+    first.locator(".timeline .task-card").filter(has_text="Weather today").click()
+    run = store.claim()
+    store.finish(run, "waiting", "Which city?")
+    expect(second.locator("#messages .assistant")).to_contain_text("Which city?")
+
+    # The dialog and feedback stay local to the inviting window.
+    first.locator("#invite-thread").click()
+    form = first.locator("#invite-member")
+    form.locator("[name=username]").fill("missing")
+    form.get_by_role("button", name="Invite", exact=True).click()
+    expect(first.locator("#invite-status")).to_contain_text("No workspace member")
+    expect(first.locator("#invite-dialog")).to_be_visible()
+    expect(form.locator("[name=username]")).to_have_value("missing")
+    form.locator("[name=username]").fill("river")
+    form.get_by_role("button", name="Invite", exact=True).click()
+    expect(first.locator("#invite-dialog")).to_be_hidden()
+    confirmation = first.locator("#invite-confirmation")
+    expect(confirmation).to_have_text("river can now open and reply to this thread.")
+    first.locator("#account-toggle").click()
+    first.locator("#locale").select_option("zh-CN")
+    expect(confirmation).to_have_text("river 现在可以查看和回复这条子会话。")
+    expect(first.locator("#thread-members summary")).to_contain_text("会话成员")
+    expect(first.locator("#thread-members").get_by_text("创建者", exact=True)).to_be_visible()
+    # Membership changes are visible before the new participant has posted.
+    expect(roster.get_by_text("river", exact=True)).to_be_visible()
+
+    feed = colleague.locator(".timeline .exchange")
+    expect(feed).to_have_count(1)
+    expect(feed.locator(".user-turn small")).to_contain_text("owner")
+    feed.locator(".task-card").click()
+    expect(colleague.locator("#invite-thread")).to_have_count(0)
+    expect(colleague.locator("#thread-members li")).to_have_count(2)
+    expect(colleague.locator("#thread-members li").filter(has_text="owner")).to_contain_text("Creator")
+    expect(colleague.locator("#messages .assistant")).to_contain_text("Which city?")
+    second.locator("#composer").fill("Keep my draft")
+    second.locator("#composer").evaluate("el => el.setSelectionRange(4, 4)")
+    second.locator("#execution-log").evaluate("el => (el.open = true)")
+    colleague.locator("#composer").fill("Shanghai")
+    colleague.locator("#composer").press("Enter")
+    expect(colleague.locator("#messages .user").last).to_contain_text("Shanghai")
+    store.finish(store.claim(), "completed", "Sunny in Shanghai")
+
+    for tab in (first, second, colleague):
+        messages = tab.locator("#messages article")
+        expect(messages.locator("div")).to_have_text(
+            ["Weather today", "Which city?", "Shanghai", "Sunny in Shanghai"]
+        )
+        expect(messages.locator("small")).to_have_text(
+            ["owner", "General Agent", "river", "General Agent"]
+        )
+    expect(second.locator("#composer")).to_have_value("Keep my draft")
+    expect(second.locator("#composer")).to_be_focused()
+    assert second.locator("#composer").evaluate("el => el.selectionStart") == 4
+    expect(second.locator("#execution-log[open]")).to_have_count(1)
+
+    # Both owner's windows also see each other's intentional submissions.
+    second.locator("#composer").fill("Tomorrow too")
+    second.locator("#composer").press("Enter")
+    expect(first.locator("#messages .user").last).to_contain_text("Tomorrow too")
+    expect(colleague.locator("#messages .user").last).to_contain_text("Tomorrow too")
+    colleague.reload()
+    expect(colleague.locator("#messages .user").last).to_contain_text("Tomorrow too")
+    colleague.locator("#tasks-link").click()
+    expect(colleague.locator("[data-task-row]")).to_have_count(1)
+    expect(colleague.locator("[data-task-row]")).to_contain_text("Weather today")
+    expect(colleague.locator("[data-task-row] td").first).to_contain_text("owner")
+
+
+def test_socket_reconnect_fetches_missed_updates(page, store):
+    # Disconnect the first browser socket. Hold subsequent sockets until the Worker
+    # has committed its result; release the connection through the actual endpoint.
+    held = []
+    sockets = []
+
+    def intercept(ws):
+        sockets.append(ws)
+        if len(sockets) == 1:
+            ws.connect_to_server()
+        else:
+            held.append(ws)
+
+    page.route_web_socket("**/api/events", intercept)
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    assert sockets, "The workspace did not establish its WebSocket subscription"
+    task = enqueue(store, "Weather")
+    page.goto("/#thread/" + task["thread_id"])
+    expect(page.locator("#messages .user")).to_have_count(1)
+    sockets[0].close(code=1000)
+    page.locator("#composer").fill("Local only")
+    store.finish(store.claim(), "completed", "Result while offline")
+    deadline = time.monotonic() + 5
+    while not held and time.monotonic() < deadline:
+        page.wait_for_timeout(25)
+    assert held, "No subscription was opened after the initial socket closed"
+    expect(page.locator("#messages .assistant")).to_have_count(0)
+    held[0].connect_to_server()
+    expect(page.locator("#messages .assistant small")).to_have_text("General Agent")
+    expect(page.locator("#messages .assistant div")).to_have_text("Result while offline")
+    expect(page.locator("#messages .assistant time")).to_be_visible()
+    expect(page.locator("#composer")).to_have_value("Local only")
+
+
+def test_mobile_thread_members_and_invitation(page, store):
+    page.set_viewport_size({"width": 390, "height": 844})
+    task = enqueue(store, "Mobile thread")
+    login(page, "thread/" + task["thread_id"])
+    roster = page.locator("#thread-members")
+    expect(roster).to_be_hidden()
+    page.locator("#mobile-threads").click()
+    expect(roster).to_be_in_viewport()
+    expect(roster.get_by_role("listitem")).to_contain_text("owner")
+    expect(page.locator("#composer")).to_be_in_viewport()
+    index = page.locator("#thread-index")
+    tree = page.locator("#conversation-tree")
+    expect(index.locator("summary")).to_be_in_viewport()
+    expect(tree.locator("summary")).to_be_in_viewport()
+    index.locator("summary").click()
+    expect(index.locator(".task-card")).to_be_visible()
+    expect(page.locator("#composer")).to_be_in_viewport()
+    index.locator("summary").click()
+    tree.locator("summary").click()
+    expect(tree.locator("a")).to_be_visible()
+    tree.locator("summary").click()
+    roster.locator("summary").click()
+    expect(roster.get_by_role("list")).to_be_hidden()
+    roster.locator("summary").click()
+    roster.get_by_role("button", name="Invite a teammate").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.locator("#mobile-menu").click()
+    page.locator("#router-link").click()
+    expect(page.locator("#thread-members")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [390, 850])
+@pytest.mark.parametrize("entry", ["direct", "from_thread"])
+def test_narrow_router_panels(page, store, width, entry):
+    page.set_viewport_size({"width": width, "height": 844})
+    task = enqueue(store, "First Router task")
+    for number in range(5):
+        enqueue(store, f"Related task {number + 1}")
+    if entry == "from_thread":
+        login(page, "thread/" + task["thread_id"])
+        if width <= 640:
+            page.locator("#mobile-menu").click()
+        else:
+            expect(page.locator("#thread-members")).to_be_visible()
+        page.locator("#router-link").click()
+    else:
+        login(page, "router")
+    composer = page.locator(".view.router #composer")
+    expect(composer).to_be_visible()
+    if width <= 640:
+        expect(page.locator(".inspector")).to_be_hidden()
+        page.locator("#mobile-threads").click()
+
+    index = page.locator("#thread-index")
+    tree = page.locator("#conversation-tree")
+    index_heading = index.locator("summary")
+    tree_heading = tree.locator("summary")
+    filters = index.locator(".segments")
+    card = index.locator(".task-card").first
+    tree_link = tree.locator("a").first
+    expect(index_heading).to_be_in_viewport(ratio=1)
+    expect(tree_heading).to_be_in_viewport(ratio=1)
+    expect(filters).to_be_visible()
+    expect(card).to_be_visible()
+    expect(tree_link).to_be_hidden()
+
+    tree_heading.press("Enter")
+    expect(tree_link).to_be_visible()
+    expect(filters).to_be_visible()
+    expect(card).to_be_visible()
+    expect(composer).to_be_in_viewport(ratio=1)
+
+    index_heading.click()
+    expect(filters).to_be_hidden()
+    expect(card).to_be_hidden()
+    expect(tree_link).to_be_visible()
+    tree_heading.click()
+    expect(tree_link).to_be_hidden()
+    expect(filters).to_be_hidden()
+    expect(index_heading).to_be_in_viewport(ratio=1)
+    expect(tree_heading).to_be_in_viewport(ratio=1)
+    index_heading.press("Space")
+    expect(filters).to_be_visible()
+    expect(card).to_be_visible()
+    expect(tree_link).to_be_hidden()
+    composer.fill("Router draft")
+    expect(composer).to_have_value("Router draft")
+
+
+def test_sidebar_sections_keep_independent_disclosure_state(page, store):
+    task = enqueue(store, "Disclosure state")
+    login(page, "router")
+    members = page.locator("#thread-members")
+    index = page.locator("#thread-index")
+    tree = page.locator("#conversation-tree")
+    expect(index.locator(".segments")).to_be_visible()
+    expect(tree.locator("a")).to_be_hidden()
+    expect(members).to_have_count(0)
+    page.locator(".timeline .task-card").click()
+    expect(members.locator("ul")).to_be_visible()
+    expect(index.locator(".segments")).to_be_hidden()
+    expect(tree.locator("a")).to_be_hidden()
+    members.locator("summary").press("Enter")
+    tree.locator("summary").press("Space")
+    index.locator("summary").click()
+    store.finish(store.claim(), "completed", "A live update")
+    expect(page.locator("#messages")).to_contain_text("A live update")
+    expect(members.locator("ul")).to_be_hidden()
+    expect(index.locator(".segments")).to_be_visible()
+    expect(tree.get_by_role("link", name=task["title"])).to_be_visible()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(members.locator("ul")).to_be_hidden()
+    expect(index.locator(".segments")).to_be_visible()
+    expect(tree.get_by_role("link", name=task["title"])).to_be_visible()
+
+
+def test_navigation_retires_previous_composer_before_router_loads(page, store):
+    task = enqueue(store, "Already open")
+    login(page, "thread/" + task["thread_id"])
+    expect(page.locator("#composer")).to_be_visible()
+    held = []
+    page.route("**/api/agents", lambda route: held.append(route))
+    with page.expect_request(lambda request: urlsplit(request.url).path == "/api/agents"):
+        page.locator("#router-link").click()
+    expect(page.locator("#composer")).to_have_count(0, timeout=1000)
+    expect(page.locator("#thread-members")).to_have_count(0, timeout=1000)
+    expect(page.locator("#invite-thread")).to_have_count(0, timeout=1000)
+    expect(page.locator("#invite-dialog[open]")).to_have_count(0, timeout=1000)
+    held.pop().continue_()
+    page.unroute("**/api/agents")
+    composer = page.locator("#composer")
+    composer.fill("New Router task")
+    composer.press("Enter")
+    expect(page.locator(".timeline .task-card")).to_have_count(2)
+    detail = store.thread({"ws": "workspace", "id": "owner"}, task["thread_id"])
+    assert [m["text"] for m in detail["messages"]] == ["Already open"]
+
+
+def test_agent_rename_across_windows_preserves_selection_and_history(browser, base, store):
+    page = browser.new_context(base_url=base).new_page()
+    user = {"ws": "workspace", "id": "owner"}
+    task = enqueue(store, "@General Agent earlier")
+    # A legacy event has only the ID, with no reliable name snapshot.
+    with store.connection(True) as db:
+        db.execute("""UPDATE run_events SET data=json_remove(data,'$.agent') WHERE kind='queued'""")
+    login(page, "router")
+    page.locator("#mention").click()
+    page.locator('[data-mention="general"]').click()
+    page.locator("#composer").press("End")
+    page.locator("#composer").press_sequentially("draft")
+    editor = page.context.new_page()
+    editor.goto(page.url.split("#")[0] + "#edit/general")
+    editor.locator("[name=name]").fill("出行助手")
+    # A different editor publishes a config while the name-only form is open.
+    current = store.agents(user)[0]
+    store.save_agent(user, current | {"tools": []}, "general")
+    with editor.expect_request(lambda r: r.url.endswith("/api/agents/general") and r.method != "GET") as req:
+        editor.locator("#save-agent").click()
+    assert req.value.method == "PATCH" and req.value.post_data_json == {"name": "出行助手"}
+    expect(editor.locator("h1")).to_have_text("出行助手")
+    assert store.agents(user)[0]["tools"] == []
+    other = store.save_agent(user, current, None)
+    expect(page.locator(".timeline .task-card footer")).to_contain_text("出行助手")
+    composer = page.locator("#composer")
+    expect(composer).to_have_value("@General Agent draft")
+    composer.focus()
+    composer.evaluate("(field) => field.setSelectionRange(0, 0)")
+    page.keyboard.insert_text("请转给")
+    page.keyboard.insert_text("：")
+    expect(composer).to_have_value("请转给：@General Agent draft")
+    def task_response(response):
+        return response.url.endswith("/api/tasks") and response.request.method == "POST"
+
+    with page.expect_response(task_response) as sent:
+        page.locator("#send").click()
+    assert sent.value.json()["agent_id"] == "general"
+    assert sent.value.request.post_data_json["agent_id"] == "general"
+    for locale in ("en", "zh-CN"):
+        editor.goto(editor.url.split("#")[0] + "#agents")
+        if locale == "zh-CN":
+            editor.locator("#account-toggle").click()
+            editor.locator("#locale").select_option(locale)
+        expect(editor.locator('a.row[href="#agent/general"]')).to_contain_text("出行助手")
+        editor.locator('a.row[href="#agent/general"]').click()
+        expect(editor.locator("h1")).to_have_text("出行助手")
+        editor.locator("#router-link").click()
+        expect(editor.locator(".timeline .task-card footer").first).to_contain_text("出行助手")
+        editor.locator("#composer").fill("交给：@")
+        expect(editor.locator('[data-mention="general"]')).to_contain_text("出行助手")
+        expect(editor.locator(f'[data-mention="{other["id"]}"]')).to_contain_text("General Agent")
+        editor.locator("#composer").fill("")
+        editor.locator("#tasks-link").click()
+        row = editor.locator("[data-task-row]").filter(has_text="earlier")
+        expect(row).to_contain_text("出行助手")
+        row.locator("a").first.click()
+        expect(editor.locator("#thread-agent")).to_contain_text("出行助手")
+        expect(editor.locator("#messages")).to_contain_text("@General Agent earlier")
+        expect(editor.locator("#execution-log li").first).to_contain_text("general", ignore_case=False)
+        expect(editor.locator("#execution-log li").first).not_to_contain_text("出行助手")
+        assert editor.url.endswith("#thread/" + task["thread_id"])
+    editor.locator("#composer").fill("未发送")
+    editor.locator("#account-toggle").click()
+    editor.locator("#locale").select_option("en")
+    expect(editor.locator("#composer")).to_have_value("未发送")
+    assert editor.url.endswith("#thread/" + task["thread_id"])
+
+    # Deleting the chosen token leaves a hand-typed copy with the same spelling.
+    composer.fill("手写：@出行助手，另选 ")
+    page.locator("#mention").click()
+    page.locator('[data-mention="general"]').click()
+    composer.evaluate("""field => {
+        const start = field.value.lastIndexOf("@");
+        field.setSelectionRange(start, field.value.length);
+    }""")
+    composer.press("Backspace")
+    expect(composer).to_have_value("手写：@出行助手，另选 ")
+    with page.expect_response(task_response) as typed:
+        page.locator("#send").click()
+    assert "agent_id" not in typed.value.request.post_data_json
+    assert typed.value.json()["agent_id"] == "general"
+
+
+def test_configured_delegates_survive_language_switch_and_publish(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    github = store.save_agent(owner, {
+        "name": "Repo reader", "instructions": "Read README", "model": "", "tools": ["github_readme"],
+    })
+    login(page, "new")
+    form = page.locator("#definition")
+    choices = form.get_by_role("group", name="Subagents")
+    expect(choices.get_by_role("checkbox")).to_have_count(2)
+    expect(choices.locator(":checked")).to_have_count(0)
+    form.locator("[name=name]").fill("Project desk")
+    form.locator("[name=instructions]").fill("Prepare the demo")
+    choices.get_by_role("checkbox", name="Repo reader").check()
+    choices.get_by_role("checkbox", name="General Agent").check()
+    store.rename_agent(owner, github["id"], "GitHub specialist")
+    expect(choices.get_by_role("checkbox", name="GitHub specialist")).to_be_checked()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    choices = form.get_by_role("group", name="可委派的助手")
+    expect(choices.locator(":checked")).to_have_count(2)
+    expect(form.locator("[name=instructions]")).to_have_value("Prepare the demo")
+    page.locator("#save-agent").click()
+    expect(page.locator("h1")).to_have_text("Project desk")
+    parent = next(a for a in store.agents(owner) if a["name"] == "Project desk")
+    assert set(parent["delegate_ids"]) == {"general", github["id"]}
+    page.goto("/#edit/" + parent["id"])
+    expect(choices.get_by_role("checkbox", name="Project desk")).to_have_count(0)
+    choices.get_by_role("checkbox", name="General Agent").uncheck()
+    page.locator("#save-agent").click()
+    expect(page.locator("h1")).to_have_text("Project desk")
+    revised = next(a for a in store.agents(owner) if a["id"] == parent["id"])
+    assert revised["version"] == parent["version"] + 1
+    assert revised["delegate_ids"] == [github["id"]]
+
+
+def test_parent_routes_each_child_answer_across_windows(browser, base, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    repo = store.save_agent(owner, {
+        "name": "Repository", "instructions": "Read a repository", "tools": ["github_readme"],
+        "model": "",
+    })
+    parent = store.save_agent(owner, {
+        "name": "Project", "instructions": "Delegate to the specialists", "tools": [],
+        "model": "", "delegate_ids": ["general", repo["id"]],
+    })
+    thread = store.enqueue(owner, "@Project Prepare the demo", "demo", agent=parent["id"])["thread_id"]
+    store.add_member("teammate", "test-only")
+    store.invite(owner, thread, "teammate")
+    run = store.claim()
+    store.delegate(run, [
+        {"agent_id": "general", "brief": "Check venue weather"},
+        {"agent_id": repo["id"], "brief": "Read the README"},
+    ], checkpoint_ref={"lease": run["lease"], "checkpoint_id": "demo"}, interrupt_id="demo")
+    weather = store.claim()
+    store.finish(weather, "waiting", "Which city?", question_options=["Shanghai", "London"])
+    readme = store.claim()
+    store.finish(readme, "waiting", "Which repository?")
+    context = browser.new_context(base_url=base)
+    page = context.new_page()
+    other = browser.new_page(base_url=base)
+    login(page, "thread/" + thread, "teammate")
+    expect(page.locator("#delegated-tasks")).to_be_visible()
+    login(other, "thread/" + thread)
+    weather_card = page.locator("[data-child-thread]").filter(has_text="Check venue weather")
+    repo_card = page.locator("[data-child-thread]").filter(has_text="Read the README")
+    expect(other.get_by_role("button", name="Shanghai")).to_be_visible()
+    expect(weather_card).to_contain_text("Which city?")
+    expect(repo_card).to_contain_text("Which repository?")
+    expect(page.locator("#thread-index .task-card")).to_have_count(1)
+    page.locator("#composer").fill("Parent draft")
+    repo_card.get_by_role("textbox").fill("pallets/flask")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+    expect(repo_card.get_by_role("textbox")).to_have_value("pallets/flask")
+    expect(page.locator("#composer")).to_have_value("Parent draft")
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
+        weather_card.get_by_role("button", name="Shanghai").click()
+    assert sent.value.url.endswith("/threads/" + weather["thread_id"] + "/messages")
+    expect(other.get_by_role("button", name="Shanghai")).to_have_count(0)
+    expect(weather_card.locator(".child-answer")).to_contain_text("teammate 已回复")
+    other_weather = other.locator(f'[data-child-thread="{weather["thread_id"]}"]')
+    expect(other_weather.locator(".child-answer")).to_contain_text("teammate replied")
+    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
+    expect(other_weather.locator(".child-answer time")).to_be_visible()
+    expect(other_weather).not_to_contain_text("Which city?")
+    other.reload()
+    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
+    expect(other.locator(f'[data-child-thread="{readme["thread_id"]}"]')).to_contain_text("Which repository?")
+    expect(repo_card.get_by_role("textbox")).to_have_value("pallets/flask")
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
+        repo_card.get_by_role("textbox").press("Enter")
+    assert sent.value.url.endswith("/threads/" + readme["thread_id"] + "/messages")
+    assert sent.value.post_data_json["text"] == "pallets/flask"
+    expect(other.locator(f'[data-child-thread="{readme["thread_id"]}"] .child-answer')).to_contain_text("pallets/flask")
+    expect(page.locator("#composer")).to_have_value("Parent draft")
+    store.finish(store.claim(), "completed", "Shanghai has an observation.")
+    store.finish(store.claim(), "completed", "The README cites the installation guide.")
+    expect(other.locator("[data-child-thread]").filter(has_text="Read the README")).to_contain_text(
+        "The README cites the installation guide."
+    )
+    expect(other_weather).to_contain_text("Shanghai has an observation.")
+    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
+    repo_card.get_by_role("link").click()
+    expect(page.locator("#messages .user").last).to_contain_text("pallets/flask")
+    expect(page.locator("#composer")).to_have_count(0)
+    page.get_by_role("link", name="返回主任务").click()
+    expect(page.locator("#delegated-tasks")).to_be_visible()
+    assert page.url.endswith("#thread/" + thread)
+    context.close()
+
+
+def check_brand(page):
+    expect(page).to_have_title("Super Agent")
+    expect(page.locator(".brand")).to_be_visible()
+    expect(page.locator(".brand")).to_have_text("Super Agent")
+    mark = page.locator(".brand img")
+    expect(mark).to_have_attribute("src", "/assets/images/super-agent.svg")
+    expect(mark).to_have_attribute("alt", "")
+    expect(mark).to_have_js_property("complete", True)
+    assert mark.evaluate("img => img.naturalWidth > 0")
+    expect(page.locator('link[rel="icon"]')).to_have_attribute("href", "/assets/images/super-agent.svg")
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+@pytest.mark.parametrize("language", ["en", "zh-CN"])
+def test_brand_views(page, store, base, width, language):
+    page.set_viewport_size({"width": width, "height": 900})
+    requests = []
+    page.on("request", lambda req: requests.append((req.resource_type, req.url)))
+    thread = enqueue(store, "Review the project README")["thread_id"]
+    store.finish(store.claim(), "waiting", "Which repository should I read?",
+                 question_options=["Flask", "FastAPI"])
+    page.goto("/")
+    page.locator("#locale").select_option(language)
+
+    def inspect_view(name, selector):
+        expect(page.locator("html")).to_have_attribute("lang", language)
+        expect(page.locator(selector).first).to_be_visible()
+        check_brand(page)
+        family = page.locator("body").evaluate("el => getComputedStyle(el).fontFamily")
+        assert "Segoe UI" in family
+        for heading in page.locator("h1:visible").all():
+            expect(heading).to_have_css("font-family", family)
+        if name in {"login", "router", "thread"}:
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            logo = page.locator(".brand").bounding_box()
+            for el in page.locator("#composer, .inspector summary:visible").all():
+                assert logo["y"] + logo["height"] <= el.bounding_box()["y"]
+        if folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS"):
+            path = Path(folder) / f"{language}-{width}-{name}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=path, animations="disabled")
+
+    inspect_view("login", "#login-submit")
+    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(35, 133, 0)")
+    expect(page.locator("body")).to_have_css("background-color", "rgb(246, 246, 246)")
+    page.locator("[name=username]").fill("owner")
+    page.locator("[name=password]").fill("test-only")
+    page.locator("#login-submit").click()
+    inspect_view("router", ".view.router #composer")
+    for name, route, selector in [
+        ("tasks", "tasks", "#task-filter"),
+        ("thread", "thread/" + thread, "#thread-agent"),
+        ("agents", "agents", "#new-agent"),
+        ("editor", "edit/general", "#save-agent"),
+        ("plugins", "plugins", "#plugin-wheel"),
+    ]:
+        page.goto("/#" + route)
+        inspect_view(name, selector)
+    assert not [url for kind, url in requests if kind == "font"]
+    assert all(urlsplit(url).netloc == urlsplit(base).netloc
+               for kind, url in requests if kind in {"image", "stylesheet", "font"})
+
+
+def test_public_workspace_uses_its_own_product_artwork(page):
+    requested = []
+    page.on("request", lambda req: requested.append(urlsplit(req.url).path)
+            if req.resource_type == "image" else None)
+    page.goto("/")
+    check_brand(page)
+    asset = page.request.get("/assets/images/super-agent.svg")
+    assert asset.ok
+    assert asset.body() == (Path(__file__).resolve().parents[1]
+                            / "src/agentos/static/images/super-agent.svg").read_bytes()
+    assert page.request.get("/assets/images/missing.svg").status == 404
+    assert page.request.get("/api/me").status == 401
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    check_brand(page)
+    assert set(requested) == {"/assets/images/super-agent.svg"}
+    page.route("**/assets/images/super-agent.svg", lambda route: route.abort())
+    page.reload()
+    expect(page.locator(".brand b")).to_have_text("Super Agent")
+    expect(page.locator(".brand b")).to_be_visible()
+    expect(page.locator("#composer")).to_be_visible()
+    assert page.locator(".brand img").evaluate("img => img.complete && img.naturalWidth === 0")
+
+
+def contrast(element, property_name="color"):
+    """Compute relative luminance against the nearest painted surface."""
+    return element.evaluate("""(el, property) => {
+      const style = getComputedStyle(el);
+      let parent = el;
+      if (property === 'outlineColor') parent = el.parentElement;
+      while (parent && getComputedStyle(parent).backgroundColor === 'rgba(0, 0, 0, 0)')
+        parent = parent.parentElement;
+      const background = parent ? getComputedStyle(parent).backgroundColor : 'rgb(255,255,255)';
+      function luminance(rgb) {
+        const [r,g,b] = rgb.match(/[\\d.]+/g).slice(0,3).map(Number).map(x => {
+          const s = x / 255;
+          return s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4;
+        });
+        return .2126*r + .7152*g + .0722*b;
+      }
+      const a = luminance(style[property]), b = luminance(background);
+      return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+    }""", property_name)
+
+
+def test_brand_contrast_and_keyboard(page, store):
+    thread = enqueue(store, "Select a format")["thread_id"]
+    store.finish(store.claim(), "waiting", "Which format?", question_options=["CSV", "JSON"])
+    page.goto("/")
+
+    def tab_through(selectors, limit=80):
+        # Check every intermediate stop and require the named stops in DOM order.
+        targets = list(selectors)
+        for _ in range(limit):
+            page.keyboard.press("Tab")
+            active = page.locator(":focus")
+            if not active.count():
+                continue
+            assert active.evaluate("el => getComputedStyle(el).outlineStyle !== 'none'")
+            assert active.evaluate("""el => {
+              const style = getComputedStyle(el);
+              return style.outlineWidth === '2px' && style.outlineOffset === '2px';
+            }""")
+            assert contrast(active, "outlineColor") >= 3
+            if active.evaluate("(el, sel) => el.matches(sel)", targets[0]):
+                targets.pop(0)
+                if not targets:
+                    return
+        pytest.fail(f"Missing keyboard stops: {targets}")
+
+    tab_through(["[name=username]", "[name=password]", "#login-submit", "#locale"])
+    for selector, prop, threshold in [
+        ("body", "color", 4.5), ("h1", "color", 3), (".login p", "color", 4.5),
+        ("#login-submit", "color", 4.5), ("[name=username]", "color", 4.5),
+        ("[name=username]", "borderTopColor", 3),
+    ]:
+        assert contrast(page.locator(selector), prop) >= threshold, selector
+    page.locator("[name=username]").fill("owner")
+    page.locator("[name=password]").fill("wrong-password")
+    page.locator("#login-submit").click()
+    expect(page.locator("#notice")).to_be_visible()
+    assert contrast(page.locator("#notice")) >= 4.5
+    login(page, "router")
+    expect(page.locator(".timeline .task-card")).to_be_visible()
+    tab_through(["#router-link", ".timeline .task-card", "#composer", ".panel-group summary"])
+    assert contrast(page.locator("#router-link")) >= 4.5
+    page.goto("/#thread/" + thread)
+    option = page.locator(".reply-choices button").first
+    expect(option).to_be_visible()
+    assert contrast(option) >= 4.5
+    tab_through([".reply-choices button", "#composer", "#thread-members summary", "#invite-thread"])
+    page.keyboard.press("Enter")
+    expect(page.locator("#invite-dialog")).to_be_visible()
+    tab_through(["#invite-dialog button", "#invite-dialog input"])
+
+
+@pytest.mark.parametrize("language", ["en", "zh-CN"])
+def test_brand_status_labels(page, store, language):
+    labels = {
+        "queued": ("Queued", "排队中"), "running": ("Running", "执行中"),
+        "waiting": ("Waiting for your reply", "等你回复"),
+        "awaiting_children": ("Waiting for subagents", "等待子助手"),
+        "completed": ("Completed", "已完成"), "failed": ("Failed", "执行失败"),
+    }
+    threads = {}
+    for status in labels:
+        task = enqueue(store, "Sample " + status)
+        threads[status] = task["thread_id"]
+        with store.connection(True) as db:
+            db.execute("UPDATE tasks SET status=? WHERE id=?", (status, task["id"]))
+    login(page, "router")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option(language)
+    expect(page.locator("html")).to_have_attribute("lang", language)
+    for route, scope in [("router", ".timeline .task-card"), ("tasks", "[data-task-row]")]:
+        page.goto("/#" + route)
+        for status, names in labels.items():
+            badge = page.locator(f"{scope} .pill.{status}")
+            expect(badge).to_have_text(names[language == "zh-CN"])
+            assert contrast(badge) >= 4.5, status
+    for status, thread in threads.items():
+        page.goto("/#thread/" + thread)
+        expect(page.locator("[data-thread-status]")).to_have_text(labels[status][language == "zh-CN"])
+
+
+def test_brand_language_switch_keeps_thread_and_draft(page, store):
+    thread = enqueue(store, "Plan the trip")["thread_id"]
+    login(page, "thread/" + thread)
+    page.locator("#calls summary").first.click()
+    page.locator("#composer").fill("Keep my draft")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+    expect(page.locator("#composer")).to_have_value("Keep my draft")
+    expect(page.locator("#calls")).to_have_attribute("open", "")
+    assert page.url.endswith("#thread/" + thread)
+    check_brand(page)
+
+
+def test_brand_blue_and_green_roles(page, store):
+    enqueue(store, "Review today's tasks")
+    page.goto("/")
+    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(35, 133, 0)")
+    assert "rgb(0, 166, 71)" in page.locator(".login").evaluate("el => getComputedStyle(el).backgroundImage")
+    login(page, "router")
+    expect(page.locator("#router-link")).to_have_css("color", "rgb(27, 102, 0)")
+    hero = page.locator(".router .hero")
+    expect(hero).to_be_visible()
+    gradient = hero.evaluate("el => getComputedStyle(el).backgroundImage")
+    assert "rgb(200, 226, 255)" in gradient and "rgb(214, 255, 199)" in gradient
+
+
+def test_wheel_drop_selects_file_until_explicit_upload(page):
+    uploads = []
+    def plugins(route):
+        if route.request.method == "POST":
+            uploads.append((urlsplit(route.request.url).query, route.request.post_data_buffer))
+        route.fulfill(json={"releases": []})
+    page.route("**/api/plugins**", plugins)
+    login(page, "plugins")
+    zone = page.locator("#wheel-drop")
+    expect(zone).to_be_visible(timeout=2000)
+    input_file = zone.locator("input[type=file]")
+    input_file.focus()
+    with page.expect_file_chooser() as keyboard_picker:
+        page.keyboard.press("Enter")
+    keyboard_picker.value.set_files({"name": "first.whl", "mimeType": "", "buffer": b"first"})
+    expect(zone).to_contain_text("first.whl")
+    multiple = page.evaluate_handle("""() => { const data = new DataTransfer();
+        for (const n of ['one.whl', 'two.whl']) data.items.add(new File(['x'], n)); return data; }""")
+    zone.dispatch_event("drop", {"dataTransfer": multiple})
+    expect(page.locator("#wheel-message")).to_have_text("Select one .whl file.")
+    expect(page.locator("#upload-wheel button[type=submit]")).to_be_disabled()
+    transfer = page.evaluate_handle("""() => { const data = new DataTransfer();
+        data.items.add(new File(['sample wheel'], 'example.whl')); return data; }""")
+    zone.dispatch_event("dragover", {"dataTransfer": transfer})
+    expect(zone).to_have_attribute("data-dragging", "true")
+    zone.dispatch_event("drop", {"dataTransfer": transfer})
+    expect(zone).to_contain_text("example.whl")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(zone).to_contain_text("example.whl")
+    assert uploads == []
+    page.locator("#upload-wheel button[type=submit]").click()
+    expect(zone).not_to_contain_text("example.whl")
+    assert uploads == [("filename=example.whl", b"sample wheel")]
+    with page.expect_file_chooser() as picker:
+        zone.click()
+    picker.value.set_files({"name": "invalid.txt", "mimeType": "text/plain", "buffer": b"x"})
+    expect(page.locator("#wheel-message")).to_contain_text(".whl")
+    expect(page.locator("#upload-wheel button[type=submit]")).to_be_disabled()
+
+def test_phone_menu_and_thread_disclosures(page, store):
+    page.set_viewport_size({"width": 360, "height": 740})
+    enqueue(store, "Phone task")
+    login(page, "router")
+    menu = page.get_by_role("button", name="Menu", exact=True)
+    panels = page.get_by_role("button", name="Task threads", exact=True)
+    composer = page.locator("#composer")
+    composer.fill("Phone draft")
+    expect(page.locator("#router-link")).to_be_hidden()
+    expect(page.locator(".inspector")).to_be_hidden()
+    expect(page.locator(".hero h1")).to_have_css("font-size", "18px")
+    panels.click()
+    tree = page.locator("#conversation-tree")
+    tree.locator("summary").click()
+    menu.click()
+    expect(menu).to_have_attribute("aria-expanded", "true")
+    expect(page.locator(".inspector")).to_be_hidden()
+    expect(page.locator(".recent")).to_have_text("Phone task")
+    page.keyboard.press("Escape")
+    expect(menu).to_be_focused()
+    panels.press("Enter")
+    expect(tree.locator("a")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(panels).to_be_focused()
+    expect(composer).to_have_value("Phone draft")
+    menu.click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("button", name="菜单", exact=True)).to_have_attribute("aria-expanded", "false")
+    expect(page.get_by_role("button", name="任务线程", exact=True)).to_be_visible()
+    expect(composer).to_have_value("Phone draft")
+    page.locator("#mobile-menu").click()
+    page.locator(".recent").click()
+    expect(page.locator("#thread-agent")).to_be_visible()
+    expect(page.locator("#thread-members")).to_be_hidden()
+    expect(page.locator("#mobile-menu")).to_have_attribute("aria-expanded", "false")
+    expect(composer).to_be_in_viewport(ratio=1)
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_thread_send_has_clearance_from_focused_input(page, store, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    thread = enqueue(store, "Reply to the city question")["thread_id"]
+    store.finish(store.claim(), "waiting", "Which city?")
+    login(page, "thread/" + thread)
+    field = page.locator("#composer")
+    field.fill("Kuala Lumpur")
+    field.press("Shift+Enter")
+    field.press("A")
+    expect(field).to_be_focused()
+    clearance = field.evaluate("""el => {
+        const style = getComputedStyle(el);
+        const outline = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+        return document.querySelector('#send').getBoundingClientRect().top
+          - el.getBoundingClientRect().bottom - outline;
+    }""")
+    assert clearance >= 4
+    expect(page.locator("#send")).to_be_in_viewport(ratio=1)
+    if folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS"):
+        page.locator("#compose").screenshot(path=Path(folder) / f"focused-reply-{width}.png")
+    page.locator("#send").click()
+    expect(page.locator("#messages .user").last).to_contain_text("Kuala Lumpur")
+
+
+@pytest.mark.parametrize("width,height,view", [
+    (390, 844, "router"), (375, 667, "router"), (850, 844, "router"),
+    (375, 667, "thread"),
+])
+def test_narrow_tree_links_with_expanded_task_index(page, store, width, height, view):
+    page.set_viewport_size({"width": width, "height": height})
+    for number in range(12):
+        enqueue(store, f"Review the README and weather report for meeting {number + 1}")
+    current = enqueue(store, "Plan the next visit")["thread_id"]
+    login(page, view if view == "router" else "thread/" + current)
+    if width <= 640:
+        page.locator("#mobile-threads").click()
+    index = page.locator("#thread-index")
+    if view == "thread":
+        index.locator("summary").click()
+    tree = page.locator("#conversation-tree")
+    tree.locator("summary").click()
+    links = tree.locator("a")
+    expect(links.first).to_be_in_viewport(ratio=1)
+    expect(page.locator("#composer")).to_be_in_viewport(ratio=1)
+    expect(index).to_have_attribute("open", "")
+    if view == "router" and width == 390 and (folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS")):
+        page.screenshot(path=Path(folder) / "expanded-conversation-tree-390.png")
+    tree.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    expect(links.last).to_be_in_viewport(ratio=1)
+    expect(tree.locator("summary")).to_be_in_viewport(ratio=1)
+    destination = links.last.get_attribute("href")
+    links.last.click()
+    expect(page).to_have_url(page.url.split("#")[0] + destination)
+    expect(page.locator("#thread-agent")).to_be_visible()
+
+
+@pytest.mark.parametrize("tree_open", [False, True])
+def test_scrolled_cards_stay_below_task_heading(page, store, tree_open):
+    page.set_viewport_size({"width": 400, "height": 800})
+    for number in range(4):
+        enqueue(store, f"Weather report for meeting {number + 1}")
+    login(page, "router")
+    page.locator("#mobile-threads").click()
+    if tree_open:
+        page.locator("#conversation-tree summary").click()
+
+    index = page.locator("#thread-index")
+    index.evaluate("""panel => {
+        const card = panel.querySelector('.task-card');
+        panel.scrollTop += card.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    }""")
+    heading = index.locator("summary")
+    expect(heading).to_be_in_viewport(ratio=1)
+    assert heading.evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        return [0.1, 0.5, 0.95].every(fraction =>
+            el.contains(document.elementFromPoint(rect.left + rect.width * fraction,
+                                                  rect.top + rect.height / 2)));
+    }""")
+    if not tree_open and (folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS")):
+        page.screenshot(path=Path(folder) / "scrolled-task-heading-400.png",
+                        clip={"x": 0, "y": 0, "width": 400, "height": 230})
+    heading.click()
+    expect(index.locator(".task-card").first).to_be_hidden()
+    expect(page.locator(".view.router #composer")).to_be_in_viewport()
+
+
+@pytest.mark.parametrize("width,language", [(390, "en"), (1440, "zh-CN")])
+def test_task_panel_empty_state(page, store, width, language):
+    page.set_viewport_size({"width": width, "height": 844})
+    page.goto("/")
+    page.locator("#locale").select_option(language)
+    login(page, "router")
+    if width == 390:
+        page.locator("#mobile-threads").click()
+    index = page.locator("#thread-index")
+    empty = index.locator(".thread-empty")
+    expect(empty).to_have_text("No tasks yet." if language == "en" else "暂无任务。")
+    expect(empty.locator("svg")).to_have_attribute("aria-hidden", "true")
+    expect(empty).to_have_css("border-top-width", "1px")
+
+    enqueue(store, "Review the README")
+    page.reload()
+    if width == 390:
+        page.locator("#mobile-threads").click()
+    expect(index.locator(".task-card")).to_have_count(1)
+    expect(empty).to_have_count(0)
+    for status, label in [
+        ("waiting", "No tasks are waiting for your reply." if language == "en" else "暂无等待你回复的任务。"),
+        ("completed", "No completed tasks yet." if language == "en" else "暂无已完成的任务。"),
+    ]:
+        index.locator(f'[data-filter="{status}"]').click()
+        expect(empty).to_have_text(label)
+        expect(empty).to_be_in_viewport(ratio=1)
+        if status == "waiting" and width == 390 and (folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS")):
+            index.screenshot(path=Path(folder) / "empty-task-filter-390.png")
+    index.locator('[data-filter="all"]').click()
+    expect(empty).to_have_count(0)
+    expect(index.locator(".task-card")).to_contain_text("Review the README")
+
+
+def test_router_mention_keyboard_selection(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    base_agent = store.agents(owner)[0]
+    for name in ["Travel One", "Travel Two", "Travel Three"]:
+        store.save_agent(owner, base_agent | {"name": name}, None)
+    login(page, "router")
+    composer = page.locator("#composer")
+    composer.fill("Ask @Travel")
+    menu = page.locator("#suggestions")
+    options = menu.get_by_role("button")
+    expect(options).to_have_count(3)
+    composer.press("ArrowDown")
+    expect(options.nth(0)).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(options.nth(1)).to_be_focused()
+    page.keyboard.press("ArrowUp")
+    expect(options.nth(0)).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(composer).to_be_focused()
+    expect(composer).to_have_value("Ask @Travel")
+    composer.press("End")
+    page.keyboard.insert_text(" ")
+    composer.press("Backspace")
+    composer.press("ArrowUp")
+    expect(options.last).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(options.first).to_be_focused()
+    target = options.first.get_attribute("data-mention")
+    page.keyboard.press("Enter")
+    expect(composer).to_be_focused()
+    expect(composer).to_have_value("Ask @Travel One ")
+    expect(menu).to_be_hidden()
+    expect(page.locator(".timeline .task-card")).to_have_count(0)
+    page.keyboard.insert_text("about Shanghai")
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        composer.press("Enter")
+    assert sent.value.post_data_json["agent_id"] == target
+
+
+def test_thread_timeline_promotes_updated_conversation(page, store):
+    old = enqueue(store, "First task")
+    run = store.claim()
+    store.finish(run, "completed", "Original reply")
+    enqueue(store, "Second task")
+    login(page, "router")
+    card = page.locator(".timeline .task-card").filter(has_text="First task")
+    published = card.locator("time")
+    expect(published).to_be_visible()
+    original = published.get_attribute("datetime")
+    tree = page.locator("#conversation-tree")
+    tree.locator("summary").click()
+    threads = tree.locator("a")
+    expect(threads.first).to_contain_text("Second task")
+    activity = threads.last.locator("time").get_attribute("datetime")
+    store.enqueue({"ws": "workspace", "id": "owner"}, "Another question", "follow-up", thread=old["thread_id"])
+    expect(threads.first).to_contain_text("First task")
+    assert threads.first.locator("time").get_attribute("datetime") > activity
+    expect(published).to_have_attribute("datetime", original)
+    expect(page.locator(".timeline .task-card").first).to_contain_text("First task")
+    page.reload()
+    page.locator("#conversation-tree summary").click()
+    expect(threads.first).to_contain_text("First task")
+    threads.first.click()
+    expect(page).to_have_url(page.url.split("#")[0] + "#thread/" + old["thread_id"])
+    stamps = page.locator("#messages article time")
+    expect(stamps).to_have_count(3)
+    originals = stamps.evaluate_all("items => items.map(time => time.dateTime)")
+    assert all(originals) and originals == sorted(originals)
+    page.reload()
+    expect(stamps).to_have_count(3)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(stamps.first).to_have_attribute("aria-label", re.compile("发送时间"))
+    assert stamps.evaluate_all("items => items.map(time => time.dateTime)") == originals
+
+
+def test_mention_rows_use_initials_and_names_only(page, store):
+    page.set_viewport_size({"width": 390, "height": 844})
+    owner = {"id": "owner", "ws": "workspace"}
+    base_agent = store.agents(owner)[0]
+    name = "旅行 " + "Long Agent Name " * 5 + "X"
+    store.save_agent(owner, base_agent | {"name": name, "tools": ["weather", "github_readme"]}, None)
+    login(page, "router")
+    page.locator("#composer").fill("@")
+    candidates = page.locator("#suggestions")
+    option = candidates.get_by_role("button", name=name, exact=True)
+    expect(option).to_be_visible()
+    expect(option.locator('[aria-hidden=true]')).to_have_text("旅")
+    expect(candidates.get_by_role("button", name="General Agent", exact=True).locator('[aria-hidden=true]')).to_have_text("G")
+    expect(option).to_have_text("旅" + name)
+    assert candidates.evaluate("el => el.getBoundingClientRect().right <= innerWidth")
+    if folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS"):
+        candidates.screenshot(path=Path(folder) / "agent-mentions-390.png")
+    option.click()
+    expect(page.locator("#composer")).to_have_value("@" + name + " ")
+
+
+def test_skill_preview_publish_and_choose_bound_release(page, store):
+    from test_skills import package
+
+    login(page, "skills")
+    picker = page.locator("#skill-zip")
+    picker.set_input_files({"name":"demo.zip","mimeType":"application/zip","buffer":package(extra="__MACOSX/demo-brief/._SKILL.md")})
+    page.get_by_role("button", name="Preview skill").click()
+    expect(page.locator("#skill-preview")).to_contain_text("Prepare demo closings")
+    page.locator("#skill-preview summary").filter(has_text="references/closing.txt").click()
+    expect(page.locator("#skill-preview")).to_contain_text("First edition closing.")
+    page.get_by_role("button", name="Publish skill").click()
+    expect(page.locator("#skill-releases")).to_contain_text("demo-brief v1")
+    page.goto("/#new")
+    page.get_by_label("demo-brief", exact=True).check()
+    page.locator("[name=name]").fill("Skill Writer")
+    page.locator("[name=instructions]").fill("Follow selected skills.")
+    page.locator("#save-agent").click()
+    expect(page.locator(".view")).to_contain_text("demo-brief v1")
+    agent_url = page.url
+    page.goto("/#skills")
+    picker.set_input_files({"name":"v2.zip","mimeType":"application/zip","buffer":package("Second edition closing.")})
+    page.get_by_role("button",name="Preview skill").click()
+    page.get_by_role("button",name="Publish skill").click()
+    expect(page.locator("#skill-releases")).to_contain_text("demo-brief v2")
+    page.goto(agent_url.replace("#agent/", "#edit/"))
+    version = page.locator(".skill-choice select")
+    expect(version.locator("option:checked")).to_have_text("v1")
+    version.select_option(label="v2")
+    page.locator("#save-agent").click()
+    expect(page.locator(".view")).to_contain_text("demo-brief v2")
+    page.goto("/#skills")
+    picker.set_input_files({"name":"bad.zip","mimeType":"application/zip","buffer":package(extra="code.py")})
+    page.get_by_role("button", name="Preview skill").click()
+    expect(page.locator("#notice")).to_contain_text("Only non-executable Markdown")
+    expect(page.get_by_role("button", name="Publish skill")).to_have_count(0)
+
+
+def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, store, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from agentos import mcp_connections as mcp
+    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store.add_member("teammate","test-only")
+    store.add_member("outsider","test-only")
+    owner={"id":"owner","ws":"workspace"}
+    with store.connection(True) as db:
+        db.execute("INSERT INTO mcp_servers VALUES(?,?,?,?,?,?,?,?,?)", ("local","workspace","GitHub Demo","http://127.0.0.1:5190/oauth","oauth",1,"client",None,"http://localhost/api/mcp/callback"))
+    mcp.replace_catalog(store,"local",[{"name":"read_pr","inputSchema":{"type":"object"}}])
+    reader=store.save_agent(owner,{"name":"PR Reader","instructions":"Read PRs","model":"","tools":[mcp.catalog(store,"workspace")[0]["id"]]})
+    thread=store.enqueue(owner,"Track this PR","root",agent=reader["id"])["thread_id"]
+    run=store.claim()
+    save_sync_token(store,owner,"fixture-only")
+    track(store,run,"https://github.com/demo/billing/pull/17")
+    store.finish(run,"completed","Summary from owner")
+    store.invite(owner,thread,"teammate")
+    page=browser.new_page(base_url=base)
+    login(page,"thread/"+thread,"teammate")
+    page.get_by_role("button",name="View conversation only").click()
+    expect(page.locator("#messages")).to_contain_text("Summary from owner")
+    expect(page.locator("#composer")).to_be_enabled()
+    import httpx
+    with httpx.Client() as unused:
+        poller=GitHubPoller(store,unused)
+        claimed=poller.claim()
+        poller.finish(claimed,[("issues:1:initial","sam: @Agent review the change\nhttps://github.com/demo/billing/pull/17#issuecomment-1")],None,0,True)
+    expect(page.locator("article.external")).to_contain_text("demo/billing #17")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("button",name="忽略",exact=True)).to_be_visible()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    page.get_by_role("button",name="Approve review in thread").click()
+    expect(page.locator("article.external")).to_contain_text("teammate")
+    assert store.claim()["author"]==store.login("teammate","test-only",None)[1]["id"]
+    page.reload()
+    expect(page.get_by_role("button",name="View conversation only")).to_have_count(0)
+    outsider=browser.new_page(base_url=base)
+    login(outsider,"thread/"+thread,"outsider")
+    expect(outsider.locator("#composer")).to_have_count(0)
+    expect(outsider.get_by_text("Summary from owner")).to_have_count(0)

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="title">
+  <title id="title">Super Agent</title>
+  <path fill="#0473EA" d="M20 13h17c1.4 7.6 5.9 12.1 14 14l4 1v10c0 8.8-7.2 16-16 16H23l-10 7v-9C6.9 49.6 3 44.2 3 37V30c0-9.4 7.6-17 17-17Z"/>
+  <path fill="#0053B2" d="M3 35c5 6.1 12.2 9.5 21 9.5h16c5.8 0 11-2.3 15-6.4C55 46.8 47.8 54 39 54H23l-10 7v-9C6.9 49.6 3 44.2 3 37Z"/>
+  <g fill="#FFF" transform="rotate(-5 28 33)">
+    <rect x="13" y="29" width="11" height="8" rx="4"/>
+    <rect x="31" y="29" width="11" height="8" rx="4"/>
+  </g>
+  <path fill="#00A647" d="M50 1c2 8 4 10 12 12-8 2-10 4-12 12-2-8-4-10-12-12C46 11 48 9 50 1Z"/>
+</svg>

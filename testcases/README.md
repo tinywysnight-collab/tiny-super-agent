@@ -1,0 +1,84 @@
+# Manual end-to-end acceptance
+
+Use this index to find a change's manual casebook and start an isolated workspace. The published casebook is a full copy of the `testcases.md` in its change directory. When a case cites a file such as `testcases/model_fixture.py`, resolve that path from the repository root. A casebook describes what to try. The change's `verification.md` records what actually ran.
+
+## Verified active changes
+
+- [Workspace skills](publish-agent-skills.md) covers ZIP preview and publication, explicit Agent upgrades and Worker reads.
+
+## Archived changes
+
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| build-agent-workspace-mvp | [Workspace MVP](build-agent-workspace-mvp.md) | Login, configuration, asynchronous weather and README tasks, usage, cost and localization |
+| share-workspace-messages | [Sharing and live messages](share-workspace-messages.md) | Private work, invitations, two accounts, multiple windows and reconnect |
+| close-successful-thread-invite | [Invitation feedback](close-successful-thread-invite.md) | Correct an invalid username, close the dialog on success and continue the thread |
+| show-thread-members | [Thread members and panels](show-thread-members.md) | Creator, silent invitees, immediate roster updates and independent panels |
+| fix-narrow-router-panels | [Narrow Router panels](fix-narrow-router-panels.md) | Both navigation paths, two mobile widths, keyboard and desktop controls |
+| decouple-agent-display-names | [Agent renaming](decouple-agent-display-names.md) | Stable identity, name reuse, old versions and pending tasks |
+| distribute-tool-wheels | [Wheel distribution](distribute-tool-wheels.md) | Admin upload, multi-Worker installation, publication and version grants |
+| integrate-deep-agents-worker | [Deep Agents Worker](integrate-deep-agents-worker.md) | Checkpoints, files, options, custom replies and model receipts |
+| delegate-to-workspace-agents | [Workspace Agent delegation](delegate-to-workspace-agents.md) | One parent thread, concurrent child assignments, clarification and synthesis |
+| recover-worker-runs | [Worker recovery](recover-worker-runs.md) | Repeated lease loss, SQLite contention and continuation after a mismatched answer |
+| fix-worker-and-tool-followups | [Worker and tool follow-ups](fix-worker-and-tool-followups.md) | Run isolation, saved and fresh README evidence, mixed requests and weather reuse |
+| complete-readme-followups | [README follow-ups](complete-readme-followups.md) | Typed source selection, per-city weather evidence, location confirmation and partial results |
+| align-ui-with-super-agent-brand | [Workspace branding and conversation timeline](align-ui-with-super-agent-brand.md) | Branding, mobile interactions, timestamps and Agent selection (BR-01 through BR-14) |
+
+## Set up a test workspace
+
+1. From the repository root in terminal A, start a fresh QA workspace. The commands below use zsh and an available port, 5194. Give each account its own test password when prompted. Leave this terminal open.
+
+   ```zsh
+   uv sync --locked
+   export AGENTOS_QA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentos-manual.XXXXXX")"
+   export AGENTOS_DB="$AGENTOS_QA_DIR/workspace.sqlite3"
+   export AGENTOS_USER=owner AGENTOS_HOST=127.0.0.1 AGENTOS_HTTPS=0
+   read -rs 'AGENTOS_PASSWORD?Choose a QA owner password: '
+   export AGENTOS_PASSWORD
+   uv run agentos init
+   uv run agentos add-member teammate
+   uv run agentos add-member outsider
+   printf 'export AGENTOS_QA_DIR=%q\n' "$AGENTOS_QA_DIR"
+   uv run agentos serve --port 5194
+   ```
+
+2. In terminal B, from the same repository, paste the `export AGENTOS_QA_DIR=...` line printed by A. Set the database below, then start one Worker. For wheel distribution, use the managed Worker instructions in that casebook. Use the same database and settings on every restart. A Worker can normally be stopped with Ctrl+C between runs. A case that simulates a sudden disconnect has its own instructions.
+
+   ```zsh
+   export AGENTOS_DB="$AGENTOS_QA_DIR/workspace.sqlite3"
+   uv run agentos worker
+   ```
+
+3. Open [the QA workspace](http://127.0.0.1:5194/) and sign in as `owner`. The first sign-in in a fresh profile starts in English. Check that Router opens and **Agents** lists **General Agent**. For a live GLM-5.4 case, use the server-side key configuration described in the repository README. The weather and GitHub cases also require network access to Open-Meteo and GitHub. If doing a smoke test, ask General Agent `Reply READY.` and take your usage baseline after it completes.
+4. For same-account checks, open two tabs in one browser profile. For cross-account checks, use separate profiles or a regular window and a private window. Give `outsider` a third independent profile. Verify the username in each account menu before recording evidence.
+5. Start each independent run with the data named by its case. Note the initial task count and usage in **Tasks** for each affected account. To inspect a run, open its task thread and expand **Tool calls** and **Execution log** below usage. Record the source and temperature actually returned by that weather call. Keep the original thread and label a rerun separately if a check fails.
+6. Record a row per case or variation. Copy the thread URL, run or receipt IDs, Agent version, locale, actual observation, and **Pass**, **Fail** or **Not run**. For usage checks record model requests, receipts, tokens and the priced portion before and after. Redact cookies, passwords and provider keys from any screenshots or logs you share. After testing, stop only the QA processes you started. Keep its temporary directory if the results still need review.
+
+| Case ID / variation | Date, role and locale | Thread, Agent version, run or receipt | Observed result / evidence | Outcome |
+| --- | --- | --- | --- | --- |
+| | | | | |
+
+## Control the model manually
+
+Use the local fixture when a case needs a repeatable tool batch, an invalid model response, or a specific error. The browser, API, database and Worker still exercise the normal application path. The fixture supplies synthetic model responses and token counts. Use the regular Worker for real-provider evidence.
+
+1. Stop the QA Worker in terminal B. From the repository root in terminal C run `python3 testcases/model_fixture.py`. When it prints its local URL, run the following in B with the same `AGENTOS_DB`.
+
+   ```zsh
+   AGENTOS_MODEL_URL=http://127.0.0.1:5196/v1 AGENTOS_MODEL_KEY=manual-test uv run agentos worker
+   ```
+
+2. Start the task from the named Agent's detail page or select its `@` mention in Router. Terminal C shows the requested model, whether the request expects JSON, and the available tools. At each prompt enter **one** response line. Wait for the next request before entering another. Match the tool names and field names that the case specifies.
+
+   | Desired reply | Enter in terminal C |
+   | --- | --- |
+   | Plain reply | `say The notes are ready.` |
+   | README planner decision | `say {"source":"none","document_question":"","remaining_request":"","required_tools":[]}` |
+   | Malformed planner output | `say this is not JSON` |
+   | Ask for a city and wait | `calls [{"name":"ask_user","args":{"text":"Which city?","options":["Shanghai","Singapore"]}}]` |
+   | Read the public Flask README | `calls [{"name":"github_readme","args":{"repo":"pallets/flask"}}]` |
+   | Endpoint failure | `http 422` |
+
+3. When a tool returns, check its receipt in **Tool calls**. If the Worker requests a final response, enter the `say ...` line from the case using the observed result. Keep C in the foreground so you can respond before the HTTP request expires. Stop B and C with Ctrl+C and restart the regular QA Worker in B when returning to live model cases.
+
+The project workflow for drafting, verifying and publishing casebooks is in the [development guide](../AGENTS.md#manual-end-to-end-cases).

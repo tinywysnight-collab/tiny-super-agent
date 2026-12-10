@@ -1,0 +1,9 @@
+schema: spec-driven
+created: 2026-12-09
+goal: Support Streamable HTTP MCP connections with anonymous access, bearer
+  tokens including GitHub PATs, and per-user OAuth. Let administrators register
+  servers and Agent authors select individual tools on create or edit. On first
+  entry to a GitHub-enabled thread, offer unconnected members a choice to view
+  the shared conversation or connect GitHub. Remember that choice and support
+  disconnect and reconnect. Bind each tool request to its initiating user and
+  resume the original thread across Workers after authorization.

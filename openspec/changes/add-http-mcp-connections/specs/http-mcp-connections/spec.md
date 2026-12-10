@@ -1,0 +1,112 @@
+# HTTP MCP connections
+
+## Purpose
+
+Give workspace members access to remote MCP tools under their own credentials while preserving invitation-only conversation history and asynchronous task execution.
+
+## ADDED Requirements
+
+### Requirement: Register and discover remote tools
+
+The plugin administrator SHALL be able to register a workspace-scoped Streamable HTTP endpoint with an authentication mode and refresh its tool catalog. Discovery SHALL preserve the identity of each server and tool independently of display names.
+
+#### Scenario: Discover tools without deploying a Worker package
+
+- **WHEN** the administrator registers an anonymous endpoint and refreshes discovery while a Worker is running
+- **THEN** the catalog lists all returned tools, including subsequent pages, grouped by server. An authorized Agent can call a selected tool without a Worker restart.
+- **AND** an ordinary member cannot register a server or change the catalog through the management API.
+
+#### Scenario: Discover a protected server
+
+- **WHEN** an administrator connects to a protected server and refreshes its catalog
+- **THEN** authors can select the published tool descriptions without supplying credentials. Execution uses the requesting member's personal connection.
+
+### Requirement: Authorize a personal connection
+
+Authenticated members SHALL be able to connect within their workspace using a bearer token or an OAuth authorization code flow, including GitHub PAT and GitHub OAuth. Calls SHALL remain within the initiating user's provider permissions and bound Agent grants.
+
+#### Scenario: Use a personal token for a private read
+
+- **WHEN** a user requests a fresh private PR read with their GitHub PAT
+- **THEN** the Worker uses that connection and records the actual result. A second member requesting the same read with insufficient repository access receives the provider denial without receiving a fresh privileged result.
+- **AND** provider secrets are excluded from shared history, execution evidence and client-readable connection details.
+
+#### Scenario: Reuse and disconnect a personal connection
+
+- **WHEN** a user connects through OAuth and opens another thread using the same server and sufficient scopes
+- **THEN** the thread shows the connected account and permits authorized calls without another consent prompt.
+- **WHEN** the user disconnects GitHub
+- **THEN** new protected calls using that connection and purpose across that user's workspace require authorization again. Their other connection, other users' connections and existing thread access remain available.
+
+### Requirement: Choose how to enter a GitHub-enabled thread
+
+An authenticated thread member without a GitHub connection SHALL be offered “View conversation only” and “Connect GitHub” on first entry to a thread configured with GitHub MCP tools. Connection controls SHALL be available in English and Simplified Chinese.
+
+#### Scenario: Follow a shared conversation without a GitHub account
+
+- **WHEN** an invited member chooses “View conversation only” and later reopens the thread
+- **THEN** they can read existing and newly published messages without another entry prompt. Their ordinary posting permissions still apply and they can choose “Connect GitHub” later.
+- **AND** the preference belongs to this member and thread. An uninvited account cannot view the history or use the thread link to initiate a connection there.
+
+#### Scenario: Return to the thread after authorization or reconnect
+
+- **WHEN** the member selects “Connect GitHub” and grants access
+- **THEN** the browser returns to the original thread with the connected account and a disconnect action. An unusable authorization that cannot be refreshed offers “Reconnect GitHub”.
+- **AND** opening a thread that has no GitHub MCP tools does not trigger the GitHub entry choice.
+
+### Requirement: Configure credentials by purpose
+
+Each member SHALL be able to configure, replace and disconnect their own Sync and Execution credentials independently for the same provider. Background PR reads SHALL use only the selected Sync connection. Approving a review or external publication SHALL use only the approver's Execution connection and the Agent's bound tool grants.
+
+#### Scenario: One member supplies two tokens
+
+- **WHEN** a member configures a repository read token for Sync and a second token for Execution
+- **THEN** each activity uses its designated connection. Revoking either token does not grant access through the other. Posting an ordinary workspace task or viewing published content requires only the applicable workspace permission.
+
+### Requirement: Poll a tracked pull request into its thread
+
+Publishing a tracking task SHALL trigger an immediate read using the publisher's Sync connection, then recurring reads at the stored interval subject to provider rate limits. Every Agent SHALL receive the built-in tracking tool outside the configurable business tool catalog. An omitted interval SHALL default to one minute on creation and preserve the saved value on subsequent calls.
+
+#### Scenario: Manage a tracking interval from the original conversation
+
+- **WHEN** a publisher asks a general Agent to track a PR and later asks for updates every ten minutes in that thread
+- **THEN** the first sync is due immediately and the initial interval is one minute. The second request changes the original schedule to ten minutes. Asking to continue tracking keeps ten minutes. Only the publisher or current Sync owner can change the interval.
+- **AND** new commits and comments appear once in the corresponding thread with their source. An unchanged poll adds no message or model call. The schedule survives a Worker replacement.
+
+### Requirement: Recover a paused tracking task
+
+An unusable Sync credential SHALL pause affected tracking and publish a recovery card with the last successful sync time. Any current thread member SHALL be able to offer their own Sync connection for that task. Successful takeover requires read access to the exact tracked PR.
+
+#### Scenario: Resume from the last successful sync
+
+- **WHEN** the Sync credential can be renewed silently
+- **THEN** polling continues with the renewed grant, the same sync owner and the same schedule.
+- **WHEN** renewal is unavailable or access to this PR is lost
+- **THEN** the task shows the reason and a recovery action. Failed access checks leave the card open. Of two concurrent qualified members only one takes over.
+- **AND** the winner triggers immediate catch-up from the last successful position, publishes still-available updates once and resumes the saved polling interval. The change is confined to this tracking task. Published history, original authorship and Execution connections are preserved.
+
+### Requirement: Approve work requested by an external comment
+
+Ordinary comments SHALL sync as conversation entries. An explicit Agent mention or a member selecting an ordinary comment for Agent work SHALL produce a pending action card. Only a current member authorized to dispatch the specified Agent SHALL approve execution. External authors need no linked workspace identity.
+
+#### Scenario: Approve or ignore the proposed action
+
+- **WHEN** a tracked comment asks the Agent to review a diff
+- **THEN** members see the source comment, proposed action, target PR and result destination. No Agent work is dispatched until approval. Ignoring ends the request.
+- **WHEN** an eligible member approves
+- **THEN** the Agent runs once as that approver. Missing Execution authorization prompts that member to connect. Two simultaneous approvals cannot create two runs. Publishing to the PR requires explicit approval of that destination and provider write permission. Approval for a thread-only review does not authorize an external write.
+
+### Requirement: Resume authorized work on any Worker
+
+A protected call awaiting personal authorization SHALL release its Worker and preserve its initiating user, task, tool and original thread. Only that user's authorization for the intended server may resume that operation.
+
+#### Scenario: Replace the Worker during consent
+
+- **WHEN** Worker A releases a pending request, A stops, the initiator completes authorization and Worker B starts
+- **THEN** B continues the same operation, posts the result in the original thread and records one successful tool call. Reopening the callback does not enqueue another execution.
+- **AND** a delegated call retains the original requester's identity and the child task's bound Agent tool grants.
+
+#### Scenario: Decline a pending connection
+
+- **WHEN** the requester chooses to continue viewing instead of connecting for a pending call
+- **THEN** the pending operation ends without contacting the protected tool. Later connecting from the thread controls does not execute that declined request.

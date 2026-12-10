@@ -1,0 +1,42 @@
+schema: spec-driven
+
+context: |
+  Write every OpenSpec artifact in English, including headings, examples, test cases and verification reports.
+  Use English place names and describe localized input or UI behavior in English.
+  Reuse the main spec's exact English titles for existing requirements and scenarios.
+
+rules:
+  tasks:
+    - Whenever you generate or revise tasks.md, write the complete manual end-to-end casebook in testcases.md beside it in the same step. Link testcases.md from the task list and reference the corresponding case IDs.
+    - Follow the Manual end-to-end cases section of AGENTS.md for prerequisites, concrete inputs, detailed numbered steps, expected results and evidence. Publish the full casebook to the repository testcases directory after verify passes.
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
