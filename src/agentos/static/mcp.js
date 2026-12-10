@@ -1,20 +1,47 @@
-export function connectionPage({ servers, admin, t, esc }) {
-  const registration = admin ? `<form id="register-mcp"><h2>${t("registerServer")}</h2>
-    <button type="button" data-github-preset>${t("githubPreset")}</button><label>${t("name")}<input name="name" required></label>
+function discoveryText(status, t) {
+  if (!status || status.pending) return "";
+  if (status.error) return t(status.error);
+  return t("discoveryResult").replace("{total}", status.total)
+    .replace("{added}", status.added).replace("{removed}", status.removed);
+}
+
+function serverCard(server, status, admin, t, esc, icon) {
+  const { name, url, id, auth, connected, account, tool_count } = server;
+  const state = auth === "anonymous" ? "anonymous" : connected ? "syncConnected" : "syncMissing";
+  const field = (label, value) => `<div><dt>${t(label)}</dt><dd>${esc(value)}</dd></div>`;
+  return `<article class="connection-card">
+    <div class="connection-identity"><span class="connection-icon">${icon(server.github ? "pull" : "plug")}</span>
+      <div><h3>${esc(name)}</h3><div class="connection-url">${esc(url)}</div></div>
+      <span class="connection-state ${connected ? "connected" : ""}">${t(state)}</span></div>
+    <dl class="connection-meta">${field("tools", String(tool_count))}${field("authMode", auth === "anonymous" ? t("anonymous") : auth === "oauth" ? "OAuth" : t("bearerToken"))}${account ? field("account", account) : ""}</dl>
+    ${admin || auth !== "anonymous" ? `<div class="connection-actions">
+      ${admin ? `<button type="button" class="discover-action" data-mcp-action="refresh" data-server="${esc(id)}" ${status?.pending ? `disabled aria-busy="true" aria-label="${t("discoveringTools")}"` : ""}>${icon("refresh")}${t("discoverTools")}</button>` : ""}
+      ${auth === "anonymous" ? "" : connectionControls(server, t, esc)}</div>` : ""}
+    ${admin ? `<div class="discovery-note" data-discovery-status role="status" ${status?.error ? 'data-error' : ''}>${esc(discoveryText(status, t))}</div>` : ""}
+  </article>`;
+}
+
+export function connectionPage({ servers, admin, discovery, t, esc, icon }) {
+  const registration = admin ? `<form id="register-mcp" class="connection-form" hidden>
+    <div class="connection-form-head"><h2>${t("registerServer")}</h2>
+    <button type="button" class="connection-link" data-github-preset>${t("githubPreset")}</button></div>
+    <div class="connection-fields"><label>${t("name")}<input name="name" required></label>
     <label>URL<input name="url" type="url" required></label>
     <label>${t("authMode")}<select name="auth"><option value="anonymous">${t("anonymous")}</option>
-    <option value="bearer">Bearer token</option><option value="oauth">OAuth</option></select></label>
-    <label class="check"><input name="github" type="checkbox">GitHub</label>
-    <fieldset data-oauth hidden disabled><legend>OAuth</legend><label>Client ID<input name="client_id" required></label>
+    <option value="bearer">${t("bearerToken")}</option><option value="oauth">OAuth</option></select></label>
+    <label class="check"><input name="github" type="checkbox">GitHub</label></div>
+    <fieldset data-oauth hidden disabled><legend>OAuth</legend><div class="connection-fields">
+    <label>${t("oauthClientId")}<input name="client_id" required></label>
     <label>${t("oauthIssuer")}<input name="issuer" type="url"></label><label>${t("oauthScopes")}<input name="scope"></label>
-    <label>Client secret<input name="client_secret" type="password" autocomplete="off"></label>
-    <label>Callback URL<input name="callback" type="url" value="${esc(location.origin)}/api/mcp/callback" required></label></fieldset>
-    <button type="submit">${t("save")}</button></form>` : "";
-  return `<h1>${t("connections")}</h1><button data-sync-settings>${t("syncConnection")}</button>` +
-    servers.map(s => `<section class="row"><div><h2>${esc(s.name)}</h2><p>${esc(s.url)}</p>
-    <p>${s.auth === "anonymous" ? t("anonymous") : t(s.connected ? "syncConnected" : "syncMissing")} · ${t("tools")} ${s.tool_count} ${esc(s.account)}</p>
-    ${s.auth === "anonymous" ? "" : connectionControls(s, t, esc)}
-    ${admin ? `<button data-mcp-action="refresh" data-server="${esc(s.id)}">${t("discoverTools")}</button>` : ""}</div></section>`).join("") + registration;
+    <label>${t("oauthClientSecret")}<input name="client_secret" type="password" autocomplete="off"></label>
+    <label>${t("oauthCallback")}<input name="callback" type="url" value="${esc(location.origin)}/api/mcp/callback" required></label></div></fieldset>
+    <div class="connection-form-actions"><button type="submit">${t("registerServer")}</button>
+    <button type="button" class="connection-link" data-cancel-server>${t("cancel")}</button></div></form>` : "";
+  return `<div class="connections-page"><div class="connections-title"><h1>${t("connections")}</h1>
+    ${admin ? `<button type="button" class="add-server" aria-controls="register-mcp" aria-expanded="false" data-add-server>${icon("plus")}${t("addServer")}</button>` : ""}</div>
+    ${registration}<h2 class="connection-list-title">${t("mcpServers")} <small>${servers.length}</small></h2>
+    <div class="connection-list">${servers.map(s => serverCard(s, discovery[s.id], admin, t, esc, icon)).join("") || `<div class="connection-empty">${icon("plug")}${t("noMcpServers")}</div>`}</div>
+    <button class="sync-entry" data-sync-settings><span class="sync-icon">${icon("refresh")}</span><span>${t("syncConnection")}</span>${icon("chevron")}</button></div>`;
 }
 
 function connectionControls(s, t, esc) {

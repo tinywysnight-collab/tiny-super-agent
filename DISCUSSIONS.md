@@ -64,3 +64,7 @@ GitHub App 安装后，首次授权成员在原测试会话重试成功。两份
 已批准的 PR 审查由原审批人授权执行。其他成员回答追问时，消息保留其署名；后续 GitHub 调用仍使用审批人的执行凭据。原审批人断开连接时，任务等待本人重新授权。双成员回归通过后，[MCP 变更](openspec/changes/archive/2026-12-10-add-http-mcp-connections/verification.md)已归档。
 
 Skills 的上传错误改为显示在表单内。浏览器实测错误可见时能用鼠标打开账号菜单并切换语言。[Skills 变更](openspec/changes/archive/2026-12-10-publish-agent-skills/verification.md)已归档，主规格与两份手动验收手册均已同步。本地工作区继续使用 Qwen，已确认网页提供新版资源。
+
+## 2026-12-10 — Verify and archive Connections
+
+Discovery now spins the refresh icon inside its button and shows the counts below after completion. Verification found untranslated OAuth fields in the Chinese form. The corrected form passed the desktop, phone and member regressions. The casebook and main HTTP MCP specification were synchronized before archiving. See the [verification report](openspec/changes/archive/2026-12-10-redesign-mcp-connections/verification.md) and [manual acceptance](testcases/redesign-mcp-connections.md).

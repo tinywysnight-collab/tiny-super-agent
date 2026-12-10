@@ -12,6 +12,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| redesign-mcp-connections | [Connections management](redesign-mcp-connections.md) | Bilingual server registration, in-button discovery progress, results and draft preservation |
 | configure-model-pricing-and-cache-usage | [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) | Rate edits, historical estimates and cache reporting in both languages |
 | add-http-mcp-connections | [HTTP MCP connections](add-http-mcp-connections.md) | Discovery, per-member credentials, private PR reads, polling, approvals and conversation progress |
 | publish-agent-skills | [Workspace skills](publish-agent-skills.md) | ZIP preview and publication, explicit Agent upgrades and Worker reads |

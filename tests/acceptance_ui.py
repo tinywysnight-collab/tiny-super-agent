@@ -74,10 +74,18 @@ def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
     import agentos.mcp_connections as mcp
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY",Fernet.generate_key().decode())
+    tool_name = "read_pr"
     async def discover(url, token):
-        return [{"name":"read_pr","description":"Read","inputSchema":{"type":"object"}}], None
+        return [{"name":tool_name,"description":"Read","inputSchema":{"type":"object"}}], None
     monkeypatch.setattr(mcp,"discover",discover)
     login(page,"connections")
+    expect(page.locator("#register-mcp")).to_be_hidden()
+    page.get_by_role("button", name="Add server").click()
+    expect(page.locator("#register-mcp [name=name]")).to_be_focused()
+    page.get_by_role("button", name="Use GitHub settings").click()
+    expect(page.locator("#register-mcp [name=auth]")).to_have_value("oauth")
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.get_by_role("button", name="Add server").click()
     page.locator("#register-mcp [name=name]").fill("Demo GitHub")
     page.locator("#register-mcp [name=url]").fill("http://127.0.0.1:5190/bearer")
     page.locator("#register-mcp [name=auth]").select_option("bearer")
@@ -85,8 +93,36 @@ def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
     page.locator("#register-mcp button[type=submit]").click()
     page.locator(".mcp-credential input").fill("alice-read")
     page.locator(".mcp-credential button").click()
+    pending_refresh = []
+    page.route("**/refresh", lambda route: pending_refresh.append(route), times=1)
     page.locator("[data-mcp-action=refresh]").click()
-    expect(page.locator(".view")).to_contain_text("Tools 1")
+    discover_button = page.locator("[data-mcp-action=refresh]")
+    expect(discover_button).to_be_disabled()
+    expect(discover_button).to_have_text("Discover tools")
+    expect(discover_button).to_have_attribute("aria-busy", "true")
+    expect(discover_button.locator("svg")).to_have_css("animation-name", "discovery-spin")
+    expect(page.locator("[data-discovery-status]")).to_be_empty()
+    page.emulate_media(reduced_motion="reduce")
+    expect(discover_button.locator("svg")).to_have_css("animation-name", "none")
+    page.emulate_media(reduced_motion="no-preference")
+    pending_refresh.pop().continue_()
+    expect(page.locator(".connection-meta")).to_contain_text("Tools")
+    expect(page.locator("#register-mcp")).to_be_hidden()
+    feedback = page.locator("[data-discovery-status]")
+    expect(feedback).to_contain_text("1 added")
+    expect(discover_button).to_be_enabled()
+    expect(discover_button.locator("svg")).to_have_css("animation-name", "none")
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(feedback).to_contain_text("0 added")
+    tool_name = "replacement"
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(feedback).to_contain_text("1 added · 1 removed")
+    page.route("**/refresh", lambda r: r.fulfill(status=502, json={"error": "mcp_discovery_failed"}), times=1)
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(feedback).to_contain_text("Check")
+    tool_name = "read_pr"
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(feedback).to_contain_text("1 added · 1 removed")
     page.goto("/#new")
     page.get_by_label("Demo GitHub · read_pr").check()
     page.locator("[name=name]").fill("MCP Reader")
@@ -104,6 +140,70 @@ def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
     page.reload()
     expect(page.get_by_role("button",name="View conversation only")).to_have_count(0)
     expect(page.locator("#composer")).to_be_visible()
+
+def test_connections_layout_on_phone_and_member_access(page, store):
+    store.add_member("teammate", "test-only")
+    with store.connection(True) as db:
+        db.execute("""INSERT INTO mcp_servers(id,ws,name,url,auth,github)
+                      VALUES ('gh','workspace','GitHub','https://example.test/mcp','oauth',1)""")
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "connections")
+    page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    page.get_by_role("button", name="添加服务器").click()
+    expect(page.locator("#register-mcp button[type=submit]")).to_have_text("登记 MCP 服务")
+    page.locator("[data-github-preset]").click()
+    for label in ("客户端 ID", "客户端密钥", "回调地址"):
+        expect(page.get_by_label(label, exact=True)).to_be_visible()
+    expect(page.locator("#register-mcp option[value=bearer]")).to_have_text("Bearer 令牌")
+    assert page.locator(".connections-page").evaluate("e => e.scrollWidth <= e.clientWidth")
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "connections", "teammate")
+    expect(page.locator(".connection-card [data-mcp-action=authorize]")).to_be_visible()
+    page.locator(".sync-entry").click()
+    expect(page.locator("#sync-dialog")).to_be_visible()
+    page.locator("#sync-dialog [data-close]").click()
+    expect(page.locator("#sync-dialog")).not_to_be_visible()
+    expect(page.locator("[data-add-server]")).to_have_count(0)
+    expect(page.locator("[data-mcp-action=refresh]")).to_have_count(0)
+
+
+def test_connections_registration_draft(page):
+    page.route("**/api/mcp/servers", lambda r: r.fulfill(json=[{
+        "id": "fixture", "name": "Fixture", "url": "http://localhost/mcp",
+        "auth": "anonymous", "connected": True, "tool_count": 0,
+    }]))
+    page.route("**/fixture/refresh", lambda r: r.fulfill(json={"tools": 0}))
+    login(page, "connections")
+    page.locator("[data-add-server]").click()
+    form = page.locator("#register-mcp")
+    form.locator("[data-github-preset]").click()
+    form.locator("[name=name]").fill("Draft server")
+    form.locator("[name=client_id]").fill("draft-client")
+    form.locator("[name=client_secret]").fill("dummy-form-value")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(form).to_be_visible()
+    expect(form.locator("button[type=submit]")).to_have_text("登记 MCP 服务")
+    page.locator("[data-mcp-action=refresh]").click()
+    expect(page.locator("[data-discovery-status]")).to_contain_text("已刷新")
+    expect(form.locator("[name=name]")).to_have_value("Draft server")
+    expect(form.locator("[name=github]")).to_be_checked()
+    expect(form.locator("[name=client_id]")).to_be_enabled()
+    expect(form.locator("[name=client_secret]")).to_have_value("dummy-form-value")
+    form.locator("[data-cancel-server]").click()
+    page.locator("[data-add-server]").click()
+    expect(form.locator("[name=name]")).to_have_value("")
+    expect(form.locator("[name=client_secret]")).to_have_value("")
+    form.locator("[name=name]").fill("Temporary")
+    page.goto("/#tasks")
+    expect(page.locator("main.tasks")).to_be_visible()
+    page.goto("/#connections")
+    page.locator("[data-add-server]").click()
+    expect(form.locator("[name=name]")).to_have_value("")
+
 
 def test_question_choices_and_custom_answer(page, store):
     user = {"ws": "workspace", "id": "owner"}

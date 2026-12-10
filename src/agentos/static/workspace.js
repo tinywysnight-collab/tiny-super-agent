@@ -1,8 +1,9 @@
-import { copy } from "./strings.js?v=5";
+import { copy } from "./strings.js?v=9";
 import { modelPage, modelSelector } from "./models.js?v=2";
-import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=2";
+import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=6";
 import { skillPage, previewContents, skillChoices } from "./skills.js";
 let mcpServers = [];
+let discovery = {};
 let skillReleases = [];
 
 const root = document.querySelector("#app");
@@ -54,6 +55,7 @@ const iconPaths = {
   agent: "M12 2.5 21 8v9l-9 5-9-5V8z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5",
   contract: "M5 3h9l5 5v13H5z M14 3v6h5 M8.5 13h7M8.5 16.5h5",
   fileplus: "M5 3h9l5 5v13H5z M14 3v6h5 M8.5 14h7M12 10.5v7",
+  refresh: "M20 8a8 8 0 0 0-14-2L3 9m0-5v5h5 M4 16a8 8 0 0 0 14 2l3-3m0 5v-5h-5",
   plug: "M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
   send: "m3 4 18 8-18 8 3-7 9-1-9-1z",
   file: "M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8M8 16h6",
@@ -1230,7 +1232,7 @@ function body() {
   }
   if (view === "skills") return skillPage(skillReleases, user.plugin_admin, t, esc, icon);
   if (view === "models" && user.plugin_admin) return modelPage(catalog, t, esc);
-  if (view === "connections") return connectionPage({ servers: mcpServers, admin: user.plugin_admin, t, esc });
+  if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.plugin_admin, t, esc, icon });
   if (view === "tasks")
     return (
       title(t("tasks"), t("tasksIntro")) +
@@ -1457,6 +1459,8 @@ function draw() {
     ? [...root.querySelectorAll("[data-manual-expanded]")].map(body => [body.id, body.dataset.manualExpanded])
     : []);
   const focusedToggle = sameView && document.activeElement?.closest(".reply-disclosure")?.getAttribute("aria-controls");
+  const registration = sameView && $("#register-mcp:not([hidden])");
+  const activeField = registration && registration.contains(document.activeElement) ? document.activeElement.name : "";
   const previousWheel = sameView && $("#plugin-wheel");
   const detailStates = sameView
     ? Array.from(root.querySelectorAll("details[id]"), (el) => [el.id, el.open])
@@ -1515,6 +1519,21 @@ function draw() {
     "</main>" +
     inspector +
     "</div></div></div>";
+  if (registration) {
+    const form = $("#register-mcp");
+    if (form) {
+      form.hidden = false;
+      $("[data-add-server]").setAttribute("aria-expanded", "true");
+      for (const field of registration.elements) {
+        if (!field.name) continue;
+        const next = form.elements.namedItem(field.name);
+        if (field.type === "checkbox") next.checked = field.checked;
+        else next.value = field.value;
+      }
+      form.elements.auth.dispatchEvent(new Event("change", {bubbles: true}));
+      if (activeField) form.elements.namedItem(activeField)?.focus({preventScroll: true});
+    }
+  }
   $("#skill-upload")?.append(notice);
   startProgressClock();
   setPhonePanel(phonePanel || "");
@@ -1887,6 +1906,28 @@ root.addEventListener("click", async (e) => {
     control.disabled = true;
     try {
       const resource = "mcp/servers/" + encodeURIComponent(server) + "/";
+      if (action === "refresh") {
+        const names = () => new Set((catalog.definitions || []).filter(x => x.server === server).map(x => x.id));
+        const before = names();
+        const status = control.closest(".connection-card").querySelector("[data-discovery-status]");
+        status.removeAttribute("data-error");
+        status.replaceChildren();
+        control.setAttribute("aria-busy", "true");
+        control.setAttribute("aria-label", t("discoveringTools"));
+        discovery[server] = {pending: true};
+        const result = await api(resource + action, "POST");
+        await load();
+        if (path() === "connections") {
+          const after = names();
+          discovery[server] = {
+            total: result.tools,
+            added: [...after].filter(id => !before.has(id)).length,
+            removed: [...before].filter(id => !after.has(id)).length,
+          };
+          draw();
+        } else delete discovery[server];
+        return;
+      }
       if (action === "disconnect") await api(resource + "credential", "DELETE");
       else if (action === "authorize") {
         const result = await api(resource + action, "POST", context);
@@ -1894,7 +1935,23 @@ root.addEventListener("click", async (e) => {
         return;
       } else await api(resource + action, "POST", context);
       await load();
-    } catch (err) { report(err); } finally { control.disabled = false; }
+    } catch (err) {
+      if (action === "refresh" && user) {
+        discovery[server] = {error: err.message};
+        if (path() === "connections") draw();
+      } else report(err);
+    } finally { control.disabled = false; }
+    return;
+  }
+  if (e.target.closest("[data-add-server],[data-cancel-server]")) {
+    const form = $("#register-mcp"), toggle = $("[data-add-server]");
+    form.hidden = !form.hidden;
+    toggle.setAttribute("aria-expanded", String(!form.hidden));
+    if (form.hidden) {
+      form.reset();
+      form.elements.auth.dispatchEvent(new Event("change", { bubbles: true }));
+      toggle.focus();
+    } else form.elements.name.focus();
     return;
   }
   if (e.target.closest("[data-github-preset]")) {
@@ -2061,6 +2118,12 @@ root.addEventListener("submit", async (e) => {
     }
     if (f.id === "register-mcp") {
       await api("mcp/servers", "POST", { ...v, github: f.elements.github.checked });
+      const registeredForm = $("#register-mcp");
+      if (registeredForm) {
+        registeredForm.reset();
+        registeredForm.hidden = true;
+        $("[data-add-server]").setAttribute("aria-expanded", "false");
+      }
       await load();
       return;
     }
@@ -2249,6 +2312,7 @@ async function refreshShared() {
   }
 }
 function endSession() {
+  discovery = {};
   lastInvitee = "";
   clearComposerSession();
   const previous = events;
