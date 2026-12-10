@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Super Agent — control-only refinement preview</title>
+<style>
+:root{
+  --color-text:#212121;--color-text-muted:#595959;--color-text-faint:#6d6d6d;
+  --color-primary:#0473ea;--color-primary-strong:#0053b2;--color-accent:#1b6600;
+  --color-action-green:#008738;--color-green-surface:#d6ffc7;--color-blue-surface:#c8e2ff;
+  --color-surface:#fff;--color-canvas:#f6f6f6;--color-surface-alt:#edf5fd;
+  --color-line:#dce2e9;--color-line-strong:#757575;--color-focus:#3860be;
+  --color-success:#1b6600;--color-success-bg:#d6ffc7;--color-warning:#595959;--color-warning-bg:#ffffa9;
+  --color-danger:#ad0000;--color-danger-bg:#fff2f2;--color-shadow:#020b4320;
+  --ctl-h:32px;--ctl-h-sm:28px;--ctl-h-lg:36px;--ctl-r:8px;--ctl-px:12px;--ctl-gap:8px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font:16px/1.5 var(--font);color:var(--color-text);background:var(--color-canvas);width:min(100%,1440px);margin:0 auto}
+button,input,select,textarea{font:inherit}
+a{color:var(--color-primary-strong)}
+svg{display:block;width:16px;height:16px;flex:none}
+[hidden]{display:none!important}
+
+.previewbar{position:sticky;top:0;z-index:40;display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+  min-height:54px;padding:9px 20px;background:#fff;border-bottom:1px solid var(--color-line);font-size:13px}
+.previewbar b{letter-spacing:-.01em}
+.previewbar .spacer{flex:1}
+.previewbar small{color:var(--color-text-faint)}
+.seg{display:inline-flex;padding:2px;background:var(--color-canvas);border:1px solid var(--color-line);border-radius:8px}
+.seg button{border:0;border-radius:6px;background:transparent;color:var(--color-text-muted);
+  font:600 12px/1 var(--font);padding:7px 11px;cursor:pointer}
+.seg button[aria-pressed="true"]{background:#fff;color:var(--color-primary-strong);box-shadow:0 1px 3px var(--color-shadow)}
+.seg button:focus-visible{outline:2px solid var(--color-focus);outline-offset:1px}
+
+header.app{height:70px;background:var(--color-surface);border-bottom:1px solid var(--color-line);
+  display:flex;align-items:center;justify-content:space-between;padding:0 5vw}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700}
+.brand img{width:30px;height:30px}
+.account{position:relative}
+.account>button{display:inline-flex;align-items:center;gap:8px;min-height:var(--ctl-h);padding:4px 10px 4px 5px;
+  background:var(--color-surface);border:1px solid var(--color-line);border-radius:999px;cursor:pointer;font-size:14px}
+.account>button:hover{border-color:var(--color-blue-surface);background:var(--color-surface-alt)}
+.account aside{position:absolute;right:0;top:calc(100% + 8px);z-index:30;width:220px;padding:12px;
+  background:var(--color-surface);box-shadow:0 5px 20px var(--color-shadow);display:grid;gap:var(--ctl-gap)}
+.account aside .selwrap,.account aside select{width:100%}
+.account aside .btn{width:100%;justify-content:flex-start}
+.account hr{border:0;border-top:1px solid var(--color-line);margin:2px 0}
+
+.layout{display:grid;grid-template-columns:200px minmax(0,840px);gap:5vw;max-width:1320px;margin:auto;padding:40px 4vw 80px}
+nav{display:flex;flex-direction:column;gap:12px;align-self:start;position:sticky;top:86px}
+nav a{padding:10px;border-bottom:1px solid var(--color-line);text-decoration:none;color:var(--color-text)}
+nav a:hover{background:var(--color-surface-alt)}
+nav a.active{color:var(--color-primary-strong);font-weight:650}
+main{min-width:0}
+.view{display:none}
+.view.on{display:block}
+h1{font-size:32px;line-height:1.15;margin:12px 0;letter-spacing:-.04em}
+.view>h1+p{margin-top:0}
+h2{font-size:18px;margin:24px 0 10px}
+p,small{color:var(--color-text-muted)}
+section,.row,details{background:var(--color-surface);border:1px solid var(--color-line);border-radius:10px;padding:20px;margin:12px 0}
+.row{display:flex;justify-content:space-between;gap:14px}
+.row span{color:var(--color-text-muted)}
+
+.btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:var(--ctl-h);padding:0 var(--ctl-px);border-radius:var(--ctl-r);border:1px solid transparent;
+  font:600 13.5px/1 var(--font);letter-spacing:-.01em;white-space:nowrap;cursor:pointer;
+  color:var(--color-primary-strong);background:transparent;text-decoration:none;
+  transition:background .13s,border-color .13s,box-shadow .13s}
+.btn:focus-visible,.field:focus-visible,select:focus-visible,.account>button:focus-visible,.menu button:focus-visible{
+  outline:2px solid var(--color-focus);outline-offset:2px}
+.btn:active{transform:translateY(.5px)}
+.btn.primary{background:var(--color-primary);border-color:var(--color-primary-strong);color:#fff;
+  box-shadow:0 1px 2px #0473ea45,inset 0 1px 0 #ffffff2e}
+.btn.primary:hover{background:var(--color-primary-strong)}
+.btn.secondary{background:var(--color-surface);border-color:var(--color-blue-surface);color:var(--color-primary-strong)}
+.btn.secondary:hover{background:var(--color-surface-alt);border-color:var(--color-primary)}
+.btn.tertiary:hover{background:var(--color-surface-alt)}
+.btn.danger{background:var(--color-danger-bg);border-color:#f0c4c4;color:var(--color-danger)}
+.btn.danger:hover{border-color:var(--color-danger)}
+.btn.green{background:var(--color-action-green);border-color:#00692c;color:#fff;
+  box-shadow:0 1px 2px #00873840,inset 0 1px 0 #ffffff2e}
+.btn.green:hover{background:#00692c}
+.btn.icon{width:var(--ctl-h);padding:0}
+.btn.sm{height:var(--ctl-h-sm);padding:0 10px;font-size:12.5px}
+.btn.sm.icon{width:var(--ctl-h-sm)}
+.btn[disabled]{opacity:.45;cursor:default}
+.tip{position:relative}
+.tip::after{content:attr(data-tip);position:absolute;left:50%;top:calc(100% + 7px);transform:translateX(-50%);
+  background:var(--color-text);color:#fff;font:500 11.5px/1 var(--font);padding:6px 8px;border-radius:6px;
+  white-space:nowrap;opacity:0;pointer-events:none;z-index:50}
+.tip:hover::after,.tip:focus-visible::after{opacity:1}
+
+input.field,select{height:var(--ctl-h);padding:0 var(--ctl-px);border:1px solid var(--color-line-strong);
+  border-radius:var(--ctl-r);background:var(--color-surface);color:var(--color-text);font-size:13.5px}
+select{appearance:none;cursor:pointer;padding-right:32px;font-weight:500}
+.selwrap{position:relative;display:inline-flex}
+.selwrap .chev{position:absolute;right:9px;top:50%;transform:translateY(-50%) rotate(90deg);pointer-events:none;color:var(--color-text-muted)}
+.actions{display:flex;align-items:center;gap:var(--ctl-gap);flex-wrap:wrap}
+
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--color-line);
+  border-radius:13px;background:var(--color-surface-alt);margin:24px 0;overflow:hidden}
+.metrics div{padding:16px;border-right:1px solid var(--color-line);border-bottom:1px solid var(--color-line)}
+.metrics div:nth-child(3n){border-right:0}
+.metrics div:nth-last-child(-n+3){border-bottom:0}
+.metrics small{display:block;color:var(--color-text-muted)}
+.metrics b{display:block;font-size:clamp(16px,2vw,28px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.metric-input b{color:var(--color-primary-strong)}
+.metric-output b{color:var(--color-accent)}
+.metric-tools b{color:var(--color-text)}
+.metric-cost b{color:#704500}
+.usage-note{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;
+  background:var(--color-warning-bg);color:var(--color-warning);font:600 11.5px/1 var(--font);vertical-align:middle;margin-left:8px}
+.tablewrap{border:1px solid var(--color-line);border-radius:12px;overflow:auto;background:var(--color-surface)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:12px;text-align:left;border-bottom:1px solid var(--color-line)}
+th{color:var(--color-text-muted);background:var(--color-canvas);white-space:nowrap;font-weight:550}
+tr:last-child td{border-bottom:0}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td small{display:block}
+.pill{white-space:nowrap;border-radius:20px;background:var(--color-surface-alt);padding:4px 9px;font-size:12px}
+.pill.completed{color:var(--color-success);background:var(--color-success-bg)}
+.pill.failed{color:var(--color-danger);background:var(--color-danger-bg)}
+.activity{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--color-accent);font-weight:600}
+.dots{display:inline-flex;gap:3px;color:var(--color-primary-strong)}
+.dots i{width:4px;height:4px;border-radius:50%;background:currentColor;animation:pulse 1.2s ease-in-out infinite}
+.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes pulse{50%{opacity:.4;transform:translateY(-2px)}}
+
+.agents{display:flow-root}
+.agents>.agent-card{display:inline-flex;vertical-align:top;flex-direction:column;width:min(100%,280px);
+  margin-right:12px;min-height:110px;border-top:3px solid var(--color-line-strong)}
+.agent-id{display:flex;align-items:center;gap:10px;min-width:0}
+.avatar{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:10px;flex:none;
+  color:#fff;font:700 15px/1 var(--font);box-shadow:inset 0 0 0 1px #ffffff3d,0 2px 5px #020b4322}
+.agent-text{min-width:0}
+.agent-text strong{display:block;overflow-wrap:anywhere}
+.agent-text span{display:block;margin-top:2px;font-size:14px}
+.agent-card .activity{margin-top:8px}
+
+.compose{position:relative;margin-top:20px}
+.compose textarea{width:100%;min-height:80px;padding:9px 12px;border:1px solid var(--color-line-strong);border-radius:6px;resize:vertical}
+.compose .toolbar{display:flex;align-items:center;gap:12px;margin-top:10px}
+.compose .toolbar .spacer{flex:1}
+#mention{height:var(--ctl-h);background:var(--color-surface-alt);color:var(--color-primary-strong);border:0}
+#send{flex:0 0 var(--ctl-h);width:var(--ctl-h);height:var(--ctl-h);padding:0;border-radius:50%}
+.menu{position:absolute;left:10px;bottom:calc(100% + 8px);width:min(300px,calc(100% - 20px));z-index:25;
+  background:var(--color-surface);border:1px solid var(--color-line);border-radius:10px;padding:6px;box-shadow:0 4px 20px var(--color-shadow)}
+.menu h3{margin:4px 8px 6px;font:600 11px/1 var(--font);text-transform:uppercase;letter-spacing:.06em;color:var(--color-text-faint)}
+.menu button{position:relative;display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:6px 8px;
+  border:0;border-radius:6px;background:var(--color-surface);color:var(--color-text);text-align:left;cursor:pointer}
+.menu button .avatar{width:28px;height:28px;border-radius:8px;font-size:12px}
+.menu button .who{min-width:0;flex:1}
+.menu button b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.menu button small{display:block}
+.menu button:hover,.menu button[aria-selected="true"]{background:var(--color-surface-alt)}
+.menu button[aria-selected="true"]::before{content:"";position:absolute;left:0;top:6px;bottom:6px;width:2px;background:var(--color-primary);border-radius:2px}
+.runline{display:flex;align-items:center;gap:8px;max-width:840px;margin:0 auto 8px;font-size:13px;color:var(--color-text-muted)}
+.runline b{color:var(--color-text)}
+.message{display:flex;gap:10px;padding:12px;border:1px solid var(--color-line);border-radius:8px;margin:12px 0}
+.message .avatar{width:26px;height:26px;border-radius:50%;font-size:12px}
+.message p{margin:4px 0 0}
+
+.connection-card{padding:20px 24px}
+.connection-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.connection-identity{display:flex;align-items:center;gap:12px;min-width:0}
+.connection-icon{display:grid;place-items:center;width:38px;height:38px;border-radius:10px;
+  color:var(--color-primary-strong);background:var(--color-surface-alt)}
+.connection-icon svg{width:19px;height:19px}
+.state{display:inline-flex;align-items:center;gap:6px;font-size:12px;background:var(--color-canvas);border-radius:14px;padding:4px 9px}
+.state::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.state.connected{color:var(--color-success);background:var(--color-success-bg)}
+.connection-actions{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;margin-top:16px;border-top:1px solid var(--color-line);padding-top:12px}
+
+.scrim{position:fixed;inset:0;z-index:60;display:grid;place-items:center;padding:20px;background:var(--color-shadow)}
+.dialog{width:min(460px,100%);padding:20px;background:var(--color-surface);border-radius:12px;box-shadow:0 24px 64px #020b4340}
+.dialog-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:14px}
+.dialog-head h2{margin:0;font-size:18px;flex:1}
+.dialog-head p{margin:3px 0 0;font-size:13px}
+.dialog label{display:grid;gap:6px;margin-bottom:14px;font-weight:550}
+.dialog .field{width:100%}
+.dialog-foot{display:flex;align-items:center;gap:var(--ctl-gap);padding-top:4px}
+.dialog-foot .spacer{flex:1}
+
+[data-era="current"] .btn,[data-era="current"] #mention,[data-era="current"] #send{height:auto;padding:9px 12px;border:1px solid var(--color-line-strong);
+  border-radius:6px;background:var(--color-primary);color:#fff;font:400 16px/1.5 var(--font);letter-spacing:0;box-shadow:none;gap:0}
+[data-era="current"] .btn svg{display:none}
+[data-era="current"] .btn:hover{background:var(--color-primary)}
+[data-era="current"] .btn.secondary,[data-era="current"] .btn.tertiary,[data-era="current"] .btn.danger,[data-era="current"] .btn.green{
+  background:var(--color-primary);border-color:var(--color-line-strong);color:#fff}
+[data-era="current"] .btn.icon{width:auto;padding:9px 12px}
+[data-era="current"] .tip::after{display:none}
+[data-era="current"] input.field,[data-era="current"] select,[data-era="current"] .compose textarea{height:auto;padding:9px 12px;
+  border:1px solid var(--color-line-strong);border-radius:6px;font-size:16px}
+[data-era="current"] select{appearance:auto;padding-right:12px}
+[data-era="current"] .selwrap .chev{display:none}
+[data-era="current"] .agent-id .avatar,[data-era="current"] .agent-card .activity,[data-era="current"] .message .avatar,
+[data-era="current"] .menu .avatar,[data-era="current"] .menu small,[data-era="current"] .menu h3{display:none}
+[data-era="current"] .menu button[aria-selected="true"]::before{display:none}
+[data-era="current"] .metrics b{color:var(--color-text)}
+[data-era="current"] .usage-note{display:none}
+[data-era="current"] .runline .activity{display:none}
+[data-era="current"] .account>button{background:var(--color-primary);border-color:var(--color-line-strong);border-radius:6px;color:#fff}
+[data-era="current"] .account aside{box-shadow:0 5px 20px var(--color-shadow);padding:12px;gap:0}
+[data-era="current"] .account aside .btn{margin-top:8px}
+[data-era="current"] .account aside hr{display:none}
+[data-era="current"] .connection-icon{display:none}
+[data-era="current"] .state{background:transparent;padding:0}
+[data-era="current"] .state::before{display:none}
+[data-era="current"] .connection-actions button{background:transparent;color:var(--color-primary-strong);border-color:transparent}
+[data-era="current"] .dialog-head .btn.icon{width:34px;height:44px;padding:0}
+[data-era="current"] .dialog-head .btn.icon svg{display:block}
+[data-era="current"] .dialog .state{display:none}
+
+.specimen section{display:grid;gap:16px}
+.specrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.specrow .key{width:104px;flex:none;color:var(--color-text-faint);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+@media(max-width:700px){
+  .layout{display:block;padding:16px}
+  nav{position:static;flex-direction:row;margin-bottom:24px;overflow:auto}
+  nav a{white-space:nowrap}
+  .row{flex-direction:column}
+  .metrics{grid-template-columns:1fr}
+  .metrics div{border-right:0!important;border-bottom:1px solid var(--color-line)!important}
+  .metrics div:last-child{border-bottom:0!important}
+}
+@media(max-width:640px){
+  .btn,.btn.icon,#mention,#send,input.field,select,.menu button,.account>button{min-height:44px}
+  .btn.icon,#send{width:44px;flex-basis:44px}
+  .specrow .key{width:100%}
+}
+@media(prefers-reduced-motion:reduce){.dots i{animation:none}}
+</style>
+</head>
+<body data-era="proposed">
+<div class="previewbar">
+  <b>Control-only preview</b>
+  <div class="seg" role="group" aria-label="Compare controls">
+    <button type="button" data-era="current" aria-pressed="false">Current</button>
+    <button type="button" data-era="proposed" aria-pressed="true">Proposed</button>
+  </div>
+  <div class="seg" role="group" aria-label="Preview width">
+    <button type="button" data-width="1440" aria-pressed="true">1440</button>
+    <button type="button" data-width="768" aria-pressed="false">768</button>
+    <button type="button" data-width="375" aria-pressed="false">375</button>
+  </div>
+  <span class="spacer"></span>
+  <small>Same layout · same palette · controls only</small>
+</div>
+
+<header class="app">
+  <div class="brand"><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230473ea'/%3E%3Cpath d='M8 22 16 7l8 15h-5l-3-6-3 6z' fill='white'/%3E%3C/svg%3E" alt="">Super Agent</div>
+  <div class="account">
+    <button type="button" id="account-button" aria-haspopup="true" aria-expanded="false"><span class="avatar" style="width:24px;height:24px;border-radius:50%;font-size:11px;background:linear-gradient(140deg,#0473ea,#0053b2)">O</span>owner ▾</button>
+    <aside id="account-menu" hidden>
+      <span class="selwrap"><select aria-label="Interface language"><option>English</option><option>简体中文</option></select><span class="chev" data-icon="chevron"></span></span>
+      <hr>
+      <button class="btn tertiary" type="button" data-route="connections"><span data-icon="plug"></span>Connections</button>
+      <button class="btn tertiary" type="button" data-route="controls" style="color:var(--color-danger)"><span data-icon="logout"></span>Sign out</button>
+    </aside>
+  </div>
+</header>
+
+<div class="layout">
+  <nav aria-label="Workspace">
+    <a href="#router" data-route="router">Router</a>
+    <a href="#tasks" data-route="tasks" class="active">Tasks</a>
+    <a href="#agents" data-route="agents">Agents</a>
+    <a href="#connections" data-route="connections">Connections</a>
+    <a href="#skills" data-route="skills">Skills</a>
+    <a href="#controls" data-route="controls">Controls</a>
+  </nav>
+  <main>
+    <section class="view on" id="view-tasks">
+      <h1>Tasks</h1>
+      <p>Every task in this workspace, with its reported usage.</p>
+      <div class="metrics">
+        <div><small>Model requests</small><b>167</b></div>
+        <div><small>Model receipts</small><b>167</b></div>
+        <div><small>Priced receipts</small><b>166<span class="usage-note">Partial</span></b></div>
+        <div class="metric-tools"><small>Tool calls</small><b>224</b></div>
+        <div class="metric-input"><small>Tokens</small><b>11,220,325</b></div>
+        <div><small>Cache hit</small><b>7,993,694</b></div>
+        <div><small>Cache miss</small><b>3,226,631</b></div>
+        <div class="metric-output"><small>Output</small><b>37,938</b></div>
+        <div class="metric-cost"><small>Estimated cost</small><b>$3.028796<span class="usage-note">Partial</span></b></div>
+      </div>
+      <div class="listhead"><h2>Task catalog</h2><div class="actions">
+        <span class="selwrap"><select aria-label="Filter by status"><option>All statuses</option><option>Running</option><option>Completed</option><option>Failed</option></select><span class="chev" data-icon="chevron"></span></span>
+        <input class="field" type="search" placeholder="Search tasks" aria-label="Search tasks">
+        <button class="btn secondary" type="button"><span data-icon="download"></span>Export</button>
+        <button class="btn icon secondary tip" type="button" aria-label="Refresh tasks" data-tip="Refresh"><span data-icon="refresh"></span></button>
+      </div></div>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Task</th><th>Status</th><th class="num">Tool calls</th><th class="num">Tokens</th><th class="num">Estimated cost</th></tr></thead>
+        <tbody>
+          <tr><td><a href="#thread">Review PR #2</a><small>Code Assistant · Dec 10</small></td><td><span class="activity"><span class="dots"><i></i><i></i><i></i></span>Working</span></td><td class="num">224</td><td class="num">11,220,325</td><td class="num">$3.028796</td></tr>
+          <tr><td><a href="#thread">Update MCP catalog</a><small>General Agent · Dec 9</small></td><td><span class="pill completed">Completed</span></td><td class="num">18</td><td class="num">42,180</td><td class="num">$0.0842</td></tr>
+          <tr><td><a href="#thread">Document release flow</a><small>Docs Writer · Dec 8</small></td><td><span class="pill failed">Failed</span></td><td class="num">4</td><td class="num">9,820</td><td class="num">$0.0194</td></tr>
+        </tbody>
+      </table></div>
+      <p><small>The metrics and tables keep their existing positions and spacing. Only tones, numerals and the partial-usage chip change.</small></p>
+    </section>
+
+    <section class="view" id="view-agents">
+      <h1>Agents</h1>
+      <p>Configure the agents available in this workspace.</p>
+      <div class="actions" style="margin-bottom:12px"><button class="btn green" type="button"><span data-icon="plus"></span>Create agent</button></div>
+      <div class="agents" id="agent-cards"></div>
+    </section>
+
+    <section class="view" id="view-thread">
+      <h1>Review PR #2</h1>
+      <p>tiny-super-agent · Code Assistant</p>
+      <div class="runline"><span class="activity"><span class="dots"><i></i><i></i><i></i></span>Working</span><span>· reading evidence · 00:42</span></div>
+      <div class="message" style="background:var(--color-surface-alt)"><div><b>owner</b><p>Please review the MCP integration changes. Focus on failures that leave the run unable to finish, and include evidence for each finding.</p></div></div>
+      <div class="message"><span class="avatar" id="message-avatar"></span><div><b>Code Assistant</b><p>Review submitted as <b>COMMENTED</b>. Two Medium follow-ups, three Low, plus notes, verification and gaps.</p><p style="color:var(--color-text-muted)">The evidence covers the changed files and the Worker execution path. One source remains unresolved after a tool failure.</p></div></div>
+      <div class="compose">
+        <div class="menu" id="agent-menu" role="listbox" aria-label="Agents" hidden><h3>Agents</h3><div id="agent-options"></div></div>
+        <textarea id="draft" aria-label="Reply" placeholder="Reply, or type @ to mention an Agent"></textarea>
+        <div class="toolbar">
+          <button class="btn tertiary" type="button" id="mention-button"><span data-icon="agent"></span>@ Agent</button>
+          <span class="activity"><span class="dots"><i></i><i></i><i></i></span>Working</span>
+          <span class="spacer"></span>
+          <button class="btn icon tertiary tip" type="button" aria-label="Attach a file" data-tip="Attach"><span data-icon="attach"></span></button>
+          <button class="btn primary" type="button" aria-label="Send reply" data-tip="Send"><span data-icon="send"></span></button>
+        </div>
+      </div>
+      <p><small>Type <b>@</b>, then use Up / Down / Enter / Escape. The draft and composer stay in place.</small></p>
+    </section>
+
+    <section class="view" id="view-connections">
+      <h1>Connections</h1>
+      <p>Manage tool servers and provider connections for this workspace.</p>
+      <div class="actions" style="margin:12px 0"><button class="btn primary" type="button" id="open-dialog"><span data-icon="plus"></span>Add connection</button></div>
+      <div class="row connection-card">
+        <div class="connection-head">
+          <div class="connection-identity"><span class="connection-icon" data-icon="plug"></span><div><strong>GitHub Sync</strong><p class="connection-url">api.githubcopilot.com/mcp · OAuth</p></div></div>
+          <span class="state connected">Connected</span>
+        </div>
+        <div class="connection-actions"><button class="btn secondary" type="button" id="edit-connection"><span data-icon="external"></span>Edit connection</button><button class="btn tertiary" type="button"><span data-icon="refresh"></span>Discover tools</button></div>
+      </div>
+      <p><small>Connection management lives here, not in the account menu. The existing connection card layout is unchanged.</small></p>
+    </section>
+
+    <section class="view" id="view-skills">
+      <h1>Skills</h1>
+      <p>Publish guidance packages for the agents in this workspace.</p>
+      <section><div class="actions"><button class="btn primary" type="button"><span data-icon="upload"></span>Upload skill</button><button class="btn icon secondary tip" type="button" aria-label="Refresh releases" data-tip="Refresh"><span data-icon="refresh"></span></button></div></section>
+      <h2>Releases</h2>
+      <div class="row"><div><strong>banking-code-review v1</strong><p>Review PRs, diffs and specified code in banking or regulated systems.</p></div><div class="actions"><button class="btn secondary" type="button"><span data-icon="external"></span>Preview</button><button class="btn danger" type="button"><span data-icon="trash"></span>Delete</button></div></div>
+    </section>
+
+    <section class="view" id="view-controls">
+      <h1>Control specimen</h1>
+      <p>Only controls change. Page geometry, cards, spacing and the brand palette stay as they are.</p>
+      <div class="specimen">
+        <section>
+          <div class="specrow"><span class="key">Primary</span><button class="btn primary" type="button"><span data-icon="plus"></span>Create agent</button><button class="btn green" type="button"><span data-icon="plus"></span>New task</button><button class="btn primary" type="button" disabled>Disabled</button></div>
+          <div class="specrow"><span class="key">Secondary</span><button class="btn secondary" type="button"><span data-icon="external"></span>Preview skill</button><button class="btn icon secondary tip" type="button" aria-label="Refresh" data-tip="Refresh"><span data-icon="refresh"></span></button></div>
+          <div class="specrow"><span class="key">Tertiary</span><button class="btn tertiary" type="button"><span data-icon="close"></span>Cancel</button><button class="btn icon tertiary tip" type="button" aria-label="Close" data-tip="Close"><span data-icon="close"></span></button></div>
+          <div class="specrow"><span class="key">Danger</span><button class="btn danger" type="button"><span data-icon="trash"></span>Delete release</button></div>
+          <div class="specrow"><span class="key">Density</span><button class="btn secondary sm" type="button">Small 28</button><button class="btn secondary" type="button">Default 32</button><button class="btn secondary" type="button" style="height:36px">Large 36</button></div>
+          <div class="specrow"><span class="key">Inputs</span><input class="field" placeholder="Text input" aria-label="Specimen input"><span class="selwrap"><select aria-label="Specimen select"><option>All statuses</option><option>Running</option></select><span class="chev" data-icon="chevron"></span></span></div>
+          <div class="specrow"><span class="key">Activity</span><span class="activity"><span class="dots"><i></i><i></i><i></i></span>Working</span><span class="pill completed">Completed</span><span class="pill failed">Failed</span></div>
+        </section>
+      </div>
+      <p><small>At 375px, every interactive control has a minimum 44px touch target.</small></p>
+    </section>
+  </main>
+</div>
+
+<div class="scrim" id="dialog-scrim" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <div class="dialog-head"><div><h2 id="dialog-title">GitHub Sync connection</h2><p>api.githubcopilot.com/mcp · OAuth</p></div><button class="btn icon tertiary tip" type="button" aria-label="Close dialog" data-tip="Close" id="close-dialog"><span data-icon="close"></span></button></div>
+    <div style="margin-bottom:14px"><span class="state connected">Connected</span></div>
+    <label>Read-only GitHub token<input class="field" type="password" autocomplete="off" placeholder="Token"></label>
+    <label>Refresh token <span style="font-weight:400">(optional)</span><input class="field" type="password" autocomplete="off"></label>
+    <div class="dialog-foot"><button class="btn primary" type="button"><span data-icon="check"></span>Save</button><button class="btn danger" type="button"><span data-icon="close"></span>Disconnect</button><span class="spacer"></span><button class="btn tertiary" type="button" id="cancel-dialog">Cancel</button></div>
+  </div>
+</div>
+
+<script>
+const paths={
+  plus:"M12 5v14M5 12h14",refresh:"M20 8a8 8 0 0 0-14-2L3 9m0-5v5h5M4 16a8 8 0 0 0 14 2l3-3m0 5v-5h-5",
+  send:"m3 4 18 8-18 8 3-7 9-1-9-1z",upload:"M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  close:"m6 6 12 12M18 6 6 18",chevron:"m9 5 7 7-7 7",external:"M13 4h7v7M20 4l-10 10M10 6H5v13h13v-5",
+  check:"m5 12 4 4L19 6",download:"M12 3v12m-5-5 5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2",
+  trash:"M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",attach:"M21 11.5 12.5 20a5 5 0 0 1-7-7l8-8a3.5 3.5 0 0 1 5 5l-8 8a1.5 1.5 0 0 1-2-2l7-7",
+  agent:"M12 2.5 21 8v9l-9 5-9-5V8zM3 8l9 5 9-5M12 13v9M7.5 5.5l9 5",plug:"M8 3v5m8-5v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v3",
+  logout:"M10 4H4v16h6M14 8l4 4-4 4M8 12h10"
+};
+const icon=name=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[name]+'"/></svg>';
+const $=s=>document.querySelector(s);
+const agents=[
+  {id:"general",name:"General Agent",version:2,model:"k3.1-pro",running:false},
+  {id:"code",name:"Code Assistant",version:9,model:"MiniMax-M4",running:true},
+  {id:"review",name:"Release Reviewer",version:4,model:"MiniMax-M4",running:false},
+  {id:"docs",name:"Docs Writer",version:1,model:"k3.1-pro",running:false}
+];
+function avatar(a,extra=""){
+  let h=0;for(const c of a.id)h=(h*31+c.charCodeAt(0))>>>0;h%=360;
+  return '<span class="avatar" aria-hidden="true" style="background:linear-gradient(140deg,hsl('+h+' 72% 52%),hsl('+((h+24)%360)+' 68% 40%));'+extra+'">'+a.name[0].toUpperCase()+'</span>';
+}
+function activity(){return '<span class="activity"><span class="dots"><i></i><i></i><i></i></span>Working</span>'}
+$("#agent-cards").innerHTML=agents.map(a=>'<a class="row agent-card" href="#thread"><div class="agent-id">'+avatar(a)+'<div class="agent-text"><strong>'+a.name+'</strong><span>v'+a.version+' · '+a.model+'</span></div></div>'+(a.running?'<div>'+activity()+'</div>':'')+'</a>').join("");
+$("#agent-options").innerHTML=agents.map((a,i)=>'<button type="button" role="option" aria-selected="'+(i===0)+'" data-index="'+i+'">'+avatar(a)+'<span class="who"><b>'+a.name+'</b><small>'+a.model+'</small></span></button>').join("");
+$("#message-avatar").outerHTML=avatar(agents[1]);
+document.querySelectorAll("[data-icon]").forEach(el=>el.outerHTML=icon(el.dataset.icon));
+
+function closeAccount(){$("#account-menu").hidden=true;$("#account-button").setAttribute("aria-expanded","false")}
+$("#account-button").addEventListener("click",()=>{const open=$("#account-menu").hidden;$("#account-menu").hidden=!open;$("#account-button").setAttribute("aria-expanded",String(open))});
+function route(name){
+  document.querySelectorAll(".view").forEach(v=>v.classList.toggle("on",v.id==="view-"+name));
+  document.querySelectorAll("nav a").forEach(a=>a.classList.toggle("active",a.dataset.route===name));
+  closeAccount();
+}
+document.querySelectorAll("[data-route]").forEach(el=>el.addEventListener("click",e=>{e.preventDefault();route(el.dataset.route)}));
+function closeDialog(){$("#dialog-scrim").hidden=true;$("#open-dialog").focus()}
+function openDialog(){$("#dialog-scrim").hidden=false;$("#close-dialog").focus()}
+$("#open-dialog").addEventListener("click",openDialog);
+$("#edit-connection").addEventListener("click",openDialog);
+$("#close-dialog").addEventListener("click",closeDialog);
+$("#cancel-dialog").addEventListener("click",closeDialog);
+$("#dialog-scrim").addEventListener("click",e=>{if(e.target===$("#dialog-scrim"))closeDialog()});
+function showPicker(){$("#agent-menu").hidden=false;$("#agent-options button").forEach(b=>b.setAttribute("aria-selected","false"));$("#agent-options button").setAttribute("aria-selected","true")}
+$("#mention-button").addEventListener("click",showPicker);
+$("#draft").addEventListener("input",e=>{if(e.target.value.includes("@"))showPicker()});
+$("#draft").addEventListener("keydown",e=>{
+  const options=[...document.querySelectorAll("#agent-options button")];
+  let index=options.findIndex(b=>b.getAttribute("aria-selected")==="true");
+  if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+    e.preventDefault();$("#agent-menu").hidden=false;index=(index+(e.key==="ArrowDown"?1:-1)+options.length)%options.length;
+    options.forEach((b,i)=>b.setAttribute("aria-selected",String(i===index)));
+  }else if(e.key==="Enter"&&!$("#agent-menu").hidden&&index>=0){
+    e.preventDefault();$("#draft").value+=" @"+agents[index].name+" ";$("#agent-menu").hidden=true;$("#draft").focus();
+  }else if(e.key==="Escape"){$("#agent-menu").hidden=true;$("#draft").focus()}
+});
+document.querySelectorAll("[data-era]").forEach(b=>b.addEventListener("click",()=>{
+  document.body.dataset.era=b.dataset.era;
+  document.querySelectorAll("[data-era]").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));
+}));
+document.querySelectorAll("[data-width]").forEach(b=>b.addEventListener("click",()=>{
+  const width=Number(b.dataset.width);
+  document.body.style.width=width+"px";document.body.style.margin="0 auto";
+  document.querySelectorAll("[data-width]").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));
+}));
+document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeAccount();if(!$("#dialog-scrim").hidden)closeDialog()}});
+document.addEventListener("click",e=>{if(!e.target.closest(".account"))closeAccount()});
+const previewParams=new URLSearchParams(location.search);
+if(previewParams.get("era")==="current")document.querySelector('[data-era="current"]').click();
+if(previewParams.has("view"))route(previewParams.get("view"));
+if(previewParams.get("menu")==="1"){$("#account-menu").hidden=false;$("#account-button").setAttribute("aria-expanded","true")}
+if(previewParams.get("dialog")==="1")openDialog();
+if(previewParams.get("picker")==="1")showPicker();
+if(previewParams.get("width"))document.querySelector('[data-width="'+previewParams.get("width")+'"]')?.click();
+</script>
+</body>
+</html>

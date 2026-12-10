@@ -76,21 +76,21 @@ The task list and thread MUST show status and usage. The thread exposes tool rec
 #### Scenario: Multiple runs and duplicate or incomplete reports
 
 - **WHEN** a thread spans multiple runs and some call reports arrive more than once or have missing fields
-- **THEN** each call counts once. If nothing was reported, the interface displays the localized “Not reported” label. If the available data is incomplete, both the task table and the task thread mark the known total with the localized “Partially reported” label. Waiting and refreshing preserve the counts.
+- **THEN** each call counts once. Available counts appear as numbers without a partial-report label. Missing values display an em dash. Reported zeros remain numeric. Waiting and refreshing preserve the counts.
 
 ### Requirement: Workspace call metering and cost
 
-The platform MUST display model request counts, deduplicated receipts received, priceable receipt counts, tool call counts aggregated by task, input and output tokens, and estimated USD cost for tasks visible to the current account in the workspace, by task and by model. The estimate must show its basis and be distinguishable from the subscription bill. Calls with missing usage or unknown rates are marked unpriced. Mixed results show how many calls the estimate covers.
+The platform MUST display model request counts, deduplicated receipts received, priceable receipt counts, tool call counts aggregated by task, input and output tokens, and estimated USD cost for tasks visible to the current account in the workspace, by task and by model. The estimate must show its basis and be distinguishable from the subscription bill. The interface displays an em dash for a cost without a known amount. Mixed results show how many calls the estimate covers.
 
 #### Scenario: Model timeout, retry and historical metering
 
 - **WHEN** a model request receives no valid receipt and a subsequent retry receives one, or the user inspects a historical task that predates request logging
-- **THEN** the two recorded requests and one receipt are counted separately. Pricing uses reported usage and known rates. Users can identify these counts in workspace, task and model details. Incomplete historical log coverage is explicitly labeled so that missing records do not appear as zero requests.
+- **THEN** the two recorded requests and one receipt are counted separately. Pricing uses reported usage and known rates. Users can identify these counts in workspace, task and model details. An absent historical request count appears as an em dash, distinct from a known zero.
 
 #### Scenario: Only some requests report usage after a retry in the same thread
 
 - **WHEN** the first model request times out and the retry's receipt reports 11 input tokens and 2 output tokens
-- **THEN** the task list, task thread and workspace totals include the 13 known tokens contributed by this task and mark its usage as partially reported. They show usage as not reported when no token counts are known. Each receipt covers only requests in its own run.
+- **THEN** the task list, task thread and workspace totals include the 13 known tokens contributed by this task without a partial-report label. They show an em dash when no token counts are known. Each receipt covers only requests in its own run.
 
 #### Scenario: Historical receipts and cache discounts
 
@@ -105,7 +105,7 @@ The platform MUST display model request counts, deduplicated receipts received, 
 #### Scenario: Inspect cache coverage and historical costs
 
 - **WHEN** a thread contains calls made across a rate change and some receipts omit cache counts
-- **THEN** each receipt uses its original bound connection rates. Workspace, thread and per-model totals expose known cache-hit and cache-miss input tokens with partial coverage where applicable. Missing data is distinct from reported zero. Cost labels identify estimates and use provider-neutral text in both languages.
+- **THEN** each receipt uses its original bound connection rates. Workspace, thread and per-model totals expose known cache-hit and cache-miss input tokens without partial-report captions. Missing data is distinct from reported zero. Cost labels identify estimates and use provider-neutral text in both languages.
 
 ### Requirement: Workspace navigation consistent with the prototype
 
@@ -421,3 +421,16 @@ The platform SHALL associate requests and receipts with the executing turn, its 
 
 - **WHEN** a member reopens a thread that received responses from two connections
 - **THEN** the execution log distinguishes the two turns and their models. The usage breakdown and totals include their respective reported tokens exactly once, retaining existing unknown-price and missing-receipt indications.
+
+### Requirement: Follow web addresses from conversation text
+The workspace SHALL render explicit HTTP and HTTPS addresses in displayed member and Agent text as accessible links. It SHALL preserve the surrounding text, punctuation, keyboard access and the original message. Each external link SHALL safely open the intended destination. User-provided markup and non-web schemes SHALL remain inert.
+
+#### Scenario: Open a URL from a task conversation
+
+- **WHEN** a member reads a prompt, an assistant response, a synchronized comment or a delegated result containing a web address
+- **THEN** the displayed URL is actionable, surrounding punctuation stays outside its destination, and original content remains safely escaped
+
+#### Scenario: Inspect a connected server or summary
+
+- **WHEN** a member views a connection endpoint or expands text with a web address
+- **THEN** an HTTP or HTTPS URL remains reachable by keyboard and an unsafe scheme cannot create an executable link

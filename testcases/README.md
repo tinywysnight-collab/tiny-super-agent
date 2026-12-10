@@ -12,6 +12,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| refine-workspace-ui | [Workspace controls and identity](refine-workspace-ui.md) | Accessible actions, shared conversation colors, model selection and localized activity |
 | redesign-mcp-connections | [Connections management](redesign-mcp-connections.md) | Bilingual server registration, in-button discovery progress, results and draft preservation |
 | configure-model-pricing-and-cache-usage | [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) | Rate edits, historical estimates and cache reporting in both languages |
 | add-http-mcp-connections | [HTTP MCP connections](add-http-mcp-connections.md) | Discovery, per-member credentials, private PR reads, polling, approvals and conversation progress |

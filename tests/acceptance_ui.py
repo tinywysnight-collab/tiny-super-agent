@@ -463,7 +463,7 @@ def test_visible_login_error_switches_language(page):
 def test_thread_live_progress_follows_execution(page, store):
     task = enqueue(store, "Read the project")
     login(page, "thread/" + task["thread_id"])
-    progress = page.locator(".thread-dock .run-progress")
+    progress = page.locator("#messages .run-progress")
     expect(progress).to_contain_text("Queued")
     run = store.claim()
     store.trace(run, "model_request", {"model": "glm-5.4"})
@@ -547,9 +547,11 @@ def test_partial_usage_in_task_row_and_thread(page, store):
     store.finish(run, "completed", "Done")
     login(page, "tasks")
     row = page.locator("[data-task-row]").filter(has_text="partial weather")
-    expect(row).to_contain_text("100 · Partially reported")
+    expect(row).to_contain_text("100")
+    expect(row).not_to_contain_text("Partially reported")
     row.get_by_role("link").click()
-    expect(page.locator("#usage")).to_contain_text("100 · Partially reported")
+    expect(page.locator("#usage")).not_to_contain_text("Partially reported")
+    expect(page.locator("#usage .metrics")).to_contain_text("100")
 
 
 def test_workspace_usage_only_requested_on_task_list(page, store):
@@ -648,6 +650,8 @@ def test_invited_accounts_and_windows_share_replies(base, browser, store):
     first.locator("#composer").press("Enter")
     card = second.locator(".timeline .task-card").filter(has_text="Weather today")
     expect(card).to_have_count(1)
+    expect(second.locator(".user-turn").filter(has_text="Weather today").locator("div")).to_have_css("background-color", "rgb(232, 246, 237)")
+    expect(card.locator("..")).to_have_css("background-color", "rgb(244, 245, 247)")
     card.click()
     roster = second.locator("#thread-members")
     expect(roster).to_be_visible()
@@ -696,6 +700,7 @@ def test_invited_accounts_and_windows_share_replies(base, browser, store):
     feed = colleague.locator(".timeline .exchange")
     expect(feed).to_have_count(1)
     expect(feed.locator(".user-turn small")).to_contain_text("owner")
+    expect(feed.locator(".user-turn > div")).to_have_css("background-color", "rgb(237, 245, 253)")
     feed.locator(".task-card").click()
     expect(colleague.locator("#invite-thread")).to_have_count(0)
     expect(colleague.locator("#thread-members li")).to_have_count(2)
@@ -717,6 +722,13 @@ def test_invited_accounts_and_windows_share_replies(base, browser, store):
         expect(messages.locator(".message-sender")).to_have_text(
             ["owner", "General Agent", "river", "General Agent"]
         )
+        member_messages = tab.locator("#messages article.user")
+        own, peer = (1, 0) if tab == colleague else (0, 1)
+        expect(member_messages.nth(own)).to_have_css("background-color", "rgb(232, 246, 237)")
+        expect(member_messages.nth(peer)).to_have_css("background-color", "rgb(237, 245, 253)")
+        expect(tab.locator("#messages article.assistant").first).to_have_css("background-color", "rgb(244, 245, 247)")
+    if folder := os.environ.get("AGENTOS_UI_SCREENSHOTS"):
+        second.locator("#messages").screenshot(path=Path(folder) / "actual-authors.png")
     expect(second.locator("#composer")).to_have_value("Keep my draft")
     expect(second.locator("#composer")).to_be_focused()
     assert second.locator("#composer").evaluate("el => el.selectionStart") == 4
@@ -954,8 +966,8 @@ def test_agent_rename_across_windows_preserves_selection_and_history(browser, ba
         if locale == "zh-CN":
             editor.locator("#account-toggle").click()
             editor.locator("#locale").select_option(locale)
-        expect(editor.locator('a.row[href="#agent/general"]')).to_contain_text("出行助手")
-        editor.locator('a.row[href="#agent/general"]').click()
+        expect(editor.locator('a.agent-card[href="#agent/general"]')).to_contain_text("出行助手")
+        editor.locator('a.agent-card[href="#agent/general"]').click()
         expect(editor.locator("h1")).to_have_text("出行助手")
         editor.locator("#router-link").click()
         expect(editor.locator(".timeline .task-card footer").first).to_contain_text("出行助手")
@@ -1085,6 +1097,9 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     expect(weather_card.locator(".child-answer")).to_contain_text("teammate 已回复")
     other_weather = other.locator(f'[data-child-thread="{weather["thread_id"]}"]')
     expect(other_weather.locator(".child-answer")).to_contain_text("teammate replied")
+    expect(repo_card.locator(".child-result")).to_have_css("background-color", "rgb(244, 245, 247)")
+    expect(weather_card.locator(".child-answer")).to_have_css("background-color", "rgb(232, 246, 237)")
+    expect(other_weather.locator(".child-answer")).to_have_css("background-color", "rgb(237, 245, 253)")
     expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
     expect(other_weather.locator(".child-answer time")).to_be_visible()
     expect(other_weather).not_to_contain_text("Which city?")
@@ -1109,6 +1124,7 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     expect(repo_card.locator(".child-result .message-sender")).to_have_text("Repository")
     expect(repo_card.locator(".child-answer .message-sender")).to_contain_text("teammate")
     result = repo_card.locator(".child-result .message-body")
+    assert_plain_action(repo_card.locator(".child-result .reply-disclosure"))
     expect(repo_card.get_by_role("button", name="收起")).to_have_attribute("aria-expanded", "true")
     repo_card.get_by_role("button", name="收起").click()
     assert result.evaluate("e => Math.abs(e.clientHeight - 3 * parseFloat(getComputedStyle(e).lineHeight)) < 2")
@@ -1168,7 +1184,7 @@ def test_brand_views(page, store, base, width, language):
             page.screenshot(path=path, animations="disabled")
 
     inspect_view("login", "#login-submit")
-    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(35, 133, 0)")
+    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(4, 115, 234)")
     expect(page.locator("body")).to_have_css("background-color", "rgb(246, 246, 246)")
     page.locator("[name=username]").fill("owner")
     page.locator("[name=password]").fill("test-only")
@@ -1330,7 +1346,7 @@ def test_brand_language_switch_keeps_thread_and_draft(page, store):
 def test_brand_blue_and_green_roles(page, store):
     enqueue(store, "Review today's tasks")
     page.goto("/")
-    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(35, 133, 0)")
+    expect(page.locator("#login-submit")).to_have_css("background-color", "rgb(4, 115, 234)")
     assert "rgb(0, 166, 71)" in page.locator(".login").evaluate("el => getComputedStyle(el).backgroundImage")
     login(page, "router")
     expect(page.locator("#router-link")).to_have_css("color", "rgb(27, 102, 0)")
@@ -1619,7 +1635,7 @@ def test_thread_timeline_promotes_updated_conversation(page, store):
 
 
 @pytest.mark.usefixtures("demo_tools")
-def test_mention_rows_use_initials_and_names_only(page, store):
+def test_mention_rows_show_agent_identity_and_model(page, store):
     page.set_viewport_size({"width": 390, "height": 844})
     owner = {"id": "owner", "ws": "workspace"}
     base_agent = store.agents(owner)[0]
@@ -1630,9 +1646,10 @@ def test_mention_rows_use_initials_and_names_only(page, store):
     candidates = page.locator("#suggestions")
     option = candidates.get_by_role("button", name=name, exact=True)
     expect(option).to_be_visible()
-    expect(option.locator('[aria-hidden=true]')).to_have_text("旅")
-    expect(candidates.get_by_role("button", name="General Agent", exact=True).locator('[aria-hidden=true]')).to_have_text("G")
-    expect(option).to_have_text("旅" + name)
+    expect(option.locator('.agent-identity')).to_have_text("旅")
+    expect(candidates.get_by_role("button", name="General Agent", exact=True).locator(".agent-identity")).to_have_text("G")
+    expect(option.locator("b")).to_have_text(name)
+    expect(option.locator("small")).to_have_text(base_agent["effective_model"])
     assert candidates.evaluate("el => el.getBoundingClientRect().right <= innerWidth")
     if folder := os.environ.get("AGENTOS_BRAND_SCREENSHOTS"):
         candidates.screenshot(path=Path(folder) / "agent-mentions-390.png")
@@ -1772,6 +1789,12 @@ def test_pr_thread_reload_with_previous_review_module_in_browser_cache(page, sto
     expect(page.locator("#notice")).to_be_hidden()
 
 
+def assert_plain_action(control):
+    expect(control.locator("svg")).to_have_count(0)
+    expect(control).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(control).to_have_css("border-top-style", "none")
+
+
 @pytest.mark.parametrize("width", [390, 1280])
 def test_thread_reply_preview_and_sender(page, store, width):
     page.set_viewport_size({"width": width, "height": 844})
@@ -1790,10 +1813,20 @@ def test_thread_reply_preview_and_sender(page, store, width):
     expect(page.get_by_role("link", name="View pull request")).to_have_attribute("href", "https://github.com/demo/billing/pull/17")
     reply = page.locator("article.assistant").first
     expect(reply.locator(".message-sender")).to_have_text("General Agent")
+    jump = page.locator("#jump-log")
+    assert_plain_action(jump)
+    jump.press("Enter")
+    expect(page.locator("#execution-log > summary")).to_be_focused()
+    expect(page.locator("#execution-log")).to_have_attribute("open", "")
+    page.locator("#execution-log > summary").press("Enter")
+    expect(page.locator("#execution-log")).not_to_have_attribute("open", "")
+    assert_plain_action(reply.locator(".reply-disclosure"))
     more = reply.get_by_role("button", name="Show more")
     expect(reply.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
     reply.get_by_role("button", name="Show less").click()
     expect(more).to_have_attribute("aria-expanded", "false")
+    if folder := os.environ.get("AGENTOS_UI_SCREENSHOTS"):
+        page.locator("#messages").screenshot(path=Path(folder) / f"reply-disclosure-{width}.png")
     body = reply.locator(".message-body")
     assert body.evaluate("el => Math.abs(el.clientHeight - 3 * parseFloat(getComputedStyle(el).lineHeight)) < 2")
     more.focus()
@@ -1835,13 +1868,31 @@ def test_model_connection_editor(page, monkeypatch):
     form.locator("[name=cached_rate]").fill("0")
     form.locator("[name=default]").check()
     form.get_by_role("button").click()
-    page.get_by_text("Local Qwen · qa-qwen", exact=False).first.click()
+    page.locator(".model-card summary").filter(has_text="Local Qwen").first.click()
     expect(page.locator(".model-connection").first.locator("[name=api_key]")).to_have_value("")
     form.get_by_text("Pricing (optional)", exact=False).click()
     expect(form.locator("[name=input_rate]")).to_have_value("1.4")
     expect(form.locator("[name=cached_rate]")).to_have_value("0")
     expect(form.locator("[name=output_rate]")).to_have_value("")
     expect(page.get_by_text("API key configured", exact=False)).to_be_visible()
+    # Exercise a newer editor with the deployed API's original definition schema.
+    policy_fields = {"fallback_model_connection", "history_budget_fraction"}
+
+    def original_definitions(route):
+        response = route.fetch()
+        route.fulfill(response=response, json=[
+            {key: value for key, value in agent.items() if key not in policy_fields}
+            for agent in response.json()
+        ])
+
+    def save_definition(route):
+        if route.request.method == "PUT" and policy_fields.intersection(route.request.post_data_json):
+            route.fulfill(status=422, json={"error": "invalid_input"})
+        else:
+            route.continue_()
+
+    page.route("**/api/agents", original_definitions)
+    page.route("**/api/agents/general", save_definition)
     page.goto("/#edit/general")
     choice = page.locator("[name=model_connection]")
     choice.select_option(label="Local Qwen · qa-qwen")
@@ -1870,13 +1921,15 @@ def test_cache_receipts_in_thread_and_workspace(page, store):
     for view in ("thread/" + task["thread_id"], "tasks"):
         page.goto("/#" + view)
         metrics = page.locator(".metrics").first
-        expect(metrics.get_by_text("Cache-hit input tokens").locator("..")).to_contain_text("0 · Partially reported")
-        expect(metrics.get_by_text("Cache-miss input tokens").locator("..")).to_contain_text("120 · Partially reported")
+        expect(metrics.get_by_text("Cache-hit input tokens").locator("..")).to_contain_text("0")
+        expect(metrics.get_by_text("Cache-miss input tokens").locator("..")).to_contain_text("120")
         row = page.get_by_role("row").filter(has=page.get_by_role("cell", name="sample", exact=True))
-        expect(row).to_contain_text("Unpriced")
+        expect(row.locator("td").last).to_have_text("—")
+        expect(metrics).not_to_contain_text("Partially reported")
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.get_by_role("columnheader", name="缓存命中输入 token")).to_be_visible()
+    expect(page.locator(".view")).not_to_contain_text("部分上报")
 
 
 def test_thread_shows_why_parent_kept_the_assignment(page, store):
@@ -1893,3 +1946,193 @@ def test_thread_shows_why_parent_kept_the_assignment(page, store):
     page.locator("#locale").select_option("zh-CN")
     expect(log).to_contain_text("原助手继续处理")
     expect(log).to_contain_text("子助手无法读取父会话的文件")
+
+
+@pytest.mark.parametrize("width", [1440, 768, 375])
+def test_refined_controls_and_activity(page, store, width, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from agentos.pr_tracking import save_sync_token
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    page.set_viewport_size({"width": width, "height": 900})
+    owner = {"id": "owner", "ws": "workspace"}
+    store.save_agent(owner, store.agents(owner)[0] | {"name": "Code Assistant"}, None)
+    save_sync_token(store, owner, "fixture-only")
+    task = enqueue(store, "Compare stock and delivery")
+    run = store.claim()
+    store.model_call(run, "sample-response", "Inventory model", 16384, 843, 9550)
+    login(page, "agents")
+    agent = page.locator("[data-agent-card=general]")
+    expect(agent.locator(".agent-identity")).to_have_text("G")
+    expect(agent.locator(".progress-dots i")).to_have_count(3)
+    expect(page.locator(".agent-card").filter(has_text="Code Assistant").locator(".progress-dots")).to_have_count(0)
+    assert contrast(agent.locator(".agent-identity")) >= 4.5
+    avatar_color = agent.locator(".agent-identity").evaluate("el => getComputedStyle(el).backgroundColor")
+    create = page.locator("#new-agent")
+    assert create.bounding_box()["height"] == (44 if width == 375 else 32)
+    expect(create.locator("svg")).to_have_count(1)
+    assert contrast(create) >= 4.5
+    expect(create).to_have_css("background-color", "rgb(4, 115, 234)")
+    if folder := os.environ.get("AGENTOS_UI_SCREENSHOTS"):
+        page.screenshot(path=Path(folder) / f"agents-{width}.png")
+    page.goto("/#tasks")
+    expect(page.locator("[data-task-row] .progress-dots i")).to_have_count(3)
+    expect(page.locator("#task-filter")).to_have_css("appearance", "none")
+    page.goto("/#thread/" + task["thread_id"])
+    expect(page.locator("#messages .run-progress")).to_be_visible()
+    expect(page.locator("#compose .progress-dots i")).to_have_count(3)
+    if folder:
+        page.screenshot(path=Path(folder) / f"thread-{width}.png")
+    page.emulate_media(reduced_motion="reduce")
+    expect(page.locator("#compose .progress-dots i").first).to_have_css("animation-name", "none")
+    store.finish(run, "completed", "Delivery arrives Monday.")
+    expect(page.locator("#messages .assistant")).to_contain_text("Delivery arrives Monday.")
+    expect(page.locator(".progress-dots")).to_have_count(0)
+    expect(page.locator("#messages .assistant .agent-identity")).to_have_css("background-color", avatar_color)
+    expect(page.locator(".metrics .usage-cost")).to_contain_text("Estimated cost")
+    if folder:
+        page.locator(".metrics").screenshot(path=Path(folder) / f"usage-{width}.png")
+    page.goto("/#router")
+    page.locator("#composer").fill("@")
+    row = page.locator("[data-mention=general]")
+    expect(row.locator(".agent-identity")).to_have_css("background-color", avatar_color)
+    expect(row.locator("small")).not_to_be_empty()
+    page.locator("#composer").press("ArrowDown")
+    expect(row).to_be_focused()
+    expect(row.locator(".mention-tick")).to_be_visible()
+    if folder:
+        page.screenshot(path=Path(folder) / f"mention-{width}.png")
+    page.keyboard.press("Escape")
+    if width == 375:
+        page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    account = page.locator(".account aside")
+    expect(account.locator("#sync-settings")).to_have_count(0)
+    expect(account.locator("#logout svg")).to_have_count(1)
+    if folder:
+        page.screenshot(path=Path(folder) / f"account-{width}.png")
+    account.get_by_role("link", name="Connections").click()
+    page.locator("[data-sync-settings]").click()
+    dialog = page.locator("#sync-dialog")
+    expect(dialog.locator(".connection-state.connected")).to_be_visible()
+    assert contrast(dialog.locator("[data-disconnect]")) >= 4.5
+    assert dialog.locator("[data-disconnect]").bounding_box()["x"] < dialog.locator(".primary-action").bounding_box()["x"]
+    expect(dialog.locator("[data-close] svg")).to_be_visible()
+    assert contrast(dialog.locator("[data-close]"), "borderTopColor") >= 3
+    assert contrast(dialog.locator(".primary-action")) >= 4.5
+    if folder:
+        page.screenshot(path=Path(folder) / f"polling-{width}.png")
+    page.keyboard.press("Escape")
+    expect(page.locator("[data-sync-settings]")).to_be_focused()
+    page.locator("[data-sync-settings]").click()
+    dialog.locator("[data-close]").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("[data-sync-settings]")).to_be_focused()
+
+    for name, model, default in [
+        ("Local workspace", "local / workspace-chat", True),
+        ("Cloud assistant", "hosted / general-instruct", False),
+    ]:
+        response = page.request.post("/api/model-connections", headers={"X-Workspace-Request": "1"}, data={
+            "name": name, "model": model, "base_url": "https://fixture.example/v1",
+            "default": default, "input_rate": 1.5,
+        })
+        assert response.ok
+    page.goto("/#models")
+    summaries = page.locator("details.model-card > summary")
+    expect(summaries.filter(has_text="Local workspace").locator(".model-default")).to_be_visible()
+    expect(summaries.filter(has_text="Cloud assistant")).to_contain_text("hosted / general-instruct")
+    assert not page.evaluate("document.body.scrollWidth > innerWidth")
+    if folder:
+        page.screenshot(path=Path(folder) / f"models-{width}.png")
+    summaries.filter(has_text="Cloud assistant").press("Enter")
+    editor = page.locator(".model-card[open] form").first
+    editor.get_by_text("Pricing (optional)").click()
+    expect(editor.locator("[name=input_rate]")).to_have_value("1.5")
+
+
+def test_conductor_display_name_and_existing_route(page, store):
+    task = enqueue(store, "Router controls test")
+    login(page, "router")
+    for language, name in [("en", "Conductor"), ("zh-CN", "协调助手")]:
+        if language != "en":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(language)
+        expect(page.locator("#router-link")).to_have_text(name)
+        expect(page.locator(".hero h1")).to_have_text(name)
+        expect(page.locator(".router-turn strong").first).to_have_text(name)
+        expect(page.locator("#conversation-tree > strong")).to_have_text(name)
+        expect(page.locator("#composer")).to_have_attribute("placeholder", re.compile(name))
+        page.goto("/#thread/" + task["thread_id"])
+        expect(page.locator(".thread-content a[href='#router']").first).to_contain_text(name)
+        expect(page.locator(".thread-content h1")).to_have_text("Router controls test")
+        page.locator(".thread-content a[href='#router']").first.click()
+        expect(page).to_have_url(re.compile("#router$"))
+
+
+def test_workspace_static_urls_change_with_asset_content(page):
+    """A fresh document must not reuse an older cached stylesheet or module."""
+    import hashlib
+
+    page.goto("/")
+    assets = Path(__file__).resolve().parents[1] / "src/agentos/static"
+    urls = page.locator("link[rel=stylesheet],script[type=module]").evaluate_all(
+        "nodes => nodes.map(n => n.getAttribute('href') || n.getAttribute('src'))"
+    )
+    urls.extend(re.findall(r'from "(\./[^"]+)"', (assets / "workspace.js").read_text()))
+    for url in urls:
+        path = urlsplit(url)
+        content = (assets / Path(path.path).name).read_bytes()
+        assert path.query == "v=" + hashlib.sha256(content).hexdigest()[:12], url
+        response = page.request.get("/assets/" + Path(path.path).name + "?" + path.query)
+        assert response.ok and response.body() == content
+
+
+def test_http_urls_in_conversations_are_clickable_without_altering_text(page, store):
+    pr = "https://github.com/demo/project/pull/2?x=1&y=2#discussion"
+    ref = "http://example.test/wiki/API_(v2)"
+    prompt = f"请看{pr}，然后看 ({ref})."
+    task = enqueue(store, prompt)
+    run = store.claim()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+                   (run["task"], run["id"], f"Source {ref}\nhttps://github.com/demo/project/pull/2"))
+    store.finish(run, "completed", f"<b>Result</b>: {ref}。 javascript:noop()")
+    login(page, "thread/" + task["thread_id"])
+    message = page.locator("article.user .message-body")
+    expect(message).to_have_text(prompt)
+    assert message.get_by_role("link").evaluate_all("links => links.map(a => a.getAttribute('href'))") == [pr, ref]
+    result = page.locator("article.assistant .message-body")
+    expect(result.get_by_role("link")).to_have_attribute("href", ref)
+    expect(result.get_by_role("link")).to_have_attribute("rel", "noopener noreferrer")
+    expect(result.locator("b")).to_have_count(0)
+    expect(page.locator("article.external .message-body a")).to_have_attribute("href", ref)
+    page.goto("/#router")
+    expect(page.locator(".user-turn a").first).to_have_attribute("href", pr)
+    expect(page.locator(".task-card a")).to_have_count(0)
+
+@pytest.mark.parametrize("width", [1440, 375])
+def test_refined_commands_have_button_surfaces(page, width):
+    page.set_viewport_size({"width": width, "height": 900})
+    login(page, "agents")
+    create = page.locator("#new-agent")
+    expect(create).to_have_css("background-color", "rgb(4, 115, 234)")
+    page.locator("[data-agent-card=general]").click()
+    edit = page.get_by_role("link", name="Edit", exact=True)
+    expect(edit).to_have_css("border-top-style", "solid")
+    expect(edit).to_have_css("text-decoration-line", "none")
+    assert edit.bounding_box()["height"] == (44 if width == 375 else 32)
+    if folder := os.environ.get("AGENTOS_UI_SCREENSHOTS"):
+        page.screenshot(path=Path(folder) / f"agent-detail-{width}.png")
+    edit.press("Enter")
+    expect(page.locator("#save-agent")).to_have_css("background-color", "rgb(4, 115, 234)")
+    page.goto("/#connections")
+    page.locator("[data-add-server]").click()
+    cancel = page.get_by_role("button", name="Cancel", exact=True)
+    expect(cancel).to_have_css("border-top-style", "solid")
+    assert contrast(cancel) >= 4.5 and contrast(cancel, "borderTopColor") >= 3
+    cancel.press("Enter")
+    expect(page.locator("#register-mcp")).to_be_hidden()
+    page.goto("/#router")
+    expect(page.locator("#send")).to_have_css("background-color", "rgb(4, 115, 234)")

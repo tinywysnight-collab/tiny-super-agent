@@ -1,17 +1,17 @@
 export function skillPage(releases, admin, t, esc, icon) {
   const upload = admin ? `<form id="skill-upload"><label class="skill-drop">${icon("upload")}
     <span id="skill-filename">${t("dropSkill")}</span><input type="file" id="skill-zip" name="archive" accept=".zip" required></label>
-    <button>${t("previewSkill")}</button><div id="skill-preview"></div></form>` : "";
+    <button class="secondary-action">${icon("eye")}${t("previewSkill")}</button><div id="skill-preview"></div></form>` : "";
   return `<h1>${t("skills")}</h1>${upload}<h2>${t("releases")}</h2><div id="skill-releases">` +
     (releases.map(r => `<article class="row"><div><strong>${esc(r.name)} v${r.version}</strong>
       <p>${esc(r.description)}</p></div></article>`).join("") || `<p>${t("noSkills")}</p>`) + "</div>";
 }
 
-export function previewContents(bundle, t, esc) {
+export function previewContents(bundle, t, esc, icon) {
   return `<h2>${esc(bundle.name)}</h2><p>${esc(bundle.description)}</p>` +
     Object.entries(bundle.files).map(([path, text]) =>
       `<details ${path === "SKILL.md" ? "open" : ""}><summary>${esc(path)}</summary><pre>${esc(text)}</pre></details>`
-    ).join("") + `<button name="publish" value="${esc(bundle.digest)}">${t("publishSkill")}</button>`;
+    ).join("") + `<button name="publish" class="primary-action" value="${esc(bundle.digest)}">${icon("upload")}${t("publishSkill")}</button>`;
 }
 
 export function skillChoices(releases, selected, t, esc) {

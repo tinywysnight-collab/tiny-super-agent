@@ -1,7 +1,7 @@
-import { copy } from "./strings.js?v=9";
-import { modelPage, modelSelector } from "./models.js?v=2";
-import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=6";
-import { skillPage, previewContents, skillChoices } from "./skills.js";
+import { copy } from "./strings.js?v=a62bb902447e";
+import { modelPage, modelSelector } from "./models.js?v=724aff008105";
+import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=da012e753724";
+import { skillPage, previewContents, skillChoices } from "./skills.js?v=c267f4798e5c";
 let mcpServers = [];
 let discovery = {};
 let skillReleases = [];
@@ -39,6 +39,14 @@ let pluginRequest = 0;
 let catalogDirty = false;
 let refreshingCatalog = false;
 const iconPaths = {
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2",
+  check: "m4 12 5 5L20 6",
+  logout: "M9 4H4v16h5 M9 12h12m-5-5 5 5-5 5",
+  globe: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M3 12h18 M12 3c-6 5-6 13 0 18 6-5 6-13 0-18",
+  eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12 M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  model: "m12 3 9 5-9 5-9-5z M3 12l9 5 9-5 M3 16l9 5 9-5",
+  edit: "m14 5 5 5M4 20l5-1L21 7l-5-5L4 14z",
+  unlink: "m3 3 18 18 M7 13l-2 2a3 3 0 0 0 4 4l2-2 M17 11l2-2a3 3 0 0 0-4-4l-2 2",
   externalLink: "M13 4h7v7 M20 4l-10 10 M10 6H5v13h13v-5",
   review: "M9 4h10v8 M6 4H4v16h8 M8 8h7 M8 12h3 M14 18l2 2 5-6",
   inbox: "M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5",
@@ -68,6 +76,20 @@ const icon = (name) =>
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
   iconPaths[name] +
   '"/></svg>';
+
+// Identity follows the immutable Agent ID across renames, views and locales.
+function agentAvatar(id, name) {
+  let hash = 0;
+  for (const letter of String(id)) hash = (Math.imul(31, hash) + letter.codePointAt(0)) >>> 0;
+  return '<span aria-hidden="true" class="agent-identity tone-' + (hash % 5) + '">' +
+    esc([...String(name).trim()][0]?.toLocaleUpperCase(locale) || "") + '</span>';
+}
+
+const progressDots = '<span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+const inFlight = state => ["queued", "running", "awaiting_children"].includes(state);
+function statusPill(state) {
+  return '<span class="pill ' + esc(state) + '">' + (inFlight(state) ? progressDots : '') + esc(t(state)) + '</span>';
+}
 
 const drafts = new Map();
 const mentions = new Map();
@@ -127,16 +149,36 @@ function messageTime(stamp, source) {
   const prefix = source === "publication" || source === "event" ? t(label) + " · " : "";
   return '<span class="message-time">' + prefix + taskTime(stamp, label) + '</span>';
 }
-function messageByline(sender, avatar, source, stamp, timeSource) {
+function messageByline(sender, avatar, source, stamp, timeSource, agentId) {
   const initial = [...(sender || "")][0]?.toLocaleUpperCase() || "";
-  return '<span class="message-byline"><span class="message-avatar" aria-hidden="true">' +
-    (avatar || esc(initial)) + '</span><strong class="message-sender">' + esc(sender) + '</strong>' +
+  return '<span class="message-byline">' + (agentId ? agentAvatar(agentId, sender) :
+    '<span class="message-avatar" aria-hidden="true">' + (avatar || esc(initial)) + '</span>') + '<strong class="message-sender">' + esc(sender) + '</strong>' +
     (source ? '<span class="message-source">' + esc(source) + '</span>' : "") +
     messageTime(stamp, timeSource) + '</span>';
 }
+// Escape the source in pieces so neither the prose nor the URL can supply markup.
+function linkedText(value) {
+  const text = String(value ?? "");
+  const urls = /https?:\/\/[^\s<>"'`，。；：！？、（）【】《》“”‘’]+/giu;
+  let html = "", cursor = 0;
+  for (const match of text.matchAll(urls)) {
+    let url = match[0].replace(/[.,!?;:]+$/u, "");
+    // Keep balanced parentheses in article names, and drop closing prose delimiters.
+    for (const [open, close] of [["(", ")"], ["[", "]"]]) {
+      let excess = url.split(close).length - url.split(open).length;
+      while (excess-- > 0 && url.endsWith(close)) url = url.slice(0, -1);
+    }
+    if (!URL.canParse(url)) continue;
+    html += esc(text.slice(cursor, match.index)) +
+      '<a class="inline-url" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(url) + '</a>';
+    cursor = match.index + url.length;
+  }
+  return html + esc(text.slice(cursor));
+}
+
 function messageBody(text, id, preview, latest = false) {
   return '<div class="message-body' + (preview ? ' reply-preview' : '') + '" id="' +
-    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + esc(text) + '</div>';
+    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + linkedText(text) + '</div>';
 }
 function githubMessage(d, m) {
   // The sync service appends the source link after the original body.
@@ -153,7 +195,7 @@ function githubMessage(d, m) {
   const link = source ? '<a class="source-link" href="' + esc(source[1]) + '" target="_blank" rel="noopener noreferrer">' +
     t(action ? "viewComment" : "viewPr") + icon("externalLink") + '</a>' : "";
   return '<article class="external ' + (action ? 'github-comment' : 'sync-event') + '">' + byline +
-    '<div class="message-body">' + esc(text) + revision + '</div>' + link +
+    '<div class="message-body">' + linkedText(text) + revision + '</div>' + link +
     reviewCard(action, t, esc, icon) + '</article>';
 }
 
@@ -161,8 +203,10 @@ function threadMessage(d, m, failedReasons, question) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
   const text = assistant && failedReasons.get(m.run) === m.text ? errorText(m.text) : m.text;
-  return '<article class="' + esc(m.role) + '">' +
-    messageByline(assistant ? agentName(d) : m.author_name, assistant ? icon("agent") : "", "", m.created, m.time_source) +
+  const authorStyle = m.author_agent_id ? " agent-authored" :
+    m.role === "user" && m.author_id === user.id ? " from-me" : "";
+  return '<article class="' + esc(m.role) + authorStyle + '">' +
+    messageByline(assistant ? agentName(d) : m.author_name, "", "", m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
     messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1)) +
     (m === question ? replyChoices(d.question_id, d.question_options) : "") + '</article>';
 }
@@ -200,11 +244,7 @@ function card(a, compact = false) {
     icon("file") +
     "<b>" +
     esc(a.title) +
-    '</b></div><span class="pill ' +
-    esc(a.status) +
-    '">' +
-    t(a.status) +
-    "</span>" +
+    '</b></div>' + statusPill(a.status) +
     (preview ? "<p>" + esc(preview) + "</p>" : "") +
     '<small class="publication">' + t("published") + ' · ' + taskTime(a.created, "published") + '</small>' +
     "<footer>" +
@@ -262,7 +302,7 @@ function renderPanel() {
           '" aria-pressed="' +
           (k === panelFilter) +
           '">' +
-          t(k === "all" ? "every" : k) +
+          icon({all:"threads", waiting:"clock", completed:"check"}[k]) + t(k === "all" ? "every" : k) +
           "</button>",
       )
       .join("") +
@@ -276,7 +316,7 @@ function renderPanel() {
     icon("layout") + t("chatMap") +
     "</summary><strong>" +
     icon("agent") +
-    " Super Agent</strong>" +
+    " " + t("router") + "</strong>" +
     [...tasks].sort((a, b) => (b.last_activity_at ?? b.created) - (a.last_activity_at ?? a.created))
       .map(
         (a) =>
@@ -311,15 +351,15 @@ function routerBody(a) {
         (!index || day(task.created) !== day(rows[index - 1].created)
           ? '<div class="chat-day">' + day(task.created) + "</div>"
           : "") +
-        '<div class="exchange"><div class="user-turn"><small>' +
+        '<div class="exchange"><div class="user-turn' + (task.owner === user.id ? ' from-me' : '') + '"><small>' +
         esc(task.creator_name) +
         " · " +
         taskTime(task.created, "published", true) +
         "</small><div>" +
-        esc(task.prompt || task.title) +
+        linkedText(task.prompt || task.title) +
         '</div></div><div class="router-turn"><i>' +
         icon("agent") +
-        "</i><div><strong>Super Agent</strong> " + taskTime(task.routing_time ?? task.created, "routingTime", true) + "<p>" +
+        "</i><div><strong>" + t("router") + "</strong> " + taskTime(task.routing_time ?? task.created, "routingTime", true) + "<p>" +
         ((task.routing || task.routing_failed ? "" : t("assigned") + " ") +
           esc(agentName(task))) +
         "</p>" +
@@ -330,7 +370,7 @@ function routerBody(a) {
   return (
     '<div class="hero"><span class="super-icon">' +
     icon("agent") +
-    "</span><div><h1>Super Agent</h1><p>" +
+    "</span><div><h1>" + t("router") + "</h1><p>" +
     t(path() === "new-task" ? "newTask" : "mainChat") +
     '</p></div><canvas width="520" height="240" aria-hidden="true"></canvas></div><div class="feed"><div class="timeline">' +
     (feed ||
@@ -353,7 +393,7 @@ function routerBody(a) {
     t("agent") +
     "</span></button>" +
     sendButton() +
-    '</div><div id="suggestions" hidden></div></form></div>'
+    '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
   );
 }
 function hasSelectedMention(text, mention) {
@@ -395,11 +435,10 @@ function suggestions() {
       (a) =>
         '<button type="button" data-mention="' +
         esc(a.id) +
-        '"><span class="member-avatar" aria-hidden="true">' +
-        esc([...a.name.trim()][0]?.toLocaleUpperCase(locale)) +
-        '</span><b title="' + esc(a.name) + '">' +
-        esc(a.name) +
-        "</b></button>",
+        '" aria-label="' + esc(a.name) + '">' + agentAvatar(a.id, a.name) +
+        '<span class="mention-identity"><b title="' + esc(a.name) + '">' + esc(a.name) +
+        '</b><small>' + esc(a.effective_model) + '</small></span><span class="mention-tick">' +
+        icon("check") + '</span></button>',
     )
     .join("");
   menu.hidden = !found.length;
@@ -460,35 +499,18 @@ function lang() {
 let summary = null;
 let taskFilter = "all";
 const fmt = (n) =>
-  n == null ? t("unknown") : Number(n).toLocaleString(locale);
+  n == null ? "—" : Number(n).toLocaleString(locale);
 const usd = (n) =>
   n == null
-    ? t("unpriced")
+    ? "—"
     : new Intl.NumberFormat(locale, {
         style: "currency",
         currency: "USD",
         maximumFractionDigits: 6,
         minimumFractionDigits: 2,
       }).format(n);
-function tokenCount(usage) {
-  return fmt(usage.total) + (usage.partial ? " · " + t("partial") : "");
-}
-function cacheCount(count, partial) {
-  return fmt(count) + (count != null && partial ? " · " + t("partial") : "");
-}
 function requestCount(count, complete) {
-  if (complete) return fmt(count);
-  return count ? fmt(count) + " · " + t("partial") : t("unknown");
-}
-/** @param {import("./usage-types").Usage} u */
-function cost(u) {
-  return (
-    usd(u.estimated_usd) +
-    (u.priced_calls > 0 &&
-    (u.priced_calls < u.model_calls || u.model_requests > u.model_calls)
-      ? " · " + t("partial")
-      : "")
-  );
+  return !complete && !count ? "—" : fmt(count);
 }
 function drawArt(canvas) {
   const ctx = canvas.getContext("2d");
@@ -581,25 +603,16 @@ function brand() {
 /** @param {import("./usage-types").Usage | null} u */
 function stats(u) {
   if (!u) return "";
-  return (
-    '<div class="metrics">' +
-    [
-      [t("modelRequests"), requestCount(u.model_requests, u.requests_complete)],
-      [t("modelReceipts"), fmt(u.model_calls)],
-      [t("pricedReceipts"), fmt(u.priced_calls)],
-      [t("toolCountLabel"), fmt(u.tool_calls)],
-      ["Tokens", tokenCount(u)],
-      [t("cacheHit"), cacheCount(u.cached_input, u.cache_partial)],
-      [t("cacheMiss"), cacheCount(u.uncached_input, u.cache_partial)],
-      [t("estCost"), cost(u)],
-    ]
-      .map(
-        ([k, v]) =>
-          "<div><small>" + esc(k) + "</small><b>" + esc(v) + "</b></div>",
-      )
-      .join("") +
-    "</div>"
-  );
+  function metric(key, value, className = "") {
+    return '<div class="' + className + '"><small>' + esc(key) + '</small><b>' + esc(value) + '</b></div>';
+  }
+  return '<div class="metrics">' +
+    metric(t("estCost"), usd(u.estimated_usd), "usage-cost") +
+    metric(t("modelRequests"), requestCount(u.model_requests, u.requests_complete)) +
+    metric(t("modelReceipts"), fmt(u.model_calls)) + metric(t("pricedReceipts"), fmt(u.priced_calls)) +
+    metric(t("toolCountLabel"), fmt(u.tool_calls)) + metric("Tokens", fmt(u.total)) +
+    metric(t("cacheHit"), fmt(u.cached_input)) +
+    metric(t("cacheMiss"), fmt(u.uncached_input)) + '</div>';
 }
 /** @param {import("./usage-types").Usage | null} u */
 function modelTable(u) {
@@ -638,9 +651,9 @@ function modelTable(u) {
               "</td><td>" +
               fmt(m.input) +
               "</td><td>" +
-              cacheCount(m.cached_input, m.cache_partial) +
+              fmt(m.cached_input) +
               "</td><td>" +
-              cacheCount(m.uncached_input, m.cache_partial) +
+              fmt(m.uncached_input) +
               "</td><td>" +
               fmt(m.output) +
               "</td><td>" +
@@ -707,11 +720,7 @@ function catalogTable() {
           esc(t("createdBy").replace("{name}", () => a.creator_name)) + " · " +
           esc(agentName(a)) +
           '</small><small>' + t("published") + ' · ' + taskTime(a.created, "published") +
-          '</small></td><td><span class="pill ' +
-          esc(a.status) +
-          '">' +
-          t(a.status) +
-          "</span></td><td>" +
+          '</small></td><td>' + statusPill(a.status) + "</td><td>" +
           requestCount(a.usage.model_requests, a.usage.requests_complete) +
           "</td><td>" +
           fmt(a.usage.model_calls) +
@@ -720,9 +729,9 @@ function catalogTable() {
           "</td><td>" +
           fmt(a.usage.tool_calls) +
           "</td><td>" +
-          tokenCount(a.usage) +
+          fmt(a.usage.total) +
           "</td><td>" +
-          cost(a.usage) +
+          usd(a.usage.estimated_usd) +
           "</td></tr>",
       )
       .join("") +
@@ -746,7 +755,7 @@ function loginView() {
     '<input name="username" autocomplete="username" required></label><label>' +
     t("password") +
     '<input name="password" type="password" autocomplete="current-password" required></label><button id="login-submit">' +
-    t("signIn") +
+    icon("check") + t("signIn") +
     "</button></form>" +
     lang() +
     "</section></main>"
@@ -767,7 +776,7 @@ function taskRows() {
           "</strong><span>" +
           t(a.status) +
           " · " +
-          esc(tokenCount(a.usage)) +
+          esc(fmt(a.usage.total)) +
           "</span></a>",
       )
       .join("") || "<p>" + t("noTasks") + "</p>"
@@ -792,7 +801,7 @@ function compose(key) {
     esc(drafts.get(path()) || "") +
     '</textarea><div class="toolbar"><small>' +
     t("sendHint") +
-    "</small>" +
+    "</small>" + (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
     sendButton() +
     "</div></form>"
   );
@@ -801,10 +810,10 @@ function replyChoices(questionId, options) {
   return '<div class="reply-choices" role="group" aria-label="' + t("replyChoices") +
     '" data-question="' + esc(questionId) + '">' +
     options.map((label) => '<button type="submit" form="compose" formnovalidate>' +
-      esc(label) + '</button>').join("") + '</div>';
+      icon("check") + esc(label) + '</button>').join("") + '</div>';
 }
 function runProgress(d) {
-  if (!["queued", "running", "awaiting_children"].includes(d.status)) return "";
+  if (!inFlight(d.status)) return "";
   const run = d.execution_log?.at(-1);
   const events = run?.events || [];
   let label = t(d.status);
@@ -832,8 +841,8 @@ function runProgress(d) {
       since = tool.created;
     }
   }
-  return '<div class="run-progress"><span class="message-avatar" aria-hidden="true">' + icon("agent") +
-    '</span><span role="status"><b>' + esc(agentName(d)) + '</b> ' + esc(label) +
+  return '<div class="run-progress">' + agentAvatar(d.agent_id, agentName(d)) +
+    '<span role="status"><b>' + esc(agentName(d)) + '</b> ' + esc(label) +
     '</span><span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span>' +
     (since == null ? "" : '<time data-since="' + esc(since) + '"></time>') + '</div>';
 }
@@ -873,21 +882,21 @@ function childAssignments(children) {
     const preview = child.status === "failed" ? errorText(child.preview) : child.preview;
     return '<article class="child-assignment" data-child-thread="' + esc(child.thread_id) +
       '"><div class="child-heading"><a href="#thread/' + esc(child.thread_id) + '">' + icon("threads") +
-      '<span>' + esc(child.agent_name) + '</span>' + icon("chevron") + '</a><span class="pill ' +
-      esc(child.status) + '">' + esc(t(child.status)) + '</span></div><strong>' + esc(child.title) + '</strong>' +
-      (answer ? '<div class="child-answer">' + messageByline(
+      '<span>' + esc(child.agent_name) + '</span>' + icon("chevron") + '</a>' +
+      statusPill(child.status) + '</div><strong>' + linkedText(child.title) + '</strong>' +
+      (answer ? '<div class="child-answer' + (answer.author_name === user.username ? ' from-me' : '') + '">' + messageByline(
         t("childAnswerBy").replace("{name}", () => answer.author_name), "", "", answer.created, answer.time_source
       ) + messageBody(answer.text, "child-answer-" + child.thread_id, false) + '</div>' : '') +
       (preview ? '<div class="child-result assistant">' +
-        messageByline(child.agent_name, icon("agent"), "", child.preview_time, child.preview_time_source) +
+        messageByline(child.agent_name, "", "", child.preview_time, child.preview_time_source, child.agent_id) +
         messageBody(question ? child.question_text : preview,
           "child-preview-" + child.thread_id + "-" + (question || "result"), true, child === latestChild) + '</div>' : '') +
       (question ? '<form class="child-reply" data-question-id="' + esc(question) + '"><label>' +
         '<input aria-label="' + esc(label) + '" name="answer" maxlength="10000" value="' +
         esc(drafts.get(childQuestionKey(child)) || "") + '" placeholder="' + esc(t("customReply")) +
-        '"></label><div class="child-actions"><button class="child-send" type="submit">' + t("send") + '</button>' +
+        '"></label><div class="child-actions"><button class="child-send" type="submit">' + icon("send") + t("send") + '</button>' +
         (child.question_options || []).map((option) =>
-          '<button class="child-option" type="submit" value="' + esc(option) + '">' + esc(option) + '</button>').join("") +
+          '<button class="child-option" type="submit" value="' + esc(option) + '">' + icon("check") + esc(option) + '</button>').join("") +
         '</div></form>' : '') +
       '</article>';
   });
@@ -912,7 +921,7 @@ function executionLog(d) {
           details: "事件数据",
           queued: "任务入队",
           started: "Worker 领取任务",
-          assigned: "Router 选定 Agent",
+          assigned: "协调助手选定 Agent",
           model_request: "请求模型",
           model_response: "收到模型响应",
           readme_source: "README 来源选择",
@@ -937,7 +946,7 @@ function executionLog(d) {
           resumed: "沿用子会话绑定的 Agent",
           delegated: "已委派",
           synthesis: "汇总结果",
-          router: "路由选择",
+          router: "协调助手",
           agent: "任务执行",
           select: "选择 Agent",
           ask: "向用户追问",
@@ -957,7 +966,7 @@ function executionLog(d) {
           details: "Event data",
           queued: "Task queued",
           started: "Worker claimed run",
-          assigned: "Router selected agent",
+          assigned: "Conductor selected agent",
           model_request: "Model requested",
           model_response: "Model responded",
           readme_source: "README source selection",
@@ -982,7 +991,7 @@ function executionLog(d) {
           resumed: "Continue with the bound agent",
           delegated: "Delegated",
           synthesis: "Consolidate results",
-          router: "Routing",
+          router: "Conductor",
           agent: "Task execution",
           select: "Select agent",
           ask: "Ask for input",
@@ -998,7 +1007,7 @@ function executionLog(d) {
     '<button type="button" class="receipt-link" data-receipt="' +
     esc(id) +
     '">' +
-    labels.receipt +
+    icon("file") + labels.receipt +
     " ↗</button>";
   function eventRow(e, key) {
     const v = e.data;
@@ -1116,7 +1125,7 @@ function releaseCards() {
       esc(t("worker_" + worker.state)) +
       (worker.online ? "" : " · " + t("workerOffline")) + "</span>" +
       (worker.state === "failed"
-        ? '<button type="button" data-retry-worker="' + esc(worker.id) + '">' +
+        ? '<button type="button" data-retry-worker="' + esc(worker.id) + '">' + icon("refresh") +
           t("retryWorker") + "</button>" : "") + "</div>" +
       (worker.target ? "" : "<small>" + t("outsideProgress") + "</small>") +
       (worker.error ? '<small class="worker-error">' + esc(installErrorText(worker)) + "</small>" : "") +
@@ -1231,8 +1240,8 @@ function body() {
     return routerBody(a);
   }
   if (view === "skills") return skillPage(skillReleases, user.plugin_admin, t, esc, icon);
-  if (view === "models" && user.plugin_admin) return modelPage(catalog, t, esc);
-  if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.plugin_admin, t, esc, icon });
+  if (view === "models" && user.plugin_admin) return modelPage(catalog, t, esc, icon);
+  if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.plugin_admin, t, esc, icon, linkedText });
   if (view === "tasks")
     return (
       title(t("tasks"), t("tasksIntro")) +
@@ -1246,28 +1255,19 @@ function body() {
       icon("upload") + '<span id="wheel-filename"></span><span id="wheel-browse"></span>' +
       '<input id="plugin-wheel" name="wheel" type="file" accept=".whl" required aria-describedby="wheel-message">' +
       '</label><p id="wheel-message" role="status"></p><button type="submit" disabled>' +
-      t("uploadWheel") + '</button></form><h2>' +
+      icon("upload") + t("uploadWheel") + '</button></form><h2>' +
       t("releases") + '</h2><div id="plugin-releases">' + releaseCards() + '</div>';
   if (view === "agents")
     return (
-      title(t("agents"), t("agentIntro")) +
-      '<a class="btn" id="new-agent" href="#new">' +
-      t("newAgent") +
-      "</a>" +
-      agents
-        .map(
-          (x) =>
-            '<a class="row" href="#agent/' +
-            esc(x.id) +
-            '"><strong>' +
-            esc(x.name) +
-            "</strong><span>v" +
-            x.version +
-            " · " +
-            esc(x.effective_model) +
-            "</span></a>",
-        )
-        .join("")
+      '<div class="agent-list-head"><div>' + title(t("agents"), t("agentIntro")) +
+      '</div><a class="btn" id="new-agent" href="#new">' + icon("plus") + t("newAgent") +
+      '</a></div><div class="agent-grid">' + agents.map(agent => {
+        const live = tasks.find(task => task.agent_id === agent.id && !task.routing && inFlight(task.status));
+        return '<a class="agent-card" data-agent-card="' + esc(agent.id) + '" href="#agent/' + esc(agent.id) +
+          '">' + agentAvatar(agent.id, agent.name) + '<div class="agent-card-info"><strong>' + esc(agent.name) +
+          '</strong><small>v' + agent.version + ' · ' + esc(agent.effective_model) + '</small>' +
+          (live ? statusPill(live.status) : '') + '</div>' + icon("chevron") + '</a>';
+      }).join("") + '</div>'
     );
   if (view === "agent" && a)
     return (
@@ -1287,11 +1287,11 @@ function body() {
       '</p><a class="btn" id="start-agent" href="#start/' +
       esc(id) +
       '">' +
-      t("start") +
-      '</a> <a href="#edit/' +
+      icon("chat") + t("start") +
+      '</a> <a class="btn" href="#edit/' +
       esc(id) +
       '">' +
-      t("edit") +
+      icon("edit") + t("edit") +
       "</a></section>"
     );
   if (view === "new" || (view === "edit" && a))
@@ -1308,7 +1308,7 @@ function body() {
       "</textarea></label><label>" +
       t("model") +
       modelSelector(a, catalog, t, esc) +
-      '</label><fieldset id="tool-choices"><legend>' +
+      "</label>" + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools) +
@@ -1319,11 +1319,11 @@ function body() {
       t("noCandidates") + '</small>' +
       agents.filter((sub) => sub.id !== id).map((sub) => delegateCheckbox(sub, a?.delegate_ids?.includes(sub.id))).join("") +
       '</fieldset><button id="save-agent">' +
-      t("save") +
+      icon("check") + t("save") +
       "</button></form>"
     );
   if (view === "thread" && detail?.thread_id !== id)
-    return '<p>' + t("not_found") + '</p><a href="#router">' + t("routerBack") + '</a>';
+    return '<p>' + t("not_found") + '</p><a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>';
   if (view === "thread") {
     const d = detail,
       u = d.usage;
@@ -1335,9 +1335,9 @@ function body() {
     return (
       '<div class="thread-scroll"><div class="thread-content">' +
       (d.parent_thread_id
-        ? '<a href="#thread/' + esc(d.parent_thread_id) + '">← ' + t("parentThread") + '</a>'
-        : '<a href="#router">← ' + t("routerBack") + '</a>') +
-      title(d.title) + threadConnections(d, t, esc) + trackingCards(d, t, esc) +
+        ? '<a class="btn" href="#thread/' + esc(d.parent_thread_id) + '">' + icon('back') + t("parentThread") + '</a>'
+        : '<a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>') +
+      title(d.title) + threadConnections(d, t, esc, icon) + trackingCards(d, t, esc, icon) +
       '<p><strong id="thread-agent">' +
       (esc(agentName(d)) +
         (d.routing || d.routing_failed ? "" : " · v" + d.version)) +
@@ -1345,13 +1345,13 @@ function body() {
       esc(d.status) +
       '">' +
       t(d.status) +
-      '</span> · <button type="button" class="receipt-link" id="jump-log">' +
+      '</span> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
       '</button></p><section id="messages">' +
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question))
         .join("") +
-      "</section>" + childAssignments(d.children) +
+      runProgress(d) + "</section>" + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -1380,10 +1380,10 @@ function body() {
         .join("") || t("noCalls")) +
       "</details>" +
       executionLog(d) +
-      '</div></div><div class="thread-dock">' + runProgress(d) + '<div id="invite-confirmation" role="status">' +
+      '</div></div><div class="thread-dock"><div id="invite-confirmation" role="status">' +
       esc(inviteConfirmation()) + '</div>' +
       (d.assignment_closed && d.parent_thread_id
-        ? '<a class="parent-continue" href="#thread/' + esc(d.parent_thread_id) + '">' + t("continueParent") + ' →</a>'
+        ? '<a class="btn parent-continue" href="#thread/' + esc(d.parent_thread_id) + '">' + t("continueParent") + ' →</a>'
         : compose(question ? "customReply" : "reply")) +
       "</div>"
     );
@@ -1425,9 +1425,11 @@ function draw() {
   const navItems = ["router", "tasks", "agents"];
   if (user.plugin_admin) navItems.push("plugins", "models");
   navItems.push("connections", "skills");
+  const navIcons = { router: "chat", tasks: "threads", agents: "agent", skills: "file",
+    models: "model", connections: "plug", plugins: "layout" };
   const nav = navItems
     .map(
-      (k, i) =>
+      (k) =>
         '<a class="navitem ' +
         (current === k ? "active" : "") +
         '" id="' +
@@ -1435,7 +1437,7 @@ function draw() {
         '-link" href="#' +
         k +
         '"><i>' +
-        icon(k === "skills" ? "file" : ["chat", "threads", "agent", "plug"][i] || "plug") +
+        icon(navIcons[k]) +
         "</i>" +
         t(k) +
         "</a>",
@@ -1471,7 +1473,7 @@ function draw() {
   const menuOpen = sameView && $("aside")?.hidden === false;
   root.dataset.view = path();
   const prevFeed = sameView ? $(".feed, .thread-scroll") : null;
-  const previousLast = sameView ? $("#messages article:last-child") : null;
+  const previousLast = sameView ? $("#messages > :last-child") : null;
   const atLastMessage =
     previousLast &&
     prevFeed &&
@@ -1492,7 +1494,7 @@ function draw() {
     brand() +
     (view === "router" || view === "thread"
       ? phoneButton("threads", "conversation-panels", "threadPanel", "threads") : "") +
-    '<div id="workspace-menu"><a class="btn dispatch" href="#new-task">＋ ' +
+    '<div id="workspace-menu"><a class="btn dispatch" href="#new-task">' + icon("plus") +
     t("newTask") +
     "</a><nav>" +
     nav +
@@ -1500,14 +1502,14 @@ function draw() {
     t("conversations") +
     "</h3>" +
     recent +
-    '</div><div class="account"><button id="account-toggle"><b class="avatar">' +
+    '</div><div class="account"><button id="account-toggle" aria-controls="account-options" aria-expanded="' + menuOpen + '"><b class="avatar">' +
     esc(user.username.slice(0, 1).toUpperCase()) +
     "</b>" +
     esc(user.username) +
-    " ▾</button><aside" + (menuOpen ? "" : " hidden") + ">" +
-    lang() +
-    '<button id="sync-settings">' + t("syncConnection") + '</button><button id="logout">' +
-    t("signOut") +
+    ' ▾</button><aside id="account-options"' + (menuOpen ? "" : " hidden") + ">" +
+    '<label class="account-language">' + icon("globe") + t("language") + lang() + '</label>' +
+    '<a class="account-action" href="#connections">' + icon("plug") + t("connections") +
+    '</a><button class="account-action" id="logout">' + icon("logout") + t("signOut") +
     '</button></aside></div></div></div><div class="shell"><header>' +
     t("workspace") +
     " <i>/</i> <b>" +
@@ -1563,7 +1565,7 @@ function draw() {
       if (body.id === focusedToggle) body.nextElementSibling?.closest(".reply-disclosure")?.focus({ preventScroll: true });
     }
     threadScroll.scrollTop = scrollTop;
-    const last = $("#messages article:last-child");
+    const last = $("#messages > :last-child");
     if (last && (!sameView || atLastMessage)) {
       threadScroll.scrollTop +=
         last.getBoundingClientRect().bottom -
@@ -1681,6 +1683,12 @@ root.addEventListener("keydown", (e) => {
       $("#composer").focus();
       return;
     }
+  }
+  if (e.key === "Escape" && e.target.closest(".account") && !$("#account-options").hidden) {
+    $("#account-options").hidden = true;
+    $("#account-toggle").setAttribute("aria-expanded", "false");
+    $("#account-toggle").focus();
+    return;
   }
   const panel = $(".frame")?.dataset.phonePanel;
   if (e.key === "Escape" && panel) {
@@ -1821,10 +1829,10 @@ root.addEventListener("click", async (e) => {
       '<form id="invite-member"><div class="invite-heading"><h2 id="invite-title">' +
       t("inviteMember") +
       '</h2><button type="button" id="invite-close" aria-label="' +
-      t("close") + '">' + icon("close") + '</button></div><label>' +
+      t("close") + '" title="' + t("close") + '">' + icon("close") + '</button></div><label>' +
       t("workspaceUsername") +
       '<input name="username" required maxlength="180" autocomplete="off"></label>' +
-      '<p id="invite-status" role="status"></p><button>' + t("invite") + '</button></form>';
+      '<p id="invite-status" role="status"></p><button>' + icon("personPlus") + t("invite") + '</button></form>';
     inviteDialog.showModal();
     inviteDialog.querySelector("[name=username]").focus();
     return;
@@ -1869,9 +1877,10 @@ root.addEventListener("click", async (e) => {
     suggestions();
     return;
   }
-  if (e.target.id === "jump-log") {
+  if (e.target.closest("#jump-log")) {
     const log = $("#execution-log");
     log.open = true;
+    log.querySelector("summary").focus({ preventScroll: true });
     log.scrollIntoView();
     return;
   }
@@ -1885,7 +1894,11 @@ root.addEventListener("click", async (e) => {
     }
     return;
   }
-  if (e.target.closest("#account-toggle")) $("aside").hidden = !$("aside").hidden;
+  if (e.target.closest("#account-toggle")) {
+    const account = $("#account-options");
+    account.hidden = !account.hidden;
+    $("#account-toggle").setAttribute("aria-expanded", String(!account.hidden));
+  }
   const decision = e.target.closest("[data-review],[data-takeover]");
   if (decision) {
     decision.disabled = true;
@@ -1964,17 +1977,19 @@ root.addEventListener("click", async (e) => {
     form.elements.client_id.focus();
     return;
   }
-  if (e.target.closest("#sync-settings,[data-sync-settings]")) {
+  const syncOpener = e.target.closest("[data-sync-settings]");
+  if (syncOpener) {
     const dialog = document.querySelector("#sync-dialog");
     try {
       const { connected } = await api("connections/github/sync");
       dialog.innerHTML = '<form><div class="invite-heading"><h2 id="sync-title">' +
-        t("syncConnection") + '</h2><button type="button" data-close aria-label="' +
-        t("close") + '">' + icon("close") + '</button></div><p>' +
+        t("pollingSettings") + '</h2><button type="button" data-close aria-label="' +
+        t("close") + '" title="' + t("close") + '">' + icon("close") + '</button></div><p class="connection-state' + (connected ? ' connected' : '') + '">' +
         t(connected ? "syncConnected" : "syncMissing") + '</p><label>' + t("syncToken") +
         '<input type="password" required autocomplete="off" name="token"></label><label>' + t("syncRefresh") +
-        '<input type="password" name="refresh" autocomplete="off"></label><button>' + t("syncSave") + '</button>' + (connected ? '<button type="button" data-disconnect>' +
-        t("syncDisconnect") + '</button>' : "") + '<p role="status"></p></form>';
+        '<input type="password" name="refresh" autocomplete="off"></label><div class="dialog-actions">' +
+        (connected ? '<button type="button" data-disconnect>' + icon("unlink") + t("syncDisconnect") + '</button>' : "") +
+        '<button class="primary-action">' + icon("check") + t("syncSave") + '</button></div><p role="status"></p></form>';
       dialog.querySelector("[data-close]").onclick = () => dialog.close();
       const change = async (method) => {
         try {
@@ -1987,11 +2002,11 @@ root.addEventListener("click", async (e) => {
       };
       dialog.querySelector("form").onsubmit = (event) => { event.preventDefault(); change("PUT"); };
       if (connected) dialog.querySelector("[data-disconnect]").onclick = () => change("DELETE");
-      dialog.onclose = () => dialog.replaceChildren();
+      dialog.onclose = () => { dialog.replaceChildren(); syncOpener.focus(); };
       dialog.showModal();
     } catch (err) { report(err); }
   }
-  if (e.target.id === "logout") {
+  if (e.target.closest("#logout")) {
     try {
       await api("logout", "POST");
       if (user) endSession();
@@ -2113,7 +2128,7 @@ root.addEventListener("submit", async (e) => {
       preview.replaceChildren();
       const bundle = await api(endpoint, "POST", file);
       if (publish) await load();
-      else if (f.isConnected && picker.files[0] === file) preview.innerHTML = previewContents(bundle, t, esc);
+      else if (f.isConnected && picker.files[0] === file) preview.innerHTML = previewContents(bundle, t, esc, icon);
       return;
     }
     if (f.id === "register-mcp") {
@@ -2173,6 +2188,10 @@ root.addEventListener("submit", async (e) => {
       const bound = boundAgent?.skill_ids || [];
       v.model = v.model_connection === "legacy" ? boundAgent?.model : "";
       if (!v.model_connection || v.model_connection === "legacy") v.model_connection = null;
+      const definition = {
+        name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
+        tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
+      };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
       const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
@@ -2183,7 +2202,7 @@ root.addEventListener("submit", async (e) => {
       const agent = await api(
         id ? "agents/" + id : "agents",
         nameOnly ? "PATCH" : id ? "PUT" : "POST",
-        nameOnly ? { name: v.name } : v,
+        nameOnly ? { name: v.name } : definition,
       );
       location.hash = "agent/" + agent.id;
     }

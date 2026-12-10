@@ -68,3 +68,7 @@ Skills 的上传错误改为显示在表单内。浏览器实测错误可见时�
 ## 2026-12-10 — Verify and archive Connections
 
 Discovery now spins the refresh icon inside its button and shows the counts below after completion. Verification found untranslated OAuth fields in the Chinese form. The corrected form passed the desktop, phone and member regressions. The casebook and main HTTP MCP specification were synchronized before archiving. See the [verification report](openspec/changes/archive/2026-12-10-redesign-mcp-connections/verification.md) and [manual acceptance](testcases/redesign-mcp-connections.md).
+
+## 2026-12-10 — Shared conversation colors and Agent model selection
+
+The workspace shows the signed-in member's messages in pale green, teammates in pale blue and Agents in soft gray. Agent model changes use the fields supported by the serving API. The [manual casebook](testcases/refine-workspace-ui.md) includes shared-thread and model-switch acceptance steps.

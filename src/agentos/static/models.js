@@ -10,7 +10,7 @@ export function modelSelector(agent, catalog, t, esc) {
     options.join("") + '</select>';
 }
 
-export function modelPage(catalog, t, esc) {
+export function modelPage(catalog, t, esc, icon) {
   const field = (name, label, value, type = "text", required = true) =>
     '<label>' + t(label) + '<input type="' + type + '" name="' + name + '"' +
     (type === "number" ? ' min="0" step="any"' : '') +
@@ -24,10 +24,13 @@ export function modelPage(catalog, t, esc) {
     field("cached_rate", "cacheRate", c.cached_rate ?? "", "number", false) +
     field("output_rate", "outputRate", c.output_rate ?? "", "number", false) + '</details>' +
     '<label class="check"><input name="default" type="checkbox"' + (c.is_default ? ' checked' : '') + '>' +
-    t("defaultModel") + '</label><button>' + t("save") + '</button></form>';
+    t("defaultModel") + '</label><button class="primary-action">' + icon("check") + t("save") + '</button></form>';
   const cards = (catalog.model_connections || []).map(c =>
-    '<details class="panel"><summary>' + esc(c.name) + ' · ' + esc(c.model) +
-    (c.is_default ? ' · ' + t("defaultModel") : '') + '</summary>' + form(c) + '</details>');
-  return '<h2>' + t("models") + '</h2>' + cards.join("") +
-    '<details class="panel"' + (cards.length ? '' : ' open') + '><summary>' + t("addModel") + '</summary>' + form() + '</details>';
+    '<details class="panel model-card"><summary><span class="model-symbol">' + icon("model") +
+    '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' + esc(c.model) +
+    '</small></span>' + (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
+    icon("chevron") + '</summary>' + form(c) + '</details>');
+  return '<h1>' + t("models") + '</h1>' + cards.join("") +
+    '<details class="panel model-card"' + (cards.length ? '' : ' open') + '><summary>' +
+    icon("plus") + t("addModel") + '</summary>' + form() + '</details>';
 }
