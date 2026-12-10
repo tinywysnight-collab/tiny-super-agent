@@ -1132,6 +1132,20 @@ class Store:
             )
             return [WeatherObservation(seq, city, json.loads(result)) for seq, city, result in rows]
 
+    def saved_tool_result(self, run: Row, call_id: str, path: str, lines: int) -> None:
+        with self.connection(True) as db:
+            if not self._holds_lease(db, run):
+                return
+            source = db.execute(
+                "SELECT seq,name FROM tool_calls WHERE run=? AND call_id=? ORDER BY seq DESC LIMIT 1",
+                (run["id"], call_id),
+            ).fetchone()
+            if source:
+                record(db, run["id"], "tool_result_saved", {
+                    "receipt": source["seq"], "name": source["name"], "id": call_id,
+                    "path": path, "lines": lines,
+                })
+
     def tool_call(
         self,
         run: Row,
@@ -1143,6 +1157,7 @@ class Store:
         call_id: str | None = None,
         *,
         framework: bool = False,
+        file_evidence: Row | None = None,
         reused_receipt: int | None = None,
     ) -> bool:
         with self.connection(True) as db:
@@ -1182,13 +1197,23 @@ class Store:
                         )
                         return True
                     return accepted and existing["status"] != "superseded"
+            evidence: Row = {}
+            if framework and file_evidence and accepted:
+                source = db.execute(
+                    """SELECT json_extract(e.data,'$.receipt') FROM run_events e
+                       JOIN runs r ON r.id=e.run WHERE r.task=? AND e.kind='tool_result_saved'
+                       AND json_extract(e.data,'$.path')=? ORDER BY e.seq DESC LIMIT 1""",
+                    (run["task"], file_evidence["path"]),
+                ).fetchone()
+                if source:
+                    evidence = file_evidence | {"source_receipt": source[0]}
             receipt_status = status if accepted else "superseded"
             cursor = db.execute(
                 "INSERT INTO tool_calls(run,name,args,result,status,model_turn,call_id,framework) VALUES (?,?,?,?,?,?,?,?)",
                 (
                     receipt_run,
                     name,
-                    json.dumps(args, ensure_ascii=False),
+                    json.dumps(args | evidence, ensure_ascii=False),
                     json.dumps(result, ensure_ascii=False),
                     receipt_status,
                     model_turn,
@@ -1202,7 +1227,7 @@ class Store:
                 receipt_run,
                 "tool_result",
                 {"name": name, "status": receipt_status, "receipt": cursor.lastrowid}
-                | ({} if accepted else {"outcome": status}),
+                | evidence | ({} if accepted else {"outcome": status}),
             )
             return accepted
 

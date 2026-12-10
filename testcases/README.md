@@ -2,6 +2,10 @@
 
 Use this index to find a change's manual casebook and start an isolated workspace. The published casebook is a full copy of the `testcases.md` in its change directory. When a case cites a file such as `testcases/model_fixture.py`, resolve that path from the repository root. A casebook describes what to try. The change's `verification.md` records what actually ran.
 
+## Active changes
+
+- [Page large tool results](page-large-tool-results.md) covers reading a later diff hunk, source receipts and execution-log diagnostics.
+
 ## Archived changes
 
 | Change | Manual casebook | What to observe |

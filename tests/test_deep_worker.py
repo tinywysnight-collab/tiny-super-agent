@@ -230,7 +230,7 @@ async def test_question_answer_and_queued_context_survive_retry(
             )
             prior_version.setattr(
                 "agentos.deep_graph.MeteredFilesystemMiddleware",
-                lambda backend, _: FilesystemMiddleware(
+                lambda backend, _, saved: FilesystemMiddleware(
                     backend=backend,
                     tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"],
                 ),

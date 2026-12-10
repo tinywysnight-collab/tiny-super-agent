@@ -144,9 +144,12 @@ async def execute_graph(
         except Problem as exc:
             raise ValueError(exc.code) from exc
 
-    async def framework_receipt(name: str, status: str, model_id: str, call_id: str) -> None:
+    async def saved_result(call_id: str, path: str, lines: int) -> None:
+        await asyncio.to_thread(store.saved_tool_result, run, call_id, path, lines)
+
+    async def framework_receipt(name: str, status: str, model_id: str, call_id: str, evidence: Row) -> None:
         if not await asyncio.to_thread(
-            store.tool_call, run, name, {}, {}, status, model_id, call_id, framework=True
+            store.tool_call, run, name, {}, {}, status, model_id, call_id, framework=True, file_evidence=evidence
         ):
             raise BusinessToolError("superseded")
 
@@ -323,6 +326,7 @@ async def execute_graph(
                 business_call,
                 saver,
                 framework_receipt=framework_receipt,
+                saved_result=saved_result,
                 track_pr=track_pr,
                 skill_reader=read_skill if selected_skills else None,
                 conversation=workflow,

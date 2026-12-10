@@ -285,7 +285,7 @@ async def test_delegated_model_requests_belong_to_the_parent_run(tmp_path):
         assert store.tool_call(run, name, args, result, "completed", model_turn, call_id)
         return result
 
-    async def framework_receipt(name, status, model_turn, call_id):
+    async def framework_receipt(name, status, model_turn, call_id, evidence):
         args = run, name, {}, {}, status, model_turn, call_id
         assert store.tool_call(*args, framework=True)
         assert store.tool_call(*args, framework=True)

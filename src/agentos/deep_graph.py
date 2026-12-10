@@ -8,6 +8,8 @@ from typing import Any
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
+from deepagents.backends.protocol import BackendProtocol
+from deepagents.backends.utils import sanitize_tool_call_id
 from deepagents.middleware import FilesystemMiddleware
 from deepagents.middleware.filesystem import FsToolName
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
@@ -27,7 +29,8 @@ from .delegation_graph import WorkspaceDelegation
 from .store import Row
 
 BusinessCall = Callable[[str, Row, str, str], Awaitable[object]]
-FrameworkReceipt = Callable[[str, str, str, str], Awaitable[None]]
+FrameworkReceipt = Callable[[str, str, str, str, Row], Awaitable[None]]
+SavedResult = Callable[[str, str, int], Awaitable[None]]
 _FILE_TOOLS: list[FsToolName] = [
     "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"
 ]
@@ -81,9 +84,25 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
     def name(self) -> str:
         return "FilesystemMiddleware"
 
-    def __init__(self, backend: StateBackend, receipt: FrameworkReceipt) -> None:
+    def __init__(self, backend: StateBackend, receipt: FrameworkReceipt, saved: SavedResult | None) -> None:
         super().__init__(backend=backend, tools=_FILE_TOOLS)
         self.receipt = receipt
+        self.saved = saved
+
+    async def _aprocess_large_message(
+        self, message: ToolMessage, resolved_backend: BackendProtocol,
+    ) -> tuple[ToolMessage, bool]:
+        preview, saved = await super()._aprocess_large_message(message, resolved_backend)
+        if saved and isinstance(message.content, str):
+            path = f"{self._large_tool_results_prefix}/{sanitize_tool_call_id(message.tool_call_id)}"
+            if self.saved:
+                await self.saved(message.tool_call_id, path, message.content.count("\n") + 1)
+            if isinstance(preview.content, str):
+                preview.content = (
+                    "Search the saved result with grep or read a page with read_file "
+                    "before fetching the same data again.\n" + preview.content
+                )
+        return preview, saved
 
     async def awrap_tool_call(
         self,
@@ -97,18 +116,31 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         call_id = request.tool_call["id"]
         if not isinstance(message, AIMessage) or not message.id or not call_id:
             raise ValueError("invalid_tool_call")
+        args = request.tool_call["args"]
+        evidence: Row = {}
+        path = args.get("file_path" if name == "read_file" else "path")
+        if (
+            name in {"read_file", "grep"}
+            and isinstance(path, str)
+            and path.startswith(self._large_tool_results_prefix + "/")
+        ):
+            evidence = {"path": path}
+            if name == "read_file":
+                evidence.update({
+                    key: args[key] for key in ("offset", "limit") if isinstance(args.get(key), int)
+                })
         try:
             result = await super().awrap_tool_call(request, handler)
         except GraphBubbleUp:
             # A child asking for input suspends the parent delegation until resume.
             raise
         except Exception:
-            await self.receipt(name, "failed", message.id, call_id)
+            await self.receipt(name, "failed", message.id, call_id, evidence)
             raise
         # Successful delegations return a state update. A refused delegation returns
         # a tool message, even when the underlying framework labels it a success.
         failed = isinstance(result, ToolMessage) and (result.status == "error" or name == "task")
-        await self.receipt(name, "failed" if failed else "completed", message.id, call_id)
+        await self.receipt(name, "failed" if failed else "completed", message.id, call_id, evidence)
         return result
 
 
@@ -142,6 +174,13 @@ def _business_tool(name: str, definition: Row, call: BusinessCall) -> Structured
             raise ValueError("invalid_tool_call")
         request = next(c for c in message.tool_calls if c["id"] == runtime.tool_call_id)
         value = await call(name, request["args"], runtime.tool_call_id, message.id)
+        if isinstance(value, str):
+            return value
+        if "server" in definition and isinstance(value, list) and value and all(
+            isinstance(block, dict) and block.keys() == {"type", "text"}
+            and block["type"] == "text" and isinstance(block["text"], str) for block in value
+        ):
+            return "\n".join(block["text"] for block in value)
         return json.dumps(value, ensure_ascii=False)
 
     return StructuredTool.from_function(
@@ -164,6 +203,7 @@ def build_graph(
     delegation: WorkspaceDelegation | None = None,
     forwarded_questions: list[ToolCall] | None = None,
     track_pr: Callable[..., Awaitable[Row]] | None = None,
+    saved_result: SavedResult | None = None,
     skill_reader: Callable[[str, str, str, str], Awaitable[str]] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     from .runtime import TOOL_PARAMS
@@ -214,7 +254,7 @@ def build_graph(
 
     backend = StateBackend()
     middleware: list[AgentMiddleware[Any, Any, Any]] = [
-        MeteredFilesystemMiddleware(backend, framework_receipt),
+        MeteredFilesystemMiddleware(backend, framework_receipt, saved_result),
         conversation or ConversationMiddleware(()),
     ]
     if delegation is not None:
