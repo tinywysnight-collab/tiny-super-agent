@@ -33,14 +33,19 @@ export function trackingCards(d, t, esc) {
     ${p.pause ? `<p>${t(p.pause)}</p><button type="button" data-sync-settings>${t("syncConnection")}</button><button data-takeover="${p.id}">${t("takeOver")}</button>` : ""}</div></section>`).join("");
 }
 
-export function reviewCard(d, message, t, esc) {
-  const action = d.pr_actions?.find(a => a.message === message.seq);
+export function reviewCard(action, t, esc, icon) {
   if (!action) return "";
-  const button = (op, label, destination = "thread") => `<button type="button" data-review="${op}" data-message="${action.message}" data-destination="${destination}">${t(label)}</button>`;
-  if (action.state === "available") return button("refer", "sendToAgent");
-  if (action.state === "pending") return `<section class="row"><div><strong>${t("approvalRequired")}</strong><p>${esc(action.repo)} #${action.number} · ${t("reviewDest")}</p>` +
-    button("approve","reviewThread") + button("approve","reviewPublish","pr") + button("ignore","ignoreAction") + "</div></section>";
-  return `<small>${t(action.state)} · ${esc(action.approver)}</small>`;
+  const button = (op, label, symbol, caption, destination = "thread") =>
+    `<button type="button" data-review="${op}" data-message="${action.message}" data-destination="${destination}"
+      aria-label="${t(label)}" title="${t(label)}">${icon(symbol)}${caption ? t(caption) : ""}</button>`;
+  if (action.state === "available") return '<div class="review-actions">' +
+    button("refer", "requestReview", "review", "requestReview") + '</div>';
+  if (action.state === "pending") return `<section class="review-request"><strong>${t("approvalRequired")}</strong>
+    <p>${esc(action.repo)} #${action.number} · ${t("reviewDest")}</p><div class="review-actions">` +
+    button("approve", "reviewThread", "chat", "reviewHere") +
+    button("approve", "reviewPublish", "pull", "reviewOnPr", "pr") +
+    button("ignore", "ignoreAction", "close") + "</div></section>";
+  return `<small class="review-outcome">${t(action.state)} · ${esc(action.approver)}</small>`;
 }
 
 export function threadConnections(d, t, esc) {

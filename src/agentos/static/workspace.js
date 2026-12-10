@@ -1,5 +1,5 @@
-import { copy } from "./strings.js";
-import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js";
+import { copy } from "./strings.js?v=2";
+import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=2";
 import { skillPage, previewContents, skillChoices } from "./skills.js";
 let mcpServers = [];
 let skillReleases = [];
@@ -37,6 +37,8 @@ let pluginRequest = 0;
 let catalogDirty = false;
 let refreshingCatalog = false;
 const iconPaths = {
+  externalLink: "M13 4h7v7 M20 4l-10 10 M10 6H5v13h13v-5",
+  review: "M9 4h10v8 M6 4H4v16h8 M8 8h7 M8 12h3 M14 18l2 2 5-6",
   inbox: "M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5",
   upload: "M12 16V3m-5 5 5-5 5 5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
   pull: "M6 5v14 M18 19v-7a5 5 0 0 0-5-5h-2 M14 4l-3 3 3 3 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M18 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
@@ -122,6 +124,70 @@ function messageTime(stamp, source) {
   const prefix = source === "publication" || source === "event" ? t(label) + " · " : "";
   return '<span class="message-time">' + prefix + taskTime(stamp, label) + '</span>';
 }
+function messageByline(sender, avatar, source, stamp, timeSource) {
+  const initial = [...(sender || "")][0]?.toLocaleUpperCase() || "";
+  return '<span class="message-byline"><span class="message-avatar" aria-hidden="true">' +
+    (avatar || esc(initial)) + '</span><strong class="message-sender">' + esc(sender) + '</strong>' +
+    (source ? '<span class="message-source">' + esc(source) + '</span>' : "") +
+    messageTime(stamp, timeSource) + '</span>';
+}
+function messageBody(text, id, preview, latest = false) {
+  return '<div class="message-body' + (preview ? ' reply-preview' : '') + '" id="' +
+    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + esc(text) + '</div>';
+}
+function githubMessage(d, m) {
+  // The sync service appends the source link after the original body.
+  const source = /\n(https:\/\/github\.com\/[^\s]+)$/.exec(m.text);
+  let text = source ? m.text.slice(0, source.index) : m.text;
+  const action = d.pr_actions?.find(item => item.message === m.seq);
+  const login = action && /^([^:\s]+): /.exec(text);
+  if (login) text = text.slice(login[0].length);
+  const commit = !action && / · ([\da-f]{40})$/i.exec(text);
+  if (commit) text = text.slice(0, commit.index);
+  const byline = messageByline(action ? login?.[1] || t("githubComment") : t("prUpdate"),
+    action ? "" : icon("pull"), t(action ? "sourceComment" : "sourceSync"), m.created, m.time_source);
+  const revision = commit ? ' <code title="' + esc(commit[1]) + '">' + esc(commit[1].slice(0, 7)) + '</code>' : "";
+  const link = source ? '<a class="source-link" href="' + esc(source[1]) + '" target="_blank" rel="noopener noreferrer">' +
+    t(action ? "viewComment" : "viewPr") + icon("externalLink") + '</a>' : "";
+  return '<article class="external ' + (action ? 'github-comment' : 'sync-event') + '">' + byline +
+    '<div class="message-body">' + esc(text) + revision + '</div>' + link +
+    reviewCard(action, t, esc, icon) + '</article>';
+}
+
+function threadMessage(d, m, failedReasons, question) {
+  if (m.role === "external") return githubMessage(d, m);
+  const assistant = m.role === "assistant";
+  const text = assistant && failedReasons.get(m.run) === m.text ? errorText(m.text) : m.text;
+  return '<article class="' + esc(m.role) + '">' +
+    messageByline(assistant ? agentName(d) : m.author_name, assistant ? icon("agent") : "", "", m.created, m.time_source) +
+    messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1)) +
+    (m === question ? replyChoices(d.question_id, d.question_options) : "") + '</article>';
+}
+
+function fitReply(body) {
+  let toggle = body.nextElementSibling;
+  if (!toggle?.classList.contains("reply-disclosure")) toggle = null;
+  const threeLines = 3 * parseFloat(getComputedStyle(body).lineHeight);
+  if (body.scrollHeight <= Math.ceil(threeLines)) {
+    toggle?.remove();
+    return;
+  }
+  if (!toggle) {
+    toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "reply-disclosure";
+    toggle.setAttribute("aria-controls", body.id);
+    body.after(toggle);
+  }
+  const expanded = body.classList.contains("full-reply");
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.textContent = t(expanded ? "collapseReply" : "expandReply");
+}
+
+const replySizes = new ResizeObserver(entries => {
+  for (const { target } of entries) if (target.isConnected) fitReply(target);
+});
+
 function card(a, compact = false) {
   const preview = a.preview_state === "failed" ? errorText(a.preview) : a.preview;
   return (
@@ -728,6 +794,17 @@ function childQuestionKey(child) {
 }
 function childAssignments(children) {
   if (!children?.length) return "";
+  let latestChild;
+  let latestTime = -Infinity;
+  for (const child of children) {
+    const answerTime = child.accepted_reply?.created ?? -Infinity;
+    const resultTime = child.preview ? child.preview_time : -Infinity;
+    const time = Math.max(answerTime, resultTime);
+    if (time >= latestTime) {
+      latestTime = time;
+      latestChild = child.preview && resultTime >= answerTime ? child : null;
+    }
+  }
   const cards = children.map((child) => {
     const question = child.question_id;
     const answer = child.accepted_reply;
@@ -737,19 +814,20 @@ function childAssignments(children) {
       '"><div class="child-heading"><a href="#thread/' + esc(child.thread_id) + '">' + icon("threads") +
       '<span>' + esc(child.agent_name) + '</span>' + icon("chevron") + '</a><span class="pill ' +
       esc(child.status) + '">' + esc(t(child.status)) + '</span></div><strong>' + esc(child.title) + '</strong>' +
-      (answer ? '<p class="child-answer"><strong>' + esc(t("childAnswerBy").replace("{name}", () => answer.author_name)) +
-        '</strong> ' + messageTime(answer.created, answer.time_source) + ' ' + esc(answer.text) + '</p>' : '') +
-      (question
-        ? '<form class="child-reply" data-question-id="' + esc(question) + '"><label>' +
-          esc(child.question_text) + messageTime(child.preview_time, child.preview_time_source) +
-          '<input aria-label="' + esc(label) + '" name="answer" maxlength="10000" value="' +
-          esc(drafts.get(childQuestionKey(child)) || "") + '" placeholder="' + esc(t("customReply")) +
-          '"></label><div class="child-actions"><button class="child-send" type="submit">' + t("send") + '</button>' +
-          (child.question_options || []).map((option) =>
-            '<button class="child-option" type="submit" value="' + esc(option) + '">' + esc(option) + '</button>').join("") +
-          '</div></form>'
-        : preview ? '<p class="child-result">' + esc(preview) + ' ' +
-          messageTime(child.preview_time, child.preview_time_source) + '</p>' : '') +
+      (answer ? '<div class="child-answer">' + messageByline(
+        t("childAnswerBy").replace("{name}", () => answer.author_name), "", "", answer.created, answer.time_source
+      ) + messageBody(answer.text, "child-answer-" + child.thread_id, false) + '</div>' : '') +
+      (preview ? '<div class="child-result assistant">' +
+        messageByline(child.agent_name, icon("agent"), "", child.preview_time, child.preview_time_source) +
+        messageBody(question ? child.question_text : preview,
+          "child-preview-" + child.thread_id + "-" + (question || "result"), true, child === latestChild) + '</div>' : '') +
+      (question ? '<form class="child-reply" data-question-id="' + esc(question) + '"><label>' +
+        '<input aria-label="' + esc(label) + '" name="answer" maxlength="10000" value="' +
+        esc(drafts.get(childQuestionKey(child)) || "") + '" placeholder="' + esc(t("customReply")) +
+        '"></label><div class="child-actions"><button class="child-send" type="submit">' + t("send") + '</button>' +
+        (child.question_options || []).map((option) =>
+          '<button class="child-option" type="submit" value="' + esc(option) + '">' + esc(option) + '</button>').join("") +
+        '</div></form>' : '') +
       '</article>';
   });
   return '<details open id="delegated-tasks" class="delegated-tasks"><summary>' +
@@ -1188,21 +1266,7 @@ function body() {
       t("executionLog") +
       '</button></p><section id="messages">' +
       d.messages
-        .map(
-          (m) =>
-            '<article class="' +
-            esc(m.role) +
-            '"><small>' +
-            esc(m.role === "external" ? "GitHub" : m.role === "user" ? m.author_name : agentName(d)) +
-            "</small> " + messageTime(m.created, m.time_source) + "<div>" +
-            esc(
-              m.role === "assistant" && failedReasons.get(m.run) === m.text
-                ? errorText(m.text)
-                : m.text,
-            ) +
-            "</div>" + (m === question ? replyChoices(d.question_id, d.question_options) : "") +
-            reviewCard(d, m, t, esc) + "</article>",
-        )
+        .map(m => threadMessage(d, m, failedReasons, question))
         .join("") +
       "</section>" + childAssignments(d.children) +
       "<h2>" +
@@ -1260,6 +1324,7 @@ const phoneViewport = matchMedia("(max-width: 640px)");
 phoneViewport.addEventListener("change", () => setPhonePanel(""));
 
 function draw() {
+  replySizes.disconnect();
   if (!notice.hidden) notice.textContent = errorText(notice.dataset.code);
   document.documentElement.lang = locale;
   if (!user) {
@@ -1305,6 +1370,10 @@ function draw() {
   const inspector = current === "router" ? renderPanel() : "";
   const sameView = root.dataset.view === path();
   const phonePanel = sameView && $(".frame")?.dataset.phonePanel;
+  const replyChoicesById = new Map(sameView
+    ? [...root.querySelectorAll("[data-manual-expanded]")].map(body => [body.id, body.dataset.manualExpanded])
+    : []);
+  const focusedToggle = sameView && document.activeElement?.closest(".reply-disclosure")?.getAttribute("aria-controls");
   const previousWheel = sameView && $("#plugin-wheel");
   const detailStates = sameView
     ? Array.from(root.querySelectorAll("details[id]"), (el) => [el.id, el.open])
@@ -1381,6 +1450,14 @@ function draw() {
   if (feed) feed.scrollTop = follow ? feed.scrollHeight : scrollTop;
   const threadScroll = $(".thread-scroll");
   if (threadScroll) {
+    for (const body of threadScroll.querySelectorAll(".reply-preview")) {
+      const manual = replyChoicesById.get(body.id);
+      if (manual !== undefined) body.dataset.manualExpanded = manual;
+      body.classList.toggle("full-reply", manual === undefined ? body.hasAttribute("data-latest") : manual === "true");
+      fitReply(body);
+      replySizes.observe(body);
+      if (body.id === focusedToggle) body.nextElementSibling?.closest(".reply-disclosure")?.focus({ preventScroll: true });
+    }
     threadScroll.scrollTop = scrollTop;
     const last = $("#messages article:last-child");
     if (last && (!sameView || atLastMessage)) {
@@ -1598,6 +1675,15 @@ root.addEventListener("click", async (e) => {
       const target = document.getElementById(phoneControl.getAttribute("aria-controls"));
       target.querySelector("a, summary")?.focus({ preventScroll: true });
     }
+    return;
+  }
+  const toggle = e.target.closest(".reply-disclosure");
+  if (toggle) {
+    const body = document.getElementById(toggle.getAttribute("aria-controls"));
+    const expanded = body.classList.toggle("full-reply");
+    body.dataset.manualExpanded = String(expanded);
+    fitReply(body);
+    if (!expanded) toggle.scrollIntoView({ block: "nearest" });
     return;
   }
   const link = e.target.closest('a[href^="#"]');

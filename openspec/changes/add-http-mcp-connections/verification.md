@@ -2,11 +2,11 @@
 
 ## Result
 
-Keep this change active. Twelve of thirteen tasks are complete. Hosted GitHub OAuth execution and scheduled Sync passed on the public test PR. Task 6.1 still needs the private-repository OAuth and separately configured bearer Execution checks specified by MCP-08.
+Keep this change active. Thirteen of fourteen tasks are complete. Hosted GitHub OAuth execution and scheduled Sync passed on the public test PR. Task 6.1 still needs the private-repository OAuth and separately configured bearer Execution checks specified by MCP-08.
 
 | Dimension | Result |
 | --- | --- |
-| Completeness | Eight connection and tracking requirements and two Agent configuration requirements mapped to the API, version store, Worker and bilingual UI. The two delta specs cover ten requirements and 24 scenarios. MCP-08 has outstanding hosted steps. The MCP-10 live ordinary-comment timing check passed. |
+| Completeness | Eight connection and tracking requirements and two Agent configuration requirements mapped to the API, version store, Worker and bilingual UI. The two delta specs cover eleven requirements and 26 scenarios. MCP-08 has outstanding hosted steps. The MCP-10 live ordinary-comment timing check passed. |
 | Correctness | Controlled provider, model, browser, permission, concurrency and Worker replacement checks passed. A hosted OAuth read and a scheduled Sync read succeeded. A fresh member consent and return on the hosted private-repository journey and the independent bearer Execution read remain unverified. |
 | Coherence | Both processes share the persisted version, encrypted connections, task queue and checkpoint. The background poller and approved Agent invocation use independent member credentials. One design discrepancy remains in cursor persistence, described below. Existing workspace and README regressions passed. |
 
@@ -21,6 +21,7 @@ Keep this change active. Twelve of thirteen tasks are complete. Hosted GitHub OA
 | MCP-08 | The registered GitHub OAuth server exposed 46 tools. An Agent bound to its pull_request_read tool obtained the public PR title and state using the existing Execution connection. Private-repository OAuth consent and a separate bearer Execution read remain to be exercised. |
 | MCP-09–10 | Separate Sync and Execution tokens, private read denial, one-minute default, explicit interval change, retained interval on omission, incremental commits and comments, idle deduplication and recovery under another Worker were exercised locally. A separate GLM-5.4 run created and changed the schedule without contacting a private repository. The live timing and duplicate check on PR 2 passed as recorded below. |
 | MCP-11–12 | Two tasks, denied and competing takeover candidates, silent Sync renewal, paused catch-up, explicit referral and ignore, single winning approval, denied external write and single permitted publication were exercised with the disposable provider. The browser showed the source, PR and destination in English and Simplified Chinese. |
+| MCP-13 | Chrome regression checks at 390px and 1280px verify the latest long reply opens automatically, an earlier untouched reply collapses, explicit toggles survive live and locale updates, and a short reply needs no disclosure. The two-window delegated scenario checks the latest question and result, member attribution, and child navigation. PR checks distinguish compact sync events from attributed GitHub comments, verify source links and abbreviated revisions, and exercise the labeled review request, approve-in-thread, and ignore actions. |
 
 ## Hosted preflight on December 10, 2026 (Shanghai)
 
@@ -36,6 +37,6 @@ The supplied target is [daily-tools PR 2](https://github.com/tinywysnight-collab
 ## Checks
 
 - Locked dependency sync, Ruff, strict mypy and package build passed.
-- The backend suite passed 260 tests with 90% aggregate coverage. The browser suite passed 53 tests.
+- The backend suite passed 260 tests with 90% aggregate coverage. The browser suite passed 55 tests.
 - The standalone local browser journey in `tests/acceptance_mcp_skills.py` started an API and successive Worker processes, returned to the same thread after OAuth and recorded two skill reads and one authenticated MCP read. Its model and GitHub service were local fixtures.
 - OpenSpec strict validation passed. The manual casebook remains in the change until the hosted acceptance is complete.

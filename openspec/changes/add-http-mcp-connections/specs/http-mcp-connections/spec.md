@@ -110,3 +110,20 @@ A protected call awaiting personal authorization SHALL release its Worker and pr
 
 - **WHEN** the requester chooses to continue viewing instead of connecting for a pending call
 - **THEN** the pending operation ends without contacting the protected tool. Later connecting from the thread controls does not execute that declined request.
+
+### Requirement: Identify thread senders and preview assistant replies
+
+Thread messages SHALL prominently identify the member, responding Agent or external author, with a decorative avatar and secondary timestamp. GitHub comments SHALL show the login and a GitHub source badge. PR and commit updates SHALL have a distinct localized PR update label.
+
+#### Scenario: Scan a conversation and expand a reply
+
+- **WHEN** a member opens a thread containing comments, updates and assistant replies
+- **THEN** the member can distinguish each sender in either locale, including on previously synchronized messages.
+- **AND** automatic PR updates are styled as compact sync events. Imported comments show their original author and a distinct comment label. A recognized source URL is presented as a labeled link. A comment can offer “Request agent review” to create an approval card. The two approval destinations have distinct visible labels and icons, and Ignore has an accessible name in both languages.
+- **AND** the latest thread message starts fully expanded. Earlier assistant replies exceeding three rendered lines start collapsed to three lines. A new message updates these defaults, preserving explicit user choices. Long replies have a keyboard-operable expand and collapse control. Short replies are fully visible. The state is independent per message and survives live updates and language changes in the open thread. Question and approval controls remain available.
+
+#### Scenario: Read a delegated reply in the parent thread
+
+- **WHEN** a member reads a child assignment in the parent thread's Delegated tasks section
+- **THEN** the accepted member response and the child Agent's question or result have separate sender rows with avatars and timestamps. The Delegated tasks panel applies the same disclosure rules independently, using the most recent visible child question, answer or result across assignments.
+- **AND** the question input, choices and child-thread link remain usable with the preview collapsed.
