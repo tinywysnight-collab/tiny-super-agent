@@ -80,8 +80,6 @@ async def test_physical_requests_and_correlated_receipts(tmp_path):
             run=run,
         ).bind_tools([schema])
         prompt = HumanMessage("Weather in Shanghai")
-        with pytest.raises(httpx.HTTPStatusError):
-            await model.ainvoke([prompt])
         reply = await model.ainvoke([prompt])
         assert reply.tool_calls == [
             {

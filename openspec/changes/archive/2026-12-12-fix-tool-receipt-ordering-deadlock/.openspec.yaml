@@ -1,0 +1,6 @@
+schema: spec-driven
+created: 2026-12-12
+goal: A batch with two history reads followed by one saved-result read must
+  finish, record each receipt exactly once in declaration order, and let the
+  same run reach its next model turn. Preserve parallel execution of independent
+  reads and release waiting siblings on failure or cancellation.

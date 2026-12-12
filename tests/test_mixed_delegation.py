@@ -122,7 +122,7 @@ async def test_unrelated_parent_question_and_child_results_resume_together(tmp_p
             return delivery(instruction("weather", {"city": "Shanghai"}, "reading"))
         if model == "weather":
             return delivery({"content": "Shanghai 19°C."})
-        delivered = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+        delivered = {m["tool_call_id"]: json.loads(m["content"])["data"] for m in messages if m["role"] == "tool"}
         assert delivered["format"] == "DEMO BRAVO" and "19" in delivered["jobs"]
         seen.append("summary")
         answer = '{"title":"DEMO BRAVO","sections":["Shanghai 28°C."]}' if answer_first else "# DEMO BRAVO\nShanghai 28°C."
@@ -174,7 +174,7 @@ async def test_parent_uses_own_tool_on_new_answer_after_child_finishes(tmp_path)
                 {"agent_id": notes["id"], "brief": "Prepare demo notes.", "required_tools": []}
             ]}, "work"), instruction("ask_user", {"text": "What city?"}, "city")))
         if last.get("tool_call_id") != "lookup":
-            assert any(m.get("tool_call_id") == "city" and m["content"] == "上海" for m in data["messages"])
+            assert any(m.get("tool_call_id") == "city" and json.loads(m["content"])["data"] == "上海" for m in data["messages"])
             assert [t["function"]["name"] for t in data["tools"]] == ["weather"]
             return delivery(instruction("weather", {"city": "Shanghai"}, "lookup"))
         return delivery({"content": "Shanghai 28°C."})

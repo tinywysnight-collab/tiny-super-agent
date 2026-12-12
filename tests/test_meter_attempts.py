@@ -25,12 +25,12 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
         assert await Worker(store, ChatModel(http), Adapter(http).call).once()
 
     failed_usage = store.thread(owner, failed["thread_id"])["usage"]
-    assert failed_usage["model_requests"] == 1
+    assert failed_usage["model_requests"] == 3
     assert failed_usage["requests_complete"]
     assert failed_usage["model_calls"] == failed_usage["priced_calls"] == 0
     assert failed_usage["estimated_usd"] is None
     assert failed_usage["total"] is None and not failed_usage["partial"]
-    assert failed_usage["models"][0]["requests"] == 1
+    assert failed_usage["models"][0]["requests"] == 3
 
     current = enqueue("successful")
     run = store.claim()
@@ -60,7 +60,7 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
     assert (legacy["model_requests"], legacy["model_calls"], legacy["priced_calls"]) == (0, 1, 0)
     all_usage = store.workspace_usage(owner)
     assert not all_usage.requests_complete
-    assert (all_usage.model_requests, all_usage.model_calls, all_usage.priced_calls) == (3, 3, 0)
+    assert (all_usage.model_requests, all_usage.model_calls, all_usage.priced_calls) == (5, 3, 0)
     assert all_usage.partial  # A legacy receipt cannot cover another run's missing response.
     assert {t["id"]: t["usage"] for t in store.tasks(owner)}[current["id"]] == usage
 
@@ -94,5 +94,5 @@ async def test_same_thread_retry_counts_only_received_tokens_as_partial(tmp_path
         store.tasks(owner)[0]["usage"],
         store.workspace_usage(owner).model_dump(),
     ):
-        assert (usage["model_requests"], usage["model_calls"], usage["total"]) == (2, 1, 13)
+        assert (usage["model_requests"], usage["model_calls"], usage["total"]) == (4, 1, 13)
         assert usage["partial"]

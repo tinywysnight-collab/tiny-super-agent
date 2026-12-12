@@ -17,6 +17,7 @@ else:
 
 import httpx
 
+from .pending_writes import LostToolReply, plugin_dispatch
 from .store import RETIRED_TOOL_NAMES, Row, uid
 
 LOG = logging.getLogger(__name__)
@@ -29,8 +30,13 @@ def run_host(python: Path, request: Row) -> Row:
         [python, "-I", HOST], input=json.dumps(request), text=True, capture_output=True, check=False
     )
     if process.returncode:
-        raise ValueError("Plugin interpreter exited before returning a result")
-    response: Row = json.loads(process.stdout)
+        raise LostToolReply("Plugin interpreter exited before returning a result")
+    try:
+        response: Row = json.loads(process.stdout)
+    except ValueError as exc:
+        raise LostToolReply("Plugin interpreter returned an incomplete reply") from exc
+    if not isinstance(response, dict) or not {"error", "result"}.intersection(response):
+        raise LostToolReply("Plugin interpreter returned an incomplete reply")
     if "error" in response:
         raise ValueError(response["error"])
     return response
@@ -123,7 +129,7 @@ class WorkerPlugins:
         reply = await asyncio.to_thread(
             run_host,
             self.root / digest / VENV_PYTHON,
-            {"package": package, "tool": name, "args": args},
+            {"package": package, "tool": name, "args": args, "dispatch_key": plugin_dispatch.get()},
         )
         return reply["result"]
 

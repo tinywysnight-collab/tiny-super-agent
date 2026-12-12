@@ -265,7 +265,7 @@ async def test_agent_version_controls_real_plugin_receipts(tmp_path, monkeypatch
         req = json.loads(request.content)
         declared.append([f["function"]["name"] for f in req["tools"]])
         if req["messages"][-1]["role"] == "tool":
-            message = {"content": json.loads(req["messages"][-1]["content"])["local_time"]}
+            message = {"content": json.loads(json.loads(req["messages"][-1]["content"])["data"])["local_time"]}
         else:
             message = {
                 "tool_calls": [
@@ -293,7 +293,7 @@ async def test_agent_version_controls_real_plugin_receipts(tmp_path, monkeypatch
         "2026-01-11 20:00",
     )
     filesystem = {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
-    assert set(declared[-1]) == filesystem | {"task", "weather", "ask_user", "track_pull_request"}
+    assert set(declared[-1]) == filesystem | {"task", "delegate_contexts", "query_saved_result", "weather", "ask_user", "track_pull_request"}
     assert not store.thread(owner, old["thread_id"])["calls"]
 
 

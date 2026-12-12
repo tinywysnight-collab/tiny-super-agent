@@ -274,6 +274,7 @@ async def rpc(mode: str, request: Request):
                 {
                     "name": names[i],
                     "description": names[i].replace("_", " "),
+                    "annotations": {"readOnlyHint": names[i] in {"read_pr", "read_diff"}},
                     "inputSchema": {
                         "type": "object",
                         "properties": {

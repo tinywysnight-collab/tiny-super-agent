@@ -116,8 +116,14 @@ CREATE TABLE IF NOT EXISTS mcp_tools(
     description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL,
     UNIQUE(server,name)
 );
+CREATE TABLE IF NOT EXISTS mcp_readonly_tools(
+    tool TEXT PRIMARY KEY REFERENCES mcp_tools(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS mcp_annotation_sync(
+    server TEXT PRIMARY KEY REFERENCES mcp_servers(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS mcp_credentials(
-    server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users,
+    server TEXT NOT NULL REFERENCES mcp_servers ON DELETE CASCADE, member TEXT NOT NULL REFERENCES users,
     secret BLOB NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(server,member)
 );
 CREATE TABLE IF NOT EXISTS mcp_accounts(
@@ -179,7 +185,53 @@ CREATE TABLE IF NOT EXISTS run_model_bindings(
     model TEXT NOT NULL, PRIMARY KEY(run,stage)
 );
 
+CREATE TABLE IF NOT EXISTS model_context_windows(
+    revision INTEGER PRIMARY KEY REFERENCES model_connection_revisions(revision), tokens INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS version_model_policy(
+    agent TEXT NOT NULL, version INTEGER NOT NULL, fallback TEXT REFERENCES model_connections,
+    history_fraction REAL NOT NULL, PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions
+);
+CREATE TABLE IF NOT EXISTS version_reasoning_policy(
+    agent TEXT NOT NULL, version INTEGER NOT NULL,
+    reasoning_enabled INTEGER NOT NULL DEFAULT 0,
+    reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+    api_compatibility TEXT NOT NULL DEFAULT 'openai',
+    PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
+);
+CREATE TABLE IF NOT EXISTS run_reasoning_overrides(
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    reasoning_effort TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS model_revision_prices(
     revision INTEGER PRIMARY KEY REFERENCES model_connection_revisions(revision),
     input_rate REAL, cached_rate REAL, output_rate REAL
+);
+
+CREATE TABLE IF NOT EXISTS pr_publication_attempts(
+    marker TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
+    server TEXT NOT NULL REFERENCES mcp_servers ON DELETE CASCADE, member TEXT NOT NULL REFERENCES users,
+    repo TEXT NOT NULL, number INTEGER NOT NULL, action INTEGER REFERENCES pr_actions ON DELETE CASCADE,
+    body_digest TEXT, dispatch_key TEXT, binding TEXT, confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_publication
+ON pr_publication_attempts(task,server,member,repo,number) WHERE confirmed=0;
+
+CREATE TABLE IF NOT EXISTS pending_tool_writes(
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
+    tool TEXT NOT NULL, arguments_digest TEXT NOT NULL, dispatch_key TEXT, UNIQUE(task,tool,arguments_digest)
+);
+
+CREATE TABLE IF NOT EXISTS agent_harness_limits(
+    agent TEXT NOT NULL, version INTEGER NOT NULL, limits TEXT NOT NULL,
+    PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
+);
+CREATE TABLE IF NOT EXISTS tool_dispatch_results(
+    dispatch_key TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    result TEXT NOT NULL, binding TEXT
+);
+CREATE TABLE IF NOT EXISTS context_batches(
+    batch TEXT PRIMARY KEY REFERENCES delegation_batches(dispatch_run) ON DELETE CASCADE,
+    child_limit INTEGER NOT NULL CHECK(child_limit>0)
 );

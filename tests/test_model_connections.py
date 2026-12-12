@@ -145,6 +145,7 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
             "tools": [],
             "model": "",
             "delegate_ids": [child["id"]],
+            "harness_limits": {"turn_limit": 7},
         },
     )
     task = store.enqueue(owner, "Project task", "routing")
@@ -154,6 +155,7 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
     api.put("/api/model-connections/" + glm["id"], json=update).raise_for_status()
     candidate = next(a for a in route["candidates"] if a["id"] == parent["id"])
     assert store.bind_route(route, candidate)
+    assert route["harness_limits"] == {"turn_limit": 7}
     assert route["connection_id"] == glm["id"]
     assert store.delegate(
         route,

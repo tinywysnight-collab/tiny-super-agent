@@ -17,6 +17,8 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 5. **Verify** checks the implementation against the planned scenarios and publishes the casebook after a pass. If a fix is needed, return to apply and verify the fix.
 6. **Archive** the verified change and confirm that its delta specs are reflected in the main specs.
 
+Agents in linked worktrees share the main checkout's local `code-success-flag/` directory (the first worktree path in `git worktree list --porcelain`). After the entire change passes Verify and its casebook is published, write the change name and verification date to `code-success-flag/<change-name>.md` there. This signals to other local agents that the change is ready for archive. Refresh the same marker on each pass. Remove it when the change is reopened or archived, or if re-verification fails. Git ignores these markers.
+
 ## Project boundaries
 
 - `src/agentos/` contains the FastAPI service, SQLite store and independent Python Worker. The live workspace UI is in `src/agentos/static/`. The earlier browser simulation lives in `prototype/` and has its own data and build.

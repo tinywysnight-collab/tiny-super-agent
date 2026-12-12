@@ -1948,6 +1948,27 @@ def test_thread_shows_why_parent_kept_the_assignment(page, store):
     expect(log).to_contain_text("子助手无法读取父会话的文件")
 
 
+def test_review_budget_and_summary_failure_are_visible(page, store):
+    thread = enqueue(store, "Review the fixture")["thread_id"]
+    run = store.claim()
+    store.trace(run, "review_synthesis", {
+        "reason": "review_input_budget", "input_tokens": 3_000_010, "input_limit": 3_000_000,
+    })
+    store.trace(run, "review_summary_failed", {"error": "model_http_429"})
+    store.finish(run, "failed", "model_http_429")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    log.locator("summary").first.click()
+    expect(log).to_contain_text("Run input budget reached")
+    expect(log).to_contain_text("3,000,010 / 3,000,000")
+    expect(log).to_contain_text("Review summary failed")
+    expect(log).to_contain_text("model_http_429")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(log).to_contain_text("达到本轮输入预算")
+    expect(log).to_contain_text("审查汇总失败")
+
+
 @pytest.mark.parametrize("width", [1440, 768, 375])
 def test_refined_controls_and_activity(page, store, width, monkeypatch):
     from cryptography.fernet import Fernet
@@ -2069,6 +2090,69 @@ def test_conductor_display_name_and_existing_route(page, store):
         expect(page.locator(".thread-content h1")).to_have_text("Router controls test")
         page.locator(".thread-content a[href='#router']").first.click()
         expect(page).to_have_url(re.compile("#router$"))
+
+
+def test_harness_model_settings_round_trip(page):
+    login(page, "models")
+    form = page.locator(".model-connection").first
+    form.locator("[name=name]").fill("Secondary")
+    form.locator("[name=base_url]").fill("https://backup.example/v1")
+    form.locator("[name=model]").fill("example-model")
+    form.locator("[name=context_window]").fill("16000")
+    form.get_by_role("button").click()
+    page.locator(".model-card summary").filter(has_text="Secondary").first.click()
+    expect(form.locator("[name=context_window]")).to_have_value("16000")
+    page.goto("/#edit/general")
+    settings = page.locator("#definition details").filter(has=page.locator("[name=fallback_model_connection]"))
+    settings.locator("summary").click()
+    settings.locator("[name=fallback_model_connection]").select_option(label="Secondary · example-model")
+    settings.locator("[name=history_budget_fraction]").fill("0.25")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.goto("/#edit/general")
+    settings.locator("summary").click()
+    expect(settings.locator("[name=fallback_model_connection] option:checked")).to_have_text("Secondary · example-model")
+    expect(settings.locator("[name=history_budget_fraction]")).to_have_value("0.25")
+
+
+def test_reasoning_settings_and_bilingual_composer(page, store):
+    login(page, "edit/general")
+    policy = page.locator("#definition details").filter(has=page.locator("[name=reasoning_enabled]"))
+    policy.locator("summary").click()
+    expect(policy.locator("[name=history_budget_fraction]")).to_have_value("0.8")
+    expect(policy.locator("[name=api_compatibility]")).to_have_value("openai")
+    effort = policy.locator("[name=reasoning_effort]")
+    expect(effort).to_be_disabled()
+    policy.locator("[name=reasoning_enabled]").check()
+    effort.select_option("max")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.goto("/#edit/general")
+    policy.locator("summary").click()
+    expect(effort).to_have_value("max")
+
+    thread = enqueue(store, "Check the plan")
+    page.goto("/#thread/" + thread["thread_id"])
+    selector = page.locator("#reasoning-effort")
+    expect(selector).to_have_value("max")
+    selector.select_option("low")
+    composer = page.locator("#composer")
+    composer.fill("Draft for localization")
+    for locale, label, option in [("zh-CN", "推理强度", "低"), ("en", "Reasoning effort", "Low")]:
+        if not page.locator("#locale").is_visible():
+            page.locator("#account-toggle").click()
+        page.locator("#locale").select_option(locale)
+        expect(selector).to_have_attribute("aria-label", label)
+        expect(selector.locator("option[value=low]")).to_have_text(option)
+        expect(selector).to_have_value("low")
+        expect(composer).to_have_value("Draft for localization")
+
+    page.goto("/#router")
+    selector.select_option("high")
+    composer.fill("Review the plan")
+    with page.expect_request("**/api/tasks") as request:
+        composer.press("Enter")
+    assert request.value.post_data_json["reasoning_effort"] == "high"
 
 
 def test_workspace_static_urls_change_with_asset_content(page):

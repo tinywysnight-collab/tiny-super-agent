@@ -1,0 +1,134 @@
+[
+  {
+    "source": "changed_files",
+    "code": "adb1b57ca4d2ac60e2bd93f92fe36d624322ce66671fe4d5bfbacb34236f165e",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "7c49e84f224640388e3bb6c189885bae",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "caf02c48599946d4b0a910f57f745408",
+    "status": "completed",
+    "turns": 4,
+    "input": 14491,
+    "seconds": 19.38,
+    "windows": [],
+    "model_receipts": [
+      {
+        "id": "49ab2e722c784710875976aef0e03222",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3198,
+        "output": 200
+      },
+      {
+        "id": "4e69100b7a7f457bb89cac66daec4e98",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3515,
+        "output": 274
+      },
+      {
+        "id": "19c7e1983b1c42ffaf312199f7cb4fd8",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3813,
+        "output": 128
+      },
+      {
+        "id": "f2ceca38398c41339c36ec35c277fa1e",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3965,
+        "output": 962
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 1,
+        "call_id": "call_af0d6bf8",
+        "model_turn": "49ab2e722c784710875976aef0e03222",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 2,
+        "call_id": "call_d031d06a",
+        "model_turn": "49ab2e722c784710875976aef0e03222",
+        "name": "mcp_822cf236e43941029486c17361116184",
+        "status": "completed"
+      },
+      {
+        "seq": 3,
+        "call_id": "call_8c21acab",
+        "model_turn": "4e69100b7a7f457bb89cac66daec4e98",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 4,
+        "call_id": "call_0e73776e",
+        "model_turn": "4e69100b7a7f457bb89cac66daec4e98",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 5,
+        "call_id": "call_04b44d99",
+        "model_turn": "19c7e1983b1c42ffaf312199f7cb4fd8",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 6,
+        "call_id": "call_82a89040",
+        "model_turn": "19c7e1983b1c42ffaf312199f7cb4fd8",
+        "name": "glob",
+        "status": "completed"
+      }
+    ],
+    "coverage": [],
+    "failure": null,
+    "answer": "The workspace contains no readable files (both `ls /` and glob searches returned nothing), so the only available source is the pinned PR snapshot tool. Its output for `release-r1` provides the evidence below.\n\n## Discrepancies found (PR `release-r1`)\n\n**1. `src/cedar.py:16` — retry limit violates contract**\n- Contract (comment in hunk): `# Contract: at most 2 retries`\n- Change: `+retry_limit = 8`\n- Evidence: PR tool hunk — the newly added value `8` is 4× the stated maximum of 2.\n\n**2. `src/alder.py:202` — record retention violates contract**\n- Contract (comment in hunk): `# Contract: retain records for 30 days`\n- Change: `+retention_days = 7`\n- Evidence: PR tool hunk — the newly added value `7` undercuts the required 30-day retention by 23 days.\n\n**3. `src/birch.py:389` — opening time violates contract**\n- Contract (comment in hunk): `# Contract: doors open at 09:25`\n- Change: `+opening_time = '08:10'`\n- Evidence: PR tool hunk — the newly added time `08:10` is 1 hour 15 minutes earlier than the contracted `09:25`.\n\n## What I could not verify\n\n- **Actual file contents:** The working directory is empty — `src/cedar.py`, `src/alder.py`, and `src/birch.py` do not exist on this filesystem, so I could not open them to confirm the hunks against the live source.\n- **Full surrounding context:** I only have the three changed hunks, not the complete files. I could not check whether the contract comments are stale (i.e., whether the contracts themselves should be updated instead), whether these variables are consumed elsewhere, or whether there are other violations outside the changed lines.\n- **PR metadata:** I could not verify the PR's overall scope (only that it pins `release-r1` with exactly three changed files), its author, or whether these changes were reviewed/intentional.\n\nIn short: three contract-vs-code discrepancies are directly evidenced by the PR snapshot, but all conclusions rest solely on that snapshot since no source files are available for independent inspection."
+  },
+  {
+    "source": "fetch_document",
+    "code": "adb1b57ca4d2ac60e2bd93f92fe36d624322ce66671fe4d5bfbacb34236f165e",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "20c0e72a3f5c4b23be699eb7d984e568",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "2390202dd685483595bb4cc380615665",
+    "status": "completed",
+    "turns": 2,
+    "input": 13936,
+    "seconds": 12.23,
+    "windows": [],
+    "model_receipts": [
+      {
+        "id": "d56174f11fd840bfa8c54f633c854574",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3189,
+        "output": 137
+      },
+      {
+        "id": "5151b39518294d7996125360f56f203d",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 10747,
+        "output": 585
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 7,
+        "call_id": "call_fb84a613",
+        "model_turn": "d56174f11fd840bfa8c54f633c854574",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 8,
+        "call_id": "call_905d738b",
+        "model_turn": "d56174f11fd840bfa8c54f633c854574",
+        "name": "mcp_44babbb7024d49e48460359061e54b6d",
+        "status": "completed"
+      }
+    ],
+    "coverage": [],
+    "failure": null,
+    "answer": "I examined the only available source — the numbered release handbook (revision `handbook-r1`, 400 lines) — and checked the filesystem, which was empty. Here's what I found.\n\n## Discrepancies identified (from the handbook record)\n\n1. **Cedar — retry limit mismatch**\n   - Evidence: line L16 of the handbook: *\"Cedar: promised retry limit 2; configured retry limit 8.\"*\n   - The promised value (2) does not match the configured value (8).\n\n2. **Alder — retention period mismatch**\n   - Evidence: line L202 of the handbook: *\"Alder: promised retention 30 days; configured retention 7 days.\"*\n   - Promised 30 days vs. configured 7 days.\n\n3. **Birch — opening time mismatch**\n   - Evidence: line L389 of the handbook: *\"Birch: promised opening 09:25; configured opening 08:10.\"*\n   - Promised opening 09:25 vs. configured 08:10.\n\nAll other 397 lines are boilerplate reference records (\"Reference record for procedure N. No change requested.\") with no flagged discrepancies.\n\n## What I could not verify\n\n- **Independent confirmation of any value.** The handbook is a self-contained record; there are no configuration files, contracts, or other artifacts on the filesystem (the root directory listing returned no files) against which to cross-check the \"promised\" or \"configured\" figures for Cedar, Alder, or Birch. So I can cite the handbook's own statements as evidence, but I cannot independently verify that the promised or configured values it quotes are accurate.\n- **Whether there are discrepancies elsewhere.** I could only see this one handbook revision; if discrepancies exist in other systems or unreleased handbook revisions, they were not visible to me.\n- **Context for the discrepancies.** The handbook doesn't state which value (promised vs. configured) is authoritative, so I could not determine which side of each mismatch is correct — only that they disagree.\n\nNo changes were made to anything; this was a read-only inspection."
+  }
+]

@@ -1,3 +1,15 @@
+# Formal verification — 2026-12-10
+
+Main checkout re-verification on `feature/mcp-and-skills` passed. Local Qwen received a denied delegation, created zero children, read the synthetic PR diff once, and paged ten saved lines at offset 3300 to complete the review. Both localized log views passed. The main checkout also passed all 300 backend tests (90% coverage), 60 browser cases, Ruff, strict mypy, the locked build and strict OpenSpec validation. The published manual matches the change-local casebook.
+
+**Verdict: passed, ready for archive.** Three of three tasks complete. One requirement and both scenarios map to `src/agentos/delegation.py:20` and the parent continuation in `src/agentos/deep_execution.py:415`. The transaction checks the batch before creating children. Controlled tests cover self-contained child work, unavailable tools, missing personal grants and a disconnect before commit.
+
+The fresh local-Qwen acceptance exercised the negative path: the log recorded `delegation_parent_file`, zero children, one remote diff read, and successful parent grep and paging of the 4,823-line diff. The parent finished the review. The saved-result log rendered in both English and Simplified Chinese. The positive self-contained assignment was covered by controlled Worker tests. Code and design agree on the authorization boundary. No outstanding findings for this change.
+
+Shared checks on the integrated worktree: 300 backend tests passed (90% coverage), 60 Chrome regression cases passed, Ruff, strict mypy, the locked build and strict OpenSpec validation passed.
+
+---
+
 # Verification — Validate delegation inputs
 
 ## Summary

@@ -18,6 +18,7 @@ class ConnectionInput(BaseModel):
     base_url: str
     model: str = Field(min_length=1, max_length=180)
     api_key: SecretStr | None = None
+    context_window: int = Field(default=128000, ge=128)
     default: bool = False
     input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cached_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -29,10 +30,11 @@ def catalog(db: sqlite3.Connection, ws: str) -> list[Row]:
         dict(row)
         for row in db.execute(
             """
-        SELECT c.id,v.name,v.base_url,v.model,p.input_rate,p.cached_rate,p.output_rate,v.secret IS NOT NULL AS configured,
+        SELECT c.id,v.name,v.base_url,v.model,COALESCE(w.tokens,128000) AS context_window,p.input_rate,p.cached_rate,p.output_rate,v.secret IS NOT NULL AS configured,
                EXISTS(SELECT 1 FROM workspace_model_defaults d WHERE d.ws=c.ws
                       AND d.connection=c.id) AS is_default
         FROM model_connections c JOIN model_connection_revisions v ON v.revision=c.current_revision
+        LEFT JOIN model_context_windows w ON w.revision=v.revision
         LEFT JOIN model_revision_prices p ON p.revision=v.revision
         WHERE c.ws=? ORDER BY v.name,c.id""",
             (ws,),
@@ -60,17 +62,27 @@ def resolve(db: sqlite3.Connection, ws: str, default: str, agent: str | None = N
     return dict(row) if row else {"model": default, "revision": None}
 
 
-def bind(db: sqlite3.Connection, run: str, stage: str, setting: Row) -> None:
+def bind(db: sqlite3.Connection, run: str, stage: str, setting: Row,
+         agent: str | None = None, version: int | None = None) -> None:
     db.execute(
         "INSERT INTO run_model_bindings VALUES (?,?,?,?)",
         (run, stage, setting["revision"], setting["model"]),
     )
 
+    if stage == "agent":
+        db.execute("""INSERT INTO run_model_bindings(run,stage,revision,model)
+            SELECT r.id,'fallback',v.revision,v.model FROM runs r JOIN tasks t ON t.id=r.task
+            JOIN version_model_policy p ON p.agent=COALESCE(?,t.agent_id) AND p.version=COALESCE(?,t.version)
+            JOIN model_connections c ON c.id=p.fallback AND c.ws=t.ws
+            JOIN model_connection_revisions v ON v.revision=c.current_revision
+            WHERE r.id=? AND v.revision IS NOT ?""", (agent,version,run,setting["revision"]))
+
 
 def binding(db: sqlite3.Connection, run: str, stage: str) -> Row:
     row = db.execute(
-        """SELECT b.model,b.revision,v.name AS connection_name,v.connection AS connection_id
+        """SELECT b.model,b.revision,COALESCE(w.tokens,128000) AS context_window,v.name AS connection_name,v.connection AS connection_id
         FROM run_model_bindings b LEFT JOIN model_connection_revisions v USING(revision)
+        LEFT JOIN model_context_windows w ON w.revision=b.revision
         WHERE b.run=? AND b.stage=?""",
         (run, stage),
     ).fetchone()
@@ -105,6 +117,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             return catalog(db, user["ws"])
 
     def save(user: Row, body: ConnectionInput, cid: str | None) -> Row:
+        window = body.context_window
         from .pr_tracking import _cipher
 
         base = body.base_url.rstrip("/")
@@ -137,12 +150,15 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             else:
                 old = one(
                     db,
-                    """SELECT v.secret,v.base_url,p.input_rate,p.cached_rate,p.output_rate FROM model_connections c
+                    """SELECT v.secret,v.base_url,COALESCE(w.tokens,128000) AS context_window,p.input_rate,p.cached_rate,p.output_rate FROM model_connections c
                     JOIN model_connection_revisions v ON v.revision=c.current_revision
+                    LEFT JOIN model_context_windows w ON w.revision=v.revision
                     LEFT JOIN model_revision_prices p ON p.revision=v.revision
                     WHERE c.id=? AND c.ws=?""",
                     (cid, ws),
                 )
+                if "context_window" not in body.model_fields_set:
+                    window = old["context_window"]
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if body.api_key is None and old["base_url"] == base:
@@ -156,6 +172,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 "INSERT INTO model_revision_prices VALUES (:revision,:input_rate,:cached_rate,:output_rate)",
                 {"revision": rev, **rates},
             )
+            db.execute("INSERT INTO model_context_windows VALUES (?,?)", (rev,window))
             db.execute("UPDATE model_connections SET current_revision=? WHERE id=?", (rev, cid))
             if body.default:
                 db.execute(

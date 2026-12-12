@@ -4,7 +4,7 @@ import httpx
 import pytest
 from test_deep_worker import instruction
 
-from agentos.delegation_graph import grounded_summary
+from agentos.delegation_evidence import grounded_summary
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 

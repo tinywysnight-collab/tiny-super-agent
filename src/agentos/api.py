@@ -21,6 +21,8 @@ from .store import TOOL_NAMES, Problem, Row, Store
 from .workspace_events import WorkspaceEvents
 
 Locale = Literal["en", "zh-CN"]
+ApiCompatibility = Literal["openai", "claude"]
+ReasoningEffort = Literal["low", "medium", "high", "max"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
@@ -43,8 +45,24 @@ class AgentName(Payload):
     name: Id
 
 
+class HarnessLimits(Payload):
+    collection_seconds: float | None = Field(None, gt=0)
+    finalization_seconds: float | None = Field(None, gt=0)
+    turn_limit: int | None = Field(None, gt=0)
+    input_limit: int | None = Field(None, gt=0)
+    tool_call_limit: int | None = Field(None, gt=0)
+    tool_call_limits: dict[str, Annotated[int, Field(gt=0)]] = Field(default_factory=dict)
+    child_limit: int | None = Field(None, gt=0)
+
+
 class Definition(AgentName):
+    harness_limits: HarnessLimits = Field(default_factory=lambda: HarnessLimits.model_validate({}))
     model_connection: Id | None = None
+    fallback_model_connection: Id | None = None
+    history_budget_fraction: float = Field(default=0.8, gt=0, le=1)
+    api_compatibility: ApiCompatibility = "openai"
+    reasoning_enabled: bool = False
+    reasoning_effort: ReasoningEffort = "medium"
     instructions: Text
     tools: list[str]
     model: str = Field(default="", max_length=180)
@@ -59,10 +77,12 @@ class Message(Payload):
 
 class TaskInput(Message):
     agent_id: Id | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class Reply(Message):
     question_id: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class ReviewDecision(Payload):
@@ -201,7 +221,7 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/agents")
     def create(body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
-        return store.save_agent(user, body.model_dump())
+        return store.save_agent(user, body.model_dump() | {"harness_limits": body.harness_limits.model_dump(exclude_unset=True, exclude_none=True)})
 
     @app.patch("/api/agents/{agent}")
     def rename(agent: str, body: AgentName, user: Annotated[Row, Depends(auth)]) -> Row:
@@ -209,8 +229,22 @@ def create_app(store: Store) -> FastAPI:
 
     @app.put("/api/agents/{agent}")
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
-        omitted = {"delegate_ids", "skill_ids", "model_connection"} - body.model_fields_set
-        return store.save_agent(user, body.model_dump(exclude=omitted), agent)
+        omitted = {
+            "fallback_model_connection",
+            "history_budget_fraction",
+            "api_compatibility",
+            "reasoning_enabled",
+            "reasoning_effort",
+            "delegate_ids",
+            "skill_ids",
+            "model_connection",
+        } - body.model_fields_set
+        data = body.model_dump(exclude=omitted)
+        if "harness_limits" in body.model_fields_set:
+            data["harness_limits"] = body.harness_limits.model_dump(exclude_unset=True, exclude_none=True)
+        else:
+            data.pop("harness_limits", None)
+        return store.save_agent(user, data, agent)
 
     @app.get("/api/usage")
     def usage(user: Annotated[Row, Depends(auth)]) -> Usage:
@@ -222,7 +256,13 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/tasks")
     def dispatch(body: TaskInput, user: Annotated[Row, Depends(auth)]) -> Row:
-        return store.enqueue(user, body.text, body.request_id, agent=body.agent_id)
+        return store.enqueue(
+            user,
+            body.text,
+            body.request_id,
+            agent=body.agent_id,
+            reasoning_effort=body.reasoning_effort,
+        )
 
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
@@ -236,7 +276,12 @@ def create_app(store: Store) -> FastAPI:
     @app.post("/api/threads/{thread}/messages")
     def reply(thread: str, body: Reply, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.enqueue(
-            user, body.text, body.request_id, thread=thread, question=body.question_id
+            user,
+            body.text,
+            body.request_id,
+            thread=thread,
+            question=body.question_id,
+            reasoning_effort=body.reasoning_effort,
         )
 
     @app.get("/")

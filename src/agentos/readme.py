@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from .deep_graph import ConversationMiddleware
 from .deep_model import BusinessToolError, MeteredChatModel
-from .delegation_graph import weather_reading
+from .delegation_evidence import weather_reading
 from .runtime import repository_id, requested_repositories, weather_location
 from .store import Row, Store, WeatherObservation, uid
 

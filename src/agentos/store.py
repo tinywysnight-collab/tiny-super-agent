@@ -35,6 +35,12 @@ class WeatherObservation:
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.tools, v.model,
+                           (SELECT fallback FROM version_model_policy p WHERE p.agent=v.agent AND p.version=v.version) AS fallback_model_connection,
+                           COALESCE((SELECT history_fraction FROM version_model_policy p WHERE p.agent=v.agent AND p.version=v.version),0.8) AS history_budget_fraction,
+                           COALESCE((SELECT reasoning_enabled FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),0) AS reasoning_enabled,
+                           COALESCE((SELECT reasoning_effort FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),'medium') AS reasoning_effort,
+                           COALESCE((SELECT api_compatibility FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),'openai') AS api_compatibility,
+                           COALESCE((SELECT limits FROM agent_harness_limits h WHERE h.agent=v.agent AND h.version=v.version),'{}') AS harness_limits,
                            (SELECT connection FROM version_model_connections m WHERE m.agent=v.agent AND m.version=v.version) AS model_connection,
                            (SELECT json_group_array(vs.release) FROM version_skills vs
                             WHERE vs.agent=v.agent AND vs.version=v.version) AS skill_ids,
@@ -209,6 +215,8 @@ class Store:
             db.commit()
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
+            if "body_digest" not in {c["name"] for c in db.execute("PRAGMA table_info(pr_publication_attempts)")}:
+                db.execute("ALTER TABLE pr_publication_attempts ADD COLUMN body_digest TEXT")
             if "created" not in {c["name"] for c in db.execute("PRAGMA table_info(messages)")}:
                 db.execute("ALTER TABLE messages ADD COLUMN created REAL")
                 db.execute("ALTER TABLE messages ADD COLUMN time_source TEXT NOT NULL DEFAULT 'sent'")
@@ -231,8 +239,18 @@ class Store:
                 c["name"] for c in db.execute("PRAGMA table_info(model_calls)")
             }:
                 db.execute("ALTER TABLE model_calls ADD COLUMN cached_input INTEGER")
+            publication_columns = {c["name"] for c in db.execute("PRAGMA table_info(pr_publication_attempts)")}
+            for column in ("dispatch_key", "binding"):
+                if column not in publication_columns:
+                    db.execute(f"ALTER TABLE pr_publication_attempts ADD COLUMN {column} TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_publication_step ON pr_publication_attempts(dispatch_key)")
+            if "binding" not in {c["name"] for c in db.execute("PRAGMA table_info(tool_dispatch_results)")}:
+                db.execute("ALTER TABLE tool_dispatch_results ADD COLUMN binding TEXT")
+            if "dispatch_key" not in {c["name"] for c in db.execute("PRAGMA table_info(pending_tool_writes)")}:
+                db.execute("ALTER TABLE pending_tool_writes ADD COLUMN dispatch_key TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_step ON pending_tool_writes(dispatch_key)")
             columns = {c["name"] for c in db.execute("PRAGMA table_info(tool_calls)")}
-            for col in ("call_id", "model_turn"):
+            for col in ("call_id", "model_turn", "trust", "dispatch_key"):
                 if col not in columns:
                     db.execute(f"ALTER TABLE tool_calls ADD COLUMN {col} TEXT")
             if "framework" not in columns:
@@ -394,6 +412,8 @@ class Store:
                     "tools": json.loads(r["tools"]),
                     "delegate_ids": json.loads(r["delegate_ids"]),
                     "skill_ids": json.loads(r["skill_ids"]),
+                    "harness_limits": json.loads(r["harness_limits"]),
+                    "reasoning_enabled": bool(r["reasoning_enabled"]),
                     "effective_model": resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
                 }
                 for r in rows
@@ -436,12 +456,23 @@ class Store:
                 if linked is None:
                     raise Problem(422, "invalid_model_connection")
                 data = data | {"model": linked["model"], "model_connection": connection}
+            fallback = data.get("fallback_model_connection", current["fallback_model_connection"] if current else None)
+            fraction = data.get("history_budget_fraction", current["history_budget_fraction"] if current else 0.8)
+            reasoning_enabled = bool(data.get("reasoning_enabled", bool(current["reasoning_enabled"]) if current else False))
+            reasoning_effort = str(data.get("reasoning_effort", current["reasoning_effort"] if current else "medium"))
+            api_compatibility = str(data.get("api_compatibility", current["api_compatibility"] if current else "openai"))
+            if fallback and (connection == fallback or not db.execute(
+                "SELECT 1 FROM model_connections WHERE id=? AND ws=?", (fallback, user["ws"])
+            ).fetchone()):
+                raise Problem(422, "invalid_model_connection")
             previous = json.loads(current["delegate_ids"]) if current else []
             delegates = sorted(set(data.get("delegate_ids", previous)))
             if delegates:
                 eligible = {r[0] for r in db.execute("SELECT id FROM agents WHERE ws=?", (user["ws"],))}
                 if agent_id in delegates or not set(delegates).issubset(eligible):
                     raise Problem(422, "invalid_delegate")
+            prior_limits = json.loads(current["harness_limits"]) if current else {}
+            limits = data.get("harness_limits", prior_limits)
             previous_skills = json.loads(current["skill_ids"]) if current else []
             skills = sorted(set(data.get("skill_ids", previous_skills)))
             if skills:
@@ -450,7 +481,13 @@ class Store:
                     (user["ws"], json.dumps(skills))).fetchall()
                 if len(chosen) != len(skills):
                     raise Problem(422, "invalid_skill_selection")
-            data = data | {"delegate_ids": delegates, "skill_ids": skills}
+            data = data | {
+                "delegate_ids": delegates,
+                "skill_ids": skills,
+                "reasoning_enabled": reasoning_enabled,
+                "reasoning_effort": reasoning_effort,
+                "api_compatibility": api_compatibility,
+            }
             available = set(TOOL_NAMES)
             if user["ws"] == "workspace":
                 available.update(
@@ -471,7 +508,13 @@ class Store:
                 if (
                     current["instructions"] == data["instructions"]
                     and current["model"] == data["model"]
+                    and limits == prior_limits
                     and current["model_connection"] == connection
+                    and current["fallback_model_connection"] == fallback
+                    and current["history_budget_fraction"] == fraction
+                    and bool(current["reasoning_enabled"]) == reasoning_enabled
+                    and current["reasoning_effort"] == reasoning_effort
+                    and current["api_compatibility"] == api_compatibility
                     and set(json.loads(current["tools"])) == set(data["tools"])
                     and set(previous_skills) == set(skills)
                     and set(previous) == set(delegates)
@@ -504,6 +547,13 @@ class Store:
                     data["model"],
                 ),
             )
+            db.execute("INSERT INTO version_model_policy VALUES (?,?,?,?)", (agent_id, version, fallback, fraction))
+            db.execute(
+                "INSERT INTO version_reasoning_policy VALUES (?,?,?,?,?)",
+                (agent_id, version, int(reasoning_enabled), reasoning_effort, api_compatibility),
+            )
+            if limits:
+                db.execute("INSERT INTO agent_harness_limits VALUES (?,?,?)", (agent_id, version, json.dumps(limits)))
             if connection:
                 db.execute("INSERT INTO version_model_connections VALUES (?,?,?)", (agent_id,version,connection))
             db.executemany("INSERT INTO version_skills VALUES (?,?,?)",
@@ -522,7 +572,10 @@ class Store:
         agent: str | None = None,
         thread: str | None = None,
         question: str | None = None,
-        *, transaction: sqlite3.Connection | None = None, consent: bool = False,
+        *,
+        transaction: sqlite3.Connection | None = None,
+        consent: bool = False,
+        reasoning_effort: str | None = None,
     ) -> Row:
         from .model_connections import bind, resolve
 
@@ -673,6 +726,11 @@ class Store:
                 "INSERT INTO runs(id,task,ws,author,request_id,input,state) VALUES (?,?,?,?,?,?,'queued')",
                 (run, task["id"], user["ws"], user["id"], request_id, text),
             )
+            if reasoning_effort:
+                db.execute(
+                    "INSERT INTO run_reasoning_overrides(run,reasoning_effort) VALUES (?,?)",
+                    (run, reasoning_effort),
+                )
             db.execute(
                 "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)",
                 (task["id"], run, text),
@@ -729,10 +787,18 @@ class Store:
                     return None
                 row = db.execute(
                     """SELECT r.*,t.thread_id,t.model,t.owner,t.agent_id,t.version,v.instructions,v.tools,
+                           COALESCE((SELECT limits FROM agent_harness_limits h WHERE h.agent=v.agent
+                                    AND h.version=v.version),'{}') AS harness_limits,
                            (SELECT locale FROM users WHERE id=r.author) AS locale
                     FROM runs r JOIN tasks t ON r.task=t.id JOIN versions v ON v.agent=t.agent_id AND v.version=t.version
                     WHERE (r.state='queued' OR (r.state='running' AND r.lease_until<?))
                     AND t.question_id IS NULL
+                    AND NOT EXISTS (
+                       SELECT 1 FROM delegated_tasks d JOIN context_batches b ON b.batch=d.batch
+                       WHERE d.child_task=r.task AND b.child_limit <= (
+                          SELECT COUNT(*) FROM delegated_tasks sibling JOIN runs active ON active.task=sibling.child_task
+                          WHERE sibling.batch=d.batch AND active.id!=r.id
+                            AND active.state='running' AND active.lease_until>?))
                     AND NOT EXISTS (
                         SELECT 1 FROM delegation_batches b LEFT JOIN runs s ON s.id=b.synthesis_run
                         WHERE b.parent_task=r.task AND (s.id IS NULL OR
@@ -741,7 +807,7 @@ class Store:
                         OR NOT EXISTS(SELECT 1 FROM runs prior WHERE prior.task=r.task
                             AND prior.seq<r.seq AND prior.state IN ('queued','running')))
                     ORDER BY r.seq LIMIT 1""",
-                    (now,),
+                    (now, now),
                 ).fetchone()
                 if row is None:
                     return None
@@ -826,6 +892,7 @@ class Store:
             if synthesis else repository_history(db, row["task"], through)
         )
         return dict(row) | binding(db, row["id"], "router" if pending_route else "agent") | {
+            "harness_limits": json.loads(row["harness_limits"]),
             "delegated_assignment": history[0]["text"] if synthesis is None and repositories is not None else None,
             "forwarded_questions": json.loads(forwarded[0]) if forwarded and forwarded[0] else [],
             "dispatch_answers": {q["interrupt_id"]: q["answer"] for q in clarifications},
@@ -846,6 +913,7 @@ class Store:
             "lease": lease,
             "tools": json.loads(row["tools"]),
             "history": history,
+            "isolated_synthesis": bool(synthesis and db.execute("SELECT 1 FROM context_batches WHERE batch=?", (synthesis["id"],)).fetchone()),
             "delegation_results": accepted_results(db, synthesis["id"]) if synthesis else None,
             "dispatch_receipts": [
                 {"name": r["name"], "result": json.loads(r["result"])}
@@ -869,8 +937,13 @@ class Store:
             setting = resolve(db, run["ws"], self.cfg.default_model, agent["id"])
             for waiting in db.execute("""SELECT r.id FROM runs r WHERE r.task=? AND r.state IN ('running','queued')
                 AND NOT EXISTS(SELECT 1 FROM run_model_bindings b WHERE b.run=r.id AND b.stage='agent')""",(run["task"],)):
-                bind(db, waiting["id"], "agent", setting)
-            run.update(binding(db, run["id"], "agent"),agent_id=agent["id"],version=agent["version"])
+                bind(db, waiting["id"], "agent", setting, agent["id"], agent["version"])
+            limits = db.execute(
+                "SELECT limits FROM agent_harness_limits WHERE agent=? AND version=?",
+                (agent["id"], agent["version"]),
+            ).fetchone()
+            run.update(binding(db, run["id"], "agent"), agent_id=agent["id"], version=agent["version"],
+                       harness_limits=json.loads(limits["limits"]) if limits else {})
             db.execute(
                 "UPDATE tasks SET agent_id=?,version=?,model=? WHERE id=?",
                 (
@@ -934,7 +1007,7 @@ class Store:
 
     def delegate(
         self, run: Row, assignments: list[Row], *, checkpoint_ref: Row, interrupt_id: str,
-        checkpoint_input_seq: int | None = None, questions: list[Row] | None = None,
+        checkpoint_input_seq: int | None = None, questions: list[Row] | None = None, isolated: bool = False,
     ) -> bool:
         from .delegation import create_children, publish_batch_question
 
@@ -944,7 +1017,12 @@ class Store:
             if run.get("delegation_results") is not None:
                 raise Problem(422, "invalid_delegation")
             candidates = self._delegate_candidates(db, run)
-            create_children(db, run, assignments, candidates, self.cfg.default_model)
+            if isolated:
+                if run.get("delegated_assignment") or run.get("approval_scope"):
+                    raise Problem(403, "invalid_delegation")
+                candidates = [{"id": run["agent_id"], "version": run["version"], "tools": run["tools"],
+                               "name": one(db, "SELECT display_name FROM agents WHERE id=?", (run["agent_id"],))["display_name"]}]
+            create_children(db, run, assignments, candidates, self.cfg.default_model, isolated=isolated)
             self._save_checkpoint(db, run, checkpoint_ref, checkpoint_input_seq, interrupt_id)
             db.execute("UPDATE runs SET state='awaiting_children',lease=NULL,lease_until=NULL WHERE id=?",
                        (run["id"],))
@@ -1159,6 +1237,7 @@ class Store:
         framework: bool = False,
         file_evidence: Row | None = None,
         reused_receipt: int | None = None,
+        mutation_key: str | None = None,
     ) -> bool:
         with self.connection(True) as db:
             # Every physical call is metered. Only the current lease can deliver evidence.
@@ -1207,9 +1286,10 @@ class Store:
                 ).fetchone()
                 if source:
                     evidence = file_evidence | {"source_receipt": source[0]}
+            key = mutation_key
             receipt_status = status if accepted else "superseded"
             cursor = db.execute(
-                "INSERT INTO tool_calls(run,name,args,result,status,model_turn,call_id,framework) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO tool_calls(run,name,args,result,status,model_turn,call_id,framework,trust,dispatch_key) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     receipt_run,
                     name,
@@ -1218,7 +1298,7 @@ class Store:
                     receipt_status,
                     model_turn,
                     call_id,
-                    framework,
+                    framework, "external_data", key,
                 ),
             )
 
@@ -1226,7 +1306,9 @@ class Store:
                 db,
                 receipt_run,
                 "tool_result",
-                {"name": name, "status": receipt_status, "receipt": cursor.lastrowid}
+                {"name": name, "status": receipt_status, "receipt": cursor.lastrowid, "trust": "external_data",
+                 "id": call_id, "model_turn": model_turn, "user_run": run["id"], "agent_version": run["version"]}
+                | ({"dispatch_key": key} if key else {})
                 | evidence | ({} if accepted else {"outcome": status}),
             )
             return accepted
@@ -1272,6 +1354,9 @@ class Store:
                           a.display_name AS agent_name, creator.username AS creator_name,
                           parent.thread_id AS parent_thread_id, caller.id AS caller_id,
                           caller.display_name AS caller_name,d.outcome_run IS NOT NULL AS assignment_closed,
+                          COALESCE(rp.reasoning_enabled, 0) AS reasoning_enabled,
+                          COALESCE(rp.reasoning_effort, 'medium') AS reasoning_effort,
+                          COALESCE(rp.api_compatibility, 'openai') AS api_compatibility,
                           CASE WHEN t.question_id IS NOT NULL THEN (
                               SELECT json_extract(e.data,'$.question_options')
                               FROM runs r JOIN run_events e ON e.run=r.id
@@ -1284,6 +1369,7 @@ class Store:
                    LEFT JOIN delegation_batches b ON b.dispatch_run=d.batch
                    LEFT JOIN tasks parent ON parent.id=b.parent_task
                    LEFT JOIN agents caller ON caller.id=parent.agent_id
+                   LEFT JOIN version_reasoning_policy rp ON rp.agent=t.agent_id AND rp.version=t.version
                    WHERE t.thread_id=? AND t.ws=? AND m.member=?""",
                 (thread_id, user["ws"], user["id"]),
             )
@@ -1349,6 +1435,7 @@ class Store:
             return route_state(t) | {
                 "assignment_closed": bool(t["assignment_closed"]),
                 "question_options": json.loads(t["question_options"] or "[]"),
+                "reasoning_enabled": bool(t["reasoning_enabled"]),
                 "can_invite": t["owner"] == user["id"] and t["parent_thread_id"] is None,
                 "members": [dict(member) for member in members],
                 "pr_tracking": [dict(r) for r in db.execute("""SELECT p.id,p.repo,p.number,p.interval_minutes,

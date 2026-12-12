@@ -215,7 +215,7 @@ async def test_question_answer_and_queued_context_survive_retry(
                 store.enqueue(user, supplement, "supplement", thread=thread)
             return reply(next_call)
         resumed.append(messages)
-        if len(resumed) == 1:
+        if len(resumed) <= 3:
             return httpx.Response(503)
         return reply({"content": "Weather delivered."})
 
@@ -223,6 +223,9 @@ async def test_question_answer_and_queued_context_survive_retry(
         raise AssertionError(name)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        # Load subclasses before replacing the previous-release middleware factory.
+        import agentos.deep_execution  # noqa: F401
+
         # The Worker may be upgraded while a graph from the previous release is paused.
         with monkeypatch.context() as prior_version:
             prior_version.setattr(
@@ -230,7 +233,7 @@ async def test_question_answer_and_queued_context_survive_retry(
             )
             prior_version.setattr(
                 "agentos.deep_graph.MeteredFilesystemMiddleware",
-                lambda backend, _, saved: FilesystemMiddleware(
+                lambda backend, _, saved, **kwargs: FilesystemMiddleware(
                     backend=backend,
                     tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"],
                 ),
@@ -253,9 +256,11 @@ async def test_question_answer_and_queued_context_survive_retry(
         assert not await worker.once()
         restarted.enqueue(user, "Remind me of my preference", "later", thread=thread)
         assert await worker.once()
+    assert resumed[0] == resumed[1] == resumed[2]  # Three physical attempts for the failed turn.
+    resumed = resumed[2:]
     for attempt, messages in enumerate(resumed[:2]):
         tool_answers = [m for m in messages if m.get("tool_call_id") == "ask"]
-        assert [m["content"] for m in tool_answers] == [answer]
+        assert [json.loads(m["content"])["data"] for m in tool_answers] == [answer]
         user_messages = [m["content"] for m in messages if m["role"] == "user"]
         assert user_messages.count(supplement) == 1
         assert user_messages.count(retry) == attempt
@@ -309,7 +314,7 @@ async def test_second_pending_question_retains_supplement_until_model_runs(tmp_p
             assert await worker.once()
     assert not answers and store.thread(owner, thread)["status"] == "completed"
     assert len(requests) == 2
-    assert [(m["role"], m["content"]) for m in requests[-1][-3:]] == [
+    assert [(m["role"], json.loads(m["content"])["data"] if m["role"] == "tool" else m["content"]) for m in requests[-1][-3:]] == [
         ("tool", "Shanghai"),
         ("tool", "Tomorrow"),
         ("user", "By train"),

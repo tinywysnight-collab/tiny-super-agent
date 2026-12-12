@@ -155,7 +155,9 @@ def _record_tools(db: sqlite3.Connection, digest: str, tools: list[Row]) -> str 
         tool_id = tool["id"]
         if tool_id in definitions or tool_id in (*RETIRED_TOOL_NAMES, "ask_user"):
             return f"Tool ID conflict: {tool_id}"
-        definitions[tool_id] = {k: tool[k] for k in ("id", "label", "description", "parameters")}
+        if "read_only" in tool and not isinstance(tool["read_only"], bool):
+            return "Invalid read_only annotation"
+        definitions[tool_id] = {k: tool[k] for k in ("id", "label", "description", "parameters", "read_only") if k in tool}
     manifest = json.dumps(definitions, sort_keys=True)
     existing = one(db, "SELECT manifest FROM plugin_wheels WHERE digest=?", (digest,))["manifest"]
     if existing is not None:

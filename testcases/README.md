@@ -4,17 +4,21 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-- [Validate delegation inputs](validate-delegation-inputs.md) covers declined assignments, parent continuation and self-contained child work.
-
-- [Page large tool results](page-large-tool-results.md) covers reading a later diff hunk, source receipts and execution-log diagnostics.
+No active changes.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| upgrade-agent-harness-v2 | [Harness v2](upgrade-agent-harness-v2.md) | HV2-01 to HV2-09, structured results, compaction and stable model history |
+| bound-review-evidence-loops | [Bounded evidence collection](bound-review-evidence-loops.md) | HAR-01 to HAR-56, productive reads, coverage and incomplete outputs |
+| fix-tool-receipt-ordering-deadlock | [Ordered tool receipts](fix-tool-receipt-ordering-deadlock.md) | ORD-01 to ORD-05, mixed readers and declined delegation recovery |
 | configure-reasoning-and-api-compatibility | [Reasoning and API compatibility](configure-reasoning-and-api-compatibility.md) | Agent defaults, per-turn effort, provider rejection and bilingual drafts |
 | refine-workspace-ui | [Workspace controls and identity](refine-workspace-ui.md) | Accessible actions, shared conversation colors, model selection and localized activity |
 | redesign-mcp-connections | [Connections management](redesign-mcp-connections.md) | Bilingual server registration, in-button discovery progress, results and draft preservation |
+| scope-pr-review-by-directory | [Scope PR review by directory](scope-pr-review-by-directory.md) | Scoped evidence, streamed responses, Worker continuation and distinct publication receipts |
+| page-large-tool-results | [Page large tool results](page-large-tool-results.md) | Later diff hunks, source receipts and execution-log diagnostics |
+| validate-delegation-inputs | [Validate delegation inputs](validate-delegation-inputs.md) | Declined assignments, parent continuation and self-contained child work |
 | configure-model-pricing-and-cache-usage | [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) | Rate edits, historical estimates and cache reporting in both languages |
 | add-http-mcp-connections | [HTTP MCP connections](add-http-mcp-connections.md) | Discovery, per-member credentials, private PR reads, polling, approvals and conversation progress |
 | publish-agent-skills | [Workspace skills](publish-agent-skills.md) | ZIP preview and publication, explicit Agent upgrades and Worker reads |

@@ -697,7 +697,7 @@ async def test_mixed_followup_keeps_document_evidence_after_wait(tmp_path, tool_
         else:
             assert "github_readme" not in [tool["function"]["name"] for tool in payload["tools"]]
             if not any(
-                m["role"] == "tool" and m.get("content") == "Shanghai" for m in payload["messages"]
+                m["role"] == "tool" and json.loads(m["content"])["data"] == "Shanghai" for m in payload["messages"]
             ):
                 answer = request_tool("ask_user", {"text": "Which city?"})
             elif not calls:

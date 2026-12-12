@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+import os
 import re
 import sys
 from contextlib import redirect_stdout
@@ -28,6 +29,8 @@ def load(package: str) -> dict[str, dict[str, Any]]:
                 spec["call"]
             ):
                 raise ValueError("expected object schema and async callable")
+            if "read_only" in spec and not isinstance(spec["read_only"], bool):
+                raise ValueError("expected boolean read_only")
             inspect.signature(spec["call"]).bind({})
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", entry.name) or entry.name in tools:
                 raise ValueError("invalid or duplicate ID")
@@ -43,6 +46,9 @@ def load(package: str) -> dict[str, dict[str, Any]]:
 
 def main() -> None:
     req = json.load(sys.stdin)
+    os.environ.pop("AGENTOS_TOOL_IDEMPOTENCY_KEY", None)
+    if req.get("dispatch_key"):
+        os.environ["AGENTOS_TOOL_IDEMPOTENCY_KEY"] = req["dispatch_key"]
     try:
         with redirect_stdout(sys.stderr):
             tools = load(req["package"])
@@ -51,7 +57,7 @@ def main() -> None:
                 result = asyncio.run(tools[req["tool"]]["call"](req["args"]))
             else:
                 result = [
-                    {"id": name, **{k: spec[k] for k in ("label", "description", "parameters")}}
+                    {"id": name, **{k: spec[k] for k in ("label", "description", "parameters", "read_only") if k in spec}}
                     for name, spec in sorted(tools.items())
                 ]
             output = json.dumps({"result": result}, allow_nan=False)

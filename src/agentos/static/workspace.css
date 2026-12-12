@@ -1958,3 +1958,21 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect] 
   white-space: nowrap; font: 500 12px/1.4 var(--font-sans); pointer-events: none;
 }
 #mobile-menu:is(:focus-visible,:hover)::after { bottom: auto; top: 100%; left: 0; right: auto; }
+
+.reasoning-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--muted, #5c6573);
+  margin-left: auto;
+  margin-right: 0.5rem;
+}
+.reasoning-control select {
+  font-size: 0.8rem;
+  padding: 0.2rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--line, #d7dde6);
+  background: var(--surface, #fff);
+  color: var(--ink, #17202a);
+}

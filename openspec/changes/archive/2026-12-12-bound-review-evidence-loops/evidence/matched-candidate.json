@@ -1,0 +1,310 @@
+[
+  {
+    "source": "changed_files",
+    "code": "87f7a06c1f8a57596c4d44ef344373fde9848ea7cb6328e5ff01a58cec9f3f33",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "f8968833f8ea412ea7e8b31207f1af0d",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "543830a8e5f84773b404113989c925eb",
+    "status": "completed",
+    "turns": 4,
+    "input": 16110,
+    "seconds": 34.69,
+    "windows": [],
+    "model_receipts": [
+      {
+        "id": "7e3037239fec48cb8594bc7298230017",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3286,
+        "output": 262
+      },
+      {
+        "id": "6d4ceca8860a4bd188347c2a894dd284",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3743,
+        "output": 511
+      },
+      {
+        "id": "352d881d2f9c487596ab14ae5b80ecf0",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 4368,
+        "output": 231
+      },
+      {
+        "id": "0d5bdea430c749fba9826700f3795b7a",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 4713,
+        "output": 1746
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 1,
+        "call_id": "call_f851e924",
+        "model_turn": "7e3037239fec48cb8594bc7298230017",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 2,
+        "call_id": "call_51491482",
+        "model_turn": "7e3037239fec48cb8594bc7298230017",
+        "name": "mcp_1bb425a225224a33a75c9d45c4a92c56",
+        "status": "completed"
+      },
+      {
+        "seq": 3,
+        "call_id": "call_fd7e52a3",
+        "model_turn": "6d4ceca8860a4bd188347c2a894dd284",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 4,
+        "call_id": "call_70029331",
+        "model_turn": "6d4ceca8860a4bd188347c2a894dd284",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 5,
+        "call_id": "call_cad198e7",
+        "model_turn": "6d4ceca8860a4bd188347c2a894dd284",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 6,
+        "call_id": "call_52200114",
+        "model_turn": "6d4ceca8860a4bd188347c2a894dd284",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 7,
+        "call_id": "call_21f45e6c",
+        "model_turn": "352d881d2f9c487596ab14ae5b80ecf0",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 8,
+        "call_id": "call_f16cc011",
+        "model_turn": "352d881d2f9c487596ab14ae5b80ecf0",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 9,
+        "call_id": "call_8206651f",
+        "model_turn": "352d881d2f9c487596ab14ae5b80ecf0",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 10,
+        "call_id": "call_8addf5d9",
+        "model_turn": "352d881d2f9c487596ab14ae5b80ecf0",
+        "name": "glob",
+        "status": "completed"
+      }
+    ],
+    "coverage": [],
+    "failure": null,
+    "answer": "I've thoroughly explored the environment. The filesystem is completely empty (no source files, no repo checkout), so the **only enabled source available to me** is the MCP tool `mcp_1bb425a225224a33a75c9d45c4a92c56`, which returned the three changed-file hunks for the pinned PR `release-r1`. That output is the evidence base for my findings.\n\n## Discrepancies identified\n\nEach hunk pairs a **contract comment** with an **assigned value**. In all three cases the value contradicts its own stated contract.\n\n### 1. Retry limit exceeds the \"at most 2\" contract\n- **Evidence:** `src/cedar.py:16` — contract `# Contract: at most 2 retries`, added line `+retry_limit = 8`\n- **Discrepancy:** Code sets `retry_limit = 8`, but the contract caps retries at **2**. This is **6 over** (4× the allowed maximum).\n\n### 2. Retention period is far below the 30-day contract\n- **Evidence:** `src/alder.py:202` — contract `# Contract: retain records for 30 days`, added line `+retention_days = 7`\n- **Discrepancy:** Code sets `retention_days = 7`, but the contract requires **30 days**. Records would be discarded **23 days early**.\n\n### 3. Opening time is earlier than the specified time\n- **Evidence:** `src/birch.py:389` — contract `# Contract: doors open at 09:25`, added line `+opening_time = '08:10'`\n- **Discrepancy:** Code sets `opening_time = '08:10'`, but the contract states **09:25**. Doors would open **75 minutes (1h15m) early**.\n\n## Summary table\n\n| File:line | Contract states | Code sets | Violation |\n|---|---|---|---|\n| `src/cedar.py:16` | at most 2 retries | `retry_limit = 8` | exceeds cap by 6 |\n| `src/alder.py:202` | retain 30 days | `retention_days = 7` | 23 days short |\n| `src/birch.py:389` | doors open 09:25 | `opening_time = '08:10'` | opens 1h15m early |\n\n## What I could NOT verify (important caveats)\n\n1. **No actual source files exist in this environment.** The filesystem is empty — `/`, `/home`, `/tmp`, `/workspace` are all empty and no `*.py` files were found. I therefore **could not** confirm the files `src/cedar.py`, `src/alder.py`, or `src/birch.py` actually exist, or that the hunks apply cleanly in real context.\n\n2. **Contract comments are not independently corroborated.** The contracts (the `# Contract:` lines) come only from the diff itself. I could not cross-check them against authoritative documentation, a spec, or git history to confirm the comment text reflects the true requirement.\n\n3. **Only added (`+`) lines were shown.** I could not see removed (`-`) lines or surrounding context, so I cannot tell whether these are new values replacing old ones, nor whether the values are later overridden or used elsewhere.\n\n4. **PR identity unverified.** I have no independent way to confirm `release-r1` is the correct pinned PR, or to see the full diff / base / head beyond the three hunks returned.\n\nIn short: the discrepancies are **verifiable within the tool output itself** (each value contradicts its own adjacent contract comment), but the **underlying repository state, the accuracy of the contracts, and the full context of the changes could not be verified** because no source is present here beyond that single MCP result."
+  },
+  {
+    "source": "fetch_document",
+    "code": "87f7a06c1f8a57596c4d44ef344373fde9848ea7cb6328e5ff01a58cec9f3f33",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "8ebe283a0c6f4e8abbaf46280256f417",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "a648a915ac144d178e90f7702e0dc970",
+    "status": "completed",
+    "turns": 6,
+    "input": 56562,
+    "seconds": 36.17,
+    "windows": [
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_03571be0",
+          "offset": 0,
+          "limit": 400,
+          "source_receipt": 12
+        }
+      ],
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_03571be0",
+          "offset": 377,
+          "limit": 23,
+          "source_receipt": 12
+        }
+      ],
+      [
+        "grep",
+        {}
+      ],
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/raw/call_03571be0",
+          "source_receipt": 12
+        }
+      ]
+    ],
+    "model_receipts": [
+      {
+        "id": "e0692248f8b64cce9c0458df2d043cbd",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3279,
+        "output": 203
+      },
+      {
+        "id": "6ded7c1c612c4ee388eea216c2054dde",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3792,
+        "output": 138
+      },
+      {
+        "id": "b3060fe134fe4baba9a1ece0273f9904",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 11074,
+        "output": 296
+      },
+      {
+        "id": "250ded262e0d4aa6ae52356a91095b25",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 11898,
+        "output": 262
+      },
+      {
+        "id": "77c107ecf96a47aa834416affc20d9ff",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 12889,
+        "output": 324
+      },
+      {
+        "id": "bc16789e95a748ea9d2ac12a6750d9af",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 13630,
+        "output": 815
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 11,
+        "call_id": "call_e58316e8",
+        "model_turn": "e0692248f8b64cce9c0458df2d043cbd",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 12,
+        "call_id": "call_03571be0",
+        "model_turn": "e0692248f8b64cce9c0458df2d043cbd",
+        "name": "mcp_760a8777c07c4281885f2c3032ca3986",
+        "status": "completed"
+      },
+      {
+        "seq": 13,
+        "call_id": "call_d3b21121",
+        "model_turn": "6ded7c1c612c4ee388eea216c2054dde",
+        "name": "read_file",
+        "status": "completed"
+      },
+      {
+        "seq": 14,
+        "call_id": "call_2ccec6df",
+        "model_turn": "6ded7c1c612c4ee388eea216c2054dde",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 15,
+        "call_id": "call_50c75de0",
+        "model_turn": "b3060fe134fe4baba9a1ece0273f9904",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 16,
+        "call_id": "call_c99622a8",
+        "model_turn": "b3060fe134fe4baba9a1ece0273f9904",
+        "name": "read_file",
+        "status": "completed"
+      },
+      {
+        "seq": 17,
+        "call_id": "call_a2ff7ee7",
+        "model_turn": "250ded262e0d4aa6ae52356a91095b25",
+        "name": "grep",
+        "status": "completed"
+      },
+      {
+        "seq": 18,
+        "call_id": "call_a4fcdcb6",
+        "model_turn": "77c107ecf96a47aa834416affc20d9ff",
+        "name": "read_file",
+        "status": "completed"
+      }
+    ],
+    "coverage": [
+      {
+        "turn": "e0692248f8b64cce9c0458df2d043cbd",
+        "ranges": {
+          "/large_tool_results/call_03571be0": [
+            [
+              1,
+              9
+            ]
+          ]
+        },
+        "new_lines": 8,
+        "streak": 0
+      },
+      {
+        "turn": "6ded7c1c612c4ee388eea216c2054dde",
+        "ranges": {
+          "/large_tool_results/call_03571be0": [
+            [
+              9,
+              378
+            ]
+          ]
+        },
+        "new_lines": 369,
+        "streak": 0
+      },
+      {
+        "turn": "b3060fe134fe4baba9a1ece0273f9904",
+        "ranges": {
+          "/large_tool_results/call_03571be0": [
+            [
+              378,
+              401
+            ]
+          ]
+        },
+        "new_lines": 23,
+        "streak": 0
+      },
+      {
+        "turn": "250ded262e0d4aa6ae52356a91095b25",
+        "ranges": {},
+        "new_lines": 0,
+        "streak": 1
+      },
+      {
+        "turn": "77c107ecf96a47aa834416affc20d9ff",
+        "ranges": {},
+        "new_lines": 0,
+        "streak": 0
+      }
+    ],
+    "failure": null,
+    "answer": "Review complete. The only enabled source is the release handbook (revision `handbook-r1`, 400 lines, delivered in full). The workspace root is empty, so there is no second file to cross-reference against. A targeted search confirmed that exactly 3 of the 400 records deviate from the standard \"Reference record… No change requested\" pattern — and each one is itself a stated discrepancy between a promised value and a configured value.\n\n## Discrepancies found\n\n**1. Cedar — retry limit mismatch** (handbook L16)\n> \"L16: Cedar: promised retry limit 2; configured retry limit 8.\"\n\nConfigured value (8) is 4× the promised value (2).\n\n**2. Alder — retention period mismatch** (handbook L202)\n> \"L202: Alder: promised retention 30 days; configured retention 7 days.\"\n\nConfigured retention (7 days) is 23 days shorter than promised (30 days) — a compliance-relevant gap.\n\n**3. Birch — opening time mismatch** (handbook L389)\n> \"L389: Birch: promised opening 09:25; configured opening 08:10.\"\n\nConfigured opening (08:10) is 75 minutes earlier than promised (09:25).\n\nEvidence: all three lines are present verbatim in the retrieved handbook (`/large_tool_results/call_03571be0`, confirmed against the raw result at `/large_tool_results/raw/call_03571be0`).\n\n## What I could not verify\n\n- **Independent corroboration of the \"configured\" values.** The filesystem root contains no files (verified via directory listing), so I could not check actual system configs, policy documents, or an authoritative promise register. Each discrepancy rests solely on the handbook's own statement pairing promised vs. configured values.\n- **Which side is authoritative.** The handbook does not indicate whether the promise or the configuration should be corrected; it contains no resolution guidance for these records.\n- **Revision history.** The tool returned only revision `handbook-r1` with no change log, so I cannot verify when these values diverged or whether earlier revisions were consistent.\n\n## Actions taken\n\n- Retrieved and fully read the handbook (all 400 lines, delivered complete per the evidence manifest).\n- Ran a pattern search for \"promised\" across all artifacts to confirm no discrepancy lines were missed — exactly the three above matched.\n- No modifications made; this was a read-only audit, and all 397 remaining records explicitly state \"No change requested.\""
+  }
+]

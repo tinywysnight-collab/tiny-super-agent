@@ -84,14 +84,26 @@ async def test_selected_mcp_grant_belongs_to_execution_member(tmp_path, monkeypa
         await prepare_assignment(store, approved, jobs)
 
 
-async def test_rejected_assignment_reuses_parent_file(tmp_path):
+async def test_rejected_assignment_reuses_parent_file(tmp_path, monkeypatch):
+    from agentos import mcp_connections as mcp
+
     store = Store(Settings(tmp_path / "retained.db", password="test"))
     store.initialize()
     helper = define(store, "General")
-    parent = define(store, "Reviewer", delegates=[helper["id"]])
+    with store.connection(True) as db:
+        db.execute("""INSERT INTO mcp_servers(id,ws,name,url,auth,github)
+                      VALUES('docs','workspace','Documents','http://localhost/mcp','anonymous',0)""")
+    mcp.replace_catalog(store, "docs", [{"name": "excerpt", "inputSchema": {"type": "object"}}])
+    tool = mcp.catalog(store, "workspace")[0]["id"]
+
+    async def fetch(*args):
+        return "cost = 9257\n" + "next line\n" * 800
+
+    monkeypatch.setattr(mcp, "invoke", fetch)
+    parent = define(store, "Reviewer", tools=[tool], delegates=[helper["id"]])
     task = store.enqueue(OWNER, "Review the change.", "start", agent=parent["id"])
     replies = iter([
-        instruction("write_file", {"file_path": "/large_tool_results/diff", "content": "cost = 9257"}, "save"),
+        instruction(tool, {}, "diff"),
         instruction("delegate_to_agents", {"assignments": [
             {"agent_id": helper["id"], "brief": "Read /large_tool_results/diff.", "required_tools": []},
         ]}, "child"),

@@ -379,6 +379,8 @@ def database_busy(error: BaseException) -> bool:
 def run_failure_code(error: Exception) -> str:
     if isinstance(error, Problem) and error.code in {"credential_key_missing", "credential_key_invalid"}:
         return error.code
+    if isinstance(error, httpx.ReadTimeout):
+        return "model_read_timeout"
     if isinstance(error, httpx.HTTPStatusError):
         return f"model_http_{error.response.status_code}"
     if isinstance(error, (httpx.HTTPError, ValueError, KeyError, TypeError)):
@@ -486,8 +488,10 @@ class Worker:
             model = await self.turn_model(run)
         if isinstance(model, ChatModel):
             from .deep_execution import execute_graph
+            from .mcp_connections import run_sessions
 
-            await execute_graph(self.store, run, model, self.tool, self.weather_lookup)
+            async with run_sessions():
+                await execute_graph(self.store, run, model, self.tool, self.weather_lookup)
             return
         history = run["history"].copy()
         for _ in range(8):

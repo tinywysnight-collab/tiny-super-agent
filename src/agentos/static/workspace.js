@@ -1,5 +1,5 @@
-import { copy } from "./strings.js?v=a62bb902447e";
-import { modelPage, modelSelector } from "./models.js?v=724aff008105";
+import { copy } from "./strings.js?v=bb0b4497d311";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=0e2d4cd7bb6c";
 import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=da012e753724";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=c267f4798e5c";
 let mcpServers = [];
@@ -92,6 +92,7 @@ function statusPill(state) {
 }
 
 const drafts = new Map();
+const reasoningEfforts = new Map();
 const mentions = new Map();
 // Keep uncertain submissions for this signed-in user's tab until acknowledged.
 const submissions = new Map();
@@ -392,6 +393,7 @@ function routerBody(a) {
     '">@ <span>' +
     t("agent") +
     "</span></button>" +
+    reasoningControl() +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
   );
@@ -793,6 +795,59 @@ function sendButton() {
     "</button>"
   );
 }
+function activeReasoningAgent() {
+  const p = path();
+  if (p.startsWith("thread/")) {
+    return detail?.reasoning_enabled
+      ? { reasoning_enabled: true, reasoning_effort: detail.reasoning_effort || "medium" }
+      : null;
+  }
+  const selected = mentions.get(p);
+  if (selected) {
+    const mentioned = agents.find((a) => a.id === selected.id);
+    return mentioned?.reasoning_enabled ? mentioned : null;
+  }
+  if (agents.length === 1 && agents[0]?.reasoning_enabled) return agents[0];
+  return null;
+}
+function reasoningControl() {
+  const target = activeReasoningAgent();
+  if (!target) return "";
+  const chosen = reasoningEfforts.get(path()) || target.reasoning_effort || "medium";
+  const opt = (value, label) =>
+    '<option value="' + value + '"' + (chosen === value ? " selected" : "") + ">" + t(label) + "</option>";
+  return (
+    '<label class="reasoning-control"><span>' +
+    t("reasoningEffort") +
+    '</span><select id="reasoning-effort" name="reasoning_effort" aria-label="' +
+    t("reasoningEffort") +
+    '">' +
+    opt("low", "effortLow") +
+    opt("medium", "effortMedium") +
+    opt("high", "effortHigh") +
+    opt("max", "effortMax") +
+    "</select></label>"
+  );
+}
+function syncReasoningControl() {
+  const bar = $("#compose .toolbar");
+  if (!bar) return;
+  const existing = bar.querySelector(".reasoning-control");
+  const html = reasoningControl();
+  if (!html) {
+    existing?.remove();
+    return;
+  }
+  if (existing) {
+    const sel = existing.querySelector("select");
+    const target = activeReasoningAgent();
+    if (sel && !reasoningEfforts.has(path()) && target?.reasoning_effort) sel.value = target.reasoning_effort;
+    return;
+  }
+  const send = bar.querySelector(".send-button");
+  if (send) send.insertAdjacentHTML("beforebegin", html);
+  else bar.insertAdjacentHTML("beforeend", html);
+}
 function compose(key) {
   return (
     '<form id="compose"><textarea id="composer" required maxlength="10000" placeholder="' +
@@ -802,6 +857,7 @@ function compose(key) {
     '</textarea><div class="toolbar"><small>' +
     t("sendHint") +
     "</small>" + (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
+    reasoningControl() +
     sendButton() +
     "</div></form>"
   );
@@ -1014,20 +1070,27 @@ function executionLog(d) {
     const info = [
       labels[v.mode],
       labels[v.stage],
+      v.failure_class && t("failure_" + v.failure_class),
+      v.attempt && t("modelAttempt").replace("{n}", v.attempt),
+      v.from_model,
       e.kind === "readme_source" && labels["readme_" + v.source],
       v.connection_name,
       v.model,
       v.agent || v.agent_id || v.selected_id,
       v.version && "v" + v.version,
       v.tools?.length ? t("tools") + " · " + v.tools.map(toolLabel).join(", ") : "",
-      v.name && toolLabel(v.name),
+      (v.name || v.tool) && toolLabel(v.name || v.tool),
       v.path,
       v.lines != null && v.lines + " " + labels.lines,
+      v.new_lines != null && t("reviewNewLines").replace("{n}", v.new_lines),
+      v.streak != null && t("reviewStreak").replace("{n}", v.streak),
+      v.receipts != null && t("reviewReceipts").replace("{n}", v.receipts),
       v.offset != null && labels.offset + " " + v.offset,
       v.limit != null && labels.limit + " " + v.limit,
       labels[v.action],
       v.status && t(v.status),
-      labels[v.reason],
+      labels[v.reason] || (v.reason && copy[locale][v.reason]),
+      v.input_limit != null && Number(v.input_tokens).toLocaleString(locale) + " / " + Number(v.input_limit).toLocaleString(locale) + " tokens",
       v.error,
       v.candidates?.join(", "),
     ]
@@ -1294,7 +1357,8 @@ function body() {
       icon("edit") + t("edit") +
       "</a></section>"
     );
-  if (view === "new" || (view === "edit" && a))
+  if (view === "new" || (view === "edit" && a)) {
+    const supportsModelPolicy = Object.hasOwn(a || agents[0] || {}, "history_budget_fraction");
     return (
       title(t(view === "new" ? "newAgent" : "edit")) +
       '<form id="definition"><label>' +
@@ -1308,7 +1372,7 @@ function body() {
       "</textarea></label><label>" +
       t("model") +
       modelSelector(a, catalog, t, esc) +
-      "</label>" + '<fieldset id="tool-choices"><legend>' +
+      "</label>" + (supportsModelPolicy ? modelPolicy(a, catalog, t, esc) : "") + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools) +
@@ -1322,6 +1386,7 @@ function body() {
       icon("check") + t("save") +
       "</button></form>"
     );
+  }
   if (view === "thread" && detail?.thread_id !== id)
     return '<p>' + t("not_found") + '</p><a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>';
   if (view === "thread") {
@@ -1662,6 +1727,17 @@ root.addEventListener("input", (e) => {
   if (e.target.id === "composer" && root.dataset.view === path()) {
     updateDraft(e.target);
     suggestions();
+    syncReasoningControl();
+  }
+});
+root.addEventListener("change", (e) => {
+  if (e.target.id === "reasoning-effort") {
+    reasoningEfforts.set(path(), e.target.value);
+    return;
+  }
+  if (e.target.name === "reasoning_enabled") {
+    const effort = e.target.form?.querySelector('[name="reasoning_effort"]');
+    if (effort) effort.disabled = !e.target.checked;
   }
 });
 root.addEventListener("keydown", (e) => {
@@ -1872,6 +1948,7 @@ root.addEventListener("click", async (e) => {
       "end",
     );
     mentions.set(path(), { id: agent.id, name: agent.name, start });
+    syncReasoningControl();
     input.focus();
     drafts.set(path(), input.value);
     suggestions();
@@ -2192,8 +2269,20 @@ root.addEventListener("submit", async (e) => {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
+      if ("history_budget_fraction" in v) {
+        definition.fallback_model_connection = v.fallback_model_connection || null;
+        definition.history_budget_fraction = Number(v.history_budget_fraction);
+      }
+      const compatEl = f.querySelector('[name="api_compatibility"]');
+      if (compatEl) {
+        definition.api_compatibility = compatEl.value || "openai";
+        const enabledEl = f.querySelector('[name="reasoning_enabled"]');
+        const effortEl = f.querySelector('[name="reasoning_effort"]');
+        definition.reasoning_enabled = Boolean(enabledEl?.checked);
+        definition.reasoning_effort = effortEl?.value || "medium";
+      }
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=history_budget_fraction], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -2220,16 +2309,20 @@ root.addEventListener("submit", async (e) => {
         !isReply && selected && hasSelectedMention(draft, selected)
           ? selected
           : null;
+      const effortEl = $("#reasoning-effort");
+      const reasoningEffort = effortEl ? effortEl.value : undefined;
       let submission = submissions.get(p);
       if (
         !submission ||
         submission.body.text !== text ||
         submission.body.agent_id !== mention?.id ||
+        submission.body.reasoning_effort !== reasoningEffort ||
         (choice && submission.body.question_id !== choice.dataset.question)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
         if (isReply) body.question_id = detail.question_id;
         if (mention) body.agent_id = mention.id;
+        if (reasoningEffort) body.reasoning_effort = reasoningEffort;
         submission = {
           body,
           ...(choice ? { choiceDraft: draft } : {}),

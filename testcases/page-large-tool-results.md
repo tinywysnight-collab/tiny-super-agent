@@ -19,3 +19,5 @@ Prerequisites: Use an isolated workspace with an authorized test tool returning 
 1. Ask the configured agent to fetch the fixture and report its keys. Open Tool calls and inspect the original result.
 2. Compare each nested field and block with the fixture, including annotations. Verify the result retains its structure and small results produce no saved-result event.
 3. Record the run and receipt. The structured-payload tests in `tests/test_page_results.py` also compare the complete model-visible value with the original.
+
+Repeat PAGE-02 with GitHub `get_file_contents` returning annotated text and an embedded text resource. Include a priority, URI and MIME type. Compare all fields in the model-visible result to the fixture. Repeat with a resource exceeding 6,000 characters. Page to a known interior line, reopen the original structured blocks from the saved evidence and compare them to the original payload.

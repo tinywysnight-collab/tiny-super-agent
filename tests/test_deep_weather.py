@@ -89,7 +89,7 @@ async def test_weather_reused_across_model_turns_batch_and_delegate_until_next_r
         outputs = [
             m for messages in provider_inputs for m in messages if m.get("tool_call_id") == call_id
         ]
-        assert outputs and all(json.loads(m["content"]) == observation("Shanghai") for m in outputs)
+        assert outputs and all(json.loads(json.loads(m["content"])["data"]) == observation("Shanghai") for m in outputs)
 
 
 @pytest.mark.parametrize(
@@ -202,7 +202,7 @@ async def test_wrapped_weather_reuses_localized_city_after_confirming_place_with
             return httpx.Response(200, json={"current": {"temperature_2m": 17 + len(forecasts)}})
         for message in json.loads(request.content)["messages"]:
             if message["role"] == "tool":
-                model_results[message["tool_call_id"]] = json.loads(message["content"])
+                model_results[message["tool_call_id"]] = json.loads(json.loads(message["content"])["data"])
         return reply(next(turns))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:

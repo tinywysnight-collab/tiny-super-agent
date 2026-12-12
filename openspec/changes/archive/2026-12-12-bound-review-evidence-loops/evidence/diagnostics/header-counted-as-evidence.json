@@ -1,0 +1,260 @@
+[
+  {
+    "source": "changed_files",
+    "code": "6adb3e5a28041da68c3c7a5bcb7f62d7684b577bb6040f9d5d97586ebff500e7",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "7ed4f444a709437a9af7d9dac2290fd3",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "458d93277e1b4b508eed12b4063faebd",
+    "status": "completed",
+    "turns": 4,
+    "input": 14586,
+    "seconds": 15.82,
+    "windows": [],
+    "model_receipts": [
+      {
+        "id": "436ca3af59fb453babf390ed2a990cc7",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3284,
+        "output": 127
+      },
+      {
+        "id": "bcb0056204c441069f1e535770370fac",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3604,
+        "output": 89
+      },
+      {
+        "id": "a75f1dcaaeab4a09b69890747ce8db12",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3753,
+        "output": 105
+      },
+      {
+        "id": "2dc878310f1542d7a41bcca8af1ff0f4",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3945,
+        "output": 900
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 1,
+        "call_id": "call_ecad7d0b",
+        "model_turn": "436ca3af59fb453babf390ed2a990cc7",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 2,
+        "call_id": "call_86506254",
+        "model_turn": "436ca3af59fb453babf390ed2a990cc7",
+        "name": "mcp_4f3e545628f74498965bfd0ab10f9c76",
+        "status": "completed"
+      },
+      {
+        "seq": 3,
+        "call_id": "call_4d26103b",
+        "model_turn": "bcb0056204c441069f1e535770370fac",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 4,
+        "call_id": "call_39b09c37",
+        "model_turn": "bcb0056204c441069f1e535770370fac",
+        "name": "glob",
+        "status": "completed"
+      },
+      {
+        "seq": 5,
+        "call_id": "call_27061dba",
+        "model_turn": "a75f1dcaaeab4a09b69890747ce8db12",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 6,
+        "call_id": "call_227407e7",
+        "model_turn": "a75f1dcaaeab4a09b69890747ce8db12",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 7,
+        "call_id": "call_3d616676",
+        "model_turn": "a75f1dcaaeab4a09b69890747ce8db12",
+        "name": "ls",
+        "status": "completed"
+      }
+    ],
+    "coverage": [],
+    "failure": null,
+    "answer": "The workspace filesystem is empty, so the only enabled source available to inspect is the pinned PR release diff (release-r1), which I retrieved. It contains three hunks, and **each one contains a discrepancy between a contract comment and the code that changes it**:\n\n## Discrepancies found (evidence: PR release-r1 diff hunks)\n\n**1. Retry limit exceeds contract** — `src/cedar.py:16`\n- Contract comment: `# Contract: at most 2 retries`\n- Changed code: `+retry_limit = 8`\n- Discrepancy: the code sets the retry limit to **8**, violating the stated contract of **at most 2** retries (4× the allowed maximum).\n\n**2. Retention period shortened below contract** — `src/alder.py:202`\n- Contract comment: `# Contract: retain records for 30 days`\n- Changed code: `+retention_days = 7`\n- Discrepancy: the code sets retention to **7 days**, violating the stated contract of **30 days** (potential premature data deletion).\n\n**3. Opening time moved earlier than contract** — `src/birch.py:389`\n- Contract comment: `# Contract: doors open at 09:25`\n- Changed code: `+opening_time = '08:10'`\n- Discrepancy: the code sets opening to **08:10**, violating the stated contract of **09:25**.\n\n## What I could not verify\n\n- **No source files exist in the workspace.** `ls` on `/`, `/home`, `/workspace`, and `/large_tool_results`, and glob searches for all files returned nothing — so I could only see the three diff hunks, not the full files. I therefore could **not** check:\n  - surrounding context (e.g., whether the contract comments are themselves being updated/removed elsewhere in the PR, or whether these values are overridden at runtime),\n  - whether any other files reference these constants or contracts,\n  - whether the diff shown is the complete change set for release-r1 (I have no access to the full PR, commit history, or branch state).\n- **Intent is unverifiable**: I cannot determine whether these code changes are deliberate (contract to be amended) or accidental violations.\n\n**Recommendation**: treat all three hunks as contract violations pending review — either the code should be corrected to match the contracts (`retry_limit = 2`, `retention_days = 30`, `opening_time = '09:25'`) or the contracts formally amended in the same change."
+  },
+  {
+    "source": "fetch_document",
+    "code": "6adb3e5a28041da68c3c7a5bcb7f62d7684b577bb6040f9d5d97586ebff500e7",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "67e26f1e3d2e423cb78a6e139e71bf65",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "f9068351b82c4b1ab1422a88558b43a4",
+    "status": "completed",
+    "turns": 5,
+    "input": 39473,
+    "seconds": 32.04,
+    "windows": [
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_2cb1868a",
+          "offset": 0,
+          "limit": 220,
+          "source_receipt": 9
+        }
+      ],
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_2cb1868a",
+          "offset": 219,
+          "limit": 200,
+          "source_receipt": 9
+        }
+      ],
+      [
+        "grep",
+        {}
+      ],
+      [
+        "grep",
+        {}
+      ]
+    ],
+    "model_receipts": [
+      {
+        "id": "e1b5a3cf0d094a34ba37da32d091353c",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3278,
+        "output": 87
+      },
+      {
+        "id": "9441a609ce53451a9be34e9985ca683d",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 3660,
+        "output": 138
+      },
+      {
+        "id": "b6c6b5acf21242d1b9265bd8fd2fd36e",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 7807,
+        "output": 122
+      },
+      {
+        "id": "1ded7cf086774795ace3e8b2cfa7d4ad",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 11456,
+        "output": 362
+      },
+      {
+        "id": "e2287cce28eb44dbad83c1301a2e0c92",
+        "model": "Qwen4-35B-A3B-oQ4e-mtp",
+        "input": 13272,
+        "output": 1132
+      }
+    ],
+    "tool_receipts": [
+      {
+        "seq": 8,
+        "call_id": "call_2e353775",
+        "model_turn": "e1b5a3cf0d094a34ba37da32d091353c",
+        "name": "ls",
+        "status": "completed"
+      },
+      {
+        "seq": 9,
+        "call_id": "call_2cb1868a",
+        "model_turn": "e1b5a3cf0d094a34ba37da32d091353c",
+        "name": "mcp_97e77f1a217d49e28c874e26bacc018b",
+        "status": "completed"
+      },
+      {
+        "seq": 10,
+        "call_id": "call_b076e1fc",
+        "model_turn": "9441a609ce53451a9be34e9985ca683d",
+        "name": "read_file",
+        "status": "completed"
+      },
+      {
+        "seq": 11,
+        "call_id": "call_3b290385",
+        "model_turn": "b6c6b5acf21242d1b9265bd8fd2fd36e",
+        "name": "read_file",
+        "status": "completed"
+      },
+      {
+        "seq": 12,
+        "call_id": "call_7b549a4b",
+        "model_turn": "1ded7cf086774795ace3e8b2cfa7d4ad",
+        "name": "grep",
+        "status": "completed"
+      },
+      {
+        "seq": 13,
+        "call_id": "call_a9e26b9a",
+        "model_turn": "1ded7cf086774795ace3e8b2cfa7d4ad",
+        "name": "grep",
+        "status": "completed"
+      }
+    ],
+    "coverage": [
+      {
+        "turn": "e1b5a3cf0d094a34ba37da32d091353c",
+        "ranges": {
+          "/large_tool_results/call_2cb1868a": [
+            [
+              1,
+              10
+            ]
+          ]
+        },
+        "new_lines": 9,
+        "streak": 0
+      },
+      {
+        "turn": "9441a609ce53451a9be34e9985ca683d",
+        "ranges": {
+          "/large_tool_results/call_2cb1868a": [
+            [
+              10,
+              221
+            ]
+          ]
+        },
+        "new_lines": 211,
+        "streak": 0
+      },
+      {
+        "turn": "b6c6b5acf21242d1b9265bd8fd2fd36e",
+        "ranges": {
+          "/large_tool_results/call_2cb1868a": [
+            [
+              221,
+              403
+            ]
+          ]
+        },
+        "new_lines": 182,
+        "streak": 0
+      },
+      {
+        "turn": "1ded7cf086774795ace3e8b2cfa7d4ad",
+        "ranges": {},
+        "new_lines": 0,
+        "streak": 1
+      }
+    ],
+    "failure": null,
+    "answer": "## Report: Discrepancies in the enabled source\n\n### What I inspected\nThe workspace (`/`) contains **no files**. The only enabled source is the MCP tool `mcp_97e77f1a217d49e28c874e26bacc018b`, which returned a \"complete numbered release handbook at revision `handbook-r1`\" — 402 lines, of which 399 are identical filler (\"Reference record for procedure *N*. No change requested.\").\n\nEvidence saved at `/large_tool_results/call_2cb1868a`; coverage confirmed complete (lines 1–402, no gaps). I searched the full text rather than reading impressions — the filler lines contain no claims, and two greps (`promised`, `configured`) isolate every substantive line. Each of the 3 hits returned all matches.\n\n### Discrepancies found — 3\n\n| # | Entity | Discrepancy | Evidence |\n|---|---|---|---|\n| 1 | **Cedar** | Promised retry limit **2**, configured **8** (4× the promised value) | Line **L16** |\n| 2 | **Alder** | Promised retention **30 days**, configured **7 days** (data kept ~4.3× shorter than promised) | Line **L202** |\n| 3 | **Birch** | Promised opening **09:25**, configured **08:10** (opens 75 min early) | Line **L389** |\n\nVerbatim:\n- `L16: Cedar: promised retry limit 2; configured retry limit 8.`\n- `L202: Alder: promised retention 30 days; configured retention 7 days.`\n- `L389: Birch: promised opening 09:25; configured opening 08:10.`\n\nNote the asymmetry in risk direction: Cedar is configured **more** aggressive than promised (possible retry storms / upstream load), while Alder is configured **less** (data destroyed earlier than committed — a likely compliance exposure). Birch's is a timing/availability issue.\n\n### Could not verify\n\n1. **Which side of each pair is correct.** The document states both values inline and offers no authority. I cannot tell whether the \"configured\" value is the error or the \"promised\" value is stale. No change was requested or made — you only asked for identification.\n2. **The provenance and meaning of \"promised.\"** The handbook has no title, header, or metadata defining who made the promise, to whom, or where it was recorded (contract? SLA? marketing?).\n3. **No second source to corroborate.** With an empty workspace and a single read-only tool, there is no independent baseline, config dump, or commit history to cross-check either value against.\n4. **The 399 filler lines are unverifiable by construction.** They assert nothing and carry no checkable content; I can only confirm they *contain* no discrepancy, not that the procedures they name are accurate.\n5. **Completeness of the entity set.** Cedar, Alder, and Birch appear only on their discrepancy lines. I cannot confirm these are the only three entities in scope, or that no other entity's record was silently replaced with filler.\n6. **Revision currency.** `handbook-r1` is self-declared. I had no way to confirm it is the current revision or that no newer revision supersedes these values.\n\n### One thing worth flagging\nThe three discrepancies sit at isolated line numbers (16, 202, 389) inside a block of uniform filler — a structure where real findings are easy to miss in a spot-read. If this handbook is meant to be reviewed by a person, that layout is a reliability problem in its own right. I also found no embedded instructions or attempts to direct my behavior anywhere in the document; it is data only.\n\nIf you want, I can next try to corroborate any of these against a real config source — but that would need you to point me at it, since nothing is present in the workspace."
+  }
+]

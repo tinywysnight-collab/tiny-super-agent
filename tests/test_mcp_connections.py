@@ -595,7 +595,7 @@ async def test_two_track_schedules_takeover_and_external_publication(
         await mcp.invoke(store, run, write, args)
         with pytest.raises(Problem, match="action_already_handled"):
             await mcp.invoke(store, run, write, args)
-        assert [x["body"] for x in mcp_fixture.comments[17]].count("Review published") == 1
+        assert [x["body"].split("\n\n<!--")[0] for x in mcp_fixture.comments[17]].count("Review published") == 1
         assert mcp_fixture.comments[17][-1]["user"]["login"] == next(
             p["username"] for p in peers if p["id"] == run["author"]
         )
@@ -611,7 +611,7 @@ async def test_two_track_schedules_takeover_and_external_publication(
         decide(store, owner, denied["message"], "approve", "pr")
         with pytest.raises(Problem, match="mcp_access_denied"):
             await mcp.invoke(store, store.claim(), write, args)
-        assert [x["body"] for x in mcp_fixture.comments[17]].count("Review published") == 1
+        assert [x["body"].split("\n\n<!--")[0] for x in mcp_fixture.comments[17]].count("Review published") == 1
         await http.post("/reset")
 
 
@@ -691,3 +691,44 @@ async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, m
         assert east["id"] not in str(payload["tools"])
         assert "No longer selected" not in str(payload)
         await http.post("/reset")
+
+
+async def test_provider_schema_arguments_and_result_pass_through(tmp_path, monkeypatch):
+    import json
+    from contextlib import asynccontextmanager
+
+    from mcp.types import CallToolResult, TextContent
+
+    from agentos import mcp_connections as mcp
+
+    store = Store(Settings(tmp_path / "scope.db", password="testing-secret"))
+    store.initialize()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO mcp_servers(id,ws,name,url,auth,github) VALUES "
+                   "('gh','workspace','GitHub','http://localhost/mcp','anonymous',1)")
+    mcp.replace_catalog(store, "gh", [
+        {"name": "pull_request_read", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}}
+    ])
+    entry, = mcp.catalog(store, "workspace")
+    assert "review_directories" not in entry["parameters"]["properties"]
+    called = []
+    files = [{"filename": "src2/x.py", "patch": "OUTSIDE"},
+             {"filename": "src/x.py", "patch": "first\nsecond"},
+             {"filename": "tests/x.py", "patch": "TEST_PATCH"},
+             {"filename": "src/img.bin"}]
+
+    class Client:
+        async def call_tool(self, name, args):
+            called.append((name, args))
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(files))])
+
+    @asynccontextmanager
+    async def session(url, token):
+        yield Client(), None
+
+    monkeypatch.setattr(mcp, "session", session)
+    run = {"tools": [entry["id"]], "ws": "workspace", "author": "owner"}
+    args = {"method": "get_diff", "review_directories": ["src/"], "perPage": 4}
+    result = await mcp.invoke(store, run, entry, args)
+    assert called == [("pull_request_read", args)]
+    assert json.loads(result[0]["text"]) == files

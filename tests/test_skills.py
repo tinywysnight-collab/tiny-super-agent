@@ -189,3 +189,40 @@ def test_reference_access_cannot_cross_agent_version_or_release(workspace):
     ):
         with pytest.raises(ValueError, match="skill_file_unavailable"):
             read(store, target, "demo-brief", filename)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_skill_receipt_respects_earlier_local_reader(workspace, monkeypatch, missing):
+    import asyncio
+
+    from agentos.deep_graph import MeteredFilesystemMiddleware
+
+    store, api = workspace
+    owner = {"ws": "workspace", "id": "owner"}
+    skill = publish(api, package())
+    agent = store.save_agent(owner, {
+        "name": "Reader", "instructions": "Read", "model": "", "tools": [], "skill_ids": [skill["id"]],
+    })
+    store.enqueue(owner, "Compare", "test", agent=agent["id"])
+    original = MeteredFilesystemMiddleware._metered_call
+    started = asyncio.Event()
+
+    async def delayed(self, request, handler):
+        if request.tool_call["id"] == "first":
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.sleep(0.05)
+        if request.tool_call["id"] == "skill":
+            started.set()
+        return await original(self, request, handler)
+
+    monkeypatch.setattr(MeteredFilesystemMiddleware, "_metered_call", delayed)
+    args = {"name": "demo-brief", "path": "absent.txt" if missing else "SKILL.md"}
+    batch = [instruction("ls", {"path": "/"}, "first"), instruction("read_skill", args, "skill"),
+             instruction("ls", {"path": "/"}, "last")]
+    responses = iter([{"tool_calls": [c["tool_calls"][0] for c in batch]}, {"content": "Done."}])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: reply(next(responses)))) as http:
+        await asyncio.wait_for(Worker(store, ChatModel(http), None).once(), timeout=6)
+    with store.connection() as db:
+        rows = [tuple(r) for r in db.execute("select call_id,status from tool_calls order by seq")]
+    assert rows == [("first", "completed"), ("skill", "failed" if missing else "completed"),
+                    ("last", "completed")]

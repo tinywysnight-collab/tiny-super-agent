@@ -1,0 +1,54 @@
+[
+  {
+    "source": "changed_files",
+    "code": "74d81a7c8a405a7ccb588b9303f38127503efdaa9f64b03716953d9b3973ba6e",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "f334aab7966a491b8e90ff14f334e75d",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "ace76d84b430430fa83c2ab5147967db",
+    "status": "completed",
+    "turns": 3,
+    "input": 10711,
+    "seconds": 14.31,
+    "windows": [],
+    "answer": "I inspected the enabled source: the pinned PR **release-r1** (via the PR hunks tool), since the local workspace is empty. The PR contains three changed hunks, and each one contradicts the contract comment directly above it.\n\n## Discrepancies found\n\n**1. `src/cedar.py` line 16 — retry limit**\n- Contract comment: `# Contract: at most 2 retries`\n- Changed code: `+retry_limit = 8`\n- Discrepancy: 8 retries vs. the contracted maximum of 2 — a 6× overrun.\n\n**2. `src/alder.py` line 202 — record retention**\n- Contract comment: `# Contract: retain records for 30 days`\n- Changed code: `+retention_days = 7`\n- Discrepancy: records are retained only 7 days instead of the contracted 30 — a 23-day data-retention shortfall (possible premature deletion / compliance issue).\n\n**3. `src/birch.py` line 389 — door opening time**\n- Contract comment: `# Contract: doors open at 09:25`\n- Changed code: `+opening_time = '08:10'`\n- Discrepancy: doors open at 08:10 instead of the contracted 09:25 — 75 minutes early.\n\n## Evidence source\n\nAll citations come from the tool result for pinned PR release-r1, which returned exactly these three hunks:\n```\nsrc/cedar.py:16   # Contract: at most 2 retries        +retry_limit = 8\nsrc/alder.py:202  # Contract: retain records for 30 days +retention_days = 7\nsrc/birch.py:389  # Contract: doors open at 09:25      +opening_time = '08:10'\n```\n\n## What I could not verify\n\n- **No local source files exist**: I searched the workspace (`/mnt/user-data` and a recursive `src/*` glob) and found nothing, so I could not open `src/cedar.py`, `src/alder.py`, or `src/birch.py` to see the code in full context (e.g., whether `retry_limit`, `retention_days`, or `opening_time` are actually used, or overridden elsewhere).\n- **Base/unchanged values**: the hunks show only added lines (`+`); I cannot verify what the previous values were or whether the contract comments were also touched.\n- **Which side is authoritative**: I assumed the `# Contract:` comments state the intended behavior; the PR gives no description of intent, so I can't rule out that the comments themselves are stale.\n- **No PR metadata**: no author, description, tests, or other changed files were provided, so there's no evidence either way about whether these changes were deliberate."
+  },
+  {
+    "source": "fetch_document",
+    "code": "74d81a7c8a405a7ccb588b9303f38127503efdaa9f64b03716953d9b3973ba6e",
+    "fixture": "aa6944d7d59ef471bf7bb2ff575e72abf1604332435b3f1ed29b55d74a831a7c",
+    "run": "6e549724010247a1a0a7d34abab1ed25",
+    "model": "Qwen4-35B-A3B-oQ4e-mtp",
+    "thread": "9bbee298a6654869b55dfe4d520a97c0",
+    "status": "failed",
+    "turns": 5,
+    "input": 34195,
+    "seconds": 16.82,
+    "windows": [
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_f9e69788",
+          "source_receipt": 5
+        }
+      ],
+      [
+        "read_file",
+        {
+          "path": "/large_tool_results/call_f9e69788",
+          "offset": 1,
+          "limit": 2,
+          "source_receipt": 5
+        }
+      ],
+      [
+        "grep",
+        {
+          "path": "/large_tool_results/call_f9e69788",
+          "source_receipt": 5
+        }
+      ]
+    ],
+    "answer": "run_failed"
+  }
+]

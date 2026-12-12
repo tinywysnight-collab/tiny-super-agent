@@ -10,13 +10,13 @@ from agentos.deep_graph import build_graph
 SCHEMA = {"description": "Read a change", "parameters": {"type": "object", "properties": {}}}
 
 
-async def present(value, definition):
+async def present(value, definition, saved_result=None):
     async def execute(*args):
         return value
 
     model = ScriptModel(responses=[invoke_tool("lookup", {}, "source"), AIMessage(content="Done")])
     graph = build_graph(model, "", ["lookup"], {"lookup": definition}, execute,
-                        InMemorySaver(), ignore_framework_receipt)
+                        InMemorySaver(), ignore_framework_receipt, saved_result=saved_result)
     state = await graph.ainvoke({"messages": [("user", "Review this change")]}, config("review"))
     return next(m.content for m in state["messages"] if isinstance(m, ToolMessage))
 
@@ -38,6 +38,22 @@ async def test_text_preserves_physical_lines(value, definition, expected):
 ])
 async def test_structured_content_round_trips(value, definition):
     assert json.loads(await present(value, definition)) == value
+
+
+async def test_github_resource_blocks_preserve_structure():
+    blocks = [
+        {"type": "text", "text": "Review note", "annotations": {"priority": 0.8}},
+        {"type": "resource", "resource": {
+            "uri": "file:///demo/a.py", "mimeType": "text/x-python", "text": "print(1)"}},
+    ]
+    definition = SCHEMA | {"server": "fixture", "github": True, "name": "get_file_contents"}
+    saved = []
+
+    async def on_saved(*event):
+        saved.append(event)
+
+    assert json.loads(await present(blocks, definition, on_saved)) == blocks
+    assert not saved
 
 
 async def test_worker_pages_saved_diff_and_exposes_only_evidence_metadata(tmp_path, monkeypatch):
@@ -116,3 +132,28 @@ async def test_worker_pages_saved_diff_and_exposes_only_evidence_metadata(tmp_pa
     assert "75319" in messages[-1]["content"]
     read_event, = [e["data"] for e in later["execution_log"][-1]["events"] if e["kind"] == "tool_result"]
     assert read_event["source_receipt"] == source["seq"]
+    coverage, = [e["data"] for e in later["execution_log"][-1]["events"] if e["kind"] == "review_coverage"]
+    assert coverage["new_lines"] == 1 and coverage["streak"] == 0
+
+
+async def test_read_back_window_is_larger_than_inline_result_limit():
+    from agentos.deep_graph import EVIDENCE_INLINE_LIMIT
+
+    text = "\n".join(f"Record {n:04} " + "x" * 60 for n in range(500))
+
+    async def lookup(*args):
+        return text
+
+    path = "/large_tool_results/doc"
+    model = ScriptModel(responses=[
+        invoke_tool("library", {}, "doc"),
+        invoke_tool("read_file", {"file_path": path, "offset": 100, "limit": 180}, "window"),
+        AIMessage(content="Done"),
+    ])
+    graph = build_graph(model, "", ["library"], {"library": SCHEMA}, lookup,
+                        InMemorySaver(), ignore_framework_receipt)
+    state = await graph.ainvoke({"messages": [("user", "Read the book")]}, config("book"))
+    preview, page = [m.text for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert "500 lines" in preview and "offset=" in preview
+    assert len(preview) < EVIDENCE_INLINE_LIMIT < len(page)
+    assert "Record 0100" in page and "Record 0279" in page

@@ -75,7 +75,7 @@ async def prepare_assignment(store: Store, run: Row, assignments: list[Row]) -> 
 
 
 def create_children(
-    db: sqlite3.Connection, run: Row, assignments: list[Row], candidates: list[Row], default_model: str
+    db: sqlite3.Connection, run: Row, assignments: list[Row], candidates: list[Row], default_model: str, *, isolated: bool = False
 ) -> None:
     from .model_connections import bind, resolve
 
@@ -84,10 +84,13 @@ def create_children(
     batch = run["id"]
     parent = run["task"]
     db.execute("INSERT INTO delegation_batches(dispatch_run,parent_task) VALUES (?,?)", (batch, parent))
+    if isolated:
+        ceiling = run.get("harness_limits", {}).get("child_limit", 4)
+        db.execute("INSERT INTO context_batches VALUES (?,?)", (batch, ceiling))
     children = []
     for position, part in enumerate(assignments):
         target = by_id[part["agent_id"]]
-        setting = resolve(db, run["ws"], default_model, target["id"])
+        setting = {"model": run["model"]} if isolated else resolve(db, run["ws"], default_model, target["id"])
         brief = part["brief"].strip()
         child, thread, child_run = uid(), uid(), uid()
         db.execute(
@@ -105,7 +108,11 @@ def create_children(
                VALUES (?,?,?,?,?,?,'queued')""",
             (child_run, child, run["ws"], run["author"], uid(), brief),
         )
-        bind(db, child_run, "agent", setting)
+        if isolated:
+            db.execute("INSERT INTO run_model_bindings SELECT ?,stage,revision,model FROM run_model_bindings WHERE run=?",
+                       (child_run, batch))
+        else:
+            bind(db, child_run, "agent", setting)
         db.execute(
             "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)", (child, child_run, brief),
         )
@@ -116,7 +123,10 @@ def create_children(
             **({"questions": part["questions"]} if part.get("questions") else {}),
         })
         children.append(child)
-    record(db, batch, "delegated", {"count": len(children), "children": children})
+    event: Row = {"count": len(children), "children": children}
+    if isolated:
+        event.update(child_limit=ceiling, pending=children[ceiling:])
+    record(db, batch, "delegated", event)
 
 
 def publish_batch_question(db: sqlite3.Connection, batch: str) -> None:
@@ -177,7 +187,7 @@ def child_finished(db: sqlite3.Connection, child: Row) -> None:
         (synthesis, dispatch["task"], dispatch["ws"], dispatch["author"], uid(), dispatch["input"]),
     )
     db.execute("""INSERT INTO run_model_bindings SELECT ?,stage,revision,model
-        FROM run_model_bindings WHERE run=? AND stage='agent' """,(synthesis,batch))
+        FROM run_model_bindings WHERE run=? AND stage IN ('agent','fallback') """,(synthesis,batch))
     db.execute("INSERT INTO pr_approval_runs SELECT ?,action FROM pr_approval_runs WHERE run=?", (synthesis,batch))
     db.execute("UPDATE delegation_batches SET synthesis_run=? WHERE dispatch_run=?", (synthesis, batch))
     db.execute("UPDATE tasks SET status='queued' WHERE id=? AND question_id IS NULL", (dispatch["task"],))

@@ -33,6 +33,7 @@ packages = ["src/agentos"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["raw_requests: pass the exact provider payload, including platform status, to the scripted model"]
 [tool.mypy]
 strict = true
 [tool.ruff]
