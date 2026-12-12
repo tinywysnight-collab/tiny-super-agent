@@ -72,3 +72,9 @@ Discovery now spins the refresh icon inside its button and shows the counts belo
 ## 2026-12-10 — Shared conversation colors and Agent model selection
 
 The workspace shows the signed-in member's messages in pale green, teammates in pale blue and Agents in soft gray. Agent model changes use the fields supported by the serving API. The [manual casebook](testcases/refine-workspace-ui.md) includes shared-thread and model-switch acceptance steps.
+
+## 2026-12-12 — Verify active changes before redesign
+
+The user asked whether to patch or redesign the harness and then requested verification of all four changes, archival of clean changes and a commit. Recommended retaining the existing execution infrastructure and incrementally redesigning evidence, progress, working memory and finalization. No redesign was started.
+
+Only [reasoning configuration](openspec/changes/archive/2026-12-12-configure-reasoning-and-api-compatibility/verification.md) passed the integrated verification. Synced three requirements and six scenarios, published the casebook and archived it. The integrated working tree passed 419 backend tests with 91% coverage and 73 browser tests after asset version and test maintenance. The ordered-receipt, evidence-loop and harness v2 changes remain open with updated local reports. A successful query in a mixed read batch lacks a receipt, progress classification can stop fresh reads or reward failed lookups, and the saved-result prefix and compaction probes failed. The live comparison is still pending. Regular services stayed offline. The archive commit is documentation only because the execution and UI sources include unfinished changes.

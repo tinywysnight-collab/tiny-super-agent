@@ -12,6 +12,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| configure-reasoning-and-api-compatibility | [Reasoning and API compatibility](configure-reasoning-and-api-compatibility.md) | Agent defaults, per-turn effort, provider rejection and bilingual drafts |
 | refine-workspace-ui | [Workspace controls and identity](refine-workspace-ui.md) | Accessible actions, shared conversation colors, model selection and localized activity |
 | redesign-mcp-connections | [Connections management](redesign-mcp-connections.md) | Bilingual server registration, in-button discovery progress, results and draft preservation |
 | configure-model-pricing-and-cache-usage | [Optional model pricing and cache usage](configure-model-pricing-and-cache-usage.md) | Rate edits, historical estimates and cache reporting in both languages |
