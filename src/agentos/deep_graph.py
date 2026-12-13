@@ -22,7 +22,7 @@ from deepagents.middleware.rubric import (
     RubricMiddleware,
     RubricState,
 )
-from deepagents.middleware.skills import SkillsMiddleware
+from deepagents.middleware.skills import SkillsMiddleware, disclosed_skill_tool_names
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT, SubAgent
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -46,10 +46,11 @@ from langgraph.types import Command, interrupt
 from .deep_model import BusinessToolError, RunBudget, wire_tokens
 from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import RecoverableToolError
-from .skill_backend import OperationIndex
+from .skill_backend import OperationIndex, operation_slug
 from .store import Row
 
 LAZY_MCP_THRESHOLD = 8
+TOOL_RESULT_EVICT_TOKENS = 4000
 _GRADER_FS_HINT = (
     "\n\nFull untruncated evidence is mounted in your read-only virtual filesystem: "
     "`/final_answer.md` (the complete latest candidate reply), `/tool_receipts/index.json` "
@@ -140,9 +141,46 @@ class ConversationMiddleware(PatchToolCallsMiddleware):
 class OperationDiscovery(SkillsMiddleware[Any]):
     """Keep disclosed MCP tools bound even after SummarizationMiddleware compacts turns."""
 
+    def __init__(
+        self,
+        *,
+        backend: BackendProtocol,
+        sources: list[str | tuple[str, str]],
+        tools: list[BaseTool],
+        deferred_paths: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(backend=backend, sources=sources, tools=tools)
+        self._deferred_paths = deferred_paths or {}
+
     @property
     def name(self) -> str:
         return "SkillsMiddleware"
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        if request.tool is None:
+            name = request.tool_call["name"]
+            if name in self._deferred_paths and name not in disclosed_skill_tool_names(request.state):
+                return ToolMessage(
+                    content=json.dumps(
+                        {
+                            "error": "tool_not_enabled",
+                            "message": (
+                                f"Tool '{name}' is authorized but not unlocked yet. "
+                                f"Read '{self._deferred_paths[name]}' with read_file first, "
+                                "then call this tool on the next turn."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    tool_call_id=request.tool_call["id"],
+                    name=name,
+                    status="error",
+                )
+        return await super().awrap_tool_call(request, handler)
 
     async def awrap_model_call(
         self,
@@ -238,7 +276,11 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         receipt: FrameworkReceipt,
         saved: SavedResult | None,
     ) -> None:
-        super().__init__(backend=backend, tools=_FILE_TOOLS)
+        super().__init__(
+            backend=backend,
+            tools=_FILE_TOOLS,
+            tool_token_limit_before_evict=TOOL_RESULT_EVICT_TOKENS,
+        )
         self.receipt = receipt
         self.saved = saved
 
@@ -621,8 +663,16 @@ def build_graph(
         budget_notice,
     ]
     if sources:
+        deferred_paths = {
+            t.name: f"/mcp-tools/main/{operation_slug(t.name)}/SKILL.md" for t in deferred_mcp
+        }
         middleware.append(
-            OperationDiscovery(backend=backend, sources=sources, tools=deferred_mcp)
+            OperationDiscovery(
+                backend=backend,
+                sources=sources,
+                tools=deferred_mcp,
+                deferred_paths=deferred_paths,
+            )
         )
     if grader_model is not None:
         readonly_fs_tools = [
@@ -689,8 +739,16 @@ def build_graph(
         budget_notice,
     ]
     if sources:
+        deferred_paths = {
+            t.name: f"/mcp-tools/main/{operation_slug(t.name)}/SKILL.md" for t in deferred_mcp
+        }
         gp_middleware.append(
-            OperationDiscovery(backend=backend, sources=sources, tools=deferred_mcp)
+            OperationDiscovery(
+                backend=backend,
+                sources=sources,
+                tools=deferred_mcp,
+                deferred_paths=deferred_paths,
+            )
         )
     all_subagents: list[SubAgent] = [
         {**GENERAL_PURPOSE_SUBAGENT, "middleware": gp_middleware},
@@ -704,8 +762,17 @@ def build_graph(
             budget_notice,
         ]
         if sub_sources:
+            sub_deferred_paths = {
+                t.name: f"/mcp-tools/sub-{spec.agent_id}/{operation_slug(t.name)}/SKILL.md"
+                for t in sub_deferred
+            }
             sub_mw.append(
-                OperationDiscovery(backend=backend, sources=sub_sources, tools=sub_deferred)
+                OperationDiscovery(
+                    backend=backend,
+                    sources=sub_sources,
+                    tools=sub_deferred,
+                    deferred_paths=sub_deferred_paths,
+                )
             )
         all_subagents.append(
             {

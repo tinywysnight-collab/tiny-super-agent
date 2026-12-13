@@ -266,10 +266,10 @@ async def test_lazy_mcp_disclosure_survives_summarization_compaction():
 
     async def execute(name, args, call_id, model_id):
         calls.append((name, args))
-        return {"ok": args["item_id"], "pad": "x" * 24_000}
+        return {"ok": args["item_id"], "pad": "x" * 10_000}
 
     class CompactModel(ScriptModel):
-        profile: dict = Field(default_factory=lambda: {"max_input_tokens": 16_000})
+        profile: dict = Field(default_factory=lambda: {"max_input_tokens": 8_000})
         seen_summaries: list = Field(default_factory=list)
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):

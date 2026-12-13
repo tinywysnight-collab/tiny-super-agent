@@ -6,10 +6,6 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 - [Slim native Deep Agents runtime](slim-native-deep-agent.md) covers streaming reasoning, atomic run budgets, isolated `/skills/<scope>/` and lazy `/mcp-tools/<scope>/` mounts, version-pinned in-process subagents, stock `/verify` rubric grading, 3-way write safety, safe Markdown rendering, and in-place checkpoint rerun (`SLM-01` through `SLM-09`).
 
-- [Validate delegation inputs](validate-delegation-inputs.md) covers declined assignments, parent continuation and self-contained child work.
-
-- [Page large tool results](page-large-tool-results.md) covers reading a later diff hunk, source receipts and execution-log diagnostics.
-
 ## Archived changes
 
 | Change | Manual casebook | What to observe |

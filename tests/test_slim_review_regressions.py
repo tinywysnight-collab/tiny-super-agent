@@ -1289,3 +1289,101 @@ async def test_deadline_during_write_reservation_releases_row_and_skips_dispatch
     with db.connection() as conn:
         ledger = conn.execute("SELECT state FROM pending_tool_writes").fetchall()
     assert (writes, len(ledger), result["messages"][-1]["text"]) == ([], 0, "run_deadline")
+
+
+async def test_eviction_threshold_offloads_20kb_tool_result(db):
+    aid = _agent(db, "Reader", tools=["publish"])
+    task = _new_task(db, aid)
+    big_text = "\n".join(f"line {i:04d}: {'x' * 40}" for i in range(420))
+    assert 18_000 < len(big_text) < 30_000
+    seen_tool_msgs = []
+
+    async def publish(name, args):
+        return big_text
+
+    def respond(req):
+        msgs = json.loads(req.content)["messages"]
+        if msgs[-1]["role"] == "user":
+            return _batch(("big", {"body": "read"}))
+        seen_tool_msgs.append(msgs[-1]["content"])
+        return reply({"content": "Done"})
+
+    await _step(db, respond, publish)
+    detail = _view(db, task)
+    assert detail["status"] == "completed"
+    assert seen_tool_msgs and "/large_tool_results/big" in seen_tool_msgs[0]
+    assert "line 0350:" not in seen_tool_msgs[0]
+
+
+async def test_deferred_mcp_tool_called_before_unlock_recovers_while_unauthorized_fails(
+    db, monkeypatch
+):
+    from agentos.skill_backend import operation_slug
+
+    with db.connection(True) as conn:
+        conn.execute(
+            """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
+               VALUES('srv-lazy','workspace','Lazy','https://lazy.example/mcp','anonymous',0)"""
+        )
+    mcp.replace_catalog(
+        db,
+        "srv-lazy",
+        [
+            {
+                "name": f"op_{i}",
+                "description": f"Operation {i}",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+            }
+            for i in range(9)
+        ],
+    )
+    tools = [t["id"] for t in mcp.catalog(db, "workspace") if t["server"] == "srv-lazy"]
+    target = tools[0]
+    slug = operation_slug(target)
+    invoked = []
+
+    async def fake_invoke(store_arg, run_arg, entry, args, **kwargs):
+        invoked.append((entry["id"], args))
+        return {"ok": True}
+
+    monkeypatch.setattr(mcp, "invoke", fake_invoke)
+    aid = _agent(db, "LazyAgent", tools=tools)
+    task = _new_task(db, aid)
+    turns = 0
+    tool_feedback = []
+
+    def respond(req):
+        nonlocal turns
+        turns += 1
+        msgs = json.loads(req.content)["messages"]
+        if turns == 1:
+            return reply(
+                {
+                    "tool_calls": [
+                        instruction(target, {"q": "early"}, "early-call")["tool_calls"][0],
+                        instruction(
+                            "read_file",
+                            {"file_path": f"/mcp-tools/main/{slug}/SKILL.md"},
+                            "unlock-call",
+                        )["tool_calls"][0],
+                    ]
+                }
+            )
+        if turns == 2:
+            tool_feedback.extend(m["content"] for m in msgs if m["role"] == "tool")
+            return reply(instruction(target, {"q": "after"}, "ok-call"))
+        return reply({"content": "Recovered"})
+
+    await _step(db, respond)
+    detail = _view(db, task)
+    assert detail["status"] == "completed"
+    assert detail["messages"][-1]["text"] == "Recovered"
+    assert invoked == [(target, {"q": "after"})]
+    assert any("tool_not_enabled" in msg and f"/mcp-tools/main/{slug}/SKILL.md" in msg for msg in tool_feedback)
+
+    task_bad = db.enqueue(OWNER, "Unauthorized", "second-req", agent=aid)
+    await _step(db, lambda _: reply(instruction("totally_unauthorized_tool", {}, "bad")))
+    bad_detail = _view(db, task_bad)
+    assert bad_detail["status"] == "failed"
+    assert bad_detail["messages"][-1]["text"] == "invalid_tool"

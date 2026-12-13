@@ -4,12 +4,17 @@
 
 ### Requirement: Disclose large MCP toolsets on demand across summarization
 
-When an executing Agent or specialist subagent selects eight or more MCP tools, the Worker SHALL mount a per-agent read-only catalog under `/mcp-tools/<scope>/` instead of sending every MCP schema on turn one, and SHALL bind each tool's schema after the Agent reads its entry via `read_file`. Disclosed MCP tools SHALL remain bound across history summarization, and cross-agent `/mcp-tools/` reads or writes SHALL be denied.
+When an executing Agent or specialist subagent selects eight or more MCP tools, the Worker SHALL mount a per-agent read-only `/mcp-tools/<scope>/` catalog, bind each tool after `read_file`, keep unlocked tools bound across summarization, and deny cross-agent access. Premature calls to authorized deferred MCP tools SHALL return a recoverable `tool_not_enabled` `ToolMessage` with the `SKILL.md` path, while unauthorized calls SHALL fail closed with `invalid_tool`.
 
 #### Scenario: Unlock selected MCP tools lazily and retain them after summarization
 
 - **WHEN** an Agent with ten selected MCP tools starts a run, reads `/mcp-tools/main/<operation>/SKILL.md` to unlock one operation, and later triggers automatic conversation summarization
 - **THEN** turn one omits the ten full MCP JSON schemas, the read operation becomes callable on the next turn, and that unlocked operation remains bound and callable on turns after summarization compacts earlier messages.
+
+#### Scenario: Recover when an authorized deferred MCP tool is called before unlock
+
+- **WHEN** an Agent with eight or more selected MCP tools invokes one of its authorized deferred MCP tools before (or in the same turn as) reading its `/mcp-tools/<scope>/<slug>/SKILL.md` entry, and in a separate run attempts to invoke an unauthorized tool
+- **THEN** the premature authorized deferred call returns a structured `tool_not_enabled` error `ToolMessage` pointing to its `SKILL.md` path without aborting the run so the unlocked tool succeeds on the next turn, while the unauthorized tool call fails the run with `invalid_tool`.
 
 #### Scenario: Enforce per-agent isolation on lazy MCP tool mounts
 
@@ -18,7 +23,7 @@ When an executing Agent or specialist subagent selects eight or more MCP tools, 
 
 ### Requirement: Reuse MCP sessions within a run and report recoverable tool errors
 
-The Worker SHALL reuse an initialized Streamable HTTP MCP session across repeated calls to the same server and credential revision within one run, closing open sessions when the run ends. When a tool call omits required top-level schema fields before dispatch or an explicitly read-only MCP tool fails or times out, the Worker SHALL return a structured error tool result to the model instead of aborting the run.
+The Worker SHALL reuse an initialized Streamable HTTP MCP session per server and credential revision within one run and close sessions on exit. Missing required top-level fields or read-only MCP failures/timeouts SHALL return a structured error `ToolMessage` without aborting the run. Tool outputs exceeding 4,000 tokens (~16 KB) SHALL offload to `/large_tool_results/` for paged `grep` and `read_file` access.
 
 #### Scenario: Multiple reads to one MCP server share a run session
 
@@ -29,6 +34,11 @@ The Worker SHALL reuse an initialized Streamable HTTP MCP session across repeate
 
 - **WHEN** the model calls an enabled MCP tool while omitting a required top-level input field or calls a read-only MCP tool that times out or returns a remote error
 - **THEN** the Worker returns a structured error result to the model without terminating the run so the model can supply the missing argument or report the unavailable source in its reply.
+
+#### Scenario: Offload mid-size tool outputs at the 4,000-token eviction threshold
+
+- **WHEN** a tool returns a ~20 KB text payload (exceeding the 4,000-token eviction threshold) during a run
+- **THEN** `MeteredFilesystemMiddleware` offloads the payload to `/large_tool_results/<call_id>` and returns a compact preview with paging guidance instead of keeping the full payload inline in subsequent model turns.
 
 ### Requirement: Fail closed on uncertain in-flight write tool outcomes
 

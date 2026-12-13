@@ -223,7 +223,11 @@ def parse_calls(
             continue
         seen.add(call_id)
         if name not in functions:
-            event["issue"] = "tool_not_enabled"
+            if name in business_names:
+                event["issue"] = "tool_not_disclosed"
+                calls.append(ToolCall(name=name, args=args, id=call_id, type="tool_call"))
+            else:
+                event["issue"] = "tool_not_enabled"
             continue
         if name in business_names:
             properties = functions[name].get("parameters", {}).get("properties", {})
@@ -601,7 +605,9 @@ class MeteredChatModel(BaseChatModel):
         raw_calls = raw.get("tool_calls") or []
         calls, events = parse_calls(raw_calls, functions, business_names)
         content = raw.get("content") or ""
-        invalid = any("issue" in event for event in events)
+        invalid = any(
+            "issue" in event and event["issue"] != "tool_not_disclosed" for event in events
+        )
         if invalid:
             action = "invalid"
         elif any(call["name"] == "ask_user" for call in calls):
