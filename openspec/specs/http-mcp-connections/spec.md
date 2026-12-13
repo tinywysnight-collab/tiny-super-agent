@@ -174,3 +174,72 @@ Connections SHALL show each server's identity, endpoint, authentication mode, ac
 - **WHEN** an administrator enters connection details and changes the interface language or refreshes another server on the same page
 - **THEN** the registration form remains open with the entered values and the selected authentication fields available
 - **AND** canceling, leaving Connections, or registering successfully clears the draft
+
+### Requirement: Discover selected operations on demand
+The native Worker SHALL limit disclosure to active operations of the bound Agent and scope shared guidance once per visible server. Discovery MUST NOT authorize dispatch.
+
+#### Scenario: Load a selected operation from a large catalog
+- **WHEN** at least eight active selected MCP operations are available to a native Agent outside a restricted delegation join
+- **THEN** the model may distinguish them by server, operation, bounded purpose and read/write hint and load an individual schema through a read-only entry
+- **AND** a subsequent call uses the original tool authorization and receipt path
+- **AND** the execution log distinguishes available tools from actual MCP results
+
+#### Scenario: Protect selection across reuse
+- **WHEN** a tool is unavailable, a published skill attempts to expose another operation, or the Worker closes tools
+- **THEN** discovery cannot add the unavailable operation or restore a closed tool
+- **AND** smaller catalogs continue to expose selected schemas directly without repeated server guidance
+
+### Requirement: Correct missing MCP inputs before remote execution
+
+The platform SHALL check required model-supplied fields against the selected MCP tool schema before an external operation. It SHALL preserve the native scheduling, bound permissions, approvals and budget checks. A rejected call SHALL give the model safe corrective feedback and a separate diagnostic without creating a failed remote observation or pending effect.
+
+#### Scenario: Correct an incomplete read
+
+- **WHEN** an authorized model requests a read with a missing required field
+- **THEN** the server receives no request for that call and the model can correct the missing input on its next turn
+- **AND** a corrected request follows ordinary authorization and accounting and produces its own receipt
+
+#### Scenario: Keep operation boundaries and server-provided values
+
+- **WHEN** a batch includes valid siblings, an incomplete mutation or an unavailable tool
+- **THEN** a local rejection cannot dispatch the mutation, create an uncertain external write, grant access or reveal hidden tool definitions
+- **AND** a present false or zero value is not missing, platform-supplied idempotency inputs remain platform-owned and independent valid calls retain their normal ordering
+- **AND** diagnostics exclude argument values, raw server messages and credentials
+
+### Requirement: Preserve loaded MCP operations across history reduction
+
+The native Worker SHALL keep successfully loaded MCP operations available in their own execution context while they remain eligible, even when the provider receives a reduced history. Discovery SHALL remain separate from execution authorization.
+
+#### Scenario: Continue using a loaded operation after reduction
+
+- **WHEN** a successful directory read falls outside the retained turns during semantic summarization or degraded reduction
+- **THEN** the next decision and later decisions can use the same operation without a new directory read
+- **AND** the outbound history stays reduced, each eligible schema appears once and execution still produces normal receipts
+
+#### Scenario: Recover availability within the originating context
+
+- **WHEN** a compacted context resumes from a checkpoint or an isolated subagent continues working
+- **THEN** that context retains its own successful discoveries under the currently bound catalog
+- **AND** a separate task, parent or sibling gains no availability from another context's reads
+
+#### Scenario: Keep unavailable operations closed
+
+- **WHEN** a directory read fails, a summary mentions a tool, the selected catalog loses an operation or a tool-free response is required
+- **THEN** history reduction cannot use that condition to enable the operation
+- **AND** ordinary authorization, audit, request limits and direct binding for small catalogs remain in effect
+
+### Requirement: Renew continuing evidence authorization
+
+The Worker SHALL attempt to renew expiring OAuth access for retained MCP evidence at native execution and evaluation boundaries using the original member's refresh grant. A successful renewal of the same grant SHALL preserve receipt continuity and use fresh credentials on later remote calls.
+
+#### Scenario: Access expires during an assessment
+
+- **WHEN** an eligible access token expires before a decision or while grading, revising or rechecking
+- **THEN** renew and revalidate the original grant before further use and publication without repeating the model decision or source operation
+- **AND** a clean renewal keeps the same receipt authority and the refreshed session replaces stale transport credentials
+
+#### Scenario: Renewal cannot establish continuity
+
+- **WHEN** a grant is removed, replaced, rejected, changes scope or cannot be refreshed after expiry
+- **THEN** no stale result is disclosed and no newer credential is overwritten or removed by a stale refresh
+- **AND** authorization remains scoped to the original workspace and executing member with no credential contents in logs

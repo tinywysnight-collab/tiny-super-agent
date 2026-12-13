@@ -156,14 +156,7 @@ def review_configuration(data: Row) -> tuple[Row, set[str]]:
 
 
 def prepare_review(data: Row, text: str) -> workflow_routing.Assignment:
-    settings = ReviewConfiguration.model_validate(data)
-    plan = settings.plan()
-    return workflow_routing.Assignment(
-        plan.verify.agent_id,
-        lambda db, task, run, payload, model: review_workflow.dispatch(
-            db, task, run, payload, plan, model
-        ),
-    )
+    return review_workflow.assignment(ReviewConfiguration.model_validate(data).plan())
 
 
 class Reply(Message):
@@ -236,7 +229,7 @@ def create_app(store: Store, *,
     handlers = workflow_handlers if workflow_handlers is not None else {
         "review": workflow_routing.Handler(review_configuration, prepare_review)
     }
-    workflow_definitions.mount(app, store, auth, {k: v.validate for k, v in handlers.items()})
+    workflow_definitions.mount(app, store, auth, handlers)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:

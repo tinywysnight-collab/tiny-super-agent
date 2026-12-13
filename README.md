@@ -59,7 +59,11 @@ You can also type or paste the command and task together. For a saved workflow n
 
 Administrators can open **Workflows → Saved workflows → View and edit**, change the reviewers, verifier or instructions, and select **Save changes**. Each save creates a new revision for future launches. **Save as new** copies the settings into a draft. Give the copy a different name and select **Save workflow**. **New workflow** starts an empty configuration. **Disable** removes the entry from future choices and reserves the name. Existing tasks keep their accepted revision. Members see summaries and can select a workflow in Conductor.
 
+Open the task card to see the accepted workflow, revision, selection method, stage progress and results. When a stage needs input, open its thread to reply. Existing launches keep their plan after a definition edit. To add a verification standard, include a separate line such as `/verify Cite the failing input` in the same request.
+
 The **Review request** field belongs to the current run. You can save without filling it. **Run workflow** starts the current plan without publishing edits.
+
+Developers register trusted handlers through `create_app(store, workflow_handlers=...)`. The mapping replaces the default registry. Each `Handler` validates saved configuration and Agent references, optionally checks member eligibility against the local database, and prepares an assignment with an optional transactional start callback. Keep network calls outside these checks. The default registry contains only `review`. Run `uv run python tests/conductor_workflow_fixture.py --profile standard` for a disposable workspace with a second handler, local controls and a redacted ledger. Use `--help` for the other profiles and fault controls.
 
 To provision a definition, send an authenticated administrator `POST /api/workflows/definitions` with the `X-Workspace-Request` header and the fields `name`, `description`, `type` and `configuration`. For type `review`, use the manual request below with only `parallel`, `join` and `verify` in `configuration`. An identical retry returns the saved revision. A different definition with the same normalized name returns 409. `GET /api/workflows/definitions` lists eligible workspace summaries. An administrator can retrieve the full configuration with `GET /api/workflows/definitions/{id}`.
 

@@ -5,12 +5,15 @@ import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .store import Problem, Row, Store, one, uid
+
+if TYPE_CHECKING:
+    from .workflow_routing import Handler
 
 Validator = Callable[[Row], tuple[Row, set[str]]]
 CURRENT = """
@@ -73,16 +76,16 @@ def workspace_agents(db: sqlite3.Connection, ws: str) -> set[str]:
     }
 
 
-def describe(row: sqlite3.Row, validators: dict[str, Validator], agents: set[str],
-             *, details: bool = False) -> Row | None:
-    validate = validators.get(row["type"])
-    if not validate or not row["active"]:
+def describe(row: sqlite3.Row, handlers: dict[str, "Handler"], agents: set[str],
+             db: sqlite3.Connection, user: Row, *, details: bool = False) -> Row | None:
+    handler = handlers.get(row["type"])
+    if not handler or not row["active"]:
         return None
     try:
-        config, referenced = validate(json.loads(row["configuration"]))
+        config, referenced = handler.validate(json.loads(row["configuration"]))
     except (ValidationError, json.JSONDecodeError):
         return None
-    if not referenced <= agents:
+    if not referenced <= agents or (handler.eligible and not handler.eligible(db, user, config)):
         return None
     result = {k: row[k] for k in ("id", "revision", "name", "description", "type")}
     result.update(active=True, required_inputs=["text"])
@@ -92,7 +95,7 @@ def describe(row: sqlite3.Row, validators: dict[str, Validator], agents: set[str
 
 
 def mount(app: FastAPI, store: Store, auth: Callable[..., Row],
-          validators: dict[str, Validator]) -> None:
+          handlers: dict[str, "Handler"]) -> None:
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
         if not user["plugin_admin"]:
             raise Problem(403, "access_denied")
@@ -103,25 +106,25 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row],
         with store.connection() as db:
             agents = workspace_agents(db, user["ws"])
             rows = db.execute(CURRENT + " AND d.active=1 ORDER BY d.name_key", (user["ws"],))
-            return [summary for row in rows if (summary := describe(row, validators, agents))]
+            return [summary for row in rows if (summary := describe(row, handlers, agents, db, user))]
 
     @app.get("/api/workflows/definitions/{definition}")
     def detail(definition: str, user: Annotated[Row, Depends(admin)]) -> Row:
         with store.connection() as db:
             row = db.execute(CURRENT + " AND d.id=?", (user["ws"], definition)).fetchone()
             if row:
-                result = describe(row, validators, workspace_agents(db, user["ws"]), details=True)
+                result = describe(row, handlers, workspace_agents(db, user["ws"]), db, user, details=True)
                 if result:
                     return result
             raise Problem(404, "not_found")
 
     def save(body: WorkflowDefinition, user: Row, definition: str | None = None) -> Row:
         key = name_key(body.name)
-        validate = validators.get(body.type)
-        if not validate:
+        handler = handlers.get(body.type)
+        if not handler:
             raise Problem(422, "invalid_workflow_type")
         try:
-            config, referenced = validate(body.configuration)
+            config, referenced = handler.validate(body.configuration)
         except ValidationError:
             raise Problem(422, "invalid_workflow_configuration") from None
         ws = user["ws"]
@@ -139,7 +142,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row],
             old = db.execute(CURRENT + " AND d.name_key=?", (ws, key)).fetchone()
             if old and old["id"] != definition:
                 # An exact retry is safe. Never replace or reactivate a saved definition.
-                prior = describe(old, validators, agents, details=True)
+                prior = describe(old, handlers, agents, db, user, details=True)
                 requested = body.model_dump() | {"configuration": config}
                 if definition is None and prior and all(prior[k] == v for k, v in requested.items()):
                     return prior

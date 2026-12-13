@@ -676,8 +676,10 @@ class Store:
                     raise Problem(422, "workflow_conflict")
                 if reasoning_effort:
                     raise Problem(422, "workflow_unsupported_options")
-                launch, assignment, text = workflow.resolve(db, user["ws"])
+                launch, assignment, text = workflow.resolve(db, user)
                 agent = assignment.agent_id
+            elif review_plan is not None:
+                assignment = review_workflow.assignment(review_plan)
             batch_question = None
             resumes_synthesis = False
             mode = "resumed" if thread else "explicit"
@@ -865,11 +867,9 @@ class Store:
             if resumes_synthesis and batch_question:
                 event.update(mode="synthesis", dispatch_run=batch_question["batch"])
             record(db, run, "queued", event)
-            if review_plan is not None:
-                review_workflow.dispatch(db, task, run, text, review_plan, self.cfg.default_model)
-            elif assignment and assignment.start:
+            if assignment and assignment.start:
                 assignment.start(db, task, run, text, self.cfg.default_model)
-            if self.cfg.native_harness and (review_plan or (assignment and assignment.start)):
+            if self.cfg.native_harness and assignment and assignment.start:
                 # Direct workflow dispatch has no Worker claim to pin its batch budget.
                 db.execute(
                     "INSERT INTO run_harness_policy(run,enabled,sources) VALUES (?,1,'[]')",

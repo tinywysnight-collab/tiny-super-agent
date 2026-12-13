@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .delegation import create_children
 from .store import CURRENT_AGENTS, Problem, Row
+from .workflow_routing import Assignment
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,14 @@ def snapshot(db: sqlite3.Connection, batch: str) -> Plan | None:
     if not rows:
         return None
     return Plan([Node(r[0], r[1] or "") for r in rows], Node(rows[0][2], rows[0][3] or ""))
+
+
+def assignment(plan: Plan) -> Assignment:
+    """Use one launch path for both a manual plan and a saved revision."""
+    return Assignment(
+        plan.verify.agent_id,
+        lambda db, task, run, payload, model: dispatch(db, task, run, payload, plan, model),
+    )
 
 
 def dispatch(db: sqlite3.Connection, task: Row, batch: str, text: str,

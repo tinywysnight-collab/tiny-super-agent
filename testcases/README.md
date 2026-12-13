@@ -4,13 +4,18 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
+No published casebooks are awaiting archive.
+
+## Archived changes
+
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| enable-conductor-workflow-routing | [Conductor workflow routing](enable-conductor-workflow-routing.md) | CWR-01 to CWR-13, authorized selection, revision binding, interrupted launches and Worker recovery |
 | renew-evidence-and-replan-rejected-tools | [Evidence renewal and rejected tool proposals](renew-evidence-and-replan-rejected-tools.md) | CT-01 to CT-05, OAuth continuity, bounded correction, hard stops and exact initial assessment recovery |
 | preserve-mcp-disclosure-after-compaction | [MCP availability across history reduction](preserve-mcp-disclosure-after-compaction.md) | MC-01 to MC-03, retained operations, recovery, isolation, authorization and tool closure |
 | add-inline-verify-command | [Inline verification command](add-inline-verify-command.md) | VC-01 to VC-04, per-launch checks, command parsing, revision replacement and bilingual composers |
-| remove-native-grading-output-cap | [Native verification output limits](remove-native-grading-output-cap.md) | OC-01 to OC-03, generation settings, request tail, context reserve and provider length stops |
 | match-native-grading-turns | [Grading turns and main work](match-native-grading-turns.md) | MT-01 to MT-03, four-request minimum, final verdict, frozen allowances and live comparison |
+| remove-native-grading-output-cap | [Native verification output limits](remove-native-grading-output-cap.md) | OC-01 to OC-03, generation settings, request tail, context reserve and provider length stops |
 | separate-native-stage-budgets | [Native stage budgets](separate-native-stage-budgets.md) | SB-01 to SB-07, independent stage limits, cumulative usage, model reminders and safe delivery on failure |
 | stabilize-native-rubric-rechecks | [Native rubric rechecks](stabilize-native-rubric-rechecks.md) | RC-01 to RC-04, stable checklist references, compatible recovery, invalid lists and negative verdicts |
 | retry-native-verification-stages | [Retry a verification stage](retry-native-verification-stages.md) | VR-01 to VR-06, grading, correction, recheck, authorization, retained budgets and localized recovery |
@@ -31,11 +36,8 @@ Use this index to find a change's manual casebook and start an isolated workspac
 | improve-harness-context-efficiency | [Native context and input budget](improve-harness-context-efficiency.md) | CE-01 to CE-08, evidence access, summary streams, timeouts, shared budget admission, usage reconciliation and the matched PR review |
 | improve-harness-answer-verification | [Native answer verification](improve-harness-answer-verification.md) | AV-01 to AV-11, scoped counterevidence, feedback and correction, plan checks, criteria and recovery |
 | add-review-verification-workflow | [Review and verify](add-review-verification-workflow.md) | WF-01 to WF-07, adjustable reviewers, scoped instructions, recovery, the bilingual diagram and Markdown reports |
-
-## Archived changes
-
-| Change | Manual casebook | What to observe |
-| --- | --- | --- |
+| improve-harness-execution-reliability | [Improve harness execution reliability](improve-harness-execution-reliability.md) | ER-01 through ER-04, timeouts, shared quota and synthesis recovery |
+| redesign-built-in-agent-harness | [Redesign built in agent harness](redesign-built-in-agent-harness.md) | BH-01 through BH-17, native integration and deployment gates |
 | remove-grader-file-batch-cap | [Native grading file batches](remove-grader-file-batch-cap.md) | FB-01 to FB-03, count-independent admission, invalid operations and saved rechecks |
 | upgrade-agent-harness-v2 | [Harness v2](upgrade-agent-harness-v2.md) | HV2-01 to HV2-09, structured results, compaction and stable model history |
 | bound-review-evidence-loops | [Bounded evidence collection](bound-review-evidence-loops.md) | HAR-01 to HAR-56, productive reads, coverage and incomplete outputs |

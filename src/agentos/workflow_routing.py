@@ -22,6 +22,7 @@ class Assignment:
 class Handler:
     validate: Validator
     prepare: Callable[[Row, str], Assignment]
+    eligible: Callable[[sqlite3.Connection, Row, Row], bool] | None = None
 
 
 _COMMAND = re.compile(r"^/[ \t]*workflow(?=\s|$)", re.IGNORECASE)
@@ -80,16 +81,16 @@ class Request:
             not self.selector or all(accepted[k] == v for k, v in self.selector.items())
         )
 
-    def resolve(self, db: sqlite3.Connection, ws: str) -> tuple[Row, Assignment, str]:
+    def resolve(self, db: sqlite3.Connection, user: Row) -> tuple[Row, Assignment, str]:
+        ws = user["ws"]
         sql, args = CURRENT, [ws]
         if self.selector:
             sql += " AND d.id=?"
             args.append(self.selector["id"])
         agents = workspace_agents(db, ws)
-        validators = {key: handler.validate for key, handler in self.handlers.items()}
         choices = {}
         for row in db.execute(sql, args):
-            choice = describe(row, validators, agents, details=True)
+            choice = describe(row, self.handlers, agents, db, user, details=True)
             if choice:
                 choices[_key(choice["name"])] = choice
         text = self.payload

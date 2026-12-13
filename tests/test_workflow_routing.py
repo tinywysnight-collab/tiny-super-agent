@@ -222,3 +222,36 @@ def test_registered_handler_without_stages_or_another_candidate(tmp_path, monkey
         assert run["history"] == [{"role": "user", "text": "red 3, blue 4"}]
         assert not run.get("route_prompt")
         assert store.claim() is None
+
+
+def test_member_eligibility_rechecked_for_saved_and_typed_launches(catalog):
+    from agentos.api import prepare_review, review_configuration
+    from agentos.workflow_routing import Handler
+
+    store, admin, definition = catalog
+    store.add_member("member", "test-only")
+    selector = provision(admin, definition)
+    allowed = {"member"}
+
+    def eligible(db, user, configuration):
+        assert configuration["join"] == "all"
+        return user["username"] in allowed
+
+    handlers = {"review": Handler(review_configuration, prepare_review, eligible=eligible)}
+    with TestClient(create_app(store, workflow_handlers=handlers), headers=definitions.HEADER) as api:
+        definitions.login(api, "member")
+        assert api.get(definitions.URL).json()[0]["id"] == selector["id"]
+        allowed.clear()
+        assert api.get(definitions.URL).json() == []
+        body = {"text": "Run", "request_id": "scoped", "workflow": selector}
+        assert api.post(TASKS, json=body).status_code == 409
+        assert api.post(TASKS, json={"text": "/workflow code review Run", "request_id": "typed"}).status_code == 422
+        assert not api.get(TASKS).json() and store.claim() is None
+        allowed.add("member")
+        handler = handlers.pop("review")
+        assert api.get(definitions.URL).json() == []
+        assert api.post(TASKS, json=body).status_code == 409
+        handlers["review"] = handler
+        accepted = api.post(TASKS, json=body).raise_for_status().json()
+        allowed.clear()
+        assert api.post(TASKS, json=body).json()["thread_id"] == accepted["thread_id"]

@@ -3726,3 +3726,58 @@ return x < y
     expect(page.locator("article.user .message-body")).to_have_text("## User input")
     page.set_viewport_size({"width": 390, "height": 844})
     assert body.evaluate("e => e.scrollWidth <= e.clientWidth")
+
+
+def test_named_workflow_card_and_selection_method(page, store, conductor_workflow):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    field.fill("/workflow Release Check Check 2 + 3")
+    with page.expect_response(lambda r: r.url.endswith("/api/tasks") and r.request.method == "POST") as response:
+        page.locator("#send").click()
+    task = response.value.json()
+    card = page.locator(".timeline .task-card")
+    expect(card).to_have_count(1)
+    expect(card).to_contain_text("Release Check · v1")
+    card.click()
+    expect(page).to_have_url(re.compile("#thread/" + task["thread_id"]))
+    expect(page.locator("#workflow-method")).to_have_text("Workflow command")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#workflow-method")).to_have_text("工作流命令")
+
+
+def test_named_workflow_interruption_access_and_failure(page, browser, base, store, conductor_workflow):
+    store.add_member("guest", "test-only")
+    login(page, "router", "member")
+    page.locator("#composer").fill("/workflow Release Check Check addition")
+    page.locator("#send").click()
+    page.locator(".timeline .task-card").click()
+    chart = page.locator(".thread .review-flow")
+    expect(chart.locator("a")).to_have_count(2)
+    parent = page.url
+    first, second = store.claim(), store.claim()
+    store.finish(first, "completed", "First report")
+    store.finish(second, "waiting", "Expected result for 2 and 3?")
+    chart.locator("a").last.click()
+    expect(page.locator("#messages")).to_contain_text("Expected result for 2 and 3?")
+    guest = browser.new_page(base_url=base)
+    login(guest, "router", "guest")
+    expect(guest.locator("#composer")).to_be_visible()
+    for url in (parent, page.url):
+        assert guest.request.get("/api/threads/" + url.split("/")[-1]).status == 404
+    expect(guest.locator(".timeline .task-card")).to_have_count(0)
+    guest.close()
+    page.reload()
+    page.locator("#composer").fill("5")
+    with page.expect_response("**/messages") as answer:
+        page.locator("#send").click()
+    assert answer.value.ok
+    replacement = Store(store.cfg)
+    resumed = replacement.claim()
+    assert resumed["thread_id"] == second["thread_id"]
+    replacement.finish(resumed, "failed", "model_error")
+    page.goto(parent)
+    expect(chart.locator(".skipped")).to_have_text("Skipped")
+    expect(chart.locator(".failed")).to_have_count(1)
+    expect(page.locator(".child-result")).to_contain_text(["First report"])
+    expect(page.locator("#workflow-method")).to_have_text("Workflow command")

@@ -1,4 +1,4 @@
-import { copy } from "./strings.js?v=20065b9bbb62";
+import { copy } from "./strings.js?v=81fa1f17b0f3";
 import { reviewFlow, reviewFields, verifyButton } from "./workflows.js?v=f8ad2eec0f93";
 import { workflowQuery, workflowOptions, remainingTask, isWorkflowRequest, verificationPrefix } from "./workflow-picker.js?v=cd70fa460c57";
 import "./markdown-it.min.js?v=494ba53db1aa";
@@ -1731,7 +1731,10 @@ function body() {
       '<p><strong id="thread-agent">' +
       (esc(agentName(d)) +
         (d.routing || d.routing_failed || d.workflow_launch ? "" : " · v" + d.version)) +
-      '</strong> · <span data-thread-status="' +
+      '</strong>' +
+      (d.workflow_launch ? ' · <span id="workflow-method">' +
+        esc(t("wfMethod_" + d.workflow_launch.method)) + '</span>' : '') +
+      ' · <span data-thread-status="' +
       esc(d.status) +
       '">' +
       t(d.status) +
