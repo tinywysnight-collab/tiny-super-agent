@@ -9,20 +9,29 @@ from collections.abc import Awaitable, Callable
 from itertools import groupby
 from typing import Any, cast
 
-from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ModelRequest,
+    ModelResponse,
+    ModelRetryMiddleware,
+)
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from .deep_model import BusinessToolError, reserved_summary
+from . import batch_budget
+from .context_budget import remaining_notice
+from .deep_model import BusinessToolError, RejectedToolBatch, reserved_summary, retry_status
+from .evidence_text import MAX_CITATION_CHARS, MAX_CITATION_LINES, source_segments
 from .execution_log import record
 from .model_history import platform_status
 from .run_guards import TurnPatterns, digest, immutable_window, signature, source_snapshot
 from .store import Row, Store, mcp_execution_member
 from .tool_batch import dispatch_step
 
-INPUT_LIMIT = 1_500_000
-TURN_LIMIT = 36
+INPUT_LIMIT = batch_budget.DEFAULT_INPUT
+TURN_LIMIT = batch_budget.DEFAULT_TURNS
 COLLECTION_SECONDS = 1800.0
 FINALIZATION_SECONDS = 600.0
 TOOL_LIMIT = 64
@@ -31,9 +40,78 @@ PREFIX = "/large_tool_results/"
 WORKING_NOTES_PATH = "/working_notes.md"
 WORKING_NOTES_LIMIT = 12000
 _LOCAL_READERS = frozenset(
-    {"ls", "read_file", "glob", "grep", "read_child_evidence", "query_saved_result"}
+    {"ls", "read_file", "glob", "grep", "read_child_evidence", "read_shared_evidence", "query_saved_result"}
 )
 _FRAMEWORK_READONLY = _LOCAL_READERS | {"read_skill"}
+
+
+def failure_limit(db: sqlite3.Connection, run: Row, code: str) -> Row | None:
+    """Project a limit from this run's receipts, including on lease recovery."""
+    def latest(kind: str) -> Row:
+        row = db.execute(
+            "SELECT data,created FROM run_events WHERE run=? AND kind=? ORDER BY seq DESC LIMIT 1",
+            (run["id"], kind),
+        ).fetchone()
+        return {**json.loads(row[0]), "_created": row[1]} if row else {}
+
+    kinds = {
+        "run_turn_limit": "turns", "step_limit": "steps",
+        "review_input_budget": "input", "batch_input_budget": "shared_input",
+        "model_context_exhausted": "context", "model_output_truncated": "output",
+        "model_first_data_timeout": "first_output", "model_stream_stalled": "stall",
+        "collection_deadline": "time", "run_deadline": "time",
+    }
+    stop = latest("review_synthesis")
+    trigger = stop.get("reason")
+    reason = code if code in kinds else trigger
+    if reason not in kinds:
+        return None
+    kind = kinds[reason]
+    detail: Row = {"stage": "summary" if stop else "collection", "kind": kind}
+    if trigger in kinds or trigger in ("review_no_progress", "repeated_signature", "tool_cycle"):
+        detail["trigger"] = trigger
+    limits = run.get("harness_limits") or {}
+    if kind == "turns":
+        detail["limit"] = stop.get("turn_limit") or limits.get("turn_limit") or TURN_LIMIT
+        detail["used"] = stop.get("model_turns")
+        if detail["used"] is None:
+            detail["used"] = db.execute(
+                "SELECT COUNT(*) FROM run_events WHERE run=? AND kind='model_request'",
+                (run["id"],),
+            ).fetchone()[0]
+    elif kind in ("input", "shared_input"):
+        denial = latest(reason)
+        source = denial if reason == code else stop
+        detail.update(used=source.get("input_tokens"), limit=source.get("input_limit"),
+                      estimated_input=denial.get("estimated_input"))
+    elif kind == "context":
+        detail["limit"] = latest("history_limit").get("context_window")
+    elif kind == "output":
+        detail["used"] = latest("model_response").get("output")
+    elif kind in ("first_output", "stall"):
+        request = latest("model_request")
+        detail["limit"] = request.get(f"{kind}_seconds")
+        detail["estimated_input"] = request.get("estimated_input")
+    elif kind == "time":
+        started = db.execute(
+            "SELECT MIN(created) FROM run_events WHERE run=? AND kind='started'", (run["id"],)
+        ).fetchone()[0]
+        collection = limits.get("collection_seconds") or COLLECTION_SECONDS
+        final = limits.get("finalization_seconds") or FINALIZATION_SECONDS
+        if reason == "collection_deadline":
+            detail.update(limit=collection, used=stop.get("_created", time.time()) - started)
+        elif stop:
+            elapsed = stop["_created"] - started
+            detail.update(limit=min(final, collection + final - elapsed),
+                          used=time.time() - stop["_created"])
+        else:
+            detail.update(limit=collection + final, used=time.time() - started)
+    # Never forward arbitrary event fields or provider values.
+    for key in ("used", "limit", "estimated_input"):
+        value = detail.pop(key, None)
+        if type(value) in (int, float) and 0 <= value < float("inf"):
+            detail[key] = int(value)
+    return detail
 
 
 def intervals(lines: set[int]) -> list[list[int]]:
@@ -58,6 +136,48 @@ def delivered_window(text: str) -> range:
                 return range(lo, hi + 1)
         break
     return range(0)
+
+
+def _saved_source(
+    path: str, files: Row, item_views: dict[str, tuple[str, int]]
+) -> tuple[str, int]:
+    """Item files expose a slice of the root, not an independent source."""
+    if path.startswith(PREFIX + "items/") and path not in item_views:
+        name = path.removeprefix(PREFIX + "items/").partition("/")[0]
+        manifest = files.get(f"{PREFIX}manifest/{name}.json", {}).get("content")
+        if isinstance(manifest, str):
+            for entry in json.loads(manifest)["items"]:
+                if "source_offset" in entry and entry["path"].startswith(PREFIX + "items/"):
+                    item_views[entry["path"]] = (PREFIX + name, entry["source_offset"])
+    return item_views.get(path, (path, 0))
+
+
+def _reference(source: sqlite3.Row, window: range | None) -> str | None:
+    """Offer one bounded excerpt within a real, contiguous source segment."""
+    widest, reference = 0, None
+    for start, text in source_segments(source["result"], mcp=bool(source["server"])):
+        if not start or (window and start >= window.stop):
+            continue
+        first = max(start, window.start) if window else start
+        stop = first + MAX_CITATION_LINES
+        if window:
+            stop = min(stop, window.stop)
+        # The verifier counts physical newlines, not Unicode display separators.
+        lines = text.split("\n")[first - start : stop - start]
+        used, last = 0, None
+        for number, line in enumerate(lines, first):
+            used += len(line) + int(number > first)
+            if used > MAX_CITATION_CHARS:
+                break
+            if line.strip():
+                last = number
+        # A structured page can start with a one-line identifier before its body.
+        if last and last - first + 1 > widest:
+            widest = last - first + 1
+            reference = f"[R{source['seq']}:L{first}-L{last}]"
+            if not window or widest == MAX_CITATION_LINES:
+                break
+    return reference
 
 
 class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
@@ -98,6 +218,7 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         self.streak = 0
         self.last_references: list[str] = []
         self.turns: set[str] = set()
+        self.receipt_hints: dict[str, str] = {}
 
     def for_subagent(self) -> "EvidenceHarness":
         child = EvidenceHarness(
@@ -106,7 +227,15 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         child.collection_deadline = self.collection_deadline
         return child
 
-    def restore(self) -> bool:
+    async def abefore_agent(self, state: Any, runtime: Runtime[Any]) -> Row | None:
+        # Native todos are omitted from graph inputs. Only reset a prior root
+        # plan on a new turn, never when resuming a clarification or delegation.
+        if (not self.subagent and self.run.get("native_harness") and self.run.get("checkpoint_ref")
+                and not self.run.get("interrupt_id") and state.get("todos")):
+            return {"todos": []}
+        return None
+
+    def restore(self, *, verifying: bool = False) -> bool:
         """Return false if the previous lease already reserved its final model call."""
         with self.store.connection() as db:
             reserved = db.execute(
@@ -128,7 +257,7 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                     self.warned.update(payload["remaining"])
                 else:
                     self.limit_tools.add(payload["tool"])
-        if reserved:
+        if reserved and not verifying:
             self.store.trace(
                 self.run, "review_summary_failed", {"error": "review_summary_interrupted"}
             )
@@ -150,6 +279,62 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
             parts.extend(["subagent", dispatch_step() or "task"])
         return json.dumps(parts)
 
+    def _remember_references(
+        self, message: AIMessage, results: list[ToolMessage], files: Row
+    ) -> None:
+        """Only use accepted, scoped tool receipts. Never infer identity from a path."""
+        outputs = {}
+        for result in results:
+            call_id = result.tool_call_id
+            self.receipt_hints.pop(call_id, None)
+            if (
+                result.status == "success"
+                and (result.name == "read_file" or result.name in self.readonly_plugins)
+                and not result.additional_kwargs.get("evidence_path")  # A preview or manifest.
+                and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", call_id)
+            ):
+                outputs[call_id] = result
+        if not outputs:
+            return
+        items: dict[str, tuple[str, int]] = {}
+        with self.store.connection() as db:
+            rows = db.execute(
+                """SELECT c.call_id, c.framework,
+                          CASE WHEN c.framework THEN json_extract(c.args, '$.path') END AS path,
+                          s.seq, s.name, s.result, t.server
+                   FROM tool_calls c JOIN tool_calls s ON s.run=c.run AND s.seq=CASE
+                     WHEN c.framework THEN json_extract(c.args, '$.source_receipt') ELSE c.seq END
+                   LEFT JOIN mcp_tools t ON t.id=s.name
+                   WHERE c.run=? AND c.model_turn=? AND c.status='completed'
+                     AND (NOT c.framework OR c.name='read_file')
+                     AND c.call_id IN (SELECT value FROM json_each(?))
+                     AND s.status='completed' AND NOT s.framework
+                     AND s.model_turn IN (SELECT value FROM json_each(?))
+                   ORDER BY c.seq""",
+                (
+                    self.run["id"], message.id,
+                    json.dumps(list(outputs)), json.dumps(list(self.turns)),
+                ),
+            )
+            for row in rows:
+                call_id = row["call_id"]
+                if row["name"] not in self.readonly_plugins:
+                    continue
+                window = None
+                if row["framework"]:
+                    path = row["path"]
+                    if not isinstance(path, str) or not path.startswith(PREFIX) or path not in files:
+                        continue
+                    root, offset = _saved_source(path, files, items)
+                    span = delivered_window(outputs[call_id].text)
+                    if not span or "/" in root.removeprefix(PREFIX):
+                        continue
+                    window = range(span.start + offset, span.stop + offset)
+                if reference := _reference(row, window):
+                    self.receipt_hints[call_id] = reference
+                    if len(self.receipt_hints) > 8:
+                        self.receipt_hints.pop(next(iter(self.receipt_hints)))
+
     def observe(
         self, message: AIMessage | None, results: list[ToolMessage], files: Row
     ) -> tuple[str, bool]:
@@ -161,6 +346,7 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 self.aliases.clear()
                 self.coverage.clear()
                 self.turns.clear()
+                self.receipt_hints.clear()
                 self.headers.clear()
                 self.patterns = TurnPatterns()
                 self.last_references.clear()
@@ -216,10 +402,22 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 if event:
                     self.apply(event)
                     record(db, self.run["id"], "review_coverage", event)
+        if (
+            self.run.get("native_harness") and not self.subagent and message
+            and message.id in self.turns and results
+        ):
+            self._remember_references(message, results, files)
         # Give one current handle per source and bound the model-facing index.
         handles = {source: path for path, source in self.aliases.items()
                    if not path.startswith(PREFIX + "items/")}
         overview = []
+        if self.receipt_hints:
+            refs = ", ".join(f"{key} {ref}" for key, ref in self.receipt_hints.items())
+            overview.append(
+                "When the format permits, prefer a precise receipt citation beside each "
+                "material claim. Narrow the one-based root lines to the supporting passage. "
+                f"Citations are optional. Preserve strict formats. Available receipt ranges by call ID: {refs}"
+            )
         self.gaps.clear()
         recent = set(list(handles)[-12:])
         earlier_unread = 0
@@ -249,9 +447,23 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 f"Two turns produced no new evidence. Repeated references: {refs}. "
                 "Read an outstanding window or summarize the evidence already available."
             )
-        return "\n".join(overview), self.streak >= 3 or bool(self.patterns.cycle)
+        # The native reviewer decides whether a reread resolved an open question.
+        # A normal answer must remain eligible for rubric feedback and correction.
+        legacy_stop = not self.run.get("native_harness") and self.streak >= 3
+        return "\n".join(overview), legacy_stop or bool(self.patterns.cycle)
 
-    def reserve_summary(self, stalled: bool = False, repeated: bool = False) -> Row:
+    def collection_usage(self, db: sqlite3.Connection) -> tuple[int, int]:
+        """Use the same receipt and reservation totals for guidance and stopping."""
+        used, turns = db.execute(
+            "SELECT COALESCE(SUM(input),0), COUNT(*) FROM model_calls WHERE run=?", (self.run["id"],)
+        ).fetchone()
+        if self.run.get("native_harness"):
+            used = batch_budget.used_for_run(db, self.run)
+        return used, turns
+
+    def reserve_summary(
+        self, stalled: bool = False, repeated: bool = False, *, denied: bool = False
+    ) -> Row:
         run = self.run["id"]
         with self.store.connection(True) as db:
             if not self.store._holds_lease(db, self.run):
@@ -260,10 +472,14 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 "SELECT 1 FROM run_events WHERE run=? AND kind='review_synthesis'", (run,)
             ).fetchone():
                 raise BusinessToolError("review_summary_interrupted")
-            total, turns = db.execute(
-                "SELECT COALESCE(SUM(input),0), COUNT(*) FROM model_calls WHERE run=?", (run,)
-            ).fetchone()
-            if total >= self.input_limit:
+            total, turns = self.collection_usage(db)
+            cap = self.input_limit
+            if self.run.get("budget_batch") and (
+                (spent := batch_budget.used(db, self.run)) >= batch_budget.ceiling(self.run) or denied
+            ):
+                reason = "batch_input_budget"
+                total, cap = spent, batch_budget.ceiling(self.run)
+            elif total >= self.input_limit:
                 reason = "review_input_budget"
             elif turns >= self.turn_limit:
                 reason = "run_turn_limit"
@@ -284,7 +500,7 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 "turn_limit": self.turn_limit,
                 "reason": reason,
                 "input_tokens": total,
-                "input_limit": self.input_limit,
+                "input_limit": cap,
                 "streak": self.streak,
             }
             record(db, run, "subagent_synthesis" if self.subagent else "review_synthesis", data)
@@ -313,18 +529,10 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         known = set(self.aliases.values())
         headers: dict[str, int] = {}
 
-        # Item files expose a slice of the root, not an independent source.
         item_views: dict[str, tuple[str, int]] = {}
 
         def source(path: str) -> tuple[str, int]:
-            if path.startswith(PREFIX + "items/") and path not in item_views:
-                name = path.removeprefix(PREFIX + "items/").partition("/")[0]
-                manifest = files.get(f"{PREFIX}manifest/{name}.json", {}).get("content")
-                if isinstance(manifest, str):
-                    for entry in json.loads(manifest)["items"]:
-                        if "source_offset" in entry and entry["path"].startswith(PREFIX + "items/"):
-                            item_views[entry["path"]] = (PREFIX + name, entry["source_offset"])
-            return item_views.get(path, (path, 0))
+            return _saved_source(path, files, item_views)
 
         def add(path: str, positions: range) -> None:
             path, offset = source(path)
@@ -400,9 +608,11 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 current = None
                 for line in text.splitlines():
                     if line.startswith(PREFIX) and line.endswith(":"):
-                        current = (
-                            line[:-1] if line[:-1] in self.aliases or line[:-1] in aliases else None
-                        )
+                        # A grep hit can be the first access to an item view.
+                        # Credit its root coordinates exactly once, as read_file does.
+                        target = line[:-1]
+                        origin, _ = source(target)
+                        current = target if origin in self.aliases or origin in aliases else None
                     elif current and (match := re.match(r"^\s+(\d+)[:-] ", line)):
                         add(current, range(int(match[1]), int(match[1]) + 1))
             else:
@@ -453,15 +663,15 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
             parts.append(label + ": " + ", ".join(sorted(self.limit_tools)))
         return "\n".join(parts)
 
-    def budget_status(self) -> tuple[str, str]:
-        """Return (always-visible one-line budget status, optional warning/gentle wrap-up)."""
+    def budget_status(
+        self, *, finalizing: bool = False, decision_warnings: set[str] | None = None
+    ) -> tuple[str, str]:
+        """Return the transient status and any first crossing of a soft limit."""
         with self.store.connection(True) as db:
             if not self.store._holds_lease(db, self.run):
                 raise BusinessToolError("superseded")
-            used, turns = db.execute(
-                "SELECT COALESCE(SUM(input),0),COUNT(*) FROM model_calls WHERE run=?",
-                (self.run["id"],),
-            ).fetchone()
+            used, turns = self.collection_usage(db)
+            native = self.run.get("native_harness")
             rem_turns = max(0, self.turn_limit - turns)
             pct = min(100, int((used * 100) / self.input_limit)) if self.input_limit else 0
             status = (
@@ -469,17 +679,43 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 f"input {used:,}/{self.input_limit:,} ({pct}%)]"
             )
             remaining = {}
+            shared = None
+            if self.run.get("budget_batch"):
+                spent = batch_budget.used(db, self.run)
+                cap = batch_budget.ceiling(self.run, final=finalizing)
+                status += f" [Delegation input including reservations: {spent:,}/{cap:,}]"
+                shared = max(0, cap - spent)
+                if native and shared <= cap // 5:
+                    remaining["shared_input_tokens"] = shared
+            seconds = self.collection_deadline - time.time()
+            if native:
+                steps = rem_turns
+                if self.subagent:
+                    steps = min(steps, self.sub_turn_limit - self.sub_turns + 1)
+                status += "\n" + remaining_notice(
+                    stage="final summary" if finalizing else "collection",
+                    steps=1 if finalizing else steps,
+                    input_tokens=self.input_limit - used,
+                    seconds=(self.finalization_seconds + min(0.0, seconds)
+                             if finalizing else min(self.collection_seconds, seconds)),
+                    shared_tokens=shared,
+                )
+                if finalizing:
+                    return status, ""
             if turns and self.turn_limit - turns <= max(1, self.turn_limit // 5):
                 remaining["turns"] = self.turn_limit - turns
             if used and self.input_limit - used <= self.input_limit // 5:
-                remaining["input_tokens"] = self.input_limit - used
-            seconds = self.collection_deadline - time.time()
+                remaining["input_tokens"] = max(0, self.input_limit - used)
             if seconds <= self.collection_seconds / 5:
                 remaining["seconds"] = max(0, int(seconds))
             new = {k: v for k, v in remaining.items() if k not in self.warned}
             if new:
                 self.warned.update(new)
                 record(db, self.run["id"], "budget_warning", {"remaining": new})
+        if decision_warnings is not None:
+            # Retry the warning with current amounts, without recording the crossing twice.
+            decision_warnings.update(new)
+            new = {k: v for k, v in remaining.items() if k in decision_warnings}
         warn = ""
         if new:
             warn = (
@@ -658,7 +894,8 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         return text
 
     def _subagent_handoff(self, files: Row) -> str:
-        notes = self._working_notes(files)
+        native = self.run.get("native_harness")
+        notes = "" if native else self._working_notes(files)
         handles = [
             p
             for p in files
@@ -674,6 +911,8 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         if not parts:
             return ""
         parts.append(
+            "Use read_file/grep on relevant saved handles before fetching the same data again."
+            if native else
             "Skip items already verified in the working notes; use read_file/grep on saved local "
             "handles for your assigned slice instead of re-fetching external tools."
         )
@@ -710,54 +949,92 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
         stop = await asyncio.to_thread(self.reserve_summary, finish)
         files = cast(Row, request.state).get("files", {})
         if not stop:
-            budget_line, warning = await asyncio.to_thread(self.budget_status)
             # The system prompt stays constant so providers can reuse the history prefix.
-            guidance = ""
-            extras: list[str] = [
-                "Platform status (not a new user request; continue the current task):",
-                budget_line,
-            ]
+            extras = []
+            native = self.run.get("native_harness")
             if overview:
                 extras.append("Delivered evidence and outstanding windows:\n" + overview)
-            if self.subagent and len(msgs) <= 1:
+            if self.subagent and len(msgs) <= 1 and (request.tools or not native):
                 handoff = self._subagent_handoff(files)
                 if handoff:
                     extras.append(handoff)
-            elif not self.subagent:
-                tool_names = {
-                    t.get("name") if isinstance(t, dict) else getattr(t, "name", "")
-                    for t in (request.tools or [])
-                }
-                if "task" in tool_names:
-                    guidance = (
-                        "Prefer direct read_file/grep/query_saved_result for targeted lookups; "
-                        "use task subagents only for independent, non-overlapping slices with explicit scope boundaries."
+            if native and request.tools and self.streak < 4:
+                todos = cast(Row, request.state).get("todos", [])
+                has_notes = bool(files.get(WORKING_NOTES_PATH))
+                if self.aliases or has_notes or todos:
+                    pending = sum(t.get("status") != "completed" for t in todos)
+                    action = (
+                        f"Consult relevant {WORKING_NOTES_PATH} entries with read_file before repeating "
+                        "settled work after a summary, pause or stall. Update with edit_file."
+                        if has_notes else f"For long tasks, create {WORKING_NOTES_PATH} with write_file."
                     )
-                if self.aliases:
                     extras.append(
-                        f"Optional: maintain structured notes in {WORKING_NOTES_PATH} "
-                        "(Checked, Confirmed Findings with file:line, Pending / Unverified) so compaction "
-                        "and synthesis stay fast and lossless."
+                        f"{pending} open todos. {action} Keep brief decisions, evidence locations, "
+                        "contrary evidence and next checks. Update write_todos at milestones. "
+                        "Notes are leads, not source evidence."
                     )
-            if self.streak == 2:
+            elif not native and not self.subagent and self.aliases:
+                extras.append(f"You can save working notes in {WORKING_NOTES_PATH}.")
+            if native and self.streak >= 4:
                 extras.append(
-                    "Gentle wrap-up: two turns yielded no new evidence. Focus only on the highest-priority "
-                    "unread evidence for 1-2 turns or deliver your final answer with an explicit Unverified / Low Confidence section."
+                    "The focused recheck added no new coverage. Return your answer now without "
+                    "tools. Report what the recheck confirmed or changed and any remaining gaps."
                 )
-            if warning:
-                extras.append(warning)
-            collecting = request.override(
-                messages=[*request.messages, platform_status("\n".join(extras))]
-            )
-            if guidance:
-                collecting = collecting.override(
-                    system_message=SystemMessage(
-                        content=(request.system_prompt or "") + "\n" + guidance
-                    )
+            elif native and self.streak == 3:
+                extras.append(
+                    "Three batches added no new coverage. Decide whether the evidence resolves "
+                    "the question. Finish normally if it does. Otherwise identify the claim "
+                    "and contrary evidence to check in your plan or notes and make one focused "
+                    "recheck. If inconclusive, finish with limitations."
                 )
+            elif self.streak == 2:
+                gap = f" Unread window: {self.gaps[0]}." if self.gaps else ""
+                extras.append(
+                    "Two checks found no new coverage."
+                    + ("" if native else " Another unchanged evidence batch closes tools.")
+                    + gap + " If an open item still needs evidence, use a relevant unread window. "
+                    "If a recheck resolved it, record the outcome and finish now for normal grading. "
+                    "Disclose unresolved work."
+                )
+            decision_warnings: set[str] = set()
+
+            def status_for_attempt() -> str:
+                line, warning = self.budget_status(decision_warnings=decision_warnings)
+                parts = [line, *extras]
+                if not native:
+                    parts.insert(0, "Platform status (not a new user request; continue the current task):")
+                if warning:
+                    parts.append(warning)
+                return "\n".join(parts)
+
+            rejected: RejectedToolBatch | None = None
+
+            async def decide(view: ModelRequest[Any]) -> ModelResponse[Any]:
+                nonlocal rejected
+                if rejected:
+                    if self.subagent:
+                        if self.sub_turns >= self.sub_turn_limit:
+                            raise rejected
+                        self.sub_turns += 1
+                    extras.append(rejected.feedback)
+                status = platform_status(await asyncio.to_thread(status_for_attempt))
+                with retry_status(status_for_attempt, rejected.request_id if rejected else None):
+                    try:
+                        return await handler(view.override(messages=[*view.messages, status]))
+                    except RejectedToolBatch as exc:
+                        rejected = exc
+                        raise
+
             try:
                 async with asyncio.timeout(self.collection_deadline - time.time()):
-                    response = await handler(collecting)
+                    retry = ModelRetryMiddleware(
+                        max_retries=1, retry_on=(RejectedToolBatch,), initial_delay=0, on_failure="error"
+                    )
+                    response = cast(ModelResponse[Any], await retry.awrap_model_call(request, decide))
+            except BusinessToolError as exc:
+                if str(exc) != "batch_input_budget" or not self.run.get("budget_batch"):
+                    raise
+                stop = await asyncio.to_thread(self.reserve_summary, denied=True)
             except TimeoutError:
                 if time.time() < self.collection_deadline:
                     raise
@@ -777,10 +1054,19 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                     and self.patterns.last.get(signature(call), {}).get("repeats", 0) >= 5
                     for call in proposed
                 )
-                stop = await asyncio.to_thread(self.reserve_summary, False, repeated)
+                # Only reserve forced synthesis if the reviewer asks for more tools
+                # after using the recheck. Never dispatch that excess batch.
+                exhausted = bool(native and self.streak >= 4)
+                stop = await asyncio.to_thread(self.reserve_summary, exhausted, repeated)
                 if not stop:
                     return response
-        if stop["reason"] == "review_input_budget":
+        if stop["reason"] == "batch_input_budget":
+            self.finish_note = (
+                "已停止收集资料，为本次委派的汇总和核验预留输入额度。"
+                if self.run["locale"] == "zh-CN"
+                else "Collection stopped to reserve shared input for synthesis and verification."
+            )
+        elif stop["reason"] == "review_input_budget":
             count = f"{stop['input_tokens']:,} / {self.input_limit:,}"
             self.finish_note = (
                 f"已停止取证：本轮累计输入达到预算（{count} tokens）。"
@@ -828,30 +1114,32 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                 else "Unread evidence positions"
             )
             self.finish_note += "\n" + label + ": " + self.format_gaps()
-        prompt = (
-            (request.system_prompt or "")
-            + "\n"
-            + self.stop_note
-            + (
-                "\nUse what is already available to deliver the original request in the user's requested "
-                "format. Be clear about anything you could not finish. The thread records the stop reason."
-            )
+        instruction = (
+            "\nUse what is already available to deliver the original request in the user's requested "
+            "format. Be clear about anything you could not finish. The thread records the stop reason."
         )
         notes = self._working_notes(files)
-        closing = HumanMessage(
-            content=(
-                self.stop_note
-                + ("\n" + overview if overview else "")
-                + (f"\nWorking notes ({WORKING_NOTES_PATH}):\n{notes}" if notes else "")
-                + "\nTool execution is closed for this run (no tools are available). "
-                "Deliver the complete final answer for the user's original request now in the user's requested "
-                "format. Synthesize directly from your working notes and already-verified findings above "
-                "without re-deriving or re-verifying raw details from scratch. Do NOT present unverified or "
-                "inferred claims as confirmed facts; place anything you could not directly verify in an "
-                "explicit 'Unverified / Low Confidence' section. Do not say you are still checking or going "
-                "to inspect anything further."
-            )
+        closing_text = (
+            self.stop_note
+            + ("\n" + overview if overview else "")
+            + (f"\nWorking notes ({WORKING_NOTES_PATH}):\n{notes}" if notes else "")
+            + "\nTool execution is closed for this run (no tools are available). "
+            "Deliver the complete final answer for the user's original request now in the user's requested "
+            "format. Synthesize directly from your working notes and already-verified findings above "
+            "without re-deriving or re-verifying raw details from scratch. Do NOT present unverified or "
+            "inferred claims as confirmed facts; place anything you could not directly verify in an "
+            "explicit 'Unverified / Low Confidence' section. Do not say you are still checking or going "
+            "to inspect anything further."
         )
+        if self.run.get("native_harness"):
+            status, _ = await asyncio.to_thread(self.budget_status, finalizing=True)
+            system = request.system_message
+            closing = platform_status(closing_text + instruction + "\n" + status)
+        else:
+            system = SystemMessage(
+                content=(request.system_prompt or "") + "\n" + self.stop_note + instruction
+            )
+            closing = HumanMessage(content=closing_text)
         timer = asyncio.timeout(
             min(
                 self.finalization_seconds,
@@ -865,7 +1153,7 @@ class EvidenceHarness(AgentMiddleware[Any, Any, Any]):
                         request.override(
                             tools=[],
                             tool_choice=None,
-                            system_message=SystemMessage(content=prompt),
+                            system_message=system,
                             messages=[*request.messages, closing],
                         )
                     )

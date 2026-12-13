@@ -202,7 +202,7 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
     from agentos import mcp_connections as mcp
     from agentos.runtime import ChatModel, Worker
 
-    store = Store(Settings(tmp_path / "jobs", password="testing-secret"))
+    store = Store(Settings(tmp_path / "jobs", password="testing-secret", native_harness=decline))
     store.initialize()
     store.add_member("teammate", "test")
     user = {"id": "owner", "ws": "workspace"}
@@ -304,6 +304,10 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
                     if c["name"] == entry["id"] and c["status"] == "completed"
                 ]
             ) == (0 if decline else 1)
+            if decline:
+                assert [c["status"] for c in final["calls"] if c["name"] == entry["id"]] == ["failed"]
+                assert any(e["kind"] == "answer_verification" and e["data"]["status"] != "passed"
+                           for e in final["execution_log"][-1]["events"])
 
 
 @pytest.mark.parametrize("reconnect", [False, True])

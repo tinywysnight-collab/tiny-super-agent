@@ -47,11 +47,67 @@ def local_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def measurements(sql: sqlite3.Connection, thread: str) -> dict:
+    task = sql.execute("SELECT id FROM tasks WHERE thread_id=?", (thread,)).fetchone()[0]
+
+    def capture(task_id):
+        runs = sql.execute(
+            "SELECT id,state FROM runs WHERE task=? ORDER BY seq", (task_id,)
+        ).fetchall()
+        requests = [
+            json.loads(r[0]) for r in sql.execute(
+                """SELECT data FROM run_events WHERE kind='model_request'
+                   AND run IN (SELECT id FROM runs WHERE task=?) ORDER BY seq""", (task_id,),
+            )
+        ]
+        stages = {r.get("request_id"): r.get("stage") for r in requests}
+        receipts = [
+            dict(row) | {"stage": stages.get(row["id"])} for row in sql.execute(
+                """SELECT run,id,model,input,output,cached_input FROM model_calls
+                   WHERE run IN (SELECT id FROM runs WHERE task=?) ORDER BY rowid""", (task_id,),
+            )
+        ]
+        tools = [dict(row) for row in sql.execute(
+            """SELECT run,seq,call_id,model_turn,name,status FROM tool_calls
+               WHERE run IN (SELECT id FROM runs WHERE task=?) ORDER BY seq""", (task_id,),
+        )]
+        windows = [
+            (row[0], json.loads(row[1])) for row in sql.execute(
+                """SELECT name,args FROM tool_calls WHERE run IN
+                   (SELECT id FROM runs WHERE task=?) AND name IN ('read_file','grep')
+                   ORDER BY seq""", (task_id,),
+            )
+        ]
+        answer = sql.execute(
+            "SELECT text FROM messages WHERE task=? AND role='assistant' ORDER BY seq DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return {
+            "windows": windows, "run": runs[0][0], "runs": [r[0] for r in runs], "status": runs[-1][1],
+            "answer": answer[0] if answer else "", "attempts": len(requests),
+            "turns": len(receipts), "model_receipts": receipts, "tool_receipts": tools,
+            "input": sum(r["input"] for r in receipts) if receipts and
+            all(r["input"] is not None for r in receipts) else None,
+        }
+
+    children = [
+        capture(row[0]) for row in sql.execute(
+            """SELECT d.child_task FROM delegated_tasks d JOIN delegation_batches b
+               ON b.dispatch_run=d.batch WHERE b.parent_task=? ORDER BY d.position""", (task,),
+        )
+    ]
+    return capture(task) | {"child_runs": children}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--mode", choices=["direct", "delegated"], default="direct")
+    parser.add_argument("--native", action="store_true")
     args = parser.parse_args()
+    if args.output.exists():
+        parser.error("Use a fresh output file for each trial")
     source = args.checkout.resolve() / "src"
     digest = hashlib.sha256()
     for path in sorted((source / "agentos").glob("*.py")):
@@ -64,6 +120,8 @@ def main() -> None:
             **os.environ,
             "PYTHONPATH": str(source),
             "AGENTOS_DB": str(db),
+            "AGENTOS_NATIVE_HARNESS": "1" if args.native else "0",
+            "AGENTOS_HIGH_RISK_AGENTS": "",
             "AGENTOS_USER": "owner",
             "AGENTOS_PLUGIN_ADMIN": "owner",
             "AGENTOS_PASSWORD": uuid.uuid4().hex,
@@ -122,6 +180,13 @@ def main() -> None:
                             "skill_ids": [],
                         },
                     )
+                    if args.mode == "delegated":
+                        a = post("/api/agents", {
+                            "name": "Coordinator " + tool["name"],
+                            "instructions": "Delegate the request to the configured specialist once. "
+                                            "Use its answer and original evidence for your response.",
+                            "delegate_ids": [a["id"]], "tools": [], "skill_ids": [],
+                        })
                     th = post(
                         "/api/tasks",
                         {"agent_id": a["id"], "text": PROMPT, "request_id": uuid.uuid4().hex},
@@ -134,27 +199,8 @@ def main() -> None:
                         time.sleep(0.5)
                     with sqlite3.connect(db) as sql:
                         sql.row_factory = sqlite3.Row
-                        run = sql.execute(
-                            "SELECT r.id FROM runs r JOIN tasks t ON r.task=t.id WHERE t.thread_id=?",
-                            (th,),
-                        ).fetchone()[0]
-                        turns, tokens = sql.execute(
-                            "SELECT count(*),sum(input) FROM model_calls WHERE run=?", (run,)
-                        ).fetchone()
-                        model_receipts = [
-                            dict(row)
-                            for row in sql.execute(
-                                "SELECT id,model,input,output FROM model_calls WHERE run=? ORDER BY rowid",
-                                (run,),
-                            )
-                        ]
-                        tool_receipts = [
-                            dict(row)
-                            for row in sql.execute(
-                                "SELECT seq,call_id,model_turn,name,status FROM tool_calls WHERE run=? ORDER BY seq",
-                                (run,),
-                            )
-                        ]
+                        captured = measurements(sql, th)
+                        run = captured["run"]
                         coverage = [
                             {
                                 k: v
@@ -176,21 +222,24 @@ def main() -> None:
                             "source": tool["name"],
                             "code": digest.hexdigest(),
                             "fixture": hashlib.sha256(fixture.read_bytes()).hexdigest(),
-                            "run": run,
+                            **captured,
+                            "mode": args.mode,
+                            "native": args.native,
+                            "settings": {
+                                "prompt": PROMPT, "tool": tool["name"], "skills": [],
+                                "effort": "default", "window": 128000, "workers": 1,
+                                "trial_timeout": 600, "model": env["AGENTOS_MODEL"],
+                                "lock": hashlib.sha256((source.parent/"uv.lock").read_bytes()).hexdigest(),
+                            },
                             "model": env["AGENTOS_MODEL"],
                             "thread": th,
                             "status": detail["status"],
-                            "turns": turns,
-                            "input": tokens,
                             "seconds": round(time.monotonic() - began, 2),
                             "windows": ranges,
-                            "model_receipts": model_receipts,
-                            "tool_receipts": tool_receipts,
                             "coverage": coverage,
                             "failure": json.loads(Path(tmp, "failure.json").read_text())
                             if detail["status"] == "failed" and Path(tmp, "failure.json").exists()
                             else None,
-                            "answer": detail["messages"][-1]["text"],
                         }
                     )
                     args.output.write_text(json.dumps(records, indent=2, ensure_ascii=False))

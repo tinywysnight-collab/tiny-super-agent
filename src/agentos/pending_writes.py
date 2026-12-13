@@ -20,6 +20,22 @@ class LostToolReply(ValueError):
     """The plugin process exited without an acknowledgement."""
 
 
+def require_confirmed_effects(db: sqlite3.Connection, sources: str) -> None:
+    if db.execute(
+        """WITH affected AS (SELECT task FROM runs WHERE id IN (SELECT value FROM json_each(?)))
+           SELECT 1 FROM pending_tool_writes WHERE task IN affected
+           UNION ALL SELECT 1 FROM pr_publication_attempts WHERE task IN affected AND NOT confirmed
+           UNION ALL SELECT 1 FROM run_events e WHERE e.run IN (SELECT value FROM json_each(?))
+             AND e.kind='tool_request' AND json_extract(e.data,'$.effect')=1
+             AND NOT EXISTS (SELECT 1 FROM tool_calls c WHERE c.run=e.run
+               AND c.name=json_extract(e.data,'$.name') AND NOT c.framework
+               AND c.model_turn IS json_extract(e.data,'$.model_turn')
+               AND c.call_id=json_extract(e.data,'$.id') AND c.status='completed')""",
+        (sources, sources),
+    ).fetchone():
+        raise Problem(409, "tool_outcome_unknown")
+
+
 def digest(value: object) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode()).hexdigest()

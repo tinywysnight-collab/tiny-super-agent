@@ -1131,7 +1131,7 @@ async def test_har52_defaults_and_late_budget_subagent_blocked(workspace, monkey
     from agentos import evidence_harness as eh
 
     assert eh.INPUT_LIMIT == 1_500_000
-    assert eh.TURN_LIMIT == 36
+    assert eh.TURN_LIMIT == 64
     assert eh.FINALIZATION_SECONDS == 600.0
     assert eh.SUBAGENT_BUDGET_FRACTION == 0.8
 
@@ -1239,7 +1239,8 @@ async def test_har53_working_notes_injection_and_subagent_handoff_and_80pct_thre
         sys_text = payload["messages"][0]["content"]
         status = payload["messages"][-1]["content"]
         if calls == 1:
-            assert "Prefer direct read_file/grep" in sys_text
+            assert "Prefer direct read_file/grep" not in sys_text
+            assert "task" in {tool["function"]["name"] for tool in payload["tools"]}
             return httpx.Response(
                 200,
                 json={

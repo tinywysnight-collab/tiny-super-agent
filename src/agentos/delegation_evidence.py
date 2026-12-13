@@ -1,9 +1,54 @@
 """Render verified evidence for delegated work, including historical tool receipts."""
 
 import json
+import sqlite3
 from collections.abc import Sequence
 
-from .store import Row
+from .store import Row, Store
+
+
+def partial_outcome(
+    store: Store, db: sqlite3.Connection, run: Row, public: str | None, limit: Row | None,
+) -> str | None:
+    """Render only authorized public work, while the caller owns the publication lock."""
+    children = run.get("delegation_results") or []
+    sources = [*run.get("evidence_runs", ()), run["id"]]
+    if not limit and not children and (public is not None or not db.execute(
+        "SELECT 1 FROM run_events WHERE run=? AND kind='review_synthesis'", (run["id"],)
+    ).fetchone()):
+        return public
+    if not store.can_deliver(db, run):
+        return None
+    refs = [
+        f"#{row[0]}" for row in db.execute(
+            """SELECT seq FROM tool_calls WHERE run IN (SELECT value FROM json_each(?))
+               AND NOT framework AND status='completed' ORDER BY seq LIMIT 16""",
+            (json.dumps(sources),),
+        )
+    ]
+    if not (children or refs):
+        return public
+    zh = run["locale"] == "zh-CN"
+    if limit and limit["stage"] == "collection":
+        parts = ["任务未完成。以下是部分结果。" if zh else "Task incomplete. Partial results follow."]
+    else:
+        parts = ["汇总未完成。以下是部分结果。" if zh else "Synthesis failed. Partial results follow."]
+    if refs:
+        parts.append(("工具回执 " if zh else "Tool receipts ") + ", ".join(refs))
+    for index, child in enumerate(children, 1):
+        title = f"{index}. {child['name'][:80]}"
+        if child["status"] != "completed" or not child.get("answer"):
+            status = "未完成" if zh else "unavailable"
+            if not limit:
+                status += f" ({child.get('error') or 'incomplete_evidence'})"
+            parts.append(f"{title} — {status}")
+            continue
+        answer = str(child["answer"])
+        excerpt = answer[:600] + ("…" if len(answer) > 600 else "")
+        parts.append(f"{title} — {excerpt}")
+    text = "\n".join(parts)
+    excerpt = text if len(text) <= 4096 else text[:4095] + "…"
+    return f"{public}\n\n{excerpt}" if limit and public else excerpt
 
 
 def selection_instructions(results: Sequence[Row], direct: Sequence[Row], choices: Sequence[Row]) -> str:

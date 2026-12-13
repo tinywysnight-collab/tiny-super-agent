@@ -50,7 +50,15 @@ def test_rea01_agent_reasoning_and_api_compatibility_api_versioning(workspace: S
         assert agent["api_compatibility"] == "openai"
         assert agent["reasoning_enabled"] is True
         assert agent["reasoning_effort"] == "low"
-        assert agent["history_budget_fraction"] == pytest.approx(0.8)
+        assert "history_budget_fraction" not in agent
+        schema = app.openapi()["components"]["schemas"]["Definition"]
+        assert "history_budget_fraction" not in schema["properties"]
+        with workspace.connection() as db:
+            assert [r["name"] for r in db.execute("PRAGMA table_info(version_model_policy)")] == [
+                "agent",
+                "version",
+                "fallback",
+            ]
 
         # Partial PUT omitting reasoning fields preserves them without bumping version
         same = client.put(
@@ -78,6 +86,93 @@ def test_rea01_agent_reasoning_and_api_compatibility_api_versioning(workspace: S
         assert updated.json()["version"] == 2
         assert updated.json()["reasoning_effort"] == "max"
         assert updated.json()["reasoning_enabled"] is True
+
+
+def test_history_setting_upgrade_preserves_versions_and_bound_models(
+    workspace: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    with TestClient(create_app(workspace), headers={"X-Workspace-Request": "1"}) as client:
+        _login(client)
+        primary, fallback = [
+            client.post(
+                "/api/model-connections",
+                json={
+                    "name": name,
+                    "model": name,
+                    "base_url": "https://model.example",
+                    "context_window": window,
+                },
+            )
+            .raise_for_status()
+            .json()["id"]
+            for name, window in (("Alpha", 128000), ("Beta", 32000))
+        ]
+        definition = {
+            "name": "Reader",
+            "instructions": "Read.",
+            "tools": [],
+            "model_connection": primary,
+            "fallback_model_connection": fallback,
+            "reasoning_enabled": True,
+            "reasoning_effort": "high",
+        }
+        agent = client.post("/api/agents", json=definition).raise_for_status().json()["id"]
+        thread = workspace.enqueue(OWNER, "Hello", "first", agent=agent)["thread_id"]
+        run = workspace.claim()
+        assert run is not None
+        workspace.model_call(run, "one", "Alpha", 8, 2)
+        workspace.finish(run, "completed", "Hello.")
+        target = f"/api/agents/{agent}"
+        revised = definition | {"instructions": "Read carefully."}
+        assert client.put(target, json=revised).raise_for_status().json()["version"] == 2
+        before = workspace.thread(OWNER, thread)
+        with workspace.connection(True) as db:
+            # Recreate the legacy layout on the populated test database.
+            db.execute(
+                "ALTER TABLE version_model_policy ADD COLUMN history_fraction REAL NOT NULL DEFAULT 0.8"
+            )
+            db.execute("UPDATE version_model_policy SET history_fraction=0.4 WHERE version=2")
+
+        for _ in range(2):
+            Store(workspace.cfg).initialize()
+            with workspace.connection() as db:
+                assert not list(db.execute("PRAGMA foreign_key_check"))
+                policies = db.execute(
+                    "SELECT * FROM version_model_policy WHERE agent=? ORDER BY version", (agent,)
+                )
+                assert list(map(tuple, policies)) == [(agent, 1, fallback), (agent, 2, fallback)]
+                bindings = db.execute(
+                    """SELECT stage, model, tokens FROM run_model_bindings
+                       JOIN model_context_windows USING(revision) WHERE run=? ORDER BY stage""",
+                    (run["id"],),
+                )
+                assert list(map(tuple, bindings)) == [
+                    ("agent", "Alpha", 128000),
+                    ("fallback", "Beta", 32000),
+                ]
+            assert workspace.thread(OWNER, thread) == before
+
+        agents = client.get("/api/agents").raise_for_status().json()
+        assert all("history_budget_fraction" not in row for row in agents)
+        saved = next(row for row in agents if row["id"] == agent)
+        assert saved["version"] == 2 and all(saved[k] == v for k, v in revised.items())
+        stale = revised | {"history_budget_fraction": 0.6}
+        assert client.put(target, json=stale).status_code == 422
+        assert client.post("/api/agents", json=stale).status_code == 422
+        assert client.get("/api/agents").json() == agents
+        assert client.put(target, json=revised).raise_for_status().json()["version"] == 2
+        edit = {
+            "name": "Reader",
+            "instructions": "Summarize.",
+            "tools": [],
+            "model_connection": primary,
+        }
+        assert client.put(target, json=edit).raise_for_status().json()["version"] == 3
+        latest = next(row for row in client.get("/api/agents").json() if row["id"] == agent)
+        assert latest["fallback_model_connection"] == fallback
+        assert latest["reasoning_enabled"] and latest["reasoning_effort"] == "high"
 
 
 @pytest.mark.asyncio

@@ -195,7 +195,7 @@ def test_reference_access_cannot_cross_agent_version_or_release(workspace):
 async def test_skill_receipt_respects_earlier_local_reader(workspace, monkeypatch, missing):
     import asyncio
 
-    from agentos.deep_graph import MeteredFilesystemMiddleware
+    from agentos.deep_graph import ToolObservation
 
     store, api = workspace
     owner = {"ws": "workspace", "id": "owner"}
@@ -204,7 +204,7 @@ async def test_skill_receipt_respects_earlier_local_reader(workspace, monkeypatc
         "name": "Reader", "instructions": "Read", "model": "", "tools": [], "skill_ids": [skill["id"]],
     })
     store.enqueue(owner, "Compare", "test", agent=agent["id"])
-    original = MeteredFilesystemMiddleware._metered_call
+    original = ToolObservation._metered_call
     started = asyncio.Event()
 
     async def delayed(self, request, handler):
@@ -215,7 +215,7 @@ async def test_skill_receipt_respects_earlier_local_reader(workspace, monkeypatc
             started.set()
         return await original(self, request, handler)
 
-    monkeypatch.setattr(MeteredFilesystemMiddleware, "_metered_call", delayed)
+    monkeypatch.setattr(ToolObservation, "_metered_call", delayed)
     args = {"name": "demo-brief", "path": "absent.txt" if missing else "SKILL.md"}
     batch = [instruction("ls", {"path": "/"}, "first"), instruction("read_skill", args, "skill"),
              instruction("ls", {"path": "/"}, "last")]

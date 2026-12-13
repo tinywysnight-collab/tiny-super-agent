@@ -6,10 +6,12 @@ from collections.abc import Sequence
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 DEFAULT_WINDOW = 128000
-DEFAULT_FRACTION = 0.8
+# The older Worker path retains its previous defaults until rollout.
+LEGACY_HISTORY_BUDGET = 0.8
+LEGACY_SUMMARY_TRIGGER = 0.72
 EARLY_CLEAR_FRACTION = 0.55
 CLEAR_TARGET_FRACTION = 0.40
-SEMANTIC_TRIGGER_FRACTION = 0.72
+CLEAR_MIN_CHARS = 600
 TRANSCRIPTS = "/run_history/"
 
 
@@ -38,31 +40,46 @@ def _message_weight(msg: BaseMessage) -> int:
     )
 
 
-def _clear_round(projected: list[BaseMessage], idx: int) -> int:
+def clear_tool_output(result: ToolMessage, turn_id: str) -> tuple[ToolMessage, int]:
+    """Preserve the message boundary, returning the replayable view and byte savings."""
+    if len(result.text) <= CLEAR_MIN_CHARS:
+        return result, 0
+    meta = [
+        ln[:180]
+        for ln in result.text.splitlines()
+        if ln.startswith(("Saved ", "Manifest:", "Unverified", "Error", "/large_tool_results/"))
+    ][:3]
+    parts = [
+        *meta,
+        str(result.additional_kwargs.get("evidence_path") or ""),
+        (
+            f"[Cleared old tool output ({len(result.text)} chars); "
+            f"full turn: read_file {TRANSCRIPTS}{turn_id}]"
+        ),
+    ]
+    text = "\n".join(dict.fromkeys(filter(None, parts)))
+    saved = _message_weight(result) - len(text.encode())
+    if saved <= 0:
+        return result, 0
+    return result.model_copy(update={"content": text}), saved
+
+
+def _clear_round(projected: list[BaseMessage], idx: int, saved_only: bool = False) -> int:
     """Replace one round's verbose results with references and return the bytes saved."""
     ai = projected[idx]
+    if not ai.id:
+        return 0
     total = 0
     for pos in range(idx + 1, len(projected)):
         cur = projected[pos]
         if not isinstance(cur, ToolMessage):
             break
-        if len(cur.text) <= 600:
+        if saved_only and (cur.status == "error" or not str(
+            cur.additional_kwargs.get("evidence_path", "")
+        ).startswith("/large_tool_results/")):
             continue
-        meta = [
-            ln[:180]
-            for ln in cur.text.splitlines()
-            if ln.startswith(("Saved ", "Manifest:", "Unverified", "Error", "/large_tool_results/"))
-        ][:3]
-        parts = [
-            *meta,
-            str(cur.additional_kwargs.get("evidence_path") or ""),
-            f"[Cleared old tool output ({len(cur.text)} chars); full turn: read_file {TRANSCRIPTS}{ai.id}]",
-        ]
-        tighter = cur.model_copy(update={"content": "\n".join(dict.fromkeys(filter(None, parts)))})
-        saved = _message_weight(cur) - _message_weight(tighter)
-        if saved > 0:
-            projected[pos] = tighter
-            total += saved
+        projected[pos], saved = clear_tool_output(cur, ai.id)
+        total += saved
     return total
 
 
@@ -71,6 +88,7 @@ def clear_old_tool_outputs(
     window: int,
     early_fraction: float = EARLY_CLEAR_FRACTION,
     target_fraction: float = CLEAR_TARGET_FRACTION,
+    *, saved_only: bool = False,
 ) -> tuple[list[BaseMessage], int]:
     """Tier 1: clear old tool payloads in batches before full compaction.
 
@@ -89,7 +107,7 @@ def clear_old_tool_outputs(
         if size > trigger and (msg is None or isinstance(msg, AIMessage)):
             # Keep the two most recent tool rounds completely intact.
             while size > target and oldest < len(rounds) - 2:
-                saved = _clear_round(projected, rounds[oldest])
+                saved = _clear_round(projected, rounds[oldest], saved_only)
                 oldest += 1
                 size -= saved
                 cleared += saved > 0
@@ -105,7 +123,7 @@ def needs_semantic_compaction(
     messages: list[BaseMessage], window: int, fraction: float
 ) -> tuple[bool, int]:
     """Return (needed, evicted_turn_count) when Tier-1-cleared history still exceeds 72% window."""
-    trigger = max(1, int(window * min(fraction, SEMANTIC_TRIGGER_FRACTION) * 3))
+    trigger = max(1, int(window * min(fraction, LEGACY_SUMMARY_TRIGGER) * 3))
     size = sum(_message_weight(m) for m in messages)
     if size <= trigger:
         return False, 0
@@ -145,19 +163,12 @@ def read_transcript(messages: Sequence[BaseMessage], turn_id: str, offset: int, 
 
 
 def compact_history(
-    messages: list[BaseMessage], window: int, fraction: float
+    messages: list[BaseMessage], window: int, fraction: float, *, keep_rounds: int = 1
 ) -> tuple[list[BaseMessage], int]:
     # A conservative byte estimate also gives non-Latin text an appropriate weight.
     budget = max(1, int(window * fraction * 3))
 
-    def weight(msg: BaseMessage) -> int:
-        return len(msg.text.encode()) + (
-            len(json.dumps(msg.tool_calls))
-            + len(str(msg.additional_kwargs.get("reasoning_content", "")).encode())
-            if isinstance(msg, AIMessage)
-            else 0
-        )
-
+    weight = _message_weight
     size = sum(map(weight, messages))
     if size <= budget:
         return messages, 0
@@ -166,8 +177,8 @@ def compact_history(
     ]
     projected = list(messages)
     count = 0
-    # Keep the latest tool round intact, including every result of a parallel call.
-    for idx in groups[:-1]:
+    # Keep complete recent batches intact, including every parallel result.
+    for idx in groups[:-keep_rounds]:
         ai = messages[idx]
         assert isinstance(ai, AIMessage)
         abbreviated = ai.model_copy(
@@ -228,10 +239,10 @@ def compact_history(
         size -= savings
         if size <= budget:
             break
-    if size > budget and len(groups) > 1:
+    if size > budget and len(groups) > keep_rounds:
         # Second-tier condensation for deep parallel runs: condense oldest abbreviated
-        # turns first, stopping as soon as budget is met and always keeping groups[-1] intact.
-        for idx in groups[:-1]:
+        # turns first, stopping as soon as budget is met without splitting the recent batches.
+        for idx in groups[:-keep_rounds]:
             ai = messages[idx]
             assert isinstance(ai, AIMessage)
             call_by_id = {c["id"]: c["args"] for c in ai.tool_calls}

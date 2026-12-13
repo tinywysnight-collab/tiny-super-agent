@@ -1,5 +1,9 @@
-import { copy } from "./strings.js?v=bb0b4497d311";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=0e2d4cd7bb6c";
+import { copy } from "./strings.js?v=20065b9bbb62";
+import { reviewFlow, reviewFields, verifyButton } from "./workflows.js?v=f8ad2eec0f93";
+import { workflowQuery, workflowOptions, remainingTask, isWorkflowRequest, verificationPrefix } from "./workflow-picker.js?v=cd70fa460c57";
+import "./markdown-it.min.js?v=494ba53db1aa";
+import { runActivity } from "./activity.js?v=80d1ff84aa5c";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=f7a82598b7eb";
 import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=da012e753724";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=c267f4798e5c";
 let mcpServers = [];
@@ -54,6 +58,7 @@ const iconPaths = {
   pull: "M6 5v14 M18 19v-7a5 5 0 0 0-5-5h-2 M14 4l-3 3 3 3 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M18 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   plus: "M12 5v14M5 12h14",
   layout: "M3 5h18v14H3z M9 5v14",
+  workflow: "M3 3h7v6H3z M14 15h7v6h-7z M6.5 9v6a3 3 0 0 0 3 3H14",
   menu: "M3 6h18M3 12h18M3 18h18",
   chat: "M4 4h16v12H9l-5 4z",
   close: "m6 6 12 12M18 6 6 18",
@@ -92,6 +97,12 @@ function statusPill(state) {
 }
 
 const drafts = new Map();
+let reviewDraft = {};
+let workflowDefinitions = [];
+let workflowEditor = {};
+const workflowSelections = new Map();
+const canSelectWorkflow = route => route === "router" || route === "new-task";
+let dismissedSuggestion = null;
 const reasoningEfforts = new Map();
 const mentions = new Map();
 // Keep uncertain submissions for this signed-in user's tab until acknowledged.
@@ -108,7 +119,11 @@ function restoreSubmissions() {
     sessionStorage.getItem(submissionKey()) || "[]",
   )) {
     submissions.set(route, submission);
+    if (route === "workflows") reviewDraft = submission.body;
     drafts.set(route, submission.body.text);
+    if (submission.body.workflow && canSelectWorkflow(route)) {
+      workflowSelections.set(route, { ...submission.body.workflow, name: submission.workflowName });
+    }
     if (submission.mention) {
       const mention = submission.mention;
       // Older saved submissions retained the ID and name but omitted the text offset.
@@ -120,6 +135,11 @@ function restoreSubmissions() {
   }
 }
 function clearComposerSession() {
+  reviewDraft = {};
+  workflowEditor = {};
+  workflowDefinitions = [];
+  workflowSelections.clear();
+  dismissedSuggestion = null;
   submissions.clear();
   saveSubmissions();
   drafts.clear();
@@ -127,6 +147,7 @@ function clearComposerSession() {
 }
 let panelFilter = "all";
 function agentName(a) {
+  if (a.workflow_launch) return a.workflow_launch.name + " · v" + a.workflow_launch.revision;
   if (a.routing_failed) return t("routing_failed");
   return a.routing ? t("routing") : a.agent_name;
 }
@@ -177,9 +198,31 @@ function linkedText(value) {
   return html + esc(text.slice(cursor));
 }
 
-function messageBody(text, id, preview, latest = false) {
-  return '<div class="message-body' + (preview ? ' reply-preview' : '') + '" id="' +
-    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + linkedText(text) + '</div>';
+// Model output is untrusted. Keep raw HTML inert and never fetch embedded resources.
+const markdown = globalThis.markdownit({ html: false, breaks: true });
+markdown.validateLink = url => /^https?:\/\//i.test(url) && URL.canParse(url);
+markdown.renderer.rules.image = (tokens, i) => esc(tokens[i].content);
+markdown.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
+  const link = tokens[i];
+  link.attrSet("class", "inline-url");
+  link.attrSet("target", "_blank");
+  link.attrSet("rel", "noopener noreferrer");
+  env.inLink = true;
+  return renderer.renderToken(tokens, i, options);
+};
+markdown.renderer.rules.link_close = (tokens, i, options, env) => {
+  env.inLink = false;
+  return "</a>";
+};
+markdown.renderer.rules.text = (tokens, i, options, env) =>
+  env.inLink ? esc(tokens[i].content) : linkedText(tokens[i].content);
+markdown.renderer.rules.table_open = () => '<div class="md-table"><table>';
+markdown.renderer.rules.table_close = () => '</table></div>';
+
+function messageBody(text, id, assistant, latest = false) {
+  const content = assistant ? markdown.render(text) : linkedText(text);
+  return '<div class="message-body' + (assistant ? ' reply-preview markdown' : '') + '" id="' +
+    esc(id) + '"' + (assistant && latest ? ' data-latest' : '') + '>' + content + '</div>';
 }
 function githubMessage(d, m) {
   // The sync service appends the source link after the original body.
@@ -200,15 +243,72 @@ function githubMessage(d, m) {
     reviewCard(action, t, esc, icon) + '</article>';
 }
 
-function threadMessage(d, m, failedReasons, question) {
+function limitDetail(data) {
+  const {stage, kind, trigger} = data || {};
+  if (typeof stage !== "string" || !copy[locale]["limitStage_" + stage] ||
+      typeof kind !== "string" || !copy[locale]["limitKind_" + kind]) return;
+  const detail = {stage, kind};
+  for (const key of ["used", "limit", "estimated_input", "reserved_output"]) {
+    const value = data[key];
+    if (Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) detail[key] = value;
+  }
+  if (typeof trigger === "string" && Object.hasOwn(copy[locale], trigger)) detail.trigger = trigger;
+  return detail;
+}
+
+function limitText(data) {
+  const detail = limitDetail(data);
+  if (!detail) return "";
+  const {stage, kind, used, limit, estimated_input, reserved_output, trigger} = detail;
+  const unit = ["time", "first_output", "stall"].includes(kind) ? " " + t("limitSeconds") : "";
+  return [
+    t("limitStage_" + stage),
+    trigger && t("limitTrigger") + " · " + t(trigger),
+    t("limitKind_" + kind),
+    used != null && t("limitUsed") + " " + fmt(used) + unit,
+    limit != null && t("limitCap") + " " + fmt(limit) + unit,
+    estimated_input != null && t("context_estimate") + " " + fmt(estimated_input),
+    reserved_output != null && t("limitReserve") + " " + fmt(reserved_output),
+  ].filter(Boolean).join(" · ");
+}
+
+function verificationText(data) {
+  const status = t("verification_" + data.status);
+  const reason = data.reason && copy[locale][data.reason];
+  return data.status === "passed" ? status :
+    [status, reason, limitText(data.limit_detail)].filter(Boolean).join(" · ");
+}
+
+function failureText(code, detail) {
+  return [limitText(detail), errorText(code)].filter(Boolean).join(" · ");
+}
+
+const retryingVerification = new Set();
+const retryLabel = stage => copy[locale]["retryVerification_" + stage];
+
+function answerWarning(check, retry) {
+  if (!check || !["unverified", "contradicted", "gap"].includes(check.data.status)) return "";
+  const label = retry && check.data.status === "unverified" && retryLabel(retry.stage);
+  return '<aside class="answer-warning" role="note">' + esc(verificationText(check.data)) +
+    ' <button type="button" data-verification-log="check-' + esc(check.key) +
+    '" aria-controls="execution-log">' + t("executionLog") + '</button>' +
+    (label ? '<div class="verification-retry"><button type="button" data-retry-verification="' +
+      esc(retry.run_id) + '" aria-describedby="retry-cost"' +
+      (retryingVerification.has(retry.run_id) ? ' disabled' : '') + '>' +
+      icon("refresh") + esc(label) + '</button><span id="retry-cost">' +
+      t("verificationRetryCost") + '</span></div>' : '') + '</aside>';
+}
+
+function threadMessage(d, m, failure, question, check) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
-  const text = assistant && failedReasons.get(m.run) === m.text ? errorText(m.text) : m.text;
+  const text = failure || m.text;
   const authorStyle = m.author_agent_id ? " agent-authored" :
     m.role === "user" && m.author_id === user.id ? " from-me" : "";
   return '<article class="' + esc(m.role) + authorStyle + '">' +
     messageByline(assistant ? agentName(d) : m.author_name, "", "", m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
     messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1)) +
+    answerWarning(check, d.verification_retry?.run_id === m.run ? d.verification_retry : null) +
     (m === question ? replyChoices(d.question_id, d.question_options) : "") + '</article>';
 }
 
@@ -332,6 +432,17 @@ function renderPanel() {
     "</details></div>"
   );
 }
+function targetControl() {
+  const selection = workflowSelections.get(path());
+  if (selection) {
+    return '<div id="selected-workflow">' + icon("workflow") + '<strong>' + esc(selection.name) +
+      '</strong><small>v' + esc(selection.revision) + '</small>' +
+      '<button type="button" id="clear-workflow" aria-label="' + t("wfClear") +
+      '" title="' + t("wfClear") + '">' + icon("close") + '</button></div>';
+  }
+  return '<button type="button" id="mention" aria-label="' + t("mentionAgent") +
+    '">@ <span>' + t("agent") + '</span></button>';
+}
 function routerBody(a) {
   const direct = path().startsWith("start/") && a;
   if (direct && !drafts.has(path())) {
@@ -384,15 +495,11 @@ function routerBody(a) {
         "</p></div>") +
     '</div></div><div class="compose-dock"><form id="compose" class="router-compose"><textarea id="composer" aria-label="' +
     t("taskPrompt") +
-    '" maxlength="10000" required placeholder="' +
-    t("routerPrompt") +
+    '" maxlength="11010" required placeholder="' +
+    t(workflowSelections.has(path()) ? "wfTaskInput" : "routerPrompt") +
     '">' +
     esc(drafts.get(path()) || "") +
-    '</textarea><div class="toolbar"><button type="button" id="mention" aria-label="' +
-    t("mentionAgent") +
-    '">@ <span>' +
-    t("agent") +
-    "</span></button>" +
+    '</textarea><div class="toolbar">' + targetControl() + verifyButton(t) +
     reasoningControl() +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
@@ -418,10 +525,42 @@ function updateDraft(input) {
   }
   drafts.set(route, input.value);
 }
+function insertVerify(field) {
+  // Keep the user's example intact when moving the caret to an existing command.
+  const text = field.value, lines = text.split("\n");
+  const fences = markdown.parse(text, {}).filter(token => token.type === "fence");
+  const index = lines.findIndex((line, i) => /^ {0,3}\/verify(?=\s|$)/i.test(line) &&
+    !fences.some(({map}) => map[0] <= i && i < map[1]));
+  field.focus();
+  if (index >= 0) {
+    const end = lines.slice(0, index + 1).join("\n").length;
+    field.setSelectionRange(end, end);
+    if (!/^ {0,3}\/verify$/i.test(lines[index])) return;
+    field.setRangeText(" ", end, end, "end");
+  } else {
+    const newline = text && !text.endsWith("\n") ? "\n" : "";
+    field.setRangeText(newline + "/verify ", text.length, text.length, "end");
+  }
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
 function suggestions() {
   const input = $("#composer"),
     menu = $("#suggestions");
   if (!menu) return;
+  if (workflowSelections.has(path()) || dismissedSuggestion === input.value) {
+    menu.hidden = true;
+    return;
+  }
+  const query = canSelectWorkflow(path()) ? workflowQuery(input.value) : null;
+  if (query !== null) {
+    menu.dataset.kind = "workflow";
+    menu.setAttribute("aria-label", t("workflows"));
+    menu.innerHTML = workflowOptions(workflowDefinitions, query, t, esc, icon);
+    menu.hidden = false;
+    return;
+  }
+  delete menu.dataset.kind;
+  menu.setAttribute("aria-label", t("agents"));
   const m = input.value
     .slice(0, input.selectionStart)
     .match(/(?<![\p{L}\p{N}_@])@([^@\n]*)$/u);
@@ -456,9 +595,17 @@ function errorText(code) {
   const match = /^(model_http|tool_http)_(\d+)$/.exec(code);
   return match ? t(match[1]) + " " + match[2] : t(code);
 }
+function placeTaskNotice() {
+  // Keep validation visible without covering the composer buttons on small screens.
+  if (["invalid_verification_criteria", "verification_task_required", "task_text_too_long"].includes(notice.dataset.code))
+    $(".compose-dock, .wf-once")?.prepend(notice);
+  else if (notice.closest(".compose-dock, .wf-once"))
+    document.body.append(notice);
+}
 function report(err) {
   notice.dataset.code = err.message;
   notice.textContent = errorText(err.message);
+  placeTaskNotice();
   notice.hidden = false;
 }
 async function api(url, method = "GET", body) {
@@ -797,6 +944,9 @@ function sendButton() {
 }
 function activeReasoningAgent() {
   const p = path();
+  if (canSelectWorkflow(p) && (workflowSelections.has(p) || isWorkflowRequest(drafts.get(p) || ""))) {
+    return null;
+  }
   if (p.startsWith("thread/")) {
     return detail?.reasoning_enabled
       ? { reasoning_enabled: true, reasoning_effort: detail.reasoning_effort || "medium" }
@@ -868,34 +1018,26 @@ function replyChoices(questionId, options) {
     options.map((label) => '<button type="submit" form="compose" formnovalidate>' +
       icon("check") + esc(label) + '</button>').join("") + '</div>';
 }
-function runProgress(d) {
+function runProgress(d, activity) {
   if (!inFlight(d.status)) return "";
   const run = d.execution_log?.at(-1);
   const events = run?.events || [];
   let label = t(d.status);
   let since = events[0]?.created;
+  const queued = events[0]?.data;
+  if (d.status === "queued" && queued?.mode === "verification_retry" && retryLabel(queued.stage))
+    label += " · " + retryLabel(queued.stage);
   if (d.status === "awaiting_children") {
     since = events.findLast(e => e.kind === "delegated")?.created ?? since;
   } else if (d.status === "running") {
-    let model;
-    let activeTools = [];
-    for (const event of events) {
-      if (event.kind === "started") { activeTools = []; model = null; since = event.created; }
-      if (event.kind === "model_request") model = event;
-      if (event.kind === "model_response") { model = null; since = event.created; }
-      if (event.kind === "tool_request") activeTools.push(event);
-      if (event.kind === "tool_result") {
-        const index = activeTools.findIndex(item => item.data.name === event.data.name);
-        if (index >= 0) activeTools.splice(index, 1);
-        since = event.created;
-      }
-    }
-    if (model) { label = t("waitingForModel"); since = model.created; }
-    else if (activeTools.length) {
-      const tool = activeTools[0];
-      label = t("usingTool").replace("{tool}", () => toolLabel(tool.data.name));
-      since = tool.created;
-    }
+    const current = activity.get(run?.run);
+    const active = current?.active;
+    since = active?.created ?? current?.since;
+    if (active?.kind === "answer_verification") label = t("verification_checking");
+    if (active?.kind === "model_request")
+      label = t(active.data.stage === "revision" ? "verificationRevising" : "waitingForModel");
+    if (active?.kind === "tool_request")
+      label = t("usingTool").replace("{tool}", () => toolLabel(active.data.name));
   }
   return '<div class="run-progress">' + agentAvatar(d.agent_id, agentName(d)) +
     '<span role="status"><b>' + esc(agentName(d)) + '</b> ' + esc(label) +
@@ -966,7 +1108,7 @@ function assignmentUsage(d) {
     d.children.map((child) => '<h3><a href="#thread/' + esc(child.thread_id) + '">' +
       esc(child.agent_name) + ' · ' + esc(child.title) + '</a></h3>' + stats(child.usage)).join("") + '</details>';
 }
-function executionLog(d) {
+function executionLog(d, activity) {
   const labels =
     locale === "zh-CN"
       ? {
@@ -980,6 +1122,9 @@ function executionLog(d) {
           assigned: "协调助手选定 Agent",
           model_request: "请求模型",
           model_response: "收到模型响应",
+          verification: "回答核验",
+          revision: t("verificationRevising"),
+          compaction: "压缩上下文",
           readme_source: "README 来源选择",
           readme_saved: "使用已读 README",
           readme_fresh: "从 GitHub 重新读取",
@@ -1025,6 +1170,9 @@ function executionLog(d) {
           assigned: "Conductor selected agent",
           model_request: "Model requested",
           model_response: "Model responded",
+          verification: "Answer verification",
+          revision: t("verificationRevising"),
+          compaction: "Context reduction",
           readme_source: "README source selection",
           readme_saved: "Use the saved README",
           readme_fresh: "Read a fresh copy from GitHub",
@@ -1065,20 +1213,145 @@ function executionLog(d) {
     '">' +
     icon("file") + labels.receipt +
     " ↗</button>";
-  function eventRow(e, key) {
-    const v = e.data;
+  function evidenceCounts(data) {
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    const calls = Object.fromEntries(
+      ["ls", "glob", "grep", "read_file"].map(name => [name, count(data.calls?.[name])]),
+    );
+    return {
+      calls, checked: count(data.checked), citations: count(data.citations),
+      handoff: count(data.handoff) || undefined,
+    };
+  }
+  function graderEvaluation({round, request_id, result, criteria}) {
+    // Only controlled labels and numeric hints belong in the log, including the expanded JSON.
+    const known = (prefix, value) => typeof value === "string" && Object.hasOwn(copy[locale], prefix + value);
+    if (![1, 2].includes(round) || !known("graderOutcome_", result) || !Array.isArray(criteria)) return null;
+    const checks = [];
+    for (const item of criteria.slice(0, 6)) {
+      if (!known("graderCriterion_", item?.criterion) || typeof item.passed !== "boolean") continue;
+      const {criterion, passed, reason, section, receipt} = item;
+      const check = {criterion, passed};
+      if (!passed) {
+        check.reason = known("graderGap_", reason) ? reason : "unspecified";
+        if (Number.isSafeInteger(section) && section > 0 && section <= 16) check.section = section;
+        if (Number.isSafeInteger(receipt) && receipt > 0) check.receipt = receipt;
+      }
+      checks.push(check);
+    }
+    if (!checks.length) return null;
+    const id = typeof request_id === "string" && /^[a-f0-9]{32}$/i.test(request_id) ? request_id : undefined;
+    return {round, request_id: id, result, criteria: checks};
+  }
+  function criterionRow(check) {
+    const line = [
+      t("graderCriterion_" + check.criterion), t(check.passed ? "graderPassed" : "graderFailed"),
+      check.section && t("graderSection").replace("{n}", check.section),
+      check.receipt && t("graderReceipt").replace("{n}", check.receipt),
+      check.reason && t("graderGap_" + check.reason),
+    ].filter(Boolean).join(" · ");
+    return '<div class="trace-request">' + esc(line) + '</div>';
+  }
+  function rejectedGraderResponse(data) {
+    // Use the same safe fields in both the row and its expandable JSON.
+    const receipt = [
+      "stage", "model", "call_id", "request_id", "connection_id", "connection_name",
+      "input", "output", "input_rejected",
+      "cached_input", "duration_ms", "first_output_ms", "last_output_ms", "received_output",
+    ];
+    const result = Object.fromEntries(receipt.filter(key => key in data).map(key => [key, data[key]]));
+    if (typeof data.error === "string" && Object.hasOwn(copy[locale], data.error)) result.error = data.error;
+    const {grader_issue: issue, grader_call_count: count, grader_call_index: index, round} = data;
+    if (typeof issue === "string" && copy[locale]["graderIssue_" + issue]) result.grader_issue = issue;
+    if (Number.isSafeInteger(round) && round > 0) result.round = round;
+    if (Number.isSafeInteger(count) && count >= 0) {
+      result.grader_call_count = count;
+      if (Number.isSafeInteger(index) && index > 0 && index <= count) result.grader_call_index = index;
+    }
+    return result;
+  }
+  function modelReceipt(data, rejected) {
+    const result = rejected ? rejectedGraderResponse(data) : {...data};
+    delete result.reasoning_content;
+    delete result.reasoning;
+    delete result.content;
+    for (const channel of ["reasoning", "content"]) {
+      const first = "first_" + channel + "_ms", last = "last_" + channel + "_ms";
+      if (Number.isSafeInteger(data[first]) && data[first] >= 0 &&
+          Number.isSafeInteger(data[last]) && data[last] >= data[first] &&
+          (!Number.isFinite(data.duration_ms) || data[last] <= data.duration_ms)) {
+        result[first] = data[first];
+        result[last] = data[last];
+      } else {
+        delete result[first];
+        delete result[last];
+      }
+    }
+    return result;
+  }
+  function eventRow(e) {
+    const request = e.request || (e.kind === "model_request" ? e.data : null);
+    const correction = request?.stage === "verification" &&
+      typeof request.grader_retry_for === "string" && request.grader_retry_for.length > 0;
+    const response = e.result || e.data;
+    const model = e.kind === "model_response" || e.kind === "model_attempt_failed";
+    const rejected = model && e.data.stage === "verification" && response.grader_issue != null;
+    const result = model ? modelReceipt(response, rejected) : e.result;
+    const assessment = e.kind === "grader_evaluation";
+    const v = assessment ? graderEvaluation(e.data) : model ? {...e.request, ...result} : e.data;
+    if (!v) return "";
+    const retry = e.kind === "queued" && v.mode === "verification_retry";
+    const source = retry && activity.get(v.retry_of)?.verification;
+    const check = e.kind === "answer_verification";
+    const search = check && v.search_checks;
+    const evidence = check && v.evidence_tools && evidenceCounts(v.evidence_tools);
+    const citations = evidence?.citations ?? search?.citations;
+    const details = e.request ? {request: e.request, result} : v;
+    const searchFields = [
+      "required", "requested", "sections", "delivered", "complete", "checks", "matched",
+      "missing_sections", "unresolved_sections", "repair_attempted", "citations", "rejection", "partial_graded",
+    ];
+    const eventData = {
+      ...details,
+      limit_detail: limitDetail(details.limit_detail),
+      ...(search && {search_checks: Object.fromEntries(searchFields.map(key => [key, search[key]]))}),
+      ...(evidence && {evidence_tools: evidence}),
+    };
+    const duration = v.duration_ms ?? e.duration;
     const info = [
       labels[v.mode],
-      labels[v.stage],
+      retry ? retryLabel(v.stage) : labels[v.stage],
+      (assessment || rejected || correction) && Number.isSafeInteger(v.round) && v.round > 0 &&
+        t("graderRound").replace("{n}", v.round),
+      assessment && t("graderOutcome_" + v.result),
+      correction && t("graderCorrection"),
+      rejected && t("graderRejected"),
+      rejected && v.grader_issue && copy[locale]["graderIssue_" + v.grader_issue],
+      rejected && v.grader_call_count != null && t("graderCallCount").replace("{n}", v.grader_call_count),
+      rejected && v.grader_call_index && t("graderCallIndex").replace("{n}", v.grader_call_index),
+      v.lookup_phase && copy[locale]["lookupPhase_" + v.lookup_phase],
+      v.lookup_required != null && t(v.lookup_required ? "lookupRequired" : "lookupOptional"),
+      v.lookup_retry && t("lookupRetry"),
+      v.lookup_result && copy[locale]["lookupResult_" + v.lookup_result],
       v.failure_class && t("failure_" + v.failure_class),
       v.attempt && t("modelAttempt").replace("{n}", v.attempt),
       v.from_model,
       e.kind === "readme_source" && labels["readme_" + v.source],
       v.connection_name,
       v.model,
+      e.kind === "model_response" && (v.input == null && v.output == null
+        ? t("usageUnknown") : t("input") + " " + fmt(v.input) + " · " + t("output") + " " + fmt(v.output)),
+      e.kind === "model_response" && v.cached_input != null && t("cacheHit") + " " + fmt(v.cached_input),
       v.agent || v.agent_id || v.selected_id,
       v.version && "v" + v.version,
-      v.tools?.length ? t("tools") + " · " + v.tools.map(toolLabel).join(", ") : "",
+      v.estimated_input != null && t("context_estimate") + " " + fmt(v.estimated_input),
+      v.context_estimate && Object.entries(v.context_estimate)
+        .filter(([, count]) => count > 0)
+        .map(([key, count]) => t("context_" + key) + " " + fmt(count))
+        .join(" · "),
+      v.tools?.length ? t(e.kind.startsWith("model_") ? "toolsAvailable" : "tools") +
+        " · " + v.tools.map(toolLabel).join(", ") : "",
+      e.kind === "tool_result" && v.name?.startsWith("mcp_") && t("mcpResult"),
       (v.name || v.tool) && toolLabel(v.name || v.tool),
       v.path,
       v.lines != null && v.lines + " " + labels.lines,
@@ -1088,27 +1361,65 @@ function executionLog(d) {
       v.offset != null && labels.offset + " " + v.offset,
       v.limit != null && labels.limit + " " + v.limit,
       labels[v.action],
-      v.status && t(v.status),
-      labels[v.reason] || (v.reason && copy[locale][v.reason]),
+      check ? verificationText(v) : v.status && t(v.status),
+      check && copy[locale]["verificationTrigger_" + v.trigger],
+      check && v.attempts != null &&
+        t(evidence ? "graderRequests" : "verificationAttempts").replace("{n}", v.attempts),
+      evidence && t("evidenceTools") + " · " + (Object.entries(evidence.calls)
+        .filter(([, n]) => n).map(([name, n]) => name + " × " + n).join(", ") || "0"),
+      evidence?.checked != null && t("checkedReceipts").replace("{n}", evidence.checked),
+      check && v.revision_attempted != null &&
+        t(v.revision_attempted ? "verificationRevised" : "verificationNoRevision"),
+      check && v.revision_blockers?.length > 0 && t("grade_blocked") + " · " +
+        v.revision_blockers.map(reason => t("grade_" + reason)).join(", "),
+      check && v.grade_detail && t("grade_" + v.grade_detail),
+      (search?.required || search?.requested) &&
+        t(search.delivered ? "grade_delivered" : "grade_missing"),
+      search?.checks > 0 && t("searchCounts")
+        .replace("{matched}", search.matched).replace("{checks}", search.checks),
+      citations > 0 && t("citedRanges").replace("{n}", citations),
+      evidence?.handoff && t("handoffRanges").replace("{n}", evidence.handoff),
+      search?.partial_graded === true ? t("partialGraded") :
+        search?.repair_attempted && !search.complete && t("repairIncomplete"),
+      search?.repair_attempted && search.complete && search.missing_sections?.length &&
+        t("recoveredSections").replace("{sections}", search.missing_sections.join(", ")),
+      search?.unresolved_sections?.length &&
+        t("missingSections").replace("{sections}", search.unresolved_sections.join(", ")),
+      check && v.open_todos != null && t("verificationOpen").replace("{n}", v.open_todos),
+      !check && (labels[v.reason] || (v.reason && copy[locale][v.reason])),
+      Number.isFinite(v.first_output_ms) && t("firstModelOutput") + " " + v.first_output_ms + " ms",
+      Number.isFinite(v.last_output_ms) && t("lastModelOutput") + " " + v.last_output_ms + " ms",
+      model && result.first_reasoning_ms != null && t("reasoningWindow")
+        .replace("{first}", result.first_reasoning_ms).replace("{last}", result.last_reasoning_ms),
+      model && result.first_content_ms != null && t("contentWindow")
+        .replace("{first}", result.first_content_ms).replace("{last}", result.last_content_ms),
+      Number.isFinite(duration) && duration + " ms",
       v.input_limit != null && Number(v.input_tokens).toLocaleString(locale) + " / " + Number(v.input_limit).toLocaleString(locale) + " tokens",
-      v.error,
+      e.kind === "mcp_input_rejected" && Number.isInteger(v.missing_count)
+        ? t("mcpMissingCount").replace("{n}", v.missing_count)
+        : v.error && (e.kind === "failed" ? failureText(v.error, v.limit_detail) : copy[locale][v.error] || v.error),
       v.candidates?.join(", "),
     ]
       .filter(Boolean)
       .join(" · ");
     return (
-      "<li><time>" +
+      (check ? '<li id="check-' + esc(e.key) + '" tabindex="-1">' : "<li>") +
+      "<time>" +
       esc(new Date(e.created * 1000).toLocaleTimeString(locale)) +
       "</time><div><strong>" +
       esc(labels[e.kind] || t(e.kind)) +
       "</strong> " +
       esc(info) +
+      (source ? ' <button type="button" data-verification-log="check-' + esc(source.key) +
+        '">' + t("verificationRetrySource").replace("{n}", d.execution_log.findIndex(r => r.run === v.retry_of) + 1) +
+        '</button>' : '') +
+      (assessment ? v.criteria.map(criterionRow).join("") : "") +
       (v.receipt ? receipt(v.receipt) : "") +
       (v.requests || [])
         .map(
           (r) =>
             '<div class="trace-request"><code>' +
-            esc(r.name) +
+            esc(toolLabel(r.name)) +
             "</code> " +
             esc(Object.values(r.arguments || {}).join(", ")) +
             " " +
@@ -1118,11 +1429,11 @@ function executionLog(d) {
         .join("") +
       (Object.keys(v).length
         ? '<details class="event-data" id="event-' +
-          esc(key) +
+          esc(e.key) +
           '"><summary>' +
           labels.details +
           "</summary><pre>" +
-          esc(JSON.stringify(v, null, 2)) +
+          esc(JSON.stringify(eventData, null, 2)) +
           "</pre></details>"
         : "") +
       "</div></li>"
@@ -1160,7 +1471,7 @@ function executionLog(d) {
               (r.error ? "<p><code>" + esc(r.error) + "</code></p>" : "")
             : "") +
           "<ol>" +
-          r.events.map((e, i) => eventRow(e, r.run + "-" + i)).join("") +
+          activity.get(r.run).rows.map(eventRow).join("") +
           "</ol></div>",
       )
       .join("") +
@@ -1299,6 +1610,10 @@ async function refreshToolChoices() {
 function body() {
   const [view, id] = path().split("/");
   const a = agents.find((x) => x.id === id);
+  if (view === "workflows") return reviewFlow({
+    agents, draft: reviewDraft, definitions: workflowDefinitions,
+    editor: user.plugin_admin ? workflowEditor : null, t, esc, icon, statusPill,
+  });
   if (["router", "start", "new-task"].includes(view)) {
     return routerBody(a);
   }
@@ -1358,7 +1673,7 @@ function body() {
       "</a></section>"
     );
   if (view === "new" || (view === "edit" && a)) {
-    const supportsModelPolicy = Object.hasOwn(a || agents[0] || {}, "history_budget_fraction");
+    const supportsModelPolicy = Object.hasOwn(a || agents[0] || {}, "fallback_model_connection");
     return (
       title(t(view === "new" ? "newAgent" : "edit")) +
       '<form id="definition"><label>' +
@@ -1392,8 +1707,18 @@ function body() {
   if (view === "thread") {
     const d = detail,
       u = d.usage;
-    const failedReasons = new Map((d.execution_log || [])
-      .filter(run => run.error).map(run => [run.run, run.error]));
+    const activity = new Map(d.execution_log.map(run => [run.run, runActivity(run)]));
+    const failures = new Map();
+    const warnings = new Map();
+    for (const m of d.messages) {
+      if (m.role === "assistant") warnings.set(m.run, m.seq);
+    }
+    for (const run of d.execution_log) {
+      if (!run.error) continue;
+      const failed = run.events.findLast(e => e.kind === "failed");
+      failures.set(warnings.get(run.run), failureText(run.error, failed?.data.limit_detail));
+      warnings.delete(run.run);
+    }
     const question = d.question_id && d.question_options?.length
       ? d.messages.findLast((m) => m.role === "assistant")
       : null;
@@ -1405,18 +1730,24 @@ function body() {
       title(d.title) + threadConnections(d, t, esc, icon) + trackingCards(d, t, esc, icon) +
       '<p><strong id="thread-agent">' +
       (esc(agentName(d)) +
-        (d.routing || d.routing_failed ? "" : " · v" + d.version)) +
+        (d.routing || d.routing_failed || d.workflow_launch ? "" : " · v" + d.version)) +
       '</strong> · <span data-thread-status="' +
       esc(d.status) +
       '">' +
       t(d.status) +
       '</span> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
-      '</button></p><section id="messages">' +
+      '</button></p>' +
+      (d.workflow ? reviewFlow({ thread: d, t, esc, icon, statusPill }) : '') +
+      (d.verification_criteria ? '<details class="diagnostic" id="verification-criteria"><summary>' +
+        t("verificationCriteria") + '</summary><div class="wf-instructions">' +
+        esc(d.verification_criteria) + '</div></details>' : '') +
+      '<section id="messages">' +
       d.messages
-        .map(m => threadMessage(d, m, failedReasons, question))
+        .map(m => threadMessage(d, m, failures.get(m.seq), question,
+          warnings.get(m.run) === m.seq ? activity.get(m.run)?.verification : null))
         .join("") +
-      runProgress(d) + "</section>" + childAssignments(d.children) +
+      runProgress(d, activity) + "</section>" + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -1444,7 +1775,7 @@ function body() {
         )
         .join("") || t("noCalls")) +
       "</details>" +
-      executionLog(d) +
+      executionLog(d, activity) +
       '</div></div><div class="thread-dock"><div id="invite-confirmation" role="status">' +
       esc(inviteConfirmation()) + '</div>' +
       (d.assignment_closed && d.parent_thread_id
@@ -1487,11 +1818,11 @@ function draw() {
     : ["thread", "start", "new-task"].includes(view)
       ? "router"
       : view;
-  const navItems = ["router", "tasks", "agents"];
+  const navItems = ["router", "tasks", "agents", "workflows"];
   if (user.plugin_admin) navItems.push("plugins", "models");
   navItems.push("connections", "skills");
   const navIcons = { router: "chat", tasks: "threads", agents: "agent", skills: "file",
-    models: "model", connections: "plug", plugins: "layout" };
+    models: "model", connections: "plug", plugins: "layout", workflows: "pull" };
   const nav = navItems
     .map(
       (k) =>
@@ -1602,6 +1933,8 @@ function draw() {
     }
   }
   $("#skill-upload")?.append(notice);
+  placeTaskNotice();
+  if (notice.dataset.code === "verification_retry_unavailable") $(".thread-dock")?.prepend(notice);
   startProgressClock();
   setPhonePanel(phonePanel || "");
 
@@ -1631,7 +1964,9 @@ function draw() {
     }
     threadScroll.scrollTop = scrollTop;
     const last = $("#messages > :last-child");
-    if (last && (!sameView || atLastMessage)) {
+    if (detail?.workflow && !sameView) {
+      threadScroll.scrollTop = 0;
+    } else if (last && (!sameView || atLastMessage)) {
       threadScroll.scrollTop +=
         last.getBoundingClientRect().bottom -
         threadScroll.getBoundingClientRect().bottom;
@@ -1647,7 +1982,7 @@ function draw() {
       field.setSelectionRange(...caret);
       if (!childEditing) suggestions();
     }
-  }
+  } else if (canSelectWorkflow(path()) && workflowQuery(drafts.get(path()) || "") !== null) suggestions();
 }
 async function readThread(p) {
   if (!p.startsWith("thread/")) return null;
@@ -1676,7 +2011,7 @@ async function load() {
   }
   loading = true;
   try {
-    const [aa, tt, cc, dd, meter, connections, skills] = await Promise.all([
+    const [aa, tt, cc, dd, meter, connections, skills, definitions] = await Promise.all([
       api("agents"),
       api("tasks"),
       api("tools"),
@@ -1684,9 +2019,11 @@ async function load() {
       p === "tasks" ? api("usage") : null,
       p === "connections" ? api("mcp/servers") : [],
       /^(skills|agent|new|edit)(\/|$)/.test(p) ? api("skills") : [],
+      p === "workflows" || canSelectWorkflow(p) ? api("workflows/definitions").catch(() => null) : [],
     ]);
     if (n !== revision || p !== path() || !user) return;
     skillReleases = skills;
+    workflowDefinitions = definitions;
     mcpServers = connections;
     summary = meter;
     agents = aa;
@@ -1718,13 +2055,27 @@ root.addEventListener("beforeinput", ({ target }) => {
     mentions.delete(path());
   }
 });
+function workflowChanged() {
+  workflowEditor.message = "wfChanged";
+  const feedback = $("#wf-feedback");
+  if (feedback) feedback.textContent = t("wfChanged");
+}
 root.addEventListener("input", (e) => {
+  if (e.target.form?.id === "workflow-definition") {
+    workflowEditor[e.target.name] = e.target.value;
+    workflowChanged();
+  }
+  if (e.target.form?.id === "review-workflow") {
+    reviewDraft = reviewFields(e.target.form);
+    if (e.target.name !== "text") workflowChanged();
+  }
   if (e.target.matches(".child-reply input") && root.dataset.view === path()) {
     const card = e.target.closest("[data-child-thread]");
     const key = childQuestionKey({ thread_id: card.dataset.childThread, question_id: e.target.form.dataset.questionId });
     drafts.set(key, e.target.value);
   }
   if (e.target.id === "composer" && root.dataset.view === path()) {
+    dismissedSuggestion = null;
     updateDraft(e.target);
     suggestions();
     syncReasoningControl();
@@ -1746,7 +2097,8 @@ root.addEventListener("keydown", (e) => {
   if (menu && !menu.hidden && (e.target.id === "composer" || menu.contains(e.target))) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const option = e.target.closest("[data-mention]");
+      const option = e.target.closest("[data-mention], [data-workflow-id]");
+      if (!menu.querySelector("button")) return;
       const next = e.key === "ArrowDown"
         ? option?.nextElementSibling || menu.firstElementChild
         : option?.previousElementSibling || menu.lastElementChild;
@@ -1756,6 +2108,7 @@ root.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       menu.hidden = true;
+      dismissedSuggestion = $("#composer").value;
       $("#composer").focus();
       return;
     }
@@ -1854,7 +2207,95 @@ root.addEventListener("change", async (e) => {
     report(err);
   }
 });
+const definitionsUrl = "workflows/definitions";
+function showWorkflow(plan, message) {
+  // Request text belongs to the current draft, never to the saved configuration.
+  const { configuration, ...summary } = plan;
+  workflowEditor = { ...summary, message };
+  reviewDraft = { ...configuration, text: reviewDraft.text };
+  if (summary.id) {
+    const others = (workflowDefinitions || []).filter(item => item.id !== summary.id);
+    workflowDefinitions = [...others, summary].sort((a, b) => a.name.localeCompare(b.name));
+  }
+  draw();
+  const editor = $("#workflow-definition");
+  editor.scrollIntoView({ block: "nearest" });
+  if (!message) editor.elements.namedItem("name").focus({ preventScroll: true });
+}
+async function editWorkflow(action, button) {
+  const current = user, view = $(".wf-workspace");
+  if (!view || !current?.plugin_admin || pending || path() !== "workflows") return;
+  const { id, revision: version, name, description, message } = workflowEditor;
+  if (["open", "new"].includes(action) && message === "wfChanged" && !confirm(t("wfDiscard"))) return;
+  notice.hidden = true;
+  if (action === "new") return showWorkflow({});
+  if (action === "copy") {
+    showWorkflow({ description, configuration: reviewDraft });
+    workflowChanged();
+    return;
+  }
+  const endpoint = definitionsUrl + "/" + encodeURIComponent(button?.dataset.loadWorkflow || id);
+  if (action === "disable") {
+    const original = workflowDefinitions?.find(item => item.id === id);
+    if (!id || !confirm(t("wfDisableQuestion").replace("{name}", () => original?.name || name))) return;
+  }
+  let body;
+  if (action === "save") {
+    const form = $("#review-workflow");
+    for (const select of form.querySelectorAll("select[required]")) {
+      if (!select.reportValidity()) return;
+    }
+    const { parallel, verify } = reviewFields(form, true);
+    body = { name, description, type: "review", configuration: { parallel, verify, join: "all" } };
+    if (id) body.revision = version;
+  }
+  pending = true;
+  view.inert = true;
+  try {
+    const result = action === "open" ? await api(endpoint)
+      : action === "disable" ? await api(endpoint + "/disable", "POST", { revision: version })
+      : await api(id ? endpoint : definitionsUrl, id ? "PUT" : "POST", body);
+    if (!view.isConnected || user !== current || path() !== "workflows") return;
+    if (action === "disable") {
+      workflowDefinitions = workflowDefinitions.filter(item => item.id !== id);
+      showWorkflow({}, "wfDisabled");
+    } else {
+      if (!result.active || result.type !== "review") throw Error("wfUnavailable");
+      showWorkflow(result, action === "save" ? "wfSavedOk" : "");
+    }
+  } catch (err) {
+    if (view.isConnected) report(err.message === "workflow_unavailable" || err.status === 404 ? Error("wfStale") : err);
+  } finally {
+    view.inert = false;
+    pending = false;
+    refreshShared();
+  }
+}
 root.addEventListener("click", async (e) => {
+  const verifyCommand = e.target.closest("[data-insert-verify]");
+  if (verifyCommand) {
+    insertVerify(verifyCommand.form.querySelector("#composer, textarea[name=text]"));
+    return;
+  }
+  const workflowControl = e.target.closest("[data-load-workflow],[data-new-workflow],[data-copy-workflow],[data-disable-workflow]");
+  if (workflowControl) {
+    const data = workflowControl.dataset;
+    await editWorkflow(data.loadWorkflow ? "open" : "newWorkflow" in data ? "new" :
+      "copyWorkflow" in data ? "copy" : "disable", workflowControl);
+    return;
+  }
+  const resize = e.target.closest("[data-resize-review]");
+  if (resize) {
+    const action = resize.dataset.resizeReview;
+    reviewDraft = reviewFields(resize.form);
+    if (action === "add") reviewDraft.parallel.push("");
+    else if (reviewDraft.parallel.length > 1) reviewDraft.parallel.pop();
+    workflowChanged();
+    draw();
+    const focus = reviewDraft.parallel.length === 1 ? "add" : action;
+    $('[data-resize-review="' + focus + '"]').focus({ preventScroll: true });
+    return;
+  }
   const phoneControl = e.target.closest(".phone-control");
   if (phoneControl) {
     const opening = phoneControl.getAttribute("aria-expanded") !== "true";
@@ -1923,6 +2364,28 @@ root.addEventListener("click", async (e) => {
     return;
   }
   const input = $("#composer");
+  const pick = e.target.closest("[data-workflow-id]");
+  if (pick || e.target.closest("#clear-workflow")) {
+    const route = path();
+    if (pending || !input || !canSelectWorkflow(route) || route !== root.dataset.view) return;
+    if (pick) {
+      const choice = workflowDefinitions?.find(item => item.id === pick.dataset.workflowId);
+      const query = workflowQuery(input.value);
+      if (!choice || query === null) return;
+      const remaining = remainingTask(query, choice.name);
+      if (remaining === null) return;
+      workflowSelections.set(route, { id: choice.id, revision: choice.revision, name: choice.name });
+      mentions.delete(route);
+      drafts.set(route, verificationPrefix(input.value) + remaining);
+    } else {
+      workflowSelections.delete(route);
+    }
+    notice.hidden = true;
+    dismissedSuggestion = null;
+    draw();
+    $("#composer").focus({ preventScroll: true });
+    return;
+  }
   if (e.target.closest("#mention")) {
     const pos = input.selectionStart;
     input.setRangeText(
@@ -1933,6 +2396,7 @@ root.addEventListener("click", async (e) => {
     );
     input.focus();
     updateDraft(input);
+    dismissedSuggestion = null;
     suggestions();
     return;
   }
@@ -1954,11 +2418,35 @@ root.addEventListener("click", async (e) => {
     suggestions();
     return;
   }
-  if (e.target.closest("#jump-log")) {
+  const resume = e.target.closest("[data-retry-verification]");
+  if (resume) {
+    const run = resume.dataset.retryVerification, route = path(), identity = user;
+    if (route !== "thread/" + detail?.thread_id || detail?.verification_retry?.run_id !== run ||
+        retryingVerification.has(run)) return;
+    retryingVerification.add(run);
+    resume.disabled = true;
+    notice.hidden = true;
+    try {
+      await api("tasks/" + encodeURIComponent(detail.id) + "/retry-verification", "POST", { run_id: run });
+    } catch (err) {
+      if (user === identity && path() === route) report(err);
+    } finally {
+      // Also refresh after a stale action or a lost response. Another tab may have queued the run.
+      if (user === identity && path() === route) await load().catch(report);
+      retryingVerification.delete(run);
+      const current = $("[data-retry-verification]");
+      if (current?.dataset.retryVerification === run) current.disabled = false;
+    }
+    return;
+  }
+  const jump = e.target.closest("#jump-log, [data-verification-log]");
+  if (jump) {
     const log = $("#execution-log");
     log.open = true;
-    log.querySelector("summary").focus({ preventScroll: true });
-    log.scrollIntoView();
+    const target = jump.dataset.verificationLog && document.getElementById(jump.dataset.verificationLog);
+    (target || log.querySelector("summary")).focus({ preventScroll: true });
+    if (target) target.scrollIntoView({ block: "center" });
+    else log.scrollIntoView();
     return;
   }
   const receipt = e.target.closest("[data-receipt]");
@@ -2172,6 +2660,10 @@ root.addEventListener("change", e => {
 });
 root.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (e.target.id === "workflow-definition") {
+    await editWorkflow("save");
+    return;
+  }
   if (e.target.matches(".child-reply")) {
     await answerChild(e.target, e.submitter?.value);
     return;
@@ -2269,9 +2761,8 @@ root.addEventListener("submit", async (e) => {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
-      if ("history_budget_fraction" in v) {
+      if ("fallback_model_connection" in v) {
         definition.fallback_model_connection = v.fallback_model_connection || null;
-        definition.history_budget_fraction = Number(v.history_budget_fraction);
       }
       const compatEl = f.querySelector('[name="api_compatibility"]');
       if (compatEl) {
@@ -2282,7 +2773,7 @@ root.addEventListener("submit", async (e) => {
         definition.reasoning_effort = effortEl?.value || "medium";
       }
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=history_budget_fraction], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -2295,41 +2786,57 @@ root.addEventListener("submit", async (e) => {
       );
       location.hash = "agent/" + agent.id;
     }
-    if (f.id === "compose") {
+    if (f.id === "compose" || f.id === "review-workflow") {
       if (root.dataset.view !== p) return;
+      const workflow = f.id === "review-workflow";
       const choice = e.submitter?.closest("[data-question]");
       if (choice && choice.dataset.question !== detail?.question_id) return;
-      const draft = $("#composer").value;
-      const text = choice ? e.submitter.textContent : draft.trim();
-      if (!text) return;
+      const draft = workflow ? v.text : $("#composer").value;
       const isReply = p.startsWith("thread/");
-      const url = isReply ? "threads/" + p.slice(7) + "/messages" : "tasks";
+      // Initial indentation can turn a command into a literal code example.
+      const text = choice ? e.submitter.textContent : isReply ? draft.trim() : draft;
+      if (!text.trim()) return;
+      const bound = workflowSelections.get(p);
+      const invocation = canSelectWorkflow(p) && !bound && isWorkflowRequest(text);
+      if (invocation && workflowQuery(text) === "") {
+        dismissedSuggestion = null;
+        suggestions();
+        $("#composer").focus();
+        return;
+      }
+      if ((bound || invocation) && !catalog.workflow_routing) throw Error("wfNotReady");
+      const url = workflow ? "workflows/review" : isReply ? "threads/" + p.slice(7) + "/messages" : "tasks";
+      const plan = workflow ? reviewFields(f, true) : null;
       const selected = mentions.get(p);
       const mention =
-        !isReply && selected && hasSelectedMention(draft, selected)
+        !isReply && !bound && !invocation && selected && hasSelectedMention(draft, selected)
           ? selected
           : null;
       const effortEl = $("#reasoning-effort");
-      const reasoningEffort = effortEl ? effortEl.value : undefined;
+      const reasoningEffort = !bound && !invocation ? effortEl?.value : undefined;
       let submission = submissions.get(p);
       if (
         !submission ||
+        (workflow && (JSON.stringify(submission.body.verify) !== JSON.stringify(plan.verify) ||
+          JSON.stringify(submission.body.parallel) !== JSON.stringify(plan.parallel))) ||
         submission.body.text !== text ||
+        submission.body.workflow?.id !== bound?.id ||
+        submission.body.workflow?.revision !== bound?.revision ||
         submission.body.agent_id !== mention?.id ||
         submission.body.reasoning_effort !== reasoningEffort ||
         (choice && submission.body.question_id !== choice.dataset.question)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
+        if (workflow) Object.assign(body, { parallel: plan.parallel, join: "all", verify: plan.verify });
         if (isReply) body.question_id = detail.question_id;
+        if (bound) body.workflow = { id: bound.id, revision: bound.revision };
         if (mention) body.agent_id = mention.id;
         if (reasoningEffort) body.reasoning_effort = reasoningEffort;
         submission = {
           body,
+          ...(bound ? { workflowName: bound.name } : {}),
           ...(choice ? { choiceDraft: draft } : {}),
-          mention: mention && {
-            ...mention,
-            start: mention.start - (draft.length - draft.trimStart().length),
-          },
+          mention: mention && { ...mention },
         };
         submissions.set(p, submission);
         saveSubmissions();
@@ -2348,16 +2855,30 @@ root.addEventListener("submit", async (e) => {
           submissions.delete(p);
           saveSubmissions();
         }
+        if (err.message === "workflow_unavailable" && user && path() === p) {
+          const current = revision;
+          const refreshed = await api("workflows/definitions").catch(() => null);
+          if (user && path() === p && current === revision) workflowDefinitions = refreshed;
+        }
         throw err;
       }
       if (!user || submissions.get(p) !== submission) return;
       submissions.delete(p);
       saveSubmissions();
-      if (!choice) {
+      if (workflow) {
+        // Keep a named configuration open, but reset the one-off manual form.
+        if (workflowEditor.id || workflowEditor.name || workflowEditor.description) {
+          reviewDraft.text = "";
+        } else {
+          reviewDraft = {};
+          workflowEditor = {};
+        }
+      } else if (!choice) {
         if (drafts.get(p) !== draft) return;
         if (submission.choiceDraft) drafts.set(p, submission.choiceDraft);
         else drafts.delete(p);
         mentions.delete(p);
+        workflowSelections.delete(p);
       }
       if (path() !== p) return;
       if (p === "router" || isReply) await load();
@@ -2371,6 +2892,7 @@ root.addEventListener("submit", async (e) => {
   }
 });
 window.addEventListener("hashchange", () => {
+  dismissedSuggestion = null;
   lastInvitee = "";
   inviteDialog.close();
   composing = false;

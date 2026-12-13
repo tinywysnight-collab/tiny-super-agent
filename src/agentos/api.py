@@ -1,4 +1,6 @@
 import os
+import re
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -9,15 +11,22 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import mcp_connections, model_connections
+from . import (
+    mcp_connections,
+    model_connections,
+    review_workflow,
+    workflow_definitions,
+    workflow_routing,
+)
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
 from .plugin_api import mount_plugin_routes
 from .pr_actions import decide, takeover
 from .pr_tracking import save_sync_token
+from .review_workflow import Node, Plan
 from .rollouts import Rollouts
 from .skills import mount_skills
-from .store import TOOL_NAMES, Problem, Row, Store
+from .store import TOOL_NAMES, VERIFICATION_CRITERIA_LIMIT, Problem, Row, Store
 from .workspace_events import WorkspaceEvents
 
 Locale = Literal["en", "zh-CN"]
@@ -59,7 +68,6 @@ class Definition(AgentName):
     harness_limits: HarnessLimits = Field(default_factory=lambda: HarnessLimits.model_validate({}))
     model_connection: Id | None = None
     fallback_model_connection: Id | None = None
-    history_budget_fraction: float = Field(default=0.8, gt=0, le=1)
     api_compatibility: ApiCompatibility = "openai"
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
@@ -75,14 +83,96 @@ class Message(Payload):
     request_id: Id
 
 
-class TaskInput(Message):
+class WorkflowSelector(Payload):
+    id: Id
+    revision: int = Field(strict=True, gt=0)
+
+
+class LaunchMessage(Payload):
+    text: str = Field(
+        min_length=1, max_length=10000 + len("   /verify \r\n") + VERIFICATION_CRITERIA_LIMIT
+    )
+    request_id: Id
+
+    def split_task(self) -> tuple[str, str]:
+        """Interpret the directive once, before routing a new user submission."""
+        lines: list[str] = []
+        criteria = ""
+        fence = ""
+        for line in self.text.splitlines(keepends=True):
+            marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+            if marker:
+                if not fence:
+                    fence = marker[1]
+                elif marker[1].startswith(fence) and not marker[2].strip():
+                    fence = ""
+            elif not fence and (command := re.match(r" {0,3}/verify(?=\s|$)", line, re.IGNORECASE)):
+                value = line[command.end():].strip()
+                if criteria or not value or len(value) > VERIFICATION_CRITERIA_LIMIT:
+                    raise Problem(422, "invalid_verification_criteria")
+                criteria = value
+                continue
+            lines.append(line)
+        text = "".join(lines).strip()
+        if not text:
+            raise Problem(422, "verification_task_required" if criteria else "invalid_input")
+        if len(text) > 10000:
+            raise Problem(422, "task_text_too_long")
+        return text, criteria
+
+
+class TaskInput(LaunchMessage):
+    workflow: WorkflowSelector | None = None
     agent_id: Id | None = None
     reasoning_effort: ReasoningEffort | None = None
+
+
+class ReviewNode(Payload):
+    agent_id: Id
+    instructions: Annotated[str, StringConstraints(strip_whitespace=True, max_length=10000)] = ""
+
+
+class ReviewConfiguration(Payload):
+    parallel: list[Id | ReviewNode] = Field(min_length=1)
+    join: Literal["all"]
+    verify: Id | ReviewNode
+
+    def plan(self) -> Plan:
+        def node(item: str | ReviewNode) -> Node:
+            return Node(item) if isinstance(item, str) else Node(item.agent_id, item.instructions)
+
+        return Plan([node(item) for item in self.parallel], node(self.verify))
+
+
+class ReviewWorkflow(LaunchMessage, ReviewConfiguration):
+    """A manual submission supplies a fresh request in addition to the reusable settings."""
+
+
+def review_configuration(data: Row) -> tuple[Row, set[str]]:
+    settings = ReviewConfiguration.model_validate(data)
+    plan = settings.plan()
+    agents = {node.agent_id for node in [*plan.parallel, plan.verify]}
+    return asdict(plan) | {"join": settings.join}, agents
+
+
+def prepare_review(data: Row, text: str) -> workflow_routing.Assignment:
+    settings = ReviewConfiguration.model_validate(data)
+    plan = settings.plan()
+    return workflow_routing.Assignment(
+        plan.verify.agent_id,
+        lambda db, task, run, payload, model: review_workflow.dispatch(
+            db, task, run, payload, plan, model
+        ),
+    )
 
 
 class Reply(Message):
     question_id: str | None = None
     reasoning_effort: ReasoningEffort | None = None
+
+
+class RunRetry(Payload):
+    run_id: Id
 
 
 class ReviewDecision(Payload):
@@ -99,7 +189,8 @@ class Invitation(Payload):
     username: Id
 
 
-def create_app(store: Store) -> FastAPI:
+def create_app(store: Store, *,
+               workflow_handlers: dict[str, workflow_routing.Handler] | None = None) -> FastAPI:
     events = WorkspaceEvents(store)
     app = FastAPI(title="Super Agent", docs_url=None, redoc_url=None, lifespan=events.lifespan)
     app.add_api_websocket_route("/api/events", events.subscribe)
@@ -142,6 +233,10 @@ def create_app(store: Store) -> FastAPI:
     mount_mcp_routes(app, store, auth)
     mount_skills(app, store, auth)
     model_connections.mount(app, store, auth)
+    handlers = workflow_handlers if workflow_handlers is not None else {
+        "review": workflow_routing.Handler(review_configuration, prepare_review)
+    }
+    workflow_definitions.mount(app, store, auth, {k: v.validate for k, v in handlers.items()})
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:
@@ -209,6 +304,7 @@ def create_app(store: Store) -> FastAPI:
             choices = model_connections.catalog(db, user["ws"])
             default = model_connections.resolve(db, user["ws"], store.cfg.default_model)
         return {
+            "workflow_routing": True,
             "model_connections": choices,
             "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
             "definitions": definitions,
@@ -231,7 +327,6 @@ def create_app(store: Store) -> FastAPI:
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
         omitted = {
             "fallback_model_connection",
-            "history_budget_fraction",
             "api_compatibility",
             "reasoning_enabled",
             "reasoning_effort",
@@ -256,13 +351,39 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/tasks")
     def dispatch(body: TaskInput, user: Annotated[Row, Depends(auth)]) -> Row:
+        text, criteria = body.split_task()
         return store.enqueue(
             user,
-            body.text,
+            text,
             body.request_id,
             agent=body.agent_id,
             reasoning_effort=body.reasoning_effort,
+            verification_criteria=criteria,
+            workflow=workflow_routing.recognize(
+                handlers, text, body.agent_id, body.workflow.model_dump() if body.workflow else None
+            ),
         )
+
+    @app.post("/api/workflows/review")
+    def review(body: ReviewWorkflow, user: Annotated[Row, Depends(auth)]) -> Row:
+        text, criteria = body.split_task()
+        plan = body.plan()
+        return store.enqueue(
+            user, text, body.request_id, agent=plan.verify.agent_id,
+            review_plan=plan, verification_criteria=criteria,
+        )
+
+    @app.post("/api/tasks/{task}/retry-synthesis")
+    def retry_synthesis(task: str, body: RunRetry, user: Annotated[Row, Depends(auth)]) -> Row:
+        from .synthesis_retry import enqueue
+
+        return enqueue(store, user, task, body.run_id)
+
+    @app.post("/api/tasks/{task}/retry-verification")
+    def retry_verification(task: str, body: RunRetry, user: Annotated[Row, Depends(auth)]) -> Row:
+        from .verification_retry import enqueue
+
+        return enqueue(store, user, task, body.run_id)
 
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:

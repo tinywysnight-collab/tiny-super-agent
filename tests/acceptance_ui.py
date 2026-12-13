@@ -485,10 +485,654 @@ def test_thread_live_progress_follows_execution(page, store):
     expect(progress).to_have_count(0)
 
 
-def test_thread_translates_each_failed_run_after_retry(page, store):
-    code = "model_http_503"
-    english = "Model service returned HTTP 503"
-    chinese = "模型服务返回 HTTP 503"
+def test_thread_reconciles_concurrent_operations_after_refresh(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = enqueue(store, "Compare records A and B")["thread_id"]
+    run = store.claim()
+    a = {"model_turn": "first", "name": "lookup", "id": "A"}
+    b = {**a, "id": "B"}
+    store.trace(run, "tool_request", a)
+    store.trace(run, "tool_request", b)
+    denied = {"error": "mcp_access_denied", "source": "private source body"}
+    assert store.tool_call(run, "lookup", {}, denied, "failed", "first", "B", duration_ms=140)
+    store.trace(run, "tool_request", b)
+    store.trace(run, "tool_result", {**b, "status": "failed", "error": "mcp_access_denied"})
+    events = store.thread(owner, thread)["execution_log"][-1]["events"]
+    start = next(e["created"] for e in events if e["kind"] == "tool_request")
+    login(page, "thread/" + thread)
+    progress = page.locator("#messages .run-progress")
+    for _ in range(2):
+        expect(progress).to_contain_text("Using lookup")
+        assert float(progress.locator("time").get_attribute("data-since")) == start
+        page.reload()
+    assert store.tool_call(run, "lookup", {}, {}, "completed", "first", "A", duration_ms=390)
+    store.trace(run, "model_request", {"request_id": "one", "model": "Reader"})
+    store.model_call(run, "one", "Reader", 100, 15, 40)
+    store.model_call(run, "one", "Reader", 100, 15, 40)
+    store.trace(run, "model_request", {"request_id": "retry", "model": "Reader"})
+    store.trace(run, "model_response", {"call_id": "one", "model": "Reader"})
+    page.reload()
+    expect(progress).to_contain_text("Waiting for the model")
+    store.model_call(run, "retry", "Reader", None, None)
+    store.trace(run, "tool_request", {**a, "model_turn": "retry"})
+    store.trace(run, "tool_result", {**a, "model_turn": "retry", "status": "completed", "duration_ms": 88})
+    store.trace(run, "tool_request", {"name": "legacy"})
+    store.trace(run, "tool_result", {"name": "legacy", "status": "completed"})
+    store.finish(run, "completed", "A only")
+    page.reload()
+    expect(page.locator("#usage")).to_have_attribute("data-total", "115")
+    page.locator("#jump-log").click()
+    entries = page.locator("#execution-log li")
+    lookup = entries.filter(has_text="lookup")
+    expect(lookup).to_have_count(3)
+    expect(lookup.nth(0)).to_contain_text("390 ms")
+    expect(lookup.nth(1)).to_contain_text("140 ms")
+    expect(lookup.nth(1)).to_contain_text("The provider denied access for this account.")
+    expect(lookup.nth(1)).not_to_contain_text("private source body")
+    expect(lookup.nth(2)).to_contain_text("88 ms")
+    attempts = entries.filter(has_text="Reader")
+    expect(attempts).to_have_count(2)
+    expect(attempts.first).to_contain_text("Input 100")
+    expect(attempts.last).to_contain_text("Usage unknown")
+    expect(entries.filter(has_text="legacy")).to_have_count(1)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(lookup.nth(1)).to_contain_text("此账号没有对应的服务权限。")
+    expect(page.locator("#messages .assistant .message-body")).to_have_text("A only")
+
+
+def test_evidence_repair_and_missing_inputs_in_both_languages(page, store):
+    thread = enqueue(store, "Compare the regional totals")["thread_id"]
+    run = store.claim()
+    store.trace(run, "mcp_input_rejected", {"error": "mcp_missing_required", "missing_count": 2})
+    check = {"status": "passed", "reason": "verified", "trigger": "criteria", "attempts": 3,
+             "required": True, "references": [1]}
+    store.trace(run, "answer_verification", {
+        **check, "search_checks": {"requested": True, "complete": True, "delivered": True,
+                                   "checks": 3, "matched": 3, "repair_attempted": True,
+                                   "missing_sections": [2, 3], "unresolved_sections": [], "citations": 1},
+    })
+    store.finish(run, "completed", "East 3, West 6.")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    for label in ("Missing required inputs · 2", "Matched checks 3/3", "Recovered sections 2, 3",
+                  "Cited ranges 1"):
+        expect(log).to_contain_text(label)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    for label in ("缺少必填参数 2 项", "命中 3/3 项", "补查成功的段落 2, 3", "引用范围 1 处"):
+        expect(log).to_contain_text(label)
+    page.reload()
+    expect(log).to_contain_text("补查成功的段落 2, 3")
+
+
+def test_partial_evidence_assessment_in_both_languages(page, store):
+    thread = enqueue(store, "Compare three regional totals")["thread_id"]
+    run = store.claim()
+    gaps = {"requested": True, "complete": False, "repair_attempted": True,
+            "checks": 16, "matched": 13, "unresolved_sections": [2, 3]}
+    store.trace(run, "answer_verification", {
+        "status": "unverified", "search_checks": {**gaps, "delivered": False},
+    })
+    store.trace(run, "answer_verification", {
+        "status": "passed", "search_checks": {
+            **gaps, "delivered": True, "partial_graded": True, "term": "private phrase",
+        },
+    })
+    store.finish(run, "completed", "East 3, West 6, North 4.")
+    login(page, "thread/" + thread)
+    checks = page.locator("#execution-log li[id^=check-]")
+    for locale, graded, passed, matched, unresolved, blocked in [
+        ("en", "Graded with partial evidence", "Verified", "Matched checks 13/16",
+         "Unresolved sections 2, 3", "Follow-up incomplete"),
+        ("zh-CN", "已根据部分证据评分", "核验通过", "命中 13/16 项", "未解决的段落 2, 3", "补查未完成"),
+    ]:
+        if locale == "zh-CN":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(locale)
+            page.reload()
+        expect(checks).to_have_count(2)
+        for label in (graded, passed, matched, unresolved):
+            expect(checks.last).to_contain_text(label)
+        expect(checks.last).not_to_contain_text(blocked)
+        expect(checks.last).not_to_contain_text("private phrase")
+        expect(checks.first).to_contain_text(blocked)
+        expect(checks.first).not_to_contain_text(graded)
+
+
+def test_native_evidence_tools_in_both_languages(page, store):
+    thread = enqueue(store, "Check the regional totals")["thread_id"]
+    run = store.claim()
+    calls = {"ls": 1, "glob": 2, "grep": 3, "read_file": 4}
+    store.trace(run, "answer_verification", {
+        "status": "unverified", "attempts": 1,
+        "evidence_tools": {"calls": {}, "checked": 0, "citations": 0},
+    })
+    store.trace(run, "answer_verification", {
+        "status": "passed", "attempts": 4, "checked_references": [2, 8],
+        "evidence_tools": {
+            "calls": {**calls, "private_tool": 1}, "checked": 2, "citations": 1,
+            "arguments": {"path": "/private/path", "pattern": "private query"},
+            "source": "private excerpt", "reasoning": "private thoughts",
+        },
+    })
+    store.finish(run, "completed", "East 3, West 6.")
+    login(page, "thread/" + thread)
+    checks = page.locator("#execution-log li[id^=check-]")
+    for locale, requests, tools, checked, empty, cited, outcome in [
+        ("en", "Grader requests · 4", "Evidence tools", "Checked receipts · 2",
+         "Checked receipts · 0", "Cited ranges 1", "Verified"),
+        ("zh-CN", "评分模型请求 4 次", "取证工具", "已查阅回执 2 条", "已查阅回执 0 条",
+         "引用范围 1 处", "核验通过"),
+    ]:
+        if locale == "zh-CN":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(locale)
+            page.reload()
+        expect(checks).to_have_count(2)
+        expect(checks.first).to_contain_text(f"{tools} · 0")
+        expect(checks.first).to_contain_text(empty)
+        counts = f"{tools} · ls × 1, glob × 2, grep × 3, read_file × 4"
+        for label in (requests, counts, checked, cited, outcome):
+            expect(checks.last).to_contain_text(label)
+        expect(checks.last).not_to_contain_text("private")
+        expect(checks.last.locator(".event-data")).to_contain_text('"read_file": 4')
+
+
+def test_automatic_evidence_ranges_in_both_languages(page, store):
+    thread = enqueue(store, "Check the current limit")["thread_id"]
+    run = store.claim()
+    for count in (None, 0, -1, 1.5, 2**53, True, "3", {"source": "private excerpt"}, 3):
+        store.trace(run, "answer_verification", {
+            "status": "passed", "attempts": 1,
+            "evidence_tools": {
+                "calls": {"read_file": 1}, "checked": 2, "citations": 1 if count is None else 0,
+                **({"handoff": count} if count is not None else {}),
+                "ranges": ["private path"], "reasoning": "private thoughts",
+            },
+        })
+    store.finish(run, "completed", "The current limit is seven.")
+    login(page, "thread/" + thread)
+    checks = page.locator("#execution-log li[id^=check-]")
+    for locale, ranges, cited, checked in [
+        ("en", "Automatically supplied ranges", "Cited ranges", "Checked receipts · 2"),
+        ("zh-CN", "自动传递原文", "引用范围", "已查阅回执 2 条"),
+    ]:
+        if locale == "zh-CN":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(locale)
+            page.reload()
+        page.locator("#jump-log").click()
+        expect(checks).to_have_count(9)
+        expect(checks.last).to_be_visible()
+        expect(checks.first).to_contain_text(f"{cited} 1")
+        expect(checks.filter(has_text=ranges)).to_have_count(1)
+        expect(checks.last).to_contain_text(f"{ranges} 3")
+        expect(checks.last).not_to_contain_text(cited)
+        expect(checks.last).to_contain_text(checked)
+        expect(checks.last).to_contain_text("read_file × 1")
+        expect(checks.filter(has_text="private")).to_have_count(0)
+        expect(checks.filter(has_text='"handoff"')).to_have_count(1)
+        checks.last.locator(".event-data summary").click()
+        details = checks.last.locator(".event-data pre")
+        expect(details).to_be_visible()
+        expect(details).to_contain_text('"handoff": 3')
+
+
+def test_required_lookup_attempts_in_both_languages(page, store):
+    thread = enqueue(store, "Check both totals")["thread_id"]
+    run = store.claim()
+    for index, (phase, retry, result) in enumerate([
+        ("initial", False, "returned"), ("repair", False, "omitted"),
+        ("repair", True, "returned"), ("initial", False, "unexpected"),
+        ("initial", False, "invalid"),
+    ]):
+        store.trace(run, "model_request", {
+            "request_id": str(index), "model": "Reader", "stage": "verification", "lookup_phase": phase,
+            "lookup_retry": retry, "lookup_required": result != "invalid",
+        })
+        store.model_call(run, str(index), "Reader", 20, 5, decision={"lookup_result": result})
+    store.trace(run, "model_request", {"request_id": "older", "model": "Older model", "stage": "verification"})
+    store.model_call(run, "older", "Older model", 12, 2)
+    store.finish(run, "completed", "East 3, West 6.")
+    login(page, "thread/" + thread)
+    rows = page.locator("#execution-log li").filter(has_text="Reader")
+    older = page.locator("#execution-log li").filter(has_text="Older model")
+    expect(rows).to_have_count(5)
+    for locale, labels in [
+        ("en", ("Initial evidence search", "Follow-up search", "Search tool required",
+                "Search tool not required", "Retry after missing call", "No tool call returned",
+                "Search call returned", "Unexpected tool call", "Invalid model response")),
+        ("zh-CN", ("首次证据检索", "证据补查", "必须调用检索工具", "未强制调用检索工具",
+                   "漏调后重试", "未返回工具调用", "已返回检索调用", "工具调用不符合预期", "模型响应无效")),
+    ]:
+        if locale == "zh-CN":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(locale)
+        initial, repair, required, optional, retried, omitted, returned, unexpected, invalid = labels
+        expect(rows.nth(0)).to_contain_text(initial)
+        expect(rows.nth(0)).to_contain_text(required)
+        expect(rows.nth(1)).to_contain_text(repair)
+        expect(rows.nth(1)).to_contain_text(omitted)
+        expect(rows.nth(1)).not_to_contain_text(retried)
+        expect(rows.nth(2)).to_contain_text(retried)
+        expect(rows.nth(2)).to_contain_text(returned)
+        expect(rows.nth(3)).to_contain_text(unexpected)
+        expect(rows.nth(4)).to_contain_text(optional)
+        expect(rows.nth(4)).to_contain_text(invalid)
+        expect(older).to_have_count(1)
+        expect(older).not_to_contain_text(optional)
+
+
+def test_grader_action_diagnostics_and_actual_correction_in_both_languages(page, store):
+    thread = enqueue(store, "Compare two totals")["thread_id"]
+    run = store.claim()
+    issues = [
+        ("invalid_arguments", "Invalid tool arguments", "工具参数无效"),
+        ("missing_call", "No action returned", "未返回调用"),
+        ("batch_limit", "Too many calls in one batch", "单批调用超限"),
+        ("duplicate_id", "Duplicate call ID", "调用 ID 重复"),
+        ("mixed_verdict", "Conflicting verdict and tool calls", "评分与工具调用冲突"),
+        ("unknown_tool", "Unavailable tool", "工具不可用"),
+        ("verdict_only", "Only a verdict was allowed", "仅允许提交评分"),
+        ("malformed_call", "Malformed tool call", "工具调用格式错误"),
+    ]
+    for number, (issue, _, _) in enumerate(issues, start=1):
+        request = {"model": "Grader", "stage": "verification", "round": number}
+        store.trace(run, "model_request", request | {"request_id": issue})
+        decision = {
+            "stage": "verification", "round": number, "grader_issue": issue,
+            "grader_call_count": {"missing_call": 0, "batch_limit": 17}.get(issue, 2),
+            "grader_can_retry": issue in {"invalid_arguments", "missing_call"},
+            **({"grader_call_index": 2} if number == 1 else {}),
+            # Rejected content cannot become a tool trace or leak through expanded details.
+            "requests": [{"name": "PRIVATE-GR", "arguments": {"pattern": "PRIVATE-GR"}}],
+            "reasoning_content": "PRIVATE-GR",
+        }
+        if issue == "malformed_call":
+            # The transport reports this failure before recording partial usage.
+            store.trace(run, "model_attempt_failed", {
+                **decision, "request_id": issue, "error": "model_stream_incomplete",
+            })
+        store.model_call(run, issue, "Grader", 30, 10, decision=decision)
+        if number == 1:
+            store.trace(run, "model_request", request | {
+                "request_id": "correction", "grader_retry_for": issue,
+            })
+            store.model_call(run, "correction", "Grader", 31, 4, decision={"stage": "verification"})
+    store.trace(run, "model_request", {
+        "model": "Historical", "stage": "verification", "request_id": "old",
+    })
+    store.model_call(run, "old", "Historical", 12, 2)
+    store.trace(run, "answer_verification", {"status": "passed", "revision_attempted": False})
+    store.finish(run, "completed", "East 3, West 6.")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    rows = log.locator("li").filter(has_text="Grader")
+    for language, retry, grading_round, count, position, verdict in [
+        (1, "Grader correction request", "Grading round 1", "Proposed calls {n}", "Failed call #2", "Verified"),
+        (2, "核验调用纠错请求", "第 1 轮核验", "拟调用 {n} 次", "第 2 个调用无效", "核验通过"),
+    ]:
+        if language == 2:
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option("zh-CN")
+            page.reload()
+        expect(rows).to_have_count(len(issues) + 1)
+        if not log.evaluate("element => element.open"):
+            log.locator(":scope > summary").click()
+        expect(rows.first).to_be_visible()
+        for index, issue in enumerate(issues):
+            row = rows.nth(index + (index > 0))
+            expect(row).to_contain_text(issue[language])
+            expect(row).not_to_contain_text(retry)
+        for text in (grading_round, count.format(n=2), position):
+            expect(rows.first).to_contain_text(text)
+        expect(rows.nth(1)).to_contain_text(retry)
+        expect(rows.nth(2)).to_contain_text(count.format(n=0))
+        expect(rows.nth(2)).not_to_contain_text(position)
+        expect(rows.nth(3)).to_contain_text(count.format(n=17))
+        expect(rows.last).to_contain_text("The model stream ended" if language == 1 else "模型流在本轮完成前结束")
+        expect(log.locator("li").filter(has_text=retry)).to_have_count(1)
+        expect(log.locator("li").filter(has_text="Historical")).to_have_count(1)
+        expect(log.locator("li[id^=check-]")).to_contain_text(verdict)
+        expect(log).not_to_contain_text("PRIVATE-GR")
+        expect(rows.first.locator(".event-data")).to_contain_text('"grader_call_index": 2')
+
+
+@pytest.mark.parametrize("recheck", ["satisfied", "max_iterations_reached", None])
+def test_native_grading_history_is_localized_and_private(page, store, recheck):
+    thread = enqueue(store, "Return the limit")["thread_id"]
+    run = store.claim()
+    store.trace(run, "answer_verification", {"status": "checking"})
+    store.trace(run, "grader_evaluation", {
+        "round": 1, "request_id": "a" * 32, "result": "needs_revision",
+        "criteria": [
+            {"criterion": "Fulfillment", "passed": True, "reason": "missing", "receipt": 123},
+            {"criterion": "Contradiction", "passed": False, "reason": "conflict",
+             "section": 2, "receipt": 37, "gap": "PRIVATE_MARKER"},
+            {"criterion": "Task", "passed": False, "reason": "PRIVATE_MARKER",
+             "section": 17, "receipt": -1},
+            {"criterion": "PRIVATE_MARKER", "passed": True},
+            {"criterion": "Plan", "passed": "PRIVATE_MARKER"},
+        ],
+        "feedback": "PRIVATE_MARKER", "requests": [{"name": "PRIVATE_MARKER"}],
+    })
+    store.trace(run, "model_request", {"stage": "revision", "request_id": "rev", "model": "Writer"})
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    expect(log).to_contain_text("Revision requested")
+    expect(page.locator("#messages .run-progress")).to_contain_text("Revising the answer")
+    passed = recheck == "satisfied"
+    if recheck:
+        store.model_call(run, "rev", "Writer", 20, 5)
+        store.trace(run, "grader_evaluation", {
+            "round": 2, "request_id": "b" * 32, "result": recheck,
+            "criteria": [{"criterion": "Contradiction", "passed": passed}],
+        })
+        store.trace(run, "answer_verification", {"status": "passed"} if passed else {
+            "status": "contradicted", "reason": "conflicting_evidence",
+        })
+    else:
+        store.trace(run, "model_attempt_failed", {
+            "stage": "revision", "request_id": "rev", "error": "model_stream_stalled",
+        })
+        store.trace(run, "answer_verification", {"status": "unverified", "reason": "verification_timeout"})
+    answer = "7" if passed else "8"
+    store.finish(run, "completed", answer)
+    for localized in (False, True):
+        if localized:
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option("zh-CN")
+        page.reload()
+        label = "模型评分" if localized else "Grader assessment"
+        rows = log.locator("li").filter(has=page.locator("strong", has_text=label))
+        expect(rows).to_have_count(2 if recheck else 1)
+        log.locator(":scope > summary").click()
+        checks = rows.first.locator(".trace-request")
+        expect(checks).to_have_count(3)
+        expect(checks.first).to_be_visible()
+        expect(rows.first).to_contain_text("第 1 轮核验" if localized else "Grading round 1")
+        expect(rows.first).to_contain_text("要求修订" if localized else "Revision requested")
+        expect(checks.first).to_contain_text("完成度 · 通过" if localized else "Fulfillment · Passed")
+        expect(checks.nth(1)).to_contain_text("矛盾检查 · 未通过" if localized else "Contradiction · Failed")
+        expect(checks.nth(1)).to_contain_text("第 2 段 · 回执 #37" if localized else "Section 2 · Receipt #37")
+        expect(checks.nth(1)).to_contain_text("核对来源并纠正矛盾" if localized else "Check the source and resolve the conflict")
+        expect(checks.last).to_contain_text("未说明原因" if localized else "Reason unspecified")
+        rows.first.locator(".event-data summary").click()
+        details = rows.first.locator(".event-data pre")
+        expect(details).to_contain_text("a" * 32)
+        expect(details).to_contain_text('"reason": "unspecified"')
+        for private in ('"section": 17', '"receipt": -1', '"receipt": 123', '"reason": "missing"', "PRIVATE_MARKER"):
+            expect(log).not_to_contain_text(private)
+        expect(page.locator("#messages .assistant .message-body")).to_have_text(answer)
+        notes = page.locator("#messages .assistant").get_by_role("note")
+        if recheck:
+            expect(rows.last).to_contain_text("第 2 轮核验" if localized else "Grading round 2")
+            expect(rows.last).to_contain_text("b" * 32)
+        if passed:
+            expect(rows.last).to_contain_text("满足评分标准" if localized else "Criteria met")
+            expect(notes).to_have_count(0)
+        elif recheck:
+            expect(rows.last).to_contain_text("已达修订上限" if localized else "Revision limit reached")
+            expect(notes).to_contain_text("矛盾" if localized else "conflicts")
+        else:
+            expect(notes).to_contain_text("核验超时" if localized else "timed out")
+
+
+def test_native_stream_windows_are_localized_and_grouped(page, store):
+    thread = enqueue(store, "Count records")["thread_id"]
+    run = store.claim()
+    for model, stage in [("Writer", "revision"), ("Evaluator", "verification"), ("Historical", "agent")]:
+        store.trace(run, "model_request", {"request_id": model, "model": model, "stage": stage})
+    store.model_call(run, "Historical", "Historical", 20, 4, decision={"first_output_ms": 1})
+    store.trace(run, "model_attempt_failed", {
+        "request_id": "Evaluator", "stage": "verification", "error": "model_stream_stalled",
+        "grader_issue": "malformed_call", "first_reasoning_ms": 0, "last_reasoning_ms": 0,
+        "first_content_ms": 100, "last_content_ms": 5, "reasoning_content": "PRIVATE_MARKER",
+    })
+    store.model_call(run, "Writer", "Writer", 30, 5, decision={
+        "duration_ms": 100, "first_output_ms": 0, "last_output_ms": 90,
+        "first_reasoning_ms": 0, "last_reasoning_ms": 90,
+        "first_content_ms": 45, "last_content_ms": 80, "content": "PRIVATE_MARKER",
+    })
+    store.trace(run, "model_attempt_failed", {
+        "model": "OnlyText", "stage": "agent", "first_reasoning_ms": -1,
+        "last_reasoning_ms": "PRIVATE_MARKER", "first_content_ms": 4, "last_content_ms": 9,
+    })
+    store.finish(run, "completed", "Seven records.")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    for reasoning, content in [("Reasoning window", "Text window"), ("推理输出区间", "正文输出区间")]:
+        if reasoning == "推理输出区间":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option("zh-CN")
+            page.reload()
+        writer = log.locator("li").filter(has_text="Writer")
+        expect(writer).to_have_count(1)
+        expect(writer).to_contain_text(f"{reasoning} 0–90 ms")
+        expect(writer).to_contain_text(f"{content} 45–80 ms")
+        expect(writer.locator(".event-data")).to_contain_text('"first_reasoning_ms": 0')
+        grader = log.locator("li").filter(has_text="Evaluator")
+        expect(grader).to_have_count(1)
+        expect(grader).to_contain_text(f"{reasoning} 0–0 ms")
+        expect(grader).not_to_contain_text(content)
+        expect(grader).not_to_contain_text("first_content_ms")
+        text = log.locator("li").filter(has_text="OnlyText")
+        expect(text).to_contain_text(f"{content} 4–9 ms")
+        expect(text).not_to_contain_text(reasoning)
+        historical = log.locator("li").filter(has_text="Historical")
+        expect(historical).to_have_count(1)
+        expect(historical).not_to_contain_text(reasoning)
+        expect(historical).not_to_contain_text(content)
+        expect(log).not_to_contain_text("PRIVATE_MARKER")
+
+
+def test_verification_progress_times_are_localized(page, store):
+    thread = enqueue(store, "Compare two totals")["thread_id"]
+    run = store.claim()
+    store.trace(run, "model_attempt_failed", {
+        "stage": "verification", "error": "model_stream_stalled",
+        "first_output_ms": 0, "last_output_ms": 823, "duration_ms": 30823,
+    })
+    store.finish(run, "completed", "No confirmed total.")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    expect(log).to_contain_text("First output 0 ms")
+    expect(log).to_contain_text("Last output 823 ms")
+    expect(log).to_contain_text("The model stream stopped")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(log).to_contain_text("首次输出 0 ms")
+    expect(log).to_contain_text("最后输出 823 ms")
+    expect(log).to_contain_text("模型流在传输中停止返回数据")
+
+
+@pytest.mark.parametrize("stage,english,chinese,phase,zh_phase", [
+    ("grader", "Retry initial grading", "重试初评", "Initial grading", "初评"),
+    ("revision", "Retry revision", "重试修订", "Revision", "修订"),
+    ("recheck", "Retry recheck", "重试复评", "Recheck", "复评"),
+])
+def test_verification_retry_from_latest_reply(page, store, stage, english, chinese, phase, zh_phase):
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = enqueue(store, "Check the number")["thread_id"]
+    for i in range(2):
+        if i:
+            store.enqueue(owner, "Check again", "again", thread=thread)
+        run = store.claim()
+        check = {"status": "unverified", "reason": "verification_timeout"}
+        if i:
+            check["limit_detail"] = {
+                "stage": "initial_grading" if stage == "grader" else stage,
+                "kind": "first_output", "used": 0, "limit": 5,
+            }
+        store.trace(run, "answer_verification", check)
+        store.finish(run, "completed", f"Original {i}")
+    detail = store.thread(owner, thread)
+    detail["verification_retry"] = {"run_id": run["id"], "stage": stage}
+    page.route("**/api/threads/" + thread, lambda route: route.fulfill(json=detail))
+    login(page, "thread/" + thread)
+    notes = page.locator("#messages .answer-warning")
+    action = notes.locator("[data-retry-verification]")
+    expect(notes).to_have_count(2)
+    expect(notes.first.locator("[data-retry-verification]")).to_have_count(0)
+    expect(notes.first).not_to_contain_text("Used 0")
+    expect(notes.last).to_contain_text(phase + " · Wait for first output · Used 0 s · Limit 5 s")
+    expect(action).to_have_accessible_name(english, timeout=2500)
+    expect(action).to_have_accessible_description("Additional model calls may incur charges.")
+    page.locator("#composer").fill("Keep my draft")
+    endpoint = f"**/api/tasks/{detail['id']}/retry-verification"
+    held = []
+    page.route(endpoint, lambda route: held.append(route))
+    with page.expect_request(endpoint) as sent:
+        action.evaluate("button => { button.click(); button.click(); }")
+    assert sent.value.method == "POST" and sent.value.post_data_json == {"run_id": run["id"]}
+    expect(action).to_be_disabled()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(action).to_have_accessible_name(chinese)
+    expect(notes.last).to_contain_text(zh_phase + " · 首包等待时间 · 已用 0 秒 · 上限 5 秒")
+    expect(action).to_have_accessible_description("重试会调用模型，可能产生额外费用。")
+    expect(action).to_be_disabled()
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(notes.last.locator("#retry-cost")).to_be_visible()
+    assert notes.last.evaluate("""e => {
+        const box = e.getBoundingClientRect(), reply = e.closest('article').getBoundingClientRect();
+        return e.scrollWidth <= e.clientWidth && box.left >= reply.left && box.right <= reply.right &&
+               box.top >= reply.top && box.bottom <= reply.bottom;
+    }""")
+    [request] = held
+    detail.pop("verification_retry")
+    detail["status"] = "queued"
+    data = {"mode": "verification_retry", "stage": stage, "retry_of": run["id"]}
+    detail["execution_log"].append({"run": "new", "state": "queued", "events": [
+        {"kind": "queued", "data": data, "created": time.time()},
+    ]})
+    request.fulfill(json={"thread_id": thread, "run_id": "new", "status": "queued", "stage": stage})
+    expect(action).to_have_count(0)
+    expect(page.locator("#messages .run-progress")).to_contain_text(chinese)
+    expect(page.locator("#composer")).to_have_value("Keep my draft")
+    page.locator("#execution-log > summary").click(timeout=3500)
+    latest = page.locator("#execution-log .trace-run").last
+    expect(latest).to_contain_text(chinese)
+    latest.get_by_role("button", name="原执行 2").click()
+    expect(page.locator(".trace-run").nth(1).locator("li:focus")).to_contain_text("核验超时")
+    expect(notes).to_have_count(2)
+    assert page.url.endswith("#thread/" + thread)
+    assert len(held) == 1
+
+
+def test_verification_retry_conflict_refreshes_without_sending_draft(page, store):
+    thread = enqueue(store, "Count the entries")["thread_id"]
+    run = store.claim()
+    store.trace(run, "answer_verification", {"status": "unverified", "reason": "verification_timeout"})
+    store.finish(run, "completed", "Original")
+    detail = store.thread({"id": "owner", "ws": "workspace"}, thread)
+    detail["verification_retry"] = {"run_id": run["id"], "stage": "revision"}
+    page.route("**/api/threads/" + thread, lambda route: route.fulfill(json=detail))
+    login(page, "thread/" + thread)
+    action = page.locator("[data-retry-verification]")
+    expect(action).to_be_visible(timeout=2500)
+    page.locator("#composer").fill("Keep my draft")
+
+    def stale(route):
+        detail.pop("verification_retry")
+        route.fulfill(status=409, json={"error": "verification_retry_unavailable"})
+
+    page.route("**/retry-verification", stale)
+    action.click()
+    expect(action).to_have_count(0)
+    expect(page.locator("#notice")).to_have_text("This step can no longer be retried.")
+    expect(page.locator("#composer")).to_have_value("Keep my draft")
+    expect(page.locator("#messages .user")).to_have_count(1)
+    expect(page.locator("#messages .assistant .message-body")).to_have_text("Original")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#notice")).to_have_text("当前阶段已无法重试。")
+    page.reload()
+    expect(page.locator(".answer-warning")).to_contain_text("核验超时")
+    expect(action).to_have_count(0)
+
+
+def test_thread_verification_limits_stay_with_the_exact_reply(page, store, base, browser):
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = enqueue(store, "Return the limit as JSON")["thread_id"]
+    run = store.claim()
+    check = {"required": True, "attempts": 1, "references": [12]}
+    store.trace(run, "answer_verification", {**check, "trigger": "plan", "status": "checking"})
+    login(page, "thread/" + thread)
+    expect(page.locator("#messages .run-progress")).to_contain_text("Checking the answer")
+    store.trace(run, "model_request", {"stage": "revision", "request_id": "retry", "model": "Reader"})
+    page.reload()
+    expect(page.locator("#messages .run-progress")).to_contain_text("Revising the answer")
+    store.model_call(run, "retry", "Reader", 100, 20)
+    store.trace(run, "answer_verification", {
+        **check, "status": "contradicted", "reason": "conflicting_evidence", "duration_ms": 205,
+        "trigger": "plan", "revision_attempted": True, "open_todos": 2,
+    })
+    store.finish(run, "completed", '{"limit":30}')
+    for status, reason, reply, trigger in (
+        ("gap", "source_unavailable", "Unknown", "criteria"),
+        ("unverified", "verification_timeout", "7", "designated"),
+        ("passed", "verified", '{"limit":7}', "workflow"),
+    ):
+        store.enqueue(owner, "Check again", status, thread=thread)
+        run = store.claim()
+        store.trace(run, "answer_verification", {
+            **check, "status": status, "reason": reason, "trigger": trigger,
+        })
+        store.finish(run, "completed", reply)
+    page.reload()
+    replies = page.locator("#messages .assistant")
+    expected = ['{"limit":30}', "Unknown", "7", '{"limit":7}']
+    expect(replies.locator(".message-body")).to_have_text(expected)
+    expect(replies.last).not_to_contain_text("Verified")
+    expect(page.locator("#compose")).not_to_contain_text("Verify")
+    notes = replies.get_by_role("note")
+    expect(notes).to_have_count(3)
+    expect(notes.nth(0)).to_contain_text("conflicts")
+    expect(notes.nth(1)).to_contain_text("source")
+    expect(notes.nth(2)).to_contain_text("timed out")
+    notes.first.get_by_role("button", name="Execution log").click()
+    row = page.locator("#execution-log[open] .trace-run").first.locator("li:focus")
+    expect(row).to_contain_text("205 ms")
+    expect(row).to_contain_text("Contradiction")
+    expect(row).to_contain_text("Unfinished plan")
+    expect(row).to_contain_text("Revision attempted")
+    expect(row).to_contain_text("Open tasks · 2")
+    expect(page.locator("#execution-log")).to_contain_text("Revising the answer")
+    expect(page.locator("#execution-log")).to_contain_text("Agent policy")
+    expect(page.locator("#execution-log")).to_contain_text("Task criteria")
+    expect(page.locator("#execution-log")).to_contain_text("Review workflow")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(notes.first).to_contain_text("矛盾")
+    expect(notes.last).to_contain_text("核验超时")
+    expect(replies.locator(".message-body")).to_have_text(expected)
+    notes.last.get_by_role("button", name="执行日志").click()
+    expect(page.locator("#execution-log li:focus")).to_contain_text("未核验")
+    expect(page.locator("#execution-log li:focus")).to_contain_text("助手策略")
+    expect(page.locator("#execution-log")).to_contain_text("已尝试修订")
+    expect(page.locator("#execution-log")).to_contain_text("未完成事项 2 项")
+    expect(page.locator("#execution-log")).to_contain_text("正在修订回答")
+    expect(page.locator("#execution-log")).to_contain_text("计划未完成")
+    expect(page.locator("#execution-log")).to_contain_text("任务核验标准")
+    expect(page.locator("#execution-log")).to_contain_text("评审工作流")
+    store.add_member("outside", "test-only")
+    outsider = browser.new_page(base_url=base)
+    login(outsider, "thread/" + thread, "outside")
+    expect(outsider.locator(".view.thread")).to_contain_text("This item could not be found.")
+    assert outsider.request.get("/api/threads/" + thread).status == 404
+
+
+@pytest.mark.parametrize(("code", "english", "chinese"), [
+    ("model_http_503", "Model service returned HTTP 503", "模型服务返回 HTTP 503"),
+    (
+        "model_context_exhausted",
+        "The required context exceeds the model window. Reduce the task scope or choose a larger window.",
+        "所需上下文超出模型窗口，请缩小任务范围或选择更大的上下文窗口。",
+    ),
+])
+def test_thread_translates_each_failed_run_after_retry(page, store, code, english, chinese):
     task = enqueue(store, code)
     store.finish(store.claim(), "failed", code)
     login(page, "thread/" + task["thread_id"])
@@ -520,6 +1164,77 @@ def test_thread_translates_each_failed_run_after_retry(page, store):
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("en")
     expect(replies).to_have_text([english, code])
+
+
+def test_recheck_context_shows_output_reserve(page, store):
+    thread = enqueue(store, "Recheck")["thread_id"]
+    run = store.claim()
+    store.trace(run, "answer_verification", {
+        "status": "unverified", "reason": "verification_budget", "grade_detail": "context_limit",
+        "limit_detail": {"stage": "recheck", "kind": "context", "limit": 32000,
+                         "estimated_input": 31000, "reserved_output": 2048},
+    })
+    store.finish(run, "completed", "Draft")
+    login(page, "thread/" + thread)
+    note = page.locator("#messages .answer-warning")
+    expect(note).to_contain_text("Reserved output tokens 2,048")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(note).to_contain_text("预留输出 Token 2,048")
+
+
+def test_stage_limits_keep_drafts_and_failure_causes_with_their_run(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = enqueue(store, "Return the number")["thread_id"]
+    run = store.claim()
+    store.trace(run, "answer_verification", {
+        "status": "unverified", "reason": "verification_budget", "grade_detail": "shared_input_limit",
+        "limit_detail": {"stage": "revision", "kind": "shared_input", "used": 995, "limit": 1000,
+                         "estimated_input": 20, "feedback": "private fixture"},
+    })
+    store.finish(run, "completed", "Eight")
+    store.enqueue(owner, "Try again", "again", thread=thread)
+    run = store.claim()
+    store.finish(run, "failed", "model_http_503", partial_text="Saved receipt #1")
+    with store.connection(True) as db:
+        db.execute("""UPDATE run_events SET data=json_set(data,'$.limit_detail',json_object(
+            'stage','summary','kind','turns','trigger','run_turn_limit','used',3,'limit',3))
+            WHERE run=? AND kind='failed'""", (run["id"],))
+    store.enqueue(owner, "Retry", "retry", thread=thread)
+    run = store.claim()
+    store.finish(run, "failed", "model_stream_stalled")
+    with store.connection(True) as db:
+        db.execute("""UPDATE run_events SET data=json_set(data,'$.limit_detail',json_object(
+            'stage','collection','kind','stall','limit',2.5,'trigger','private fixture'))
+            WHERE run=? AND kind='failed'""", (run["id"],))
+
+    login(page, "thread/" + thread)
+    replies = page.locator("#messages .assistant .message-body")
+    note = page.locator("#messages .answer-warning")
+    log = page.locator("#execution-log")
+    expect(replies).to_have_count(4)
+    for locale, draft, summary, failure in (
+        ("en", ["Unverified", "Revision", "Shared input tokens", "Used 995", "Limit 1,000",
+                "Estimated input tokens 20"],
+         ["Summary", "Run model turn limit reached", "Used 3", "Limit 3", "Model service returned HTTP 503"],
+         ["Collection", "Limit 2.5 s", "The model stream stopped sending data."]),
+        ("zh-CN", ["未核验", "修订", "共享输入 Token", "已用 995", "上限 1,000", "预估输入 Token 20"],
+         ["汇总", "达到本轮模型调用上限", "已用 3", "上限 3", "模型服务返回 HTTP 503"],
+         ["取证", "上限 2.5 秒", "模型流在传输中停止返回数据。"]),
+    ):
+        if locale == "zh-CN":
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option(locale)
+            page.reload()
+        expect(replies.nth(0)).to_have_text("Eight")
+        expect(replies.nth(1)).to_have_text("Saved receipt #1")
+        targets = ((note, draft), (replies.nth(2), summary), (replies.nth(3), failure))
+        for index, (target, texts) in enumerate(targets):
+            for text in texts:
+                expect(target).to_contain_text(text)
+                expect(log.locator(".trace-run").nth(index)).to_contain_text(text)
+        expect(log).not_to_contain_text("private fixture")
+        expect(replies.nth(3)).not_to_contain_text("503")
 
 
 def test_verified_partial_reply_and_localized_failure_survive_refresh(page, store):
@@ -1948,6 +2663,31 @@ def test_thread_shows_why_parent_kept_the_assignment(page, store):
     expect(log).to_contain_text("子助手无法读取父会话的文件")
 
 
+def test_harness_limits_and_recovery_are_localized(page, store):
+    thread = enqueue(store, "Compare the saved material")["thread_id"]
+    run = store.claim()
+    store.trace(run, "batch_input_budget", {"input_tokens": 750, "input_limit": 750})
+    store.trace(run, "compaction_degraded", {"error": "compaction_input_budget"})
+    store.trace(run, "model_cooldown", {"stage": "verification"})
+    store.trace(run, "review_synthesis", {"reason": "synthesis_retry"})
+    store.trace(run, "review_summary_failed", {"error": "mcp_request_timeout"})
+    store.trace(run, "review_summary_failed", {"error": "synthesis_unavailable"})
+    store.finish(run, "failed", "synthesis_unavailable")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    log.locator("summary").first.click()
+    for text in ("Shared input budget reached", "Model paused after quota exhaustion",
+                 "Too little input budget for the summary and next turn",
+                 "Summarize saved results", "MCP request timed out", "No saved results available"):
+        expect(log).to_contain_text(text)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    for text in ("达到共享输入预算", "模型额度耗尽，已暂停调用", "重新汇总已保存的结果",
+                 "剩余输入预算不足以同时完成压缩和下一轮取证",
+                 "MCP 请求超时", "没有可用于汇总的已保存结果"):
+        expect(log).to_contain_text(text)
+
+
 def test_review_budget_and_summary_failure_are_visible(page, store):
     thread = enqueue(store, "Review the fixture")["thread_id"]
     run = store.claim()
@@ -2093,33 +2833,81 @@ def test_conductor_display_name_and_existing_route(page, store):
 
 
 def test_harness_model_settings_round_trip(page):
+    """BH-17. Automatic history limits leave model choices and reasoning editable."""
     login(page, "models")
     form = page.locator(".model-connection").first
-    form.locator("[name=name]").fill("Secondary")
+    form.locator("[name=name]").fill("Beta")
     form.locator("[name=base_url]").fill("https://backup.example/v1")
-    form.locator("[name=model]").fill("example-model")
-    form.locator("[name=context_window]").fill("16000")
+    form.locator("[name=model]").fill("small")
+    form.locator("[name=context_window]").fill("32000")
     form.get_by_role("button").click()
-    page.locator(".model-card summary").filter(has_text="Secondary").first.click()
-    expect(form.locator("[name=context_window]")).to_have_value("16000")
-    page.goto("/#edit/general")
-    settings = page.locator("#definition details").filter(has=page.locator("[name=fallback_model_connection]"))
-    settings.locator("summary").click()
-    settings.locator("[name=fallback_model_connection]").select_option(label="Secondary · example-model")
-    settings.locator("[name=history_budget_fraction]").fill("0.25")
-    page.locator("#save-agent").click()
+    page.locator(".model-card summary").filter(has_text="Beta").first.click()
+    expect(form.locator("[name=context_window]")).to_have_value("32000")
+    primary = page.request.post("/api/model-connections", headers={"X-Workspace-Request": "1"}, data={
+        "name": "Alpha", "model": "large", "base_url": "https://primary.example/v1",
+        "context_window": 128000,
+    })
+    assert primary.ok
+    page.goto("/#agents")
+    page.locator("#new-agent").click()
+    editor = page.locator("#definition")
+    editor.locator("[name=name]").fill("Reader")
+    editor.locator("[name=instructions]").fill("Read the document.")
+    editor.locator("[name=model_connection]").select_option(primary.json()["id"])
+    editor.get_by_text("Model settings").click()
+    expect(editor.locator("[name=history_budget_fraction]")).to_have_count(0)
+    expect(editor).not_to_contain_text("History budget")
+    fallback = editor.locator("[name=fallback_model_connection]")
+    [beta] = fallback.select_option(label="Beta · small")
+    editor.locator("[name=reasoning_enabled]").check()
+    editor.locator("[name=reasoning_effort]").select_option("high")
+    with page.expect_request(lambda r: r.url.endswith("/api/agents") and r.method != "GET") as create:
+        page.locator("#save-agent").click()
+    assert create.value.method == "POST"
+    assert "history_budget_fraction" not in create.value.post_data_json
+    assert create.value.post_data_json["fallback_model_connection"] == beta
     expect(page.locator("#start-agent")).to_be_visible()
-    page.goto("/#edit/general")
-    settings.locator("summary").click()
-    expect(settings.locator("[name=fallback_model_connection] option:checked")).to_have_text("Secondary · example-model")
-    expect(settings.locator("[name=history_budget_fraction]")).to_have_value("0.25")
+    edit_url = page.url.replace("#agent/", "#edit/")
+    page.goto(edit_url)
+    expect(editor).to_be_visible()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    editor.get_by_text("模型设置").click()
+    expect(editor.locator("[name=history_budget_fraction]")).to_have_count(0)
+    expect(editor).not_to_contain_text("历史预算")
+    expect(editor.get_by_label("备用模型")).to_have_value(beta)
+    expect(editor.locator("[name=reasoning_effort]")).to_have_value("high")
+    editor.locator("[name=instructions]").fill("Read the entire document.")
+    with page.expect_request("**/api/agents/*") as update:
+        page.locator("#save-agent").click()
+    assert update.value.method == "PUT"
+    body = update.value.post_data_json
+    assert "history_budget_fraction" not in body
+    assert body["model_connection"] == primary.json()["id"]
+    assert body["fallback_model_connection"] == beta and body["reasoning_effort"] == "high"
+    expect(page.locator("#start-agent")).to_be_visible()
+    agents = page.request.get("/api/agents").json()
+    assert all("history_budget_fraction" not in agent for agent in agents)
+
+    # Changing only the fallback must create a new version, even when clearing it.
+    page.goto(edit_url)
+    editor.get_by_text("模型设置").click()
+    expect(fallback).to_have_value(beta)
+    fallback.select_option("")
+    with page.expect_request("**/api/agents/*") as clear:
+        page.locator("#save-agent").click()
+    assert clear.value.method == "PUT"
+    assert clear.value.post_data_json["fallback_model_connection"] is None
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.goto(edit_url)
+    expect(fallback).to_have_value("")
 
 
 def test_reasoning_settings_and_bilingual_composer(page, store):
     login(page, "edit/general")
     policy = page.locator("#definition details").filter(has=page.locator("[name=reasoning_enabled]"))
     policy.locator("summary").click()
-    expect(policy.locator("[name=history_budget_fraction]")).to_have_value("0.8")
+    expect(policy.locator("[name=fallback_model_connection]")).to_have_value("")
     expect(policy.locator("[name=api_compatibility]")).to_have_value("openai")
     effort = policy.locator("[name=reasoning_effort]")
     expect(effort).to_be_disabled()
@@ -2220,3 +3008,721 @@ def test_refined_commands_have_button_surfaces(page, width):
     expect(page.locator("#register-mcp")).to_be_hidden()
     page.goto("/#router")
     expect(page.locator("#send")).to_have_css("background-color", "rgb(4, 115, 234)")
+
+
+@pytest.fixture
+def conductor_workflow(base, store):
+    import httpx
+
+    store.add_member("member", "test-only")
+    owner = {"ws": "workspace", "id": "owner"}
+    base_agent, = store.agents(owner)
+    store.save_agent(owner, base_agent | {"reasoning_enabled": True, "reasoning_effort": "high"}, "general")
+    with httpx.Client(base_url=base, headers={"X-Workspace-Request": "1"}, trust_env=False) as admin:
+        admin.post("/api/login", json={"username": "owner", "password": "test-only"}).raise_for_status()
+        return admin.post("/api/workflows/definitions", json={
+            "name": "Release Check", "type": "review", "description": "Check both totals",
+            "configuration": {"parallel": ["general", "general"], "join": "all", "verify": "general"},
+        }).raise_for_status().json()
+
+
+def test_inline_verify_direct_task_and_localized_validation(page, store):
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "new-task")
+    field = page.locator("#composer")
+    insert = page.locator("[data-insert-verify]")
+    expect(insert).to_have_accessible_name("Insert /verify", timeout=2200)
+    expect(insert).to_have_attribute("title", re.compile("/verify Give a source"))
+    expect(field).to_have_attribute("maxlength", "11010")
+    page.locator("#mention").click()
+    page.locator("[data-mention=general]").click()
+    field.press_sequentially("Compare the totals")
+    task = field.input_value()
+    field.select_text()
+    insert.click()
+    expect(field).to_have_value(task + "\n/verify ")
+    expect(field).to_be_focused()
+    expect(insert).to_be_in_viewport(ratio=1)
+    assert page.locator(".router-compose").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.locator("#send").click()
+    notice = page.locator("#notice")
+    expect(notice).to_contain_text("1 to 1,000 characters")
+    expect(field).to_have_value(task + "\n/verify ")
+    page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(insert).to_have_accessible_name("插入 /verify")
+    expect(field).to_have_value(task + "\n/verify ")
+    insert.click(timeout=2000)
+    field.press_sequentially("Cite sources")
+    message = task + "\n/verify Cite sources"
+    expect(field).to_have_value(message)
+    assert store.claim() is None
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        field.press("Enter")
+    body = sent.value.post_data_json
+    assert body["text"] == message and body["agent_id"] == "general" and "verification_criteria" not in body
+    criteria = page.locator("#verification-criteria")
+    criteria.locator("summary").click()
+    expect(criteria).to_contain_text("Cite sources")
+    expect(page.locator("#messages")).not_to_contain_text("/verify")
+    expect(page.locator("[data-insert-verify]")).to_have_count(0)
+
+
+@pytest.mark.parametrize("text,error", [
+    ("/verify Check the sum.", "请在同一条消息中填写任务"),
+    ("Sum\n/verify Check\n/verify Check", "1,000 个字符"),
+    ("Sum\n/verify " + "a" * 1001, "1,000 个字符"),
+    ("b" * 10001, "任务正文不能超过 10,000 个字符"),
+], ids=["missing", "duplicate", "criteria-long", "task-long"])
+def test_inline_verify_errors_preserve_task(page, store, text, error):
+    login(page, "router")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("[data-insert-verify]")).to_have_accessible_name("插入 /verify", timeout=2200)
+    field = page.locator("#composer")
+    field.fill(text)
+    page.locator("#send").click()
+    expect(page.locator("#notice")).to_contain_text(error)
+    expect(field).to_have_value(text)
+    assert store.claim() is None
+
+
+def test_inline_verify_insert_keeps_message_and_existing_command(page):
+    login(page, "router")
+    field = page.locator("#composer")
+    insert = page.locator("[data-insert-verify]")
+    example = "Show this example\n```text\n/verify example\n```"
+    field.fill(example)
+    insert.click()
+    expect(field).to_have_value(example + "\n/verify ")
+    field.press_sequentially("Cite sources.")
+    existing = example + "\n/verify Cite sources.\nKeep this task line."
+    field.fill(existing)
+    insert.click()
+    expect(field).to_have_value(existing, timeout=1200)
+    field.press_sequentially(" Check totals.")
+    expect(field).to_have_value(existing.replace("sources.", "sources. Check totals."))
+
+
+def test_inline_verify_preserves_literal_indentation_and_selected_agent_on_retry(page):
+    login(page, "new-task")
+    field = page.locator("#composer")
+    field.fill("    /verify sample\nAsk ")
+    page.locator("#mention").click()
+    page.locator("[data-mention=general]").click()
+    field.press_sequentially("to check")
+    page.locator("[data-insert-verify]").click()
+    field.press_sequentially("Cite sources  ")
+    message = "    /verify sample\nAsk @General Agent to check\n/verify Cite sources  "
+    expect(field).to_have_value(message, timeout=1200)
+    page.route("**/api/tasks", lambda route: route.abort("failed") if route.request.method == "POST" else route.continue_())
+    for attempt in range(2):
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+            field.press("Enter")
+        body = sent.value.post_data_json
+        assert body["text"] == message and body["agent_id"] == "general"
+        expect(page.locator("#notice")).to_be_visible()
+        if not attempt:
+            original = body
+            page.reload()
+            expect(field).to_have_value(message)
+        else:
+            assert body == original
+
+
+@pytest.mark.parametrize("method", ["picker", "command", "phrase", "leading"])
+def test_inline_verify_named_workflow(page, store, conductor_workflow, method):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    criteria = "   /VERIFY Give the sum." if method == "leading" else "/verify Give the sum."
+    if method == "picker":
+        field.fill("/workflow Release Check Add three and four.")
+        page.locator("[data-workflow-id]").click()
+        page.locator("[data-insert-verify]").click(timeout=2200)
+        field.press_sequentially("Give the sum.")
+        text = "Add three and four.\n" + criteria
+        expect(page.locator("#selected-workflow")).to_contain_text("Release Check")
+    elif method == "leading":
+        field.fill(criteria + "\n/workflow Release Check Add three and four.")
+        page.locator("[data-workflow-id]").click(timeout=2200)
+        text = criteria + "\nAdd three and four."
+        expect(page.locator("#selected-workflow")).to_contain_text("Release Check")
+    else:
+        name = "/workflow Release Check " if method == "command" else "Use the Release Check workflow to "
+        text = criteria + "\n" + name + "Add three and four."
+        field.fill(text)
+    expect(field).to_have_value(text)
+    expect(page.locator("#reasoning-effort")).to_be_hidden(timeout=2200)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        field.press("Enter")
+    body = sent.value.request.post_data_json
+    assert sent.value.ok and body["text"] == text and "verification_criteria" not in body
+    if method in {"picker", "leading"}:
+        assert body["workflow"] == {k: conductor_workflow[k] for k in ("id", "revision")}
+    for _ in range(2):
+        reviewer = store.claim()
+        assert reviewer["history"] == [{"role": "user", "text": "Add three and four."}]
+        assert reviewer["verification_criteria"] == "Give the sum."
+
+
+def test_conductor_workflow_keyboard_and_explicit_submit(page, store, conductor_workflow):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    menu = page.locator("#suggestions")
+    options = menu.locator("button[data-workflow-id]")
+    expect(page.locator("#reasoning-effort")).to_have_value("high")
+    field.fill("/")
+    expect(options).to_be_visible()
+    field.press_sequentially("workflow")
+    expect(options).to_have_count(1)
+    expect(options).to_contain_text("Release Check")
+    expect(options).to_contain_text("Check both totals")
+    field.press("Enter")
+    expect(menu).to_be_visible()
+    expect(field).to_have_value("/workflow")
+    field.fill("/workflow rel")
+    field.press("ArrowDown")
+    expect(options).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(field).to_have_value("/workflow rel")
+    field.fill("/workflow")
+    field.press("ArrowDown")
+    page.keyboard.press("Enter")
+    expect(page.locator("#selected-workflow")).to_contain_text("Release Check")
+    expect(field).to_have_value("")
+    expect(page.locator("#reasoning-effort")).to_be_hidden()
+    field.fill("Count @Reader and /workflow as text")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#selected-workflow")).to_contain_text("Release Check")
+    expect(field).to_have_value("Count @Reader and /workflow as text")
+    assert store.claim() is None
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        field.press("Enter")
+    assert sent.value.ok
+    body = sent.value.request.post_data_json
+    assert body["text"] == "Count @Reader and /workflow as text"
+    assert body["workflow"] == {k: conductor_workflow[k] for k in ("id", "revision")}
+    assert "agent_id" not in body and "reasoning_effort" not in body
+    expect(field).to_have_value("")
+    expect(page.locator("#selected-workflow")).to_be_hidden()
+    assert [store.claim()["review_stage"] for _ in range(2)] == ["review", "review"]
+    assert store.claim() is None
+
+
+def test_conductor_workflow_mobile_clear_and_stale_choice(page, store, conductor_workflow):
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    choice = page.locator("#suggestions button[data-workflow-id]")
+    for text in ("Explain /workflow", "/workflows", "/workflow/data"):
+        field.fill(text)
+        expect(choice).to_be_hidden()
+    field.fill("/ workflow")
+    expect(choice).to_be_in_viewport(ratio=1)
+    choice.click()
+    chip = page.locator("#selected-workflow")
+    expect(chip).to_contain_text("Release Check")
+    field.fill("Keep my draft")
+    page.locator("#clear-workflow").click()
+    expect(field).to_have_value("Keep my draft")
+    expect(page.locator("#mention")).to_be_enabled()
+    expect(page.locator("#reasoning-effort")).to_have_value("high")
+    field.fill("/workflow Release")
+    choice.click()
+    field.fill("Keep this scope")
+    with store.connection(True) as db:
+        db.execute("UPDATE workflow_definitions SET active=0 WHERE id=?", (conductor_workflow["id"],))
+    page.locator("#send").click()
+    expect(page.locator("#notice")).to_be_visible()
+    expect(field).to_have_value("Keep this scope")
+    assert store.claim() is None
+
+
+def test_conductor_workflow_type_after_dismissal(page, store, conductor_workflow):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    field.fill("/workflow Missing totals")
+    field.press("Enter")
+    expect(page.locator("#notice")).to_be_visible()
+    expect(field).to_have_value("/workflow Missing totals")
+    assert store.claim() is None
+    field.fill("/workflow")
+    expect(page.locator("#suggestions button[data-workflow-id]")).to_be_visible()
+    field.press("Escape")
+    field.press_sequentially(" release check Count 2 + 3")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        field.press("Enter")
+    assert sent.value.ok
+    body = sent.value.request.post_data_json
+    assert set(body) == {"text", "request_id"}
+    assert body["text"] == "/workflow release check Count 2 + 3"
+    expect(page.locator(".timeline .task-card")).to_have_count(1)
+    assert store.claim()["history"] == [{"role": "user", "text": "Count 2 + 3"}]
+
+
+def test_conductor_workflow_paste_without_picker(page, store, conductor_workflow):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    payload = "Count 2 + 3\nKeep @Reader and /workflow as data."
+    command = '/workflow "Release Check" ' + payload
+    field.fill(command)
+    field.press("ControlOrMeta+a")
+    field.press("ControlOrMeta+c")
+    field.fill("")
+    field.evaluate("el => el.addEventListener('paste', () => el.dataset.pasted = 'yes')")
+    field.press("ControlOrMeta+v")
+    expect(field).to_have_attribute("data-pasted", "yes")
+    expect(field).to_have_value(command)
+    expect(page.locator("#selected-workflow")).to_be_hidden()
+    assert store.claim() is None
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/tasks")) as sent:
+        page.locator("#send").click()
+    assert sent.value.ok
+    body = sent.value.request.post_data_json
+    assert set(body) == {"text", "request_id"} and body["text"] == command
+    expect(page.locator(".timeline .task-card")).to_have_count(1)
+    for _ in range(2):
+        assert store.claim()["history"] == [{"role": "user", "text": payload}]
+    assert store.claim() is None
+
+
+def test_conductor_workflow_retry_after_catalog_change(page, store, conductor_workflow):
+    login(page, "router", "member")
+    field = page.locator("#composer")
+    payload = "Check my totals\n2 + 3 = 5"
+    field.fill("/workflow Release Check " + payload)
+    page.locator("#suggestions button[data-workflow-id]").click()
+    expect(field).to_have_value(payload)
+    assert store.claim() is None
+    accepted = []
+
+    def lose_response(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        response = route.fetch()
+        assert response.ok
+        accepted.append(response.json()["thread_id"])
+        route.abort("failed")
+
+    page.route("**/api/tasks", lose_response)
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/tasks")) as first:
+        field.press("Enter")
+    expect(page.locator("#notice")).to_be_visible()
+    page.unroute("**/api/tasks", lose_response)
+    with store.connection(True) as db:
+        db.execute("UPDATE workflow_definitions SET active=0 WHERE id=?", (conductor_workflow["id"],))
+    page.reload()
+    expect(field).to_have_value(payload)
+    expect(page.locator("#selected-workflow")).to_contain_text("Release Check")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/tasks")) as retry:
+        page.locator("#send").click()
+    assert retry.value.ok and accepted == [retry.value.json()["thread_id"]]
+    assert retry.value.request.post_data_json == first.value.post_data_json
+    expect(page.locator(".timeline .task-card")).to_have_count(1)
+    expect(field).to_have_value("")
+    for _ in range(2):
+        assert store.claim()["history"] == [{"role": "user", "text": payload}]
+    assert store.claim() is None
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_workflow_catalog_load_without_launch(page, store, admin, base):
+    import httpx
+
+    store.add_member("member", "test-only")
+    configuration = {
+        "parallel": [{"agent_id": "general", "instructions": s} for s in ("First", "Second")],
+        "join": "all", "verify": {"agent_id": "general", "instructions": "Check omissions"},
+    }
+    catalog = "/api/workflows/definitions"
+    with httpx.Client(base_url=base, headers={"X-Workspace-Request": "1"}, trust_env=False) as client:
+        client.post("/api/login", json={"username": "owner", "password": "test-only"}).raise_for_status()
+        saved_id = client.post(catalog, json={
+            "name": "Arithmetic check", "type": "review", "description": "Check <b>totals</b>",
+            "configuration": configuration,
+        }).raise_for_status().json()["id"]
+    details = []
+    page.on("request", lambda req: details.append(req.url) if req.url.endswith(f"{catalog}/{saved_id}") else None)
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "workflows", "owner" if admin else "member")
+    saved = page.get_by_role("region", name="Saved workflows")
+    expect(saved).to_contain_text("Arithmetic check", timeout=3000)
+    expect(saved).to_contain_text("Check <b>totals</b>")
+    assert saved.evaluate("e => e.scrollWidth <= e.clientWidth")
+    form = page.locator("#review-workflow")
+    request = form.locator("textarea[name=text]")
+    request.fill("Keep my unsent request")
+    if not admin:
+        expect(saved.get_by_role("button")).to_have_count(0)
+        expect(page.locator("#workflow-definition, [data-save-workflow], [data-new-workflow]")).to_have_count(0)
+        assert not details
+        return
+    saved.get_by_role("button", name="View and edit").click(timeout=3000)
+    expect(form.locator("[name=parallel]")).to_have_count(2)
+    expect(request).to_have_value("Keep my unsent request")
+    assert len(details) == 1
+    assert store.claim() is None
+    page.locator("#mobile-menu").click(timeout=3000)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("region", name="已保存的工作流")).to_contain_text("Arithmetic check")
+    expect(form.locator("[name=verify]")).to_have_value("general")
+    expect(form.locator("[name=verification_criteria]")).to_have_count(0)
+    for i, note in enumerate(["First", "Second", "Check omissions"]):
+        expect(form.locator(".wf-node textarea").nth(i)).to_have_value(note)
+    assert store.claim() is None
+    with page.expect_request("**/api/workflows/review") as sent:
+        form.locator("button[type=submit]").click()
+    body = sent.value.post_data_json
+    assert body["text"] == "Keep my unsent request"
+    assert {k: body[k] for k in configuration} == configuration
+
+
+def test_workflow_editor_persist_changed_agents(page, store, conductor_workflow):
+    owner = {"ws": "workspace", "id": "owner"}
+    reviewer, verifier = [
+        store.save_agent(owner, {"name": label, "model": "", "instructions": "Check totals", "tools": []})["id"]
+        for label in ("Reader", "Checker")
+    ]
+    login(page, "workflows")
+    edit = page.locator(f'[data-load-workflow="{conductor_workflow["id"]}"]')
+    edit.click()
+    editor = page.locator("#workflow-definition")
+    name = editor.locator("input[name=name]")
+    expect(name).to_have_value("Release Check", timeout=2500)
+    note = editor.locator("textarea[name=description]")
+    expect(note).to_have_value("Check both totals")
+    form = page.locator("#review-workflow")
+    expect(form.locator("[name=text]")).to_have_value("")
+    slots = form.locator("[name=parallel]")
+    slots.first.select_option(reviewer)
+    form.locator("[name=verify]").select_option(verifier)
+    form.locator("[name=review_instructions]").first.fill("Double check totals")
+    form.locator("[name=verify_instructions]").fill("Confirm each result")
+    draft = "Compare totals\n/verify Cite both sources"
+    form.locator("[name=text]").fill(draft)
+    name.fill("Release totals")
+    note.fill("Compare the two stages")
+    with page.expect_request(lambda r: r.method == "PUT" and "/api/workflows/definitions/" in r.url) as saved:
+        page.locator("[data-save-workflow]").click()
+    assert set(saved.value.post_data_json["configuration"]) == {"parallel", "verify", "join"}
+    expect(page.locator(".wf-saved")).to_contain_text("Release totals")
+    expect(form.locator("[name=text]")).to_have_value(draft)
+    page.reload()
+    edit.click()
+    expect(name).to_have_value("Release totals")
+    expect(note).to_have_value("Compare the two stages")
+    expect(slots.first).to_have_value(reviewer)
+    expect(slots.nth(1)).to_have_value("general")
+    expect(form.locator("[name=verify]")).to_have_value(verifier)
+    expect(form.locator("[name=review_instructions]").first).to_have_value("Double check totals")
+    expect(form.locator("[name=verify_instructions]")).to_have_value("Confirm each result")
+    expect(form.locator("[name=text]")).to_have_value("")
+    assert store.claim() is None
+
+
+def test_workflow_editor_mobile_copy_disable_and_reset(page, store, conductor_workflow):
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "workflows")
+    page.locator("[data-load-workflow]").click()
+    editor = page.locator("#workflow-definition")
+    name = editor.locator("input[name=name]")
+    form = page.locator("#review-workflow")
+    expect(name).to_have_value("Release Check", timeout=3000)
+    assert editor.evaluate("el => el.scrollWidth <= el.clientWidth")
+    form.locator("[name=verify_instructions]").fill("Check the copied workflow")
+    page.locator("[data-copy-workflow]").click()
+    expect(name).to_have_value("")
+    expect(form.locator("[name=parallel]")).to_have_count(2)
+    expect(form.locator("[name=verify]")).to_have_value("general")
+    expect(form.locator("[name=verify_instructions]")).to_have_value("Check the copied workflow")
+    name.fill("Copy of Release Check")
+    editor.locator("textarea[name=description]").fill("Test an independent copy")
+    form.locator("textarea[name=text]").fill("SAMPLE-ONLY-731")
+    with page.expect_response(lambda r: r.request.method == "POST" and
+                              r.url.endswith("/api/workflows/definitions")) as created:
+        page.locator("[data-save-workflow]").click()
+    assert created.value.ok and "SAMPLE-ONLY-731" not in created.value.request.post_data
+    new_id = created.value.json()["id"]
+    assert new_id != conductor_workflow["id"]
+    expect(page.locator(".wf-saved")).to_have_count(2)
+    page.reload()
+    page.locator(f'[data-load-workflow="{new_id}"]').click()
+    expect(name).to_have_value("Copy of Release Check")
+    expect(form.locator("textarea[name=text]")).to_have_value("")
+    expect(form.locator("[name=verify_instructions]")).to_have_value("Check the copied workflow")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("[data-disable-workflow]").click()
+    expect(page.locator(".wf-saved")).to_have_count(1)
+    page.reload()
+    page.locator("[data-load-workflow]").click()
+    expect(name).to_have_value("Release Check")
+    expect(form.locator("[name=verify_instructions]")).to_have_value("")
+    page.locator("[data-new-workflow]").click()
+    expect(name).to_have_value("")
+    expect(form.locator("[name=parallel]").first).to_have_value("")
+    expect(form.locator("[name=verify]")).to_have_value("")
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM workflow_definition_revisions "
+                              "WHERE configuration LIKE '%SAMPLE-ONLY-731%'").fetchone()
+        for table in ("tasks", "runs", "messages", "model_calls"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+
+
+def test_workflow_editor_rejects_stale_tab(browser, base, store, conductor_workflow):
+    page = browser.new_context(base_url=base).new_page()
+    login(page, "workflows")
+    expect(page.locator("[data-load-workflow]")).to_be_visible()
+    stale = page.context.new_page()
+    stale.goto(page.url)
+    for tab in (page, stale):
+        tab.locator("[data-load-workflow]").click()
+        expect(tab.locator("#workflow-definition input[name=name]")).to_have_value("Release Check", timeout=3000)
+    description = "#workflow-definition textarea[name=description]"
+    stale.locator(description).fill("Unsent local edit")
+    page.locator(description).fill("Current revision")
+    page.locator("[data-save-workflow]").click()
+    expect(page.locator(".wf-saved")).to_contain_text("Current revision")
+    stale.locator("[data-save-workflow]").click()
+    expect(stale.get_by_text("This workflow changed or was disabled")).to_be_visible()
+    expect(stale.locator(description)).to_have_value("Unsent local edit")
+    stale.reload()
+    stale.locator("[data-load-workflow]").click()
+    expect(stale.locator(description)).to_have_value("Current revision")
+    summary, = stale.request.get("/api/workflows/definitions").json()
+    assert summary["revision"] == 2 and summary["id"] == conductor_workflow["id"]
+    assert store.claim() is None
+
+
+def test_review_workflow_form_and_live_diagram(page, store):
+    owner = {"ws": "workspace", "id": "owner"}
+    reviewer = store.save_agent(owner, {"name": "Code reviewer", "instructions": "Review code",
+                                        "model": "", "tools": []})
+    login(page, "router")
+    page.locator("#workflows-link").click(timeout=3000)
+    form = page.locator("#review-workflow")
+    draft = "Review def add(a, b): return a - b"
+    form.locator("textarea[name=text]").fill(draft)
+    reviewers = form.locator('[name="parallel"]')
+    expect(reviewers).to_have_count(3)
+    reviewers.first.select_option(reviewer["id"])
+    form.locator('[name="verify"]').select_option("general")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(form.locator("textarea[name=text]")).to_have_value(draft)
+    expect(form.locator('[name="verify"]')).to_have_value("general")
+    expect(reviewers.first).to_have_value(reviewer["id"])
+    expect(form).to_contain_text("验证")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert form.evaluate("e=>e.scrollWidth<=e.clientWidth")
+    form.locator("button[type=submit]").click()
+    chart = page.locator(".thread .review-flow")
+    expect(chart.locator("a")).to_have_count(3)
+    expect(chart.locator(".blocked")).to_have_count(1)
+    page.reload()
+    expect(chart.locator("a")).to_have_count(3)
+    assert chart.evaluate("e=>e.scrollWidth<=e.clientWidth")
+    for i in range(3):
+        child = store.claim()
+        assert child["agent_id"] == reviewer["id"]
+        store.finish(child, "completed", f"## result {i}")
+    expect(chart.locator(".completed")).to_have_count(3)
+    store.finish(store.claim(), "completed", "**Reviewed once**")
+    expect(chart.locator(".completed")).to_have_count(4)
+    expect(page.locator("#messages .markdown strong")).to_have_text("Reviewed once")
+    expect(page.locator(".child-result .markdown h2")).to_have_count(3)
+    chart.locator("a").nth(1).click()
+    expect(page.locator("#messages .markdown h2")).to_have_text("result 1")
+
+
+def test_review_workflow_keeps_sibling_reports_on_failure(page, store):
+    login(page, "workflows")
+    form = page.locator("#review-workflow")
+    form.locator("textarea[name=text]").fill("Review a sample patch")
+    form.locator("[name=parallel]").first.select_option("general")
+    form.locator("[name=verify]").select_option("general")
+    form.get_by_role("button", name="Run workflow").click()
+    chart = page.locator(".thread .review-flow")
+    expect(chart.locator(".blocked")).to_have_text("Awaiting reviews")
+    first, second, third = store.claim(), store.claim(), store.claim()
+    store.finish(second, "failed", "model_error")
+    store.finish(first, "completed", "first finding")
+    store.finish(third, "completed", "third finding")
+    expect(chart.locator(".failed")).to_have_count(1)
+    expect(chart.locator(".skipped")).to_have_text("Skipped")
+    expect(chart.locator(".completed")).to_have_count(2)
+    page.reload()
+    chart.locator("a").last.click()
+    expect(page.locator("#messages")).to_contain_text("third finding")
+
+
+def test_adjust_reviewers_preserves_draft_and_completed_diagrams(page, store):
+    owner = {"ws": "workspace", "id": "owner"}
+    reviewer = store.save_agent(owner, {
+        "name": "Peer", "instructions": "Review", "model": "", "tools": [],
+    })["id"]
+    login(page, "workflows")
+    form = page.locator("#review-workflow")
+    add = form.get_by_role("button", name="Add reviewer")
+    remove = form.get_by_role("button", name="Remove last reviewer")
+    slots = form.locator("[name=parallel]")
+    for count in (1, 5):
+        expect(slots).to_have_count(3)
+        form.locator("textarea[name=text]").fill("Review patch")
+        slots.first.select_option(reviewer)
+        form.locator("[name=verify]").select_option("general")
+        if count == 1:
+            remove.click(timeout=3000)
+            remove.click()
+            expect(remove).to_be_disabled()
+        else:
+            slots.nth(1).select_option("general")
+            add.click()
+            add.click()
+            page.locator("#account-toggle").click()
+            page.locator("#locale").select_option("zh-CN")
+            expect(slots.nth(1)).to_have_value("general")
+            page.set_viewport_size({"width": 390, "height": 844})
+        expect(slots).to_have_count(count)
+        expect(slots.first).to_have_value(reviewer)
+        expect(form.locator("textarea[name=text]")).to_have_value("Review patch")
+        expect(form.locator("[name=verify]")).to_have_value("general")
+        assert form.evaluate("e=>e.scrollWidth<=e.clientWidth")
+        form.locator("[type=submit]").click()
+        chart = page.locator(".thread .review-flow")
+        expect(chart.locator("a")).to_have_count(count)
+        expect(chart.locator(".wf-caption")).to_contain_text(f"0 / {count}")
+        assert chart.evaluate("e=>e.scrollWidth<=e.clientWidth")
+        for i in range(count):
+            store.finish(store.claim(), "completed", f"answer {i}")
+        store.finish(store.claim(), "completed", "one result")
+        expect(chart.locator(".completed")).to_have_count(count + 1)
+        if count == 1:
+            original = page.url
+            page.locator("#workflows-link").click()
+    page.goto(original)
+    expect(page.locator(".thread .review-flow a")).to_have_count(1)
+
+
+def test_review_workflow_inline_verify_and_retry(page):
+    login(page, "workflows")
+    form = page.locator("#review-workflow")
+    expect(form.locator("[name=verification_criteria]")).to_have_count(0)
+    criteria = form.locator("[data-insert-verify]")
+    expect(criteria).to_have_accessible_name("Insert /verify", timeout=2200)
+    text = form.locator("[name=text]")
+    expect(text).to_have_attribute("maxlength", "11010")
+    expect(form).to_contain_text("automatically")
+    text.fill("Review the form")
+    form.locator("[name=parallel]").first.select_option("general")
+    form.locator("[name=verify]").select_option("general")
+    criteria.click()
+    expect(text).to_be_focused()
+    form.locator("[type=submit]").click()
+    expect(form.locator("#notice")).to_contain_text("1 to 1,000 characters", timeout=1800)
+    expect(text).to_have_value("Review the form\n/verify ")
+    criteria.click()
+    text.press_sequentially("Check <b>submit</b> and retry paths")
+    value = "Review the form\n/verify Check <b>submit</b> and retry paths"
+    form.get_by_role("button", name="Add reviewer").click()
+    form.get_by_role("button", name="Remove last reviewer").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(criteria).to_have_accessible_name("插入 /verify")
+    expect(text).to_have_value(value)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert form.evaluate("e => e.scrollWidth <= e.clientWidth")
+    endpoint = "**/api/workflows/review"
+    page.route(endpoint, lambda route: route.abort("failed"), times=2)
+    with page.expect_request(endpoint) as sent:
+        form.locator("[type=submit]").click()
+    body = sent.value.post_data_json
+    assert body["text"] == value and "verification_criteria" not in body
+    expect(page.locator("#notice")).to_be_visible()
+    page.reload()
+    expect(text).to_have_value(value)
+    with page.expect_request(endpoint) as retried:
+        form.locator("[type=submit]").click()
+    assert retried.value.post_data_json == body
+    expect(page.locator("#notice")).to_be_visible()
+    text.fill("Review the form\n/verify Confirm <b>saving</b>")
+    with page.expect_request(endpoint) as updated:
+        form.locator("[type=submit]").click()
+    assert updated.value.post_data_json["request_id"] != body["request_id"]
+    detail = page.locator("#verification-criteria")
+    detail.locator("summary").click()
+    expect(detail).to_contain_text("Confirm <b>saving</b>")
+    page.reload()
+    expect(detail).to_contain_text("Confirm <b>saving</b>")
+
+
+def test_review_workflow_node_instructions(page, store):
+    login(page, "workflows")
+    form = page.locator("#review-workflow")
+    form.locator("[name=text]").fill("Check this patch")
+    form.locator("[name=parallel]").first.select_option("general")
+    form.locator("[name=verify]").select_option("general")
+    notes = form.locator(".wf-node textarea")
+    expect(notes).to_have_count(4, timeout=2000)
+    values = ["Check <b>retries</b>", "Trace totals", "", "Look for omissions"]
+    for i, value in enumerate(values):
+        notes.nth(i).fill(value)
+    form.get_by_role("button", name="Add reviewer").click()
+    expect(notes.nth(3)).to_have_value("")
+    form.get_by_role("button", name="Remove last reviewer").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(form).to_contain_text("附加指令")
+    for i, value in enumerate(values):
+        expect(notes.nth(i)).to_have_value(value)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert form.evaluate("e => e.scrollWidth <= e.clientWidth")
+    expect(form.locator("[name=verification_criteria]")).to_have_count(0)
+    with page.expect_request("**/api/workflows/review") as sent:
+        form.locator("[type=submit]").click()
+    assert "verification_criteria" not in sent.value.post_data_json
+    expect(page.locator(".thread .review-flow a")).to_have_count(3)
+    page.reload()
+    expect(page.locator(".wf-instructions")).to_have_text([v for v in values if v])
+    for value in values:
+        run = store.claim()
+        assert value in run["instructions"]
+        store.finish(run, "completed", "Result")
+
+
+def test_assistant_markdown_in_thread(page, store):
+    task = enqueue(store, "## User input")
+    report = """## Findings
+
+**High** risk
+
+- Check `amount`
+
+| File | Result |
+| --- | --- |
+| ledger.py | Check |
+
+```python
+return x < y
+```
+[Source](https://example.org/review)
+
+<img src="/not-requested"> ![External](https://example.org/image.png)
+[Invalid](javascript:noop)"""
+    store.finish(store.claim(), "completed", report)
+    login(page, "thread/" + task["thread_id"])
+    body = page.locator("article.assistant .message-body")
+    expect(body.locator("h2")).to_have_text("Findings", timeout=2000)
+    expect(body.locator("strong")).to_have_text("High")
+    expect(body.locator("li code")).to_have_text("amount")
+    expect(body.locator("table td").first).to_have_text("ledger.py")
+    expect(body.locator("pre code")).to_contain_text("return x < y")
+    expect(body.locator("a")).to_have_attribute("href", "https://example.org/review")
+    expect(body.locator("img,script")).to_have_count(0)
+    expect(page.locator("article.user .message-body")).to_have_text("## User input")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert body.evaluate("e => e.scrollWidth <= e.clientWidth")

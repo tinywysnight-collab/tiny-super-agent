@@ -22,6 +22,10 @@ def dispatch_step() -> str:
     return _step.get()
 
 
+def dispatch_turn() -> str:
+    return _slot_turn.get()
+
+
 @asynccontextmanager
 async def substep(
     message: AIMessage, call_id: str, position: int, write_lock: asyncio.Lock | None = None
@@ -46,9 +50,13 @@ async def substep(
 
 
 class ToolBatch:
-    def __init__(self, readonly: set[str], serial: bool) -> None:
+    def __init__(
+        self, readonly: set[str], serial: bool, *, parallel_children: bool = False, child: bool = False
+    ) -> None:
         self.readonly = readonly
         self.serial = serial
+        self.parallel_children = parallel_children
+        self.child = child
         self.turns: dict[str, list[asyncio.Event]] = {}
         self.interrupted: dict[str, set[int]] = {}
 
@@ -56,9 +64,14 @@ class ToolBatch:
     async def slot(self, message: AIMessage, call_id: str, position: int) -> AsyncIterator[None]:
         calls = message.tool_calls
         ordinal = next(i for i, call in enumerate(calls) if call["id"] == call_id)
-        turn = str(message.id)
-        step = _step.set(f"turn-{position}/{ordinal}")
-        turn_tok = _slot_turn.set(turn)
+        # Each local child gets its own queue, even if its provider reuses a turn ID.
+        # Nested receipts wait only on their own siblings. The enclosing task still
+        # waits for preceding tasks when it returns to the parent's queue.
+        parent = _step.get() if self.child else ""
+        turn = f"{parent}/{message.id}" if parent else str(message.id)
+        prefix = f"{parent}/sub" if parent else "turn"
+        step = _step.set(f"{prefix}-{position}/{ordinal}")
+        turn_tok = _slot_turn.set(str(message.id))
         if self.serial or len(calls) == 1:
             prior = _predecessors.set(())
             try:
@@ -80,7 +93,8 @@ class ToolBatch:
         events = self.turns[turn]
         previous = _predecessors.set(tuple(events[:ordinal]))
         try:
-            if not all(call["name"] in self.readonly for call in calls):
+            child_pair = self.parallel_children and all(call["name"] == "task" for call in calls)
+            if not child_pair and not all(call["name"] in self.readonly for call in calls):
                 await before_receipt()
             yield
             await before_receipt()

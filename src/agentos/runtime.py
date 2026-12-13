@@ -451,20 +451,52 @@ class Worker:
         return self.model
 
     async def execute(self, run: Row) -> None:
+        if run.get("verification_origin"):
+            from .answer_verification import valid_retry
+
+            resume = (run.get("frozen_candidate") or {}).get("_resume")
+            if (not isinstance(self.model, ChatModel) or not resume or not valid_retry(resume)
+                    or resume["stage"] != run["verification_stage"] or run["candidates"]):
+                await asyncio.to_thread(self.store.finish, run, "failed", "verification_retry_unavailable")
+                return
+        if run.get("incomplete_reviews"):
+            await asyncio.to_thread(self.store.finish, run, "failed", "incomplete_reviews")
+            return
         model = await self.turn_model(run)
+        if run.get("synthesis_retry") and not isinstance(model, ChatModel):
+            await asyncio.to_thread(self.store.finish, run, "failed", "synthesis_unavailable")
+            return
         if run["candidates"]:
+            from . import model_recovery
+
+            scope = None
+            if isinstance(model, ChatModel):
+                scope = model_recovery.binding_scope(run, model.base, model.key)
+                if reason := await asyncio.to_thread(
+                    model_recovery.blocked, self.store, run, scope, "router"
+                ):
+                    await asyncio.to_thread(self.store.finish, run, "failed", reason)
+                    return
+            request_id = uid()
             await asyncio.to_thread(
                 self.store.trace,
                 run,
                 "model_request",
-                {"stage": "router", "model": run["model"]},
+                {"stage": "router", "model": run["model"], "request_id": request_id},
             )
-            reply = await model.route(
-                run["model"], run["route_prompt"], run["candidates"]
-            )
+            try:
+                reply = await model.route(run["model"], run["route_prompt"], run["candidates"])
+            except httpx.HTTPStatusError as exc:
+                if scope and (code := await asyncio.to_thread(
+                    model_recovery.open_cooldown, self.store, scope, exc
+                )):
+                    await asyncio.to_thread(self.store.finish, run, "failed", code)
+                    return
+                raise
             selected_id = reply.action.get("agent_id")
             agent = next((a for a in run["candidates"] if a["id"] == selected_id), None)
-            decision: Row = {"stage": "router", "action": "select", "selected_id": selected_id}
+            decision: Row = {"stage": "router", "action": "select", "selected_id": selected_id,
+                             "request_id": request_id}
             if agent:
                 decision.update(agent=agent["name"], version=agent["version"])
             await asyncio.to_thread(

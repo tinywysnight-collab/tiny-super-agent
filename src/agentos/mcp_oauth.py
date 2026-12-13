@@ -213,21 +213,30 @@ async def refresh(store: Store, srv: Row, member: str, grant: Row, revision: str
         },
     )
     updated.setdefault("refresh_token", grant["refresh_token"])
+    # A refresh may rotate tokens, but must not silently change receipt authority.
+    for key in ("scope", "login", "sub", "resource"):
+        if key in grant:
+            updated.setdefault(key, grant[key])
+        if key in updated and updated[key] != grant.get(key):
+            raise Problem(409, "mcp_connection_required")
 
     def commit() -> None:
         with store.connection(True) as db:
-            if not db.execute(
-                """UPDATE mcp_credentials SET secret=?,revision=?
-                 WHERE server=? AND member=? AND revision=?""",
-                (
-                    _cipher().encrypt(json.dumps(updated).encode()),
-                    uid(),
-                    srv["id"],
-                    member,
-                    revision,
-                ),
-            ).rowcount:
+            row = db.execute(
+                """SELECT c.secret FROM mcp_credentials c JOIN mcp_servers s ON s.id=c.server
+                   WHERE c.server=? AND c.member=? AND c.revision=? AND s.auth='oauth'
+                     AND s.ws=? AND s.url=? AND s.client_id IS ?""",
+                (srv["id"], member, revision, srv["ws"], srv["url"], srv["client_id"]),
+            ).fetchone()
+            if not row:
                 raise Problem(409, "mcp_connection_required")
+            # Another Worker may have already rotated this grant during the exchange.
+            if json.loads(_cipher().decrypt(row["secret"])) != grant:
+                return
+            db.execute(
+                "UPDATE mcp_credentials SET secret=? WHERE server=? AND member=? AND revision=?",
+                (_cipher().encrypt(json.dumps(updated).encode()), srv["id"], member, revision),
+            )
 
     await asyncio.to_thread(commit)
     return updated

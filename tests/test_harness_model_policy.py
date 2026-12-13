@@ -181,7 +181,6 @@ async def test_compact_turn_can_be_reopened_in_worker(workspace, monkeypatch):
                 "instructions": "Look up the records",
                 "tools": [entry["id"]],
                 "model_connection": connection["id"],
-                "history_budget_fraction": 0.4,
             },
         )
         .raise_for_status()

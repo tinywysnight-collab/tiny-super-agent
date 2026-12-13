@@ -150,12 +150,26 @@ def main():
             .json()
         )
         client.delete(prefix + "/credential").raise_for_status()
-        body = iter(
-            [
+        native = env.get("AGENTOS_NATIVE_HARNESS") == "1"
+        if native:
+            reads = [
+                instruction("read_file", {"file_path": "/skills/demo-brief/SKILL.md"}, "skill"),
+                instruction(
+                    "read_file",
+                    {"file_path": "/skills/demo-brief/references/closing.txt"},
+                    "ref",
+                ),
+            ]
+        else:
+            reads = [
                 instruction("read_skill", {"name": "demo-brief"}, "skill"),
                 instruction(
                     "read_skill", {"name": "demo-brief", "path": "references/closing.txt"}, "ref"
                 ),
+            ]
+        body = iter(
+            [
+                *reads,
                 instruction(tool["id"], {"repo": "demo/billing", "number": 17}, "pr"),
                 {"content": "Fix checkout totals. First edition closing."},
             ]
@@ -188,7 +202,8 @@ def main():
         detail = client.get("/api/threads/" + thread).raise_for_status().json()
         assert worker_a.pid != worker_b.pid and worker_b.poll() is None
         completed = [c for c in detail["calls"] if c["status"] == "completed"]
-        assert [c["name"] for c in completed] == ["read_skill", "read_skill", tool["id"]]
+        reader = "read_file" if native else "read_skill"
+        assert [c["name"] for c in completed] == [reader, reader, tool["id"]]
         assert (
             completed[-1]["remote_name"] == "read_pr"
             and completed[-1]["server_name"] == "Fixture GitHub"

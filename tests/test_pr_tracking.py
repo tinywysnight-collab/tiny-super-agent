@@ -173,7 +173,7 @@ async def test_takeover_and_approval_bind_distinct_members(tmp_path, monkeypatch
     from agentos.pr_tracking import GitHubPoller, save_sync_token, track
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "db", password="test"))
+    store = Store(Settings(tmp_path / "db", password="test", native_harness=True))
     store.initialize()
     owner = {"id": "owner", "username": "owner", "ws": "workspace"}
     store.add_member("bob", "test")
@@ -209,6 +209,7 @@ async def test_takeover_and_approval_bind_distinct_members(tmp_path, monkeypatch
         decide(store, bob, action["message"], "approve", "pr")
     review = store.claim()
     assert review["author"] == owner["id"] and review["approval_scope"]["destination"] == "thread"
+    assert review["verification_trigger"] == "approval"
     args = {"repo": "example/project", "number": 17}
     assert approved_tool(review["approval_scope"], {"github": True, "name": "read_diff"}, args)
     assert not approved_tool(

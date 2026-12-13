@@ -13,13 +13,18 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from .execution_log import execution_log, record
 from .metering import Usage, measure
 
+if TYPE_CHECKING:
+    from .review_workflow import Plan
+    from .workflow_routing import Request
+
 Row = dict[str, Any]
+VERIFICATION_CRITERIA_LIMIT = 1000
 TOOL_NAMES: tuple[str, ...] = ()
 RETIRED_TOOL_NAMES = ("weather", "github_readme")
 
@@ -36,7 +41,6 @@ class WeatherObservation:
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.tools, v.model,
                            (SELECT fallback FROM version_model_policy p WHERE p.agent=v.agent AND p.version=v.version) AS fallback_model_connection,
-                           COALESCE((SELECT history_fraction FROM version_model_policy p WHERE p.agent=v.agent AND p.version=v.version),0.8) AS history_budget_fraction,
                            COALESCE((SELECT reasoning_enabled FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),0) AS reasoning_enabled,
                            COALESCE((SELECT reasoning_effort FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),'medium') AS reasoning_effort,
                            COALESCE((SELECT api_compatibility FROM version_reasoning_policy rp WHERE rp.agent=v.agent AND rp.version=v.version),'openai') AS api_compatibility,
@@ -65,6 +69,8 @@ class Settings:
     password: str = ""
     default_model: str = "glm-5.4"
     secure_cookie: bool = False
+    native_harness: bool = False
+    high_risk_agents: tuple[str, ...] = ()
 
     @classmethod
     def environment(cls) -> "Settings":
@@ -74,6 +80,9 @@ class Settings:
             os.getenv("AGENTOS_PASSWORD", ""),
             os.getenv("AGENTOS_MODEL", "glm-5.4"),
             os.getenv("AGENTOS_HTTPS") == "1",
+            os.getenv("AGENTOS_NATIVE_HARNESS") == "1",
+            tuple(item.strip() for item in os.getenv("AGENTOS_HIGH_RISK_AGENTS", "").split(",")
+                  if item.strip()),
         )
 
 
@@ -91,6 +100,15 @@ def uid() -> str:
 def mcp_execution_member(run: Row) -> str:
     scope = run.get("approval_scope")
     return str(scope["approver"] if scope else run["author"])
+
+
+def approval_scope(db: sqlite3.Connection, run_id: str) -> Row | None:
+    scope = db.execute(
+        """SELECT a.message,a.destination,a.approver,p.repo,p.number FROM pr_approval_runs ar
+           JOIN pr_actions a ON a.message=ar.action JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
+        (run_id,),
+    ).fetchone()
+    return dict(scope) if scope else None
 
 
 def password_hash(password: str, salt: str) -> str:
@@ -171,10 +189,30 @@ def model_history(db: sqlite3.Connection, task: str, through_run: int) -> list[R
 
 
 def route_state(task: Row) -> Row:
+    launch = task.pop("launch_identity", None)
+    if launch:
+        task["workflow_launch"] = json.loads(launch)
     unassigned = task.pop("pending_selection")
     task["routing"] = bool(unassigned and task["status"] in ("queued", "running"))
     task["routing_failed"] = bool(unassigned and task["status"] == "failed")
     return task
+
+
+def _verification_criteria(
+    db: sqlite3.Connection, task: str, *, include_workflow: bool = True
+) -> str:
+    # Only workflow reviewers share a parent's criteria. Later ordinary turns on
+    # the verifier thread must not inherit the completed workflow's criteria.
+    row = db.execute(
+        """SELECT c.criteria FROM task_verification_criteria c
+           LEFT JOIN review_workflows w ON w.batch=c.origin_run
+           WHERE c.task=COALESCE((
+               SELECT l.parent_task FROM delegation_links l
+               JOIN review_workflows r ON r.batch=l.batch WHERE l.child_task=?
+           ), ?) AND (? OR w.batch IS NULL)""",
+        (task, task, include_workflow),
+    ).fetchone()
+    return str(row[0]) if row else ""
 
 
 class Store:
@@ -215,6 +253,10 @@ class Store:
             db.commit()
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
+            if "history_fraction" in {
+                c["name"] for c in db.execute("PRAGMA table_info(version_model_policy)")
+            }:
+                db.execute("ALTER TABLE version_model_policy DROP COLUMN history_fraction")
             if "body_digest" not in {c["name"] for c in db.execute("PRAGMA table_info(pr_publication_attempts)")}:
                 db.execute("ALTER TABLE pr_publication_attempts ADD COLUMN body_digest TEXT")
             if "created" not in {c["name"] for c in db.execute("PRAGMA table_info(messages)")}:
@@ -457,7 +499,6 @@ class Store:
                     raise Problem(422, "invalid_model_connection")
                 data = data | {"model": linked["model"], "model_connection": connection}
             fallback = data.get("fallback_model_connection", current["fallback_model_connection"] if current else None)
-            fraction = data.get("history_budget_fraction", current["history_budget_fraction"] if current else 0.8)
             reasoning_enabled = bool(data.get("reasoning_enabled", bool(current["reasoning_enabled"]) if current else False))
             reasoning_effort = str(data.get("reasoning_effort", current["reasoning_effort"] if current else "medium"))
             api_compatibility = str(data.get("api_compatibility", current["api_compatibility"] if current else "openai"))
@@ -511,7 +552,6 @@ class Store:
                     and limits == prior_limits
                     and current["model_connection"] == connection
                     and current["fallback_model_connection"] == fallback
-                    and current["history_budget_fraction"] == fraction
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
                     and current["api_compatibility"] == api_compatibility
@@ -547,7 +587,10 @@ class Store:
                     data["model"],
                 ),
             )
-            db.execute("INSERT INTO version_model_policy VALUES (?,?,?,?)", (agent_id, version, fallback, fraction))
+            db.execute(
+                "INSERT INTO version_model_policy(agent,version,fallback) VALUES (?,?,?)",
+                (agent_id, version, fallback),
+            )
             db.execute(
                 "INSERT INTO version_reasoning_policy VALUES (?,?,?,?,?)",
                 (agent_id, version, int(reasoning_enabled), reasoning_effort, api_compatibility),
@@ -576,30 +619,71 @@ class Store:
         transaction: sqlite3.Connection | None = None,
         consent: bool = False,
         reasoning_effort: str | None = None,
+        review_plan: "Plan | None" = None,
+        verification_criteria: str = "",
+        workflow: "Request | None" = None,
     ) -> Row:
+        from . import review_workflow
         from .model_connections import bind, resolve
 
+        if not isinstance(verification_criteria, str):
+            raise Problem(422, "invalid_verification_criteria")
+        verification_criteria = verification_criteria.strip()
+        if len(verification_criteria) > VERIFICATION_CRITERIA_LIMIT:
+            raise Problem(422, "invalid_verification_criteria")
         with (nullcontext(transaction) if transaction is not None else self.connection(True)) as db:
             old = db.execute(
-                """SELECT t.*,r.input FROM runs r JOIN tasks t ON t.id=r.task
-                   JOIN effective_task_members m ON m.task=t.id AND m.member=r.author
+                """SELECT t.*,r.input,r.id AS submitted_run,c.criteria AS submitted_criteria,
+                          m.member AS access,w.identity AS launch_identity,w.original
+                   FROM runs r JOIN tasks t ON t.id=r.task
+                   LEFT JOIN effective_task_members m ON m.task=t.id AND m.member=r.author
+                   LEFT JOIN workflow_launch_history w ON w.run=r.id
+                   LEFT JOIN task_verification_criteria c ON c.origin_run=r.id
                    WHERE r.ws=? AND r.author=? AND r.request_id=?""",
                 (user["ws"], user["id"], request_id),
             ).fetchone()
             if old:
+                previous = dict(old)
+                if not previous.pop("access"):
+                    raise Problem(404, "not_found")
+                previous.pop("submitted_run")
+                previous.pop("submitted_criteria")
+                original = previous.pop("original")
+                identity = previous.pop("launch_identity")
+                if identity or workflow:
+                    # A lost response must remain recoverable even after the catalog changes.
+                    if (not identity or not workflow or original != text or agent or thread
+                            or (old["submitted_criteria"] or "") != verification_criteria
+                            or reasoning_effort
+                            or not workflow.matches(json.loads(identity))):
+                        raise Problem(409, "request_conflict")
+                    previous.pop("input")
+                    previous["workflow_launch"] = json.loads(identity)
+                    return previous
                 if (
                     old["input"] != text
+                    or (old["submitted_criteria"] or "") != verification_criteria
+                    or review_workflow.snapshot(db, old["submitted_run"]) != review_plan
                     or (thread and thread != old["thread_id"])
                     or (agent and agent != old["agent_id"])
                 ):
                     raise Problem(409, "request_conflict")
-                return dict(old)
+                return previous
+            submitted = text
+            launch = assignment = None
+            if workflow:
+                if agent or thread or review_plan:
+                    raise Problem(422, "workflow_conflict")
+                if reasoning_effort:
+                    raise Problem(422, "workflow_unsupported_options")
+                launch, assignment, text = workflow.resolve(db, user["ws"])
+                agent = assignment.agent_id
             batch_question = None
             resumes_synthesis = False
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
             run = uid()
-            if not thread:
+            if not thread and review_plan is None and not workflow:
                 from .pr_actions import routing_target
                 target = routing_target(text)
                 if target:
@@ -622,6 +706,8 @@ class Store:
                 )
                 if task.pop("assignment_closed"):
                     raise Problem(409, "child_completed")
+                if verification_criteria:
+                    raise Problem(409, "request_conflict")
                 pending = task.pop("candidates")
                 if pending is not None:
                     mode = "automatic"
@@ -726,6 +812,17 @@ class Store:
                 "INSERT INTO runs(id,task,ws,author,request_id,input,state) VALUES (?,?,?,?,?,?,'queued')",
                 (run, task["id"], user["ws"], user["id"], request_id, text),
             )
+            # Later turns supersede private recovery data, never the active Worker's input.
+            db.execute(
+                """UPDATE run_harness_policy SET candidate=NULL WHERE candidate IS NOT NULL
+                   AND run IN (SELECT id FROM runs WHERE task=? AND state='completed')""",
+                (task["id"],),
+            )
+            if verification_criteria:
+                db.execute(
+                    "INSERT INTO task_verification_criteria(task,origin_run,criteria) VALUES (?,?,?)",
+                    (task["id"], run, verification_criteria),
+                )
             if reasoning_effort:
                 db.execute(
                     "INSERT INTO run_reasoning_overrides(run,reasoning_effort) VALUES (?,?)",
@@ -748,6 +845,14 @@ class Store:
                     (run, task["id"], json.dumps(options)),
                 )
             event: Row = {"mode": mode}
+            if launch:
+                task["workflow_launch"] = launch
+                db.execute(
+                    """INSERT INTO workflow_launches(task,run,definition,revision,method,original)
+                       VALUES (?,?,?,?,?,?)""",
+                    (task["id"], run, launch["id"], launch["revision"], launch["method"], submitted),
+                )
+                event.update(mode="workflow", workflow_launch=launch)
             if options:
                 event["candidates"] = [a["name"] for a in options]
             else:
@@ -760,6 +865,16 @@ class Store:
             if resumes_synthesis and batch_question:
                 event.update(mode="synthesis", dispatch_run=batch_question["batch"])
             record(db, run, "queued", event)
+            if review_plan is not None:
+                review_workflow.dispatch(db, task, run, text, review_plan, self.cfg.default_model)
+            elif assignment and assignment.start:
+                assignment.start(db, task, run, text, self.cfg.default_model)
+            if self.cfg.native_harness and (review_plan or (assignment and assignment.start)):
+                # Direct workflow dispatch has no Worker claim to pin its batch budget.
+                db.execute(
+                    "INSERT INTO run_harness_policy(run,enabled,sources) VALUES (?,1,'[]')",
+                    (run,),
+                )
             if batch_question:
                 from .delegation import publish_batch_question
 
@@ -825,8 +940,7 @@ class Store:
                         continue
                 return self._start(db, row, now)
 
-    @staticmethod
-    def _start(db: sqlite3.Connection, row: sqlite3.Row, now: float) -> Row:
+    def _start(self, db: sqlite3.Connection, row: sqlite3.Row, now: float) -> Row:
         from .delegation import accepted_results, repository_history
         from .model_connections import binding
 
@@ -859,9 +973,16 @@ class Store:
         ).fetchone()
         # Supplements queued during execution belong to a later run, even if their
         # message sequence precedes the assistant's published answer.
+        queued = db.execute(
+            """SELECT json_extract(data, '$.questions'),json_extract(data, '$.synthesis_retry'),
+                      json_extract(data, '$.verification_origin'),json_extract(data, '$.stage')
+               FROM run_events WHERE run=? AND kind='queued'""", (row["id"],),
+        ).fetchone()
+        retry = queued[1] if queued else None
+        origin = queued[2] if queued else None
         synthesis = db.execute(
             """SELECT r.id,r.seq FROM delegation_batches b JOIN runs r ON r.id=b.dispatch_run
-               WHERE b.synthesis_run=?""", (row["id"],),
+               WHERE b.synthesis_run=?""", (retry or origin or row["id"],),
         ).fetchone()
         # Earlier queued supplements can precede the synthetic run in the queue.
         # They remain ordinary turns and must not move the synthesis input cursor.
@@ -875,10 +996,6 @@ class Store:
                AND NOT EXISTS(SELECT 1 FROM delegation_questions q WHERE q.reply_run=r.id) ORDER BY m.seq""",
             (row["task"], through, checkpoint["input_seq"] if checkpoint else 0),
         )
-        forwarded = db.execute(
-            "SELECT json_extract(data, '$.questions') FROM run_events WHERE run=? AND kind='queued'",
-            (row["id"],),
-        ).fetchone()
         clarifications = db.execute(
             """SELECT q.interrupt_id,q.prompt,r.input AS answer FROM delegation_questions q
                JOIN runs r ON r.id=q.reply_run WHERE q.batch=? ORDER BY q.position""",
@@ -891,10 +1008,11 @@ class Store:
             history + [{"role": "user", "text": q["answer"]} for q in clarifications]
             if synthesis else repository_history(db, row["task"], through)
         )
-        return dict(row) | binding(db, row["id"], "router" if pending_route else "agent") | {
+        run = dict(row) | binding(db, row["id"], "router" if pending_route else "agent") | {
             "harness_limits": json.loads(row["harness_limits"]),
             "delegated_assignment": history[0]["text"] if synthesis is None and repositories is not None else None,
-            "forwarded_questions": json.loads(forwarded[0]) if forwarded and forwarded[0] else [],
+            "forwarded_questions": json.loads(queued[0]) if queued and queued[0] else [],
+            "synthesis_retry": retry,
             "dispatch_answers": {q["interrupt_id"]: q["answer"] for q in clarifications},
             "dispatch_clarifications": [{"prompt": q["prompt"], "answer": q["answer"]} for q in clarifications],
             "checkpoint_ref": json.loads(checkpoint["checkpoint_ref"]) if checkpoint else None,
@@ -904,9 +1022,7 @@ class Store:
             "engine_inputs": [dict(m) for m in inputs],
             "candidates": json.loads(pending_route["candidates"]) if pending_route else [],
             "route_prompt": pending_route["input"] if pending_route else None,
-            "approval_scope": (dict(scope) if (scope := db.execute("""SELECT a.message,a.destination,a.approver,p.repo,p.number FROM pr_approval_runs ar
-                JOIN pr_actions a ON a.message=ar.action JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
-                (row["id"],)).fetchone()) else None),
+            "approval_scope": approval_scope(db, row["id"]),
             "declined_mcp_server": (decline[0] if (decline := db.execute("""SELECT server FROM mcp_waits
                 WHERE question=? AND member=? AND task=? AND ?='Connection declined'""",
                 (checkpoint["question_id"] if checkpoint else None,row["author"],row["task"],row["input"])).fetchone()) else None),
@@ -927,6 +1043,19 @@ class Store:
             ] if synthesis else [],
             "repository_history": repositories,
         }
+        from . import review_workflow
+        from .batch_budget import attach
+        from .harness_policy import pin
+
+        if origin:
+            run.update(verification_origin=origin, verification_stage=queued[3])
+        attach(db, run)
+        pin(db, self.cfg, run)
+        review_workflow.attach(db, run)
+        run["verification_criteria"] = _verification_criteria(
+            db, run["task"], include_workflow=bool(run.get("review_stage"))
+        )
+        return run
 
     def bind_route(self, run: Row, agent: Row) -> bool:
         from .model_connections import bind, binding, resolve
@@ -944,6 +1073,9 @@ class Store:
             ).fetchone()
             run.update(binding(db, run["id"], "agent"), agent_id=agent["id"], version=agent["version"],
                        harness_limits=json.loads(limits["limits"]) if limits else {})
+            from .harness_policy import designate
+
+            designate(db, self.cfg, run)
             db.execute(
                 "UPDATE tasks SET agent_id=?,version=?,model=? WHERE id=?",
                 (
@@ -1038,6 +1170,16 @@ class Store:
                 publish_batch_question(db, run["id"])
             return True
 
+    def can_deliver(self, db: sqlite3.Connection, run: Row) -> bool:
+        """Check retained observations and membership under the publication write lock."""
+        from .evidence_access import evidence_available
+
+        member = db.execute(
+            "SELECT 1 FROM effective_task_members WHERE task=? AND member=?",
+            (run["task"], run["author"]),
+        ).fetchone()
+        return member is not None and evidence_available(self, run)
+
     def finish(
         self,
         run: Row,
@@ -1049,10 +1191,18 @@ class Store:
         interrupt_id: str | None = None,
         question_options: list[str] | None = None,
         partial_text: str | None = None,
+        collect_results: bool = False,
         auth_server: str | None = None,
         readme_origin: tuple[str, str] | None = None,
     ) -> None:
         with self.connection(True) as db:
+            if state == "completed" and run.get("verification_origin"):
+                from .verification_retry import can_publish
+
+                if not can_publish(self, db, run):
+                    state, text, checkpoint_ref = "failed", "source_unavailable", None
+            elif state == "completed" and run.get("native_harness") and not self.can_deliver(db, run):
+                state, text, checkpoint_ref = "failed", "source_unavailable", None
             changed = db.execute(
                 "UPDATE runs SET state=?,lease=NULL,lease_until=NULL WHERE id=? AND lease=? AND state='running' AND lease_until>?",
                 (state, run["id"], run["lease"], time.time()),
@@ -1061,12 +1211,24 @@ class Store:
                 return
             if checkpoint_ref is not None:
                 self._save_checkpoint(db, run, checkpoint_ref, checkpoint_input_seq, interrupt_id)
+            limit_detail = None
+            if state == "failed":
+                if run.get("native_harness") and not run.get("verification_origin"):
+                    from .evidence_harness import failure_limit
+
+                    limit_detail = failure_limit(db, run, text)
+                if text == "source_unavailable":
+                    partial_text = None
+                elif collect_results or limit_detail:
+                    from .delegation_evidence import partial_outcome
+
+                    partial_text = partial_outcome(self, db, run, partial_text, limit_detail)
             if partial_text is not None:
                 db.execute(
                     "INSERT INTO messages(task,run,role,text) VALUES (?,?,'assistant',?)",
                     (run["task"], run["id"], partial_text),
                 )
-            self._publish_outcome(db, run, state, text, question_options, readme_origin)
+            self._publish_outcome(db, run, state, text, question_options, readme_origin, limit_detail)
             if auth_server and state == "waiting":
                 db.execute("""INSERT INTO mcp_waits SELECT question_id,id,?,? FROM tasks WHERE id=?""",
                            (auth_server, mcp_execution_member(run), run["task"]))
@@ -1076,11 +1238,24 @@ class Store:
         db: sqlite3.Connection, run: Row, state: str, text: str,
         question_options: list[str] | None = None,
         readme_origin: tuple[str, str] | None = None,
+        limit_detail: Row | None = None,
     ) -> None:
         from .delegation import child_finished
 
+        # Only an explicitly recoverable latest result may retain the frozen inputs.
+        db.execute(
+            """UPDATE run_harness_policy SET candidate=CASE
+                 WHEN ?='completed' AND json_type(candidate,'$._retry')='object'
+                   AND NOT EXISTS (SELECT 1 FROM runs WHERE task=? AND seq>?)
+                   AND NOT EXISTS (SELECT 1 FROM delegated_tasks WHERE child_task=?)
+                 THEN json_remove(candidate,'$._resume') END
+               WHERE run=?""",
+            (state, run["task"], run["seq"], run["task"], run["id"]),
+        )
         event: Row = {"error": text} if state == "failed" else {}
         if state == "failed":
+            if limit_detail:
+                event["limit_detail"] = limit_detail
             # A failed synthesis can keep the parent's saved files and context;
             # its completed batch no longer owns a pending graph interrupt.
             db.execute(
@@ -1128,6 +1303,11 @@ class Store:
 
     def trace(self, run: Row, kind: str, data: Row) -> None:
         with self.connection(True) as db:
+            if kind == "model_request" and data.get("request_id") and db.execute(
+                """SELECT 1 FROM run_events WHERE run=? AND kind='model_request'
+                   AND json_extract(data,'$.request_id')=?""", (run["id"], data["request_id"]),
+            ).fetchone():
+                return
             if kind == "model_request" and run.get("connection_id"):
                 data = data | {"connection_id": run["connection_id"], "connection_name": run["connection_name"]}
             record(db, run["id"], kind, data)
@@ -1210,18 +1390,21 @@ class Store:
             )
             return [WeatherObservation(seq, city, json.loads(result)) for seq, city, result in rows]
 
-    def saved_tool_result(self, run: Row, call_id: str, path: str, lines: int) -> None:
+    def saved_tool_result(
+        self, run: Row, call_id: str, path: str, lines: int, *, model_turn: str | None = None
+    ) -> None:
         with self.connection(True) as db:
             if not self._holds_lease(db, run):
                 return
             source = db.execute(
-                "SELECT seq,name FROM tool_calls WHERE run=? AND call_id=? ORDER BY seq DESC LIMIT 1",
-                (run["id"], call_id),
+                """SELECT seq,name,model_turn FROM tool_calls WHERE run=? AND call_id=?
+                   AND (? IS NULL OR model_turn=?) ORDER BY seq DESC LIMIT 1""",
+                (run["id"], call_id, model_turn, model_turn),
             ).fetchone()
             if source:
                 record(db, run["id"], "tool_result_saved", {
                     "receipt": source["seq"], "name": source["name"], "id": call_id,
-                    "path": path, "lines": lines,
+                    "path": path, "lines": lines, "model_turn": source["model_turn"],
                 })
 
     def tool_call(
@@ -1238,11 +1421,17 @@ class Store:
         file_evidence: Row | None = None,
         reused_receipt: int | None = None,
         mutation_key: str | None = None,
+        duration_ms: int | None = None,
+        grant_revision: str | None = None,
     ) -> bool:
         with self.connection(True) as db:
             # Every physical call is metered. Only the current lease can deliver evidence.
             accepted = self._holds_lease(db, run)
             receipt_run = run["id"]
+            window = (
+                file_evidence if framework and file_evidence and accepted
+                and name == "read_shared_evidence" else {}
+            )
             if reused_receipt is not None:
                 if accepted:
                     record(db, receipt_run, "tool_result", {
@@ -1268,16 +1457,26 @@ class Store:
                         # A reclaimed answer can finish the same suspended delegation.
                         # Keep the stale event and count the model tool call only once.
                         db.execute(
-                            "UPDATE tool_calls SET status=? WHERE seq=?", (status, existing["seq"])
+                            "UPDATE tool_calls SET status=?,args=COALESCE(?,args) WHERE seq=?",
+                            (status, json.dumps(window) if window else None, existing["seq"]),
                         )
                         record(
                             db, receipt_run, "tool_result",
-                            {"name": name, "status": status, "receipt": existing["seq"]},
+                            {"name": name, "status": status, "receipt": existing["seq"]} | window,
                         )
                         return True
                     return accepted and existing["status"] != "superseded"
-            evidence: Row = {}
-            if framework and file_evidence and accepted:
+            evidence: Row = window
+            metadata: Row = {}
+            if status == "failed":
+                code = result.get("error") if isinstance(result, dict) else None
+                metadata["error"] = code if isinstance(code, str) and re.fullmatch(
+                    r"(?:mcp_(?:access_denied|request_failed|request_timeout|tool_failed|connection_required)"
+                    r"|tool_(?:failed|outcome_unknown|http_[0-9]{3})|source_unavailable)", code
+                ) else "tool_failed"
+            if duration_ms is not None:
+                metadata["duration_ms"] = duration_ms
+            if framework and file_evidence and accepted and not window:
                 source = db.execute(
                     """SELECT json_extract(e.data,'$.receipt') FROM run_events e
                        JOIN runs r ON r.id=e.run WHERE r.task=? AND e.kind='tool_result_saved'
@@ -1301,6 +1500,12 @@ class Store:
                     framework, "external_data", key,
                 ),
             )
+            if grant_revision and accepted and not framework and status == "completed":
+                db.execute(
+                    """INSERT INTO mcp_read_scopes(receipt,member,revision)
+                       SELECT ?,?,? FROM mcp_readonly_tools WHERE tool=?""",
+                    (cursor.lastrowid, mcp_execution_member(run), grant_revision, name),
+                )
 
             record(
                 db,
@@ -1309,7 +1514,7 @@ class Store:
                 {"name": name, "status": receipt_status, "receipt": cursor.lastrowid, "trust": "external_data",
                  "id": call_id, "model_turn": model_turn, "user_run": run["id"], "agent_version": run["version"]}
                 | ({"dispatch_key": key} if key else {})
-                | evidence | ({} if accepted else {"outcome": status}),
+                | metadata | evidence | ({} if accepted else {"outcome": status}),
             )
             return accepted
 
@@ -1331,10 +1536,13 @@ class Store:
                                WHERE r.task IN (SELECT tasks.id UNION ALL
                                    SELECT child_task FROM delegation_links WHERE parent_task=tasks.id)
                            ), tasks.created) AS last_activity_at,
-                           (SELECT text FROM messages WHERE task=tasks.id AND role='user' ORDER BY seq LIMIT 1) AS prompt,
+                           w.identity AS launch_identity,
+                           COALESCE(w.original,(SELECT text FROM messages WHERE task=tasks.id
+                               AND role='user' ORDER BY seq LIMIT 1)) AS prompt,
                            latest.text AS preview, reply.state AS preview_state,
                            EXISTS(SELECT 1 FROM pending_routes p WHERE p.task=tasks.id) AS pending_selection
                            FROM tasks JOIN agents a ON a.id=tasks.agent_id
+                           LEFT JOIN workflow_launch_history w ON w.task=tasks.id
                            JOIN task_members m ON m.task=tasks.id JOIN users creator ON creator.id=tasks.owner
                            LEFT JOIN messages latest ON latest.seq=(
                                SELECT MAX(seq) FROM messages WHERE task=tasks.id AND role='assistant')
@@ -1347,11 +1555,14 @@ class Store:
             ]
 
     def thread(self, user: Row, thread_id: str) -> Row:
+        from . import review_workflow, verification_retry
+
         with self.connection() as db:
             t = one(
                 db,
                 """SELECT t.*,EXISTS(SELECT 1 FROM pending_routes p WHERE p.task=t.id) AS pending_selection,
                           a.display_name AS agent_name, creator.username AS creator_name,
+                          w.identity AS launch_identity,
                           parent.thread_id AS parent_thread_id, caller.id AS caller_id,
                           caller.display_name AS caller_name,d.outcome_run IS NOT NULL AS assignment_closed,
                           COALESCE(rp.reasoning_enabled, 0) AS reasoning_enabled,
@@ -1364,6 +1575,7 @@ class Store:
                               AND json_extract(e.data,'$.question_id')=t.question_id
                           ) END AS question_options
                    FROM tasks t JOIN agents a ON a.id=t.agent_id
+                   LEFT JOIN workflow_launch_history w ON w.task=t.id
                    JOIN users creator ON creator.id=t.owner JOIN effective_task_members m ON m.task=t.id
                    LEFT JOIN delegated_tasks d ON d.child_task=t.id
                    LEFT JOIN delegation_batches b ON b.dispatch_run=d.batch
@@ -1379,9 +1591,11 @@ class Store:
                 (t["id"], t["owner"]),
             )
             messages = db.execute(
-                """SELECT m.seq,m.role,m.text,m.run,m.created,m.time_source,r.state AS run_state,
+                """SELECT m.seq,m.role,COALESCE(w.original,m.text) AS text,
+                          m.run,m.created,m.time_source,r.state AS run_state,
                           u.id AS author_id,u.username AS author_name
                    FROM messages m JOIN runs r ON m.run=r.id
+                   LEFT JOIN workflow_launch_history w ON w.run=m.run AND m.role='user'
                    LEFT JOIN users u ON m.role='user' AND u.id=r.author
                    WHERE m.task=? ORDER BY m.seq""",
                 (t["id"],),
@@ -1433,6 +1647,9 @@ class Store:
                 # The first user-role input to a child is supplied by its parent Agent.
                 history[0].update(author_id=None, author_agent_id=caller_id, author_name=caller_name)
             return route_state(t) | {
+                "workflow": review_workflow.describe(db, t, children),
+                **(verification_retry.action(self, db, user, t["id"]) if t["status"] == "completed" else {}),
+                "verification_criteria": _verification_criteria(db, t["id"]),
                 "assignment_closed": bool(t["assignment_closed"]),
                 "question_options": json.loads(t["question_options"] or "[]"),
                 "reasoning_enabled": bool(t["reasoning_enabled"]),

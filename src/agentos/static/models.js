@@ -29,9 +29,7 @@ export function modelPolicy(agent, catalog, t, esc) {
     effortOption("low", "effortLow") + effortOption("medium", "effortMedium") + effortOption("high", "effortHigh") + effortOption("max", "effortMax") +
     '</select></label><label>' +
     t("fallbackModel") + '<select name="fallback_model_connection"><option value="">' + t("noFallback") +
-    '</option>' + options.join("") + '</select></label><label>' + t("historyFraction") +
-    '<input required name="history_budget_fraction" type="number" min="0.001" max="1" step="any" value="' +
-    esc(agent?.history_budget_fraction ?? 0.8) + '"></label></details>';
+    '</option>' + options.join("") + '</select></label></details>';
 }
 
 export function modelPage(catalog, t, esc, icon) {

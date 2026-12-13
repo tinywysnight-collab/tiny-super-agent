@@ -1,5 +1,7 @@
 """Retry decisions for OpenAI-compatible model transports."""
 
+import hashlib
+import json
 import math
 import random
 import time
@@ -8,6 +10,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from .model_stream import StreamFailure
+from .store import Row, Store
 
 MAX_ATTEMPTS = 3
 RETRY_SECONDS = 30.0
@@ -65,15 +68,14 @@ def classify(exc: Exception, received_output: bool) -> tuple[str, str, bool]:
             if code in {"model_first_data_timeout", "model_stream_stalled"}
             else "transport"
         )
-        return kind, code, not received_output
+        return kind, code, exc.retryable if exc.retryable is not None else not received_output
     if isinstance(exc, httpx.TimeoutException):
         return "timeout", "model_timeout", not received_output
     return "transport", "model_transport_failed", not received_output
 
 
-def retry_delay(exc: Exception, attempt: int) -> float:
-    backoff = 0.5 * math.pow(2, attempt - 1)
-    delay = backoff
+def _retry_after(exc: Exception) -> float:
+    delay = 0.0
     if isinstance(exc, httpx.HTTPStatusError) and (
         value := exc.response.headers.get("Retry-After")
     ):
@@ -83,6 +85,48 @@ def retry_delay(exc: Exception, attempt: int) -> float:
             try:
                 delay = parsedate_to_datetime(value).timestamp() - time.time()
             except (TypeError, ValueError, OverflowError):
-                delay = backoff
-    minimum = max(backoff, delay) if math.isfinite(delay) else backoff
+                return 0.0
+    return delay if math.isfinite(delay) else 0.0
+
+
+def retry_delay(exc: Exception, attempt: int) -> float:
+    backoff = 0.5 * math.pow(2, attempt - 1)
+    delay = _retry_after(exc)
+    minimum = max(backoff, delay)
     return minimum + random.uniform(0.01, backoff / 2)
+
+
+def binding_scope(run: Row, url: str, key: str | None) -> str:
+    """Separate workspaces and immutable connection revisions, including env-only models."""
+    revision = run.get("revision")
+    binding = revision if revision is not None else [url, run["model"], key]
+    return hashlib.sha256(json.dumps([run["ws"], binding]).encode()).hexdigest()
+
+
+def open_cooldown(store: Store, scope: str, exc: Exception) -> str | None:
+    kind, code, _ = classify(exc, False)
+    if kind != "quota":
+        return None
+    until = time.time() + min(86400, max(300, _retry_after(exc)))
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO model_cooldowns(scope,reason,until) VALUES(?,?,?)
+               ON CONFLICT(scope) DO UPDATE SET reason=excluded.reason, until=excluded.until
+               WHERE excluded.until > model_cooldowns.until""",
+            (scope, code, until),
+        )
+    return code
+
+
+def blocked(store: Store, run: Row, scope: str, stage: str) -> str | None:
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT reason,until FROM model_cooldowns WHERE scope=? AND until>?",
+            (scope, time.time()),
+        ).fetchone()
+    if not row:
+        return None
+    store.trace(run, "model_cooldown", {
+        "stage": stage, "error": row["reason"], "retry_at": row["until"],
+    })
+    return str(row["reason"])

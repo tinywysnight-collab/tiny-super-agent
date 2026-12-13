@@ -142,11 +142,11 @@ def bound(store: Store, run: Row) -> list[Row]:
         ]
 
 
-def read(store: Store, run: Row, name: str, path: str) -> str:
+def read(store: Store, run: Row, name: str, path: str, release_version: int | None = None) -> str:
     with store.connection() as db:
         row = db.execute(
-            "SELECT s.files" + BOUND + " AND s.name=?",
-            (run["agent_id"], run["version"], run["ws"], name),
+            "SELECT s.files" + BOUND + " AND s.name=? AND (? IS NULL OR s.version=?)",
+            (run["agent_id"], run["version"], run["ws"], name, release_version, release_version),
         ).fetchone()
     if row:
         contents = json.loads(row["files"]).get(path)

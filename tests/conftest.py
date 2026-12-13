@@ -43,6 +43,10 @@ def conversation_requests(request, monkeypatch):
             body = json.loads(outgoing.content)
             last = body["messages"][-1]
             text, marker, _ = last["content"].partition(STATUS)
+            if not marker:
+                text, marker, _ = text.rpartition("[Budget: turn ")
+                if text and not text.endswith("\n\n"):
+                    return outgoing
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             return outgoing
         if not marker or last["role"] != "user":

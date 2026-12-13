@@ -176,7 +176,7 @@ async def test_hv2_02_visible_budget_every_turn_and_unverified_synthesis_clause(
         assert await Worker(workspace, ChatModel(http), None).once()
 
     assert workspace.thread(OWNER, thread)["status"] == "completed"
-    assert "[Budget: turn 0/36 (36 left) | input 0/1,500,000 (0%)]" in first_text
+    assert "[Budget: turn 0/64 (64 left) | input 0/1,500,000 (0%)]" in first_text
     assert first_text.startswith("Check system")
     assert "[Budget:" not in seen_sys[0]
     assert "Unverified / Low Confidence" in closing_seen
@@ -310,7 +310,7 @@ async def test_hv2_05_changing_status_keeps_the_request_prefix(
     assert len({json.dumps(body["tools"]) for body in bodies}) == 1
     for turn, body in enumerate(bodies):
         status = body["messages"][-1]
-        assert status["role"] == "user" and f"[Budget: turn {turn}/36" in status["content"]
+        assert status["role"] == "user" and f"[Budget: turn {turn}/64" in status["content"]
         assert not any("[Budget:" in m["content"] for m in body["messages"] if m["role"] == "tool")
     histories = [body["messages"][:-1] for body in bodies[1:]]
     for before, after in pairwise(histories):
@@ -461,14 +461,14 @@ def test_manifest_overflow_has_a_readable_window():
 
 
 @pytest.mark.asyncio
-async def test_semantic_compaction_keeps_exchanges_and_meters_usage():
+async def test_semantic_compaction_keeps_exchanges_and_meters_usage(workspace):
     from unittest.mock import Mock
 
     from langchain_core.messages import SystemMessage
 
     from agentos.deep_model import MeteredChatModel
 
-    store = Mock()
+    store = Mock(connection=workspace.connection)
     turns = [SystemMessage(content="S"), HumanMessage(content="Keep this instruction")]
     for i in range(4):
         ids = [f"{i}call{n}" for n in range(4)]
@@ -485,7 +485,7 @@ async def test_semantic_compaction_keeps_exchanges_and_meters_usage():
         )
 
         async def compact():
-            return await model._try_semantic_compaction(turns, 2, {"model": "sample"}, "https://test", {})
+            return await model._try_semantic_compaction(turns, 2, {"model": "sample", "ws": "workspace"}, "https://test", {})
 
         out = await compact()
         assert out[:2] == turns[:2] and out[3:] == turns[-10:]

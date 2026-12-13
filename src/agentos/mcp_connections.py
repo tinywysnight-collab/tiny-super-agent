@@ -1,23 +1,36 @@
 """Workspace-scoped remote tool discovery and personal execution credentials."""
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import InvalidToken
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
 
 from . import pending_writes
 from .pr_tracking import _cipher
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
+
+# HTTP 202 can finish the HTTP exchange while the associated RPC is still pending.
+RPC_TIMEOUT = timedelta(seconds=60)
+
+
+def _timed_out(error: BaseException) -> bool:
+    return isinstance(error, httpx.TimeoutException) or (
+        isinstance(error, McpError) and error.error.code == 408
+    )
 
 
 def endpoint(value: str) -> str:
@@ -40,7 +53,7 @@ async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSess
         async with (
             httpx.AsyncClient(headers=headers, timeout=30, follow_redirects=False) as http,
             streamable_http_client(url, http_client=http) as (read, write, _),
-            ClientSession(read, write) as client,
+            ClientSession(read, write, read_timeout_seconds=RPC_TIMEOUT) as client,
         ):
             initialized = await client.initialize()
             yield client, initialized.instructions
@@ -50,6 +63,8 @@ async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSess
             error = pending.pop()
             if isinstance(error, Problem):
                 raise error
+            if _timed_out(error):
+                raise Problem(504, "mcp_request_timeout") from exc
             if isinstance(error, BaseExceptionGroup):
                 pending.extend(error.exceptions)
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 403:
@@ -61,7 +76,7 @@ async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSess
 
 @dataclass
 class OpenSession:
-    identity: tuple[str, str, str]
+    identity: tuple[str, str, str, bytes]
     ready: asyncio.Future[ClientSession]
     stop: asyncio.Event
     owner: asyncio.Task[None]
@@ -84,7 +99,7 @@ class RunSessions:
     async def acquire(
         self, server_id: str, url: str, member: str, revision: str, token: str | None
     ) -> tuple[OpenSession, ClientSession, int | None]:
-        identity = (url, member, revision)
+        identity = (url, member, revision, hashlib.sha256((token or "").encode()).digest())
         to_close: OpenSession | None = None
         async with self.lock:
             previous = self.opened.get(server_id)
@@ -121,7 +136,7 @@ class RunSessions:
             await self._close(to_close)
         try:
             client = await asyncio.shield(item.ready)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.release(server_id, item, failed=True)
             raise
         if init_ms is not None:
@@ -195,6 +210,8 @@ async def execution_client(store: Store, run: Row, srv: Row, member: str, revisi
         raise
     except Exception as exc:
         failed = True
+        if _timed_out(exc):
+            raise Problem(504, "mcp_request_timeout") from exc
         if isinstance(exc, httpx.HTTPStatusError):
             if exc.response.status_code == 401:
                 raise Problem(409, "mcp_connection_required") from exc
@@ -244,6 +261,12 @@ def list_servers(store: Store, user: Row) -> list[Row]:
         ]
 
 
+def _publication_tool(github: object, name: str) -> bool:
+    # These adapter operations have durable publication effects even if discovery
+    # or a legacy catalog claims they are read-only.
+    return bool(github) and name in {"add_issue_comment", "post_comment"}
+
+
 def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row]:
     with store.connection() as db:
         rows = db.execute(
@@ -262,6 +285,7 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
                 description += f"\nUsage for {label}: {row['instructions']}"
             parameters = json.loads(row["schema"])
             definitions.append(dict(row) | {
+                "read_only": 0 if _publication_tool(row["github"], row["name"]) else row["read_only"],
                 "label": label,
                 "description": description,
                 "parameters": parameters,
@@ -270,20 +294,23 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
 
 
 def declared_readonly(tool: Row) -> bool:
-    annotations = tool.get("annotations") or {}
-    meta = tool.get("_meta") or tool.get("meta") or {}
-    for source in (tool, annotations, meta):
-        if isinstance(source, dict) and (
-            source.get("readOnlyHint") is True or source.get("read_only_hint") is True
-        ):
-            return True
-    return False
+    # An explicit negative or malformed declaration takes precedence over a
+    # conflicting hint. Some clients include unset optional fields as null.
+    hints = [
+        value
+        for source in (tool, tool.get("annotations"), tool.get("_meta"), tool.get("meta"))
+        if isinstance(source, dict)
+        for key in ("readOnlyHint", "read_only_hint")
+        if (value := source.get(key)) is not None
+    ]
+    return bool(hints) and all(value is True for value in hints)
 
 
 def replace_catalog(
     store: Store, server_id: str, tools: list[Row], guidance: str | None = None
 ) -> None:
     with store.connection(True) as db:
+        github = one(db, "SELECT github FROM mcp_servers WHERE id=?", (server_id,))["github"]
         db.execute(
             """INSERT INTO mcp_catalog_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
         )
@@ -307,7 +334,7 @@ def replace_catalog(
                     json.dumps(tool["inputSchema"]),
                 ),
             ).fetchone()
-            if declared_readonly(tool):
+            if declared_readonly(tool) and not _publication_tool(github, tool["name"]):
                 db.execute("INSERT INTO mcp_readonly_tools VALUES (?)", (row[0],))
 
 
@@ -348,6 +375,7 @@ def invalidate(
     *,
     revision: str | None = None,
     token: str | None = None,
+    original: Row | None = None,
 ) -> None:
     with store.connection(True) as db:
         row = db.execute(
@@ -355,11 +383,10 @@ def invalidate(
             (server_id, member),
         ).fetchone()
         if row and (
-            revision == row["revision"]
-            or (
-                token is not None
-                and json.loads(_cipher().decrypt(row["secret"])).get("access_token") == token
-            )
+            (revision is None or revision == row["revision"])
+            and token is not None
+            and (saved := json.loads(_cipher().decrypt(row["secret"]))).get("access_token") == token
+            and (original is None or original == saved)
         ):
             db.execute(
                 "DELETE FROM mcp_credentials WHERE server=? AND member=?", (server_id, member)
@@ -375,11 +402,18 @@ async def execution_grant(store: Store, srv: Row, member: str) -> tuple[str | No
 
         try:
             await refresh(store, srv, member, grant, revision)
-            grant, revision = await asyncio.to_thread(stored_grant, store, srv["id"], member)
         except Problem as exc:
-            if exc.code == "mcp_connection_required":
-                await asyncio.to_thread(invalidate, store, srv["id"], member, revision=revision)
-            raise
+            if exc.code != "mcp_connection_required":
+                raise
+            # A competing Worker may have already used a rotating refresh token.
+            # Discard only the stale grant and recheck the winner's revision below.
+            await asyncio.to_thread(
+                invalidate, store, srv["id"], member, revision=revision,
+                token=grant["access_token"], original=grant,
+            )
+        grant, current = await asyncio.to_thread(stored_grant, store, srv["id"], member)
+        if current != revision or grant.get("expires_at", float("inf")) <= time.time():
+            raise Problem(409, "mcp_connection_required")
     return str(grant["access_token"]), revision
 
 
@@ -416,7 +450,7 @@ async def backfill_readonly_catalog(store: Store, run: Row, remote: dict[str, Ro
                 while True:
                     page = await client.list_tools(cursor=cursor)
                     for item in page.tools:
-                        if declared_readonly(item.model_dump()):
+                        if declared_readonly(item.model_dump()) and not _publication_tool(srv["github"], item.name):
                             readonly_names.add(item.name)
                     cursor = page.nextCursor
                     if not cursor:
@@ -446,18 +480,59 @@ async def backfill_readonly_catalog(store: Store, run: Row, remote: dict[str, Ro
                 entry["read_only"] = int(entry["id"] in matched_ids)
 
 
+def _require_current_access(store: Store, run: Row, entry: Row, revision: str) -> None:
+    """Reject retired, downgraded or disconnected capabilities before dispatch."""
+    with store.connection() as db:
+        row = db.execute(
+            """SELECT s.github,s.auth,c.revision,ro.tool AS readonly
+               FROM mcp_tools t JOIN mcp_servers s ON t.server=s.id
+               LEFT JOIN mcp_readonly_tools ro ON ro.tool=t.id
+               LEFT JOIN mcp_credentials c ON c.server=s.id AND c.member=?
+               WHERE s.ws=? AND s.id=? AND t.id=? AND t.name=? AND t.active""",
+            (mcp_execution_member(run), run["ws"], entry["server"], entry["id"], entry["name"]),
+        ).fetchone()
+    if not row or (entry.get("read_only") and (
+        not row["readonly"] or _publication_tool(row["github"], entry["name"])
+    )):
+        raise Problem(403, "mcp_access_denied")
+    if revision != ("anonymous" if row["auth"] == "anonymous" else row["revision"]):
+        raise Problem(409, "mcp_connection_required")
+
+
+def missing_required(entry: Row, args: Row) -> list[str]:
+    """Check top-level JSON Schema presence only. Writes get dispatch keys from the platform."""
+    required = entry["parameters"].get("required")
+    if not isinstance(required, list):
+        return []
+    return [
+        key for key in required
+        if isinstance(key, str) and key not in args
+        and (entry.get("read_only") or key not in pending_writes.KEY_NAMES)
+    ]
+
+
+def safe_input_label(value: str) -> bool:
+    """Limit feedback to short non-sensitive identifiers, never arbitrary schema prose."""
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value)) and not re.search(
+        r"auth(?!or$)|bearer|token|secret|pass(word|wd|phrase|code)|pwd|credential|cookie|"
+        r"session|(api|access|private|signing|ssh|idempotency)key|signature|^(pat|jwt|pin|pass)$",
+        value.lower().replace("_", "").replace("-", ""),
+    )
+
+
 async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
     if entry["id"] not in run["tools"] or not entry["active"]:
         raise Problem(403, "invalid_tool")
     srv = await asyncio.to_thread(server, store, run["ws"], entry["server"])
-    member = mcp_execution_member(run)
-    token, revision = await execution_grant(store, srv, member)
     from .pr_actions import approved_tool
 
     if run.get("approval_scope") and not approved_tool(run["approval_scope"], entry, args):
         raise Problem(403, "action_outside_approval")
-    publication = bool(srv["github"] and entry["name"] in {"add_issue_comment", "post_comment"}
-                       and isinstance(args.get("body"), str))
+    if missing_required(entry, args):
+        raise Problem(422, "mcp_missing_required")
+    member = mcp_execution_member(run)
+    token, revision = await execution_grant(store, srv, member)
+    publication = _publication_tool(srv["github"], entry["name"]) and isinstance(args.get("body"), str)
     dispatch = None
     key = ""
     if publication or not entry.get("read_only"):
@@ -495,6 +570,11 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
     submitted = False
     try:
         async with execution_client(store, run, srv, member, revision, token) as client:
+            if run.get("native_harness"):
+                await asyncio.to_thread(_require_current_access, store, run, entry, revision)
+                if entry.get("read_only") and not publication:
+                    # The Worker gives each physical call a private bound run.
+                    run["read_grant_revision"] = revision
             if not publication and dispatch is not None:
                 reservation, prior = await asyncio.to_thread(dispatch.reserve, store, run, entry["id"])
                 if prior is not None:
@@ -512,10 +592,10 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
                 raise Problem(409, "tool_outcome_unknown") from exc
         if marker and (not submitted or exc.code in {"mcp_access_denied", "mcp_connection_required"}):
             await asyncio.to_thread(pr_publications.release_unsent, store, marker)
-        elif marker and exc.code == "mcp_request_failed":
+        elif marker and exc.code in {"mcp_request_failed", "mcp_request_timeout"}:
             return await reconcile()
         if exc.code == "mcp_connection_required":
-            await asyncio.to_thread(invalidate, store, srv["id"], member, token=token)
+            await asyncio.to_thread(invalidate, store, srv["id"], member, revision=revision, token=token)
         raise
     if reply.isError:
         if reservation:

@@ -232,7 +232,7 @@ async def test_question_answer_and_queued_context_survive_retry(
                 "agentos.deep_graph.ConversationMiddleware", lambda _: PatchToolCallsMiddleware()
             )
             prior_version.setattr(
-                "agentos.deep_graph.MeteredFilesystemMiddleware",
+                "agentos.deep_graph.OrderedFilesystem",
                 lambda backend, _, saved, **kwargs: FilesystemMiddleware(
                     backend=backend,
                     tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"],

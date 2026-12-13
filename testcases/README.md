@@ -4,12 +4,39 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| renew-evidence-and-replan-rejected-tools | [Evidence renewal and rejected tool proposals](renew-evidence-and-replan-rejected-tools.md) | CT-01 to CT-05, OAuth continuity, bounded correction, hard stops and exact initial assessment recovery |
+| preserve-mcp-disclosure-after-compaction | [MCP availability across history reduction](preserve-mcp-disclosure-after-compaction.md) | MC-01 to MC-03, retained operations, recovery, isolation, authorization and tool closure |
+| add-inline-verify-command | [Inline verification command](add-inline-verify-command.md) | VC-01 to VC-04, per-launch checks, command parsing, revision replacement and bilingual composers |
+| remove-native-grading-output-cap | [Native verification output limits](remove-native-grading-output-cap.md) | OC-01 to OC-03, generation settings, request tail, context reserve and provider length stops |
+| match-native-grading-turns | [Grading turns and main work](match-native-grading-turns.md) | MT-01 to MT-03, four-request minimum, final verdict, frozen allowances and live comparison |
+| separate-native-stage-budgets | [Native stage budgets](separate-native-stage-budgets.md) | SB-01 to SB-07, independent stage limits, cumulative usage, model reminders and safe delivery on failure |
+| stabilize-native-rubric-rechecks | [Native rubric rechecks](stabilize-native-rubric-rechecks.md) | RC-01 to RC-04, stable checklist references, compatible recovery, invalid lists and negative verdicts |
+| retry-native-verification-stages | [Retry a verification stage](retry-native-verification-stages.md) | VR-01 to VR-06, grading, correction, recheck, authorization, retained budgets and localized recovery |
+| improve-native-streaming-and-grading-diagnostics | [Native streams and grading diagnostics](improve-native-streaming-and-grading-diagnostics.md) | SG-01 to SG-06, long streams, deadlines, safe assessment history, recovery, revision budgets and channel timings |
+| handoff-native-evidence-ranges | [Native evidence transfer](handoff-native-evidence-ranges.md) | EH-01 to EH-04, exact positions, bounded passages, native counterevidence, access on recovery and localized counts |
+| stream-native-answer-revision | [Streaming answer revision](stream-native-answer-revision.md) | RV-01 to RV-05, a single recheck, timeout recovery, permissions, usage and Worker replacement |
+| retry-stalled-model-streams | [Stalled model streams](retry-stalled-model-streams.md) | ST-01 to ST-05, buffered retries, prior tool results, fallback, terminal boundaries and usage |
+| recover-native-grader-calls | [Native Grader recovery](recover-native-grader-calls.md) | GR-01 to GR-06, atomic rejection, metered correction, recovery and localized diagnostics |
+| share-agent-context-guidance | [Shared context guidance](share-agent-context-guidance.md) | CG-01 to CG-06, stable prompt prefixes, current balances, fallback, protected evidence, verdict-only closure and recovery |
+| scale-native-grader-budget | [Adaptive native grading](scale-native-grader-budget.md) | GB-01 to GB-05, main turns, frozen request ceilings, early verdicts, recovery and independent file batches |
+| use-native-grader-filesystem | [Native grader filesystem](use-native-grader-filesystem.md) | GF-01 to GF-07, isolated read-only tools, autonomous inspection, delivery checks, the four-request limit and correction |
+| enable-native-evidence-navigation | [Native evidence navigation](enable-native-evidence-navigation.md) | NV-01 to NV-06, positional evidence, partial assessment, section coverage, request limits and localized outcomes |
+| recover-required-grader-tools | [Required lookup recovery](recover-required-grader-tools.md) | RC-01 to RC-05, one metered retry, evidence continuity, access checks and bilingual diagnostics |
+| improve-native-evidence-verification | [Native evidence verification](improve-native-evidence-verification.md) | EV-01 to EV-10, corrected MCP calls, precise citations, merged passages, targeted repair and diagnostics |
+| optimize-native-task-execution | [Native task execution](optimize-native-task-execution.md) | NT-01 to NT-06, independent reads, private notes, replayable history, streaming rubric checks and recovery |
+| guide-native-review-rechecks | [Native review rechecks](guide-native-review-rechecks.md) | NR-01 to NR-04, reviewer decisions after rereads, bounded synthesis, phased evidence search and verdicts |
+| streamline-native-harness-context | [Native tool discovery and context](streamline-native-harness-context.md) | NC-01 to NC-05, bounded operation descriptions, execution receipts, evidence recovery, working notes and grading diagnostics |
+| improve-harness-context-efficiency | [Native context and input budget](improve-harness-context-efficiency.md) | CE-01 to CE-08, evidence access, summary streams, timeouts, shared budget admission, usage reconciliation and the matched PR review |
+| improve-harness-answer-verification | [Native answer verification](improve-harness-answer-verification.md) | AV-01 to AV-11, scoped counterevidence, feedback and correction, plan checks, criteria and recovery |
+| add-review-verification-workflow | [Review and verify](add-review-verification-workflow.md) | WF-01 to WF-07, adjustable reviewers, scoped instructions, recovery, the bilingual diagram and Markdown reports |
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| remove-grader-file-batch-cap | [Native grading file batches](remove-grader-file-batch-cap.md) | FB-01 to FB-03, count-independent admission, invalid operations and saved rechecks |
 | upgrade-agent-harness-v2 | [Harness v2](upgrade-agent-harness-v2.md) | HV2-01 to HV2-09, structured results, compaction and stable model history |
 | bound-review-evidence-loops | [Bounded evidence collection](bound-review-evidence-loops.md) | HAR-01 to HAR-56, productive reads, coverage and incomplete outputs |
 | fix-tool-receipt-ordering-deadlock | [Ordered tool receipts](fix-tool-receipt-ordering-deadlock.md) | ORD-01 to ORD-05, mixed readers and declined delegation recovery |

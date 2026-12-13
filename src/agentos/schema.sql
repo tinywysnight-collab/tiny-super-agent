@@ -30,10 +30,14 @@ CREATE TABLE IF NOT EXISTS tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS delegated_readme_findings(
     receipt INTEGER PRIMARY KEY REFERENCES tool_calls(seq), finding TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS model_cooldowns(
+    scope TEXT PRIMARY KEY, reason TEXT NOT NULL, until REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS model_calls(id TEXT NOT NULL, run TEXT NOT NULL REFERENCES runs(id), model TEXT NOT NULL, input INTEGER, output INTEGER, PRIMARY KEY(run,id));
 CREATE TABLE IF NOT EXISTS pending_routes(run TEXT PRIMARY KEY REFERENCES runs(id), task TEXT UNIQUE NOT NULL REFERENCES tasks(id), candidates TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_by_run ON run_events(run,seq);
+CREATE INDEX IF NOT EXISTS tool_calls_by_run ON tool_calls(run,name,status);
 CREATE INDEX IF NOT EXISTS runs_ready ON runs(state,seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task,seq);
 CREATE TABLE IF NOT EXISTS delegation_batches(
@@ -42,6 +46,56 @@ CREATE TABLE IF NOT EXISTS delegation_batches(
     synthesis_run TEXT UNIQUE REFERENCES runs(id)
 );
 CREATE INDEX IF NOT EXISTS delegation_by_parent ON delegation_batches(parent_task);
+CREATE TABLE IF NOT EXISTS workflow_definitions(
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces,
+    name_key TEXT NOT NULL,
+    current_revision INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(ws, name_key)
+);
+CREATE TABLE IF NOT EXISTS workflow_definition_revisions(
+    definition TEXT NOT NULL REFERENCES workflow_definitions,
+    revision INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    type TEXT NOT NULL,
+    configuration TEXT NOT NULL,
+    author TEXT NOT NULL REFERENCES users,
+    created REAL NOT NULL,
+    PRIMARY KEY(definition, revision)
+);
+CREATE TABLE IF NOT EXISTS workflow_launches(
+    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    run TEXT UNIQUE NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    definition TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    original TEXT NOT NULL,
+    FOREIGN KEY(definition,revision) REFERENCES workflow_definition_revisions(definition,revision)
+);
+CREATE VIEW IF NOT EXISTS workflow_launch_history AS
+    SELECT l.task,l.run,l.original,
+           json_object('id',l.definition,'name',r.name,'revision',l.revision,'method',l.method) AS identity
+      FROM workflow_launches l JOIN workflow_definition_revisions r
+        ON r.definition=l.definition AND r.revision=l.revision;
+CREATE TABLE IF NOT EXISTS review_workflows(
+    batch TEXT PRIMARY KEY REFERENCES delegation_batches(dispatch_run)
+);
+CREATE TABLE IF NOT EXISTS review_node_instructions(
+    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    instructions TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_verification_criteria(
+    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    origin_run TEXT UNIQUE NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    criteria TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_harness_policy(
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL, trigger TEXT, sources TEXT NOT NULL,
+    candidate TEXT
+);
 CREATE TABLE IF NOT EXISTS delegation_questions(
     question_id TEXT PRIMARY KEY,
     batch TEXT NOT NULL REFERENCES delegation_batches(dispatch_run),
@@ -119,6 +173,10 @@ CREATE TABLE IF NOT EXISTS mcp_tools(
 CREATE TABLE IF NOT EXISTS mcp_readonly_tools(
     tool TEXT PRIMARY KEY REFERENCES mcp_tools(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS mcp_read_scopes(
+    receipt INTEGER PRIMARY KEY REFERENCES tool_calls(seq) ON DELETE CASCADE,
+    member TEXT NOT NULL REFERENCES users, revision TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mcp_annotation_sync(
     server TEXT PRIMARY KEY REFERENCES mcp_servers(id) ON DELETE CASCADE
 );
@@ -190,7 +248,7 @@ CREATE TABLE IF NOT EXISTS model_context_windows(
 );
 CREATE TABLE IF NOT EXISTS version_model_policy(
     agent TEXT NOT NULL, version INTEGER NOT NULL, fallback TEXT REFERENCES model_connections,
-    history_fraction REAL NOT NULL, PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions
+    PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions
 );
 CREATE TABLE IF NOT EXISTS version_reasoning_policy(
     agent TEXT NOT NULL, version INTEGER NOT NULL,
