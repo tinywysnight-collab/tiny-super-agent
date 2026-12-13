@@ -10,6 +10,29 @@ export function modelSelector(agent, catalog, t, esc) {
     options.join("") + '</select>';
 }
 
+export function modelPolicy(agent, catalog, t, esc) {
+  const options = (catalog.model_connections || []).map(c =>
+    '<option value="' + esc(c.id) + '"' + (agent?.fallback_model_connection === c.id ? ' selected' : '') +
+    '>' + esc(c.name + " · " + c.model) + '</option>');
+  const compat = agent?.api_compatibility || "openai";
+  const enabled = Boolean(agent?.reasoning_enabled);
+  const effort = agent?.reasoning_effort || "medium";
+  const effortOption = (value, label) =>
+    '<option value="' + value + '"' + (effort === value ? ' selected' : '') + '>' + t(label) + '</option>';
+  return '<details class="panel"><summary>' + t("modelPolicy") + '</summary><label>' +
+    t("apiCompatibility") + '<select name="api_compatibility">' +
+    '<option value="openai"' + (compat === "openai" ? ' selected' : '') + '>' + t("apiCompatOpenai") + '</option>' +
+    '<option value="claude"' + (compat === "claude" ? ' selected' : '') + '>' + t("apiCompatClaude") + '</option>' +
+    '</select></label><label class="check"><input name="reasoning_enabled" type="checkbox"' +
+    (enabled ? ' checked' : '') + '>' + t("reasoningEnabled") + '</label><label>' +
+    t("reasoningEffort") + '<select name="reasoning_effort"' + (enabled ? '' : ' disabled') + '>' +
+    effortOption("low", "effortLow") + effortOption("medium", "effortMedium") +
+    effortOption("high", "effortHigh") + effortOption("max", "effortMax") +
+    '</select></label><label>' +
+    t("fallbackModel") + '<select name="fallback_model_connection"><option value="">' + t("noFallback") +
+    '</option>' + options.join("") + '</select></label></details>';
+}
+
 export function modelPage(catalog, t, esc, icon) {
   const field = (name, label, value, type = "text", required = true) =>
     '<label>' + t(label) + '<input type="' + type + '" name="' + name + '"' +
@@ -19,6 +42,8 @@ export function modelPage(catalog, t, esc, icon) {
   const form = (c = {}) => '<form class="model-connection" data-id="' + esc(c.id || "") + '">' +
     field("name", "name", c.name || "") + field("base_url", "modelUrl", c.base_url || "", "url") +
     field("model", "model", c.model || "") + field("api_key", c.configured ? "replaceModelKey" : "modelKey", "", "password", false) +
+    '<label>' + t("contextWindow") + '<input type="number" min="128" step="1" required name="context_window" value="' +
+    esc(c.context_window ?? 128000) + '"></label>' +
     '<details><summary>' + t("pricingOptional") + '</summary>' +
     field("input_rate", "ordinaryRate", c.input_rate ?? "", "number", false) +
     field("cached_rate", "cacheRate", c.cached_rate ?? "", "number", false) +

@@ -142,12 +142,14 @@ def bound(store: Store, run: Row) -> list[Row]:
         ]
 
 
-def read(store: Store, run: Row, name: str, path: str) -> str:
+def read(store: Store, run: Row, name: str, path: str, version: int | None = None) -> str:
+    query = "SELECT s.files" + BOUND + " AND s.name=?"
+    params: tuple[object, ...] = (run["agent_id"], run["version"], run["ws"], name)
+    if version is not None:
+        query += " AND s.version=?"
+        params = (*params, version)
     with store.connection() as db:
-        row = db.execute(
-            "SELECT s.files" + BOUND + " AND s.name=?",
-            (run["agent_id"], run["version"], run["ws"], name),
-        ).fetchone()
+        row = db.execute(query, params).fetchone()
     if row:
         contents = json.loads(row["files"]).get(path)
         if isinstance(contents, str):

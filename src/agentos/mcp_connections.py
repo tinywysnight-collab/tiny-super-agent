@@ -1,19 +1,33 @@
-"""Workspace-scoped remote tool discovery and personal execution credentials."""
+"""Workspace-scoped remote tool discovery, run-scoped session pooling, and personal credentials."""
 
 import asyncio
+import hashlib
 import json
+import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import InvalidToken
-from mcp import ClientSession
+from langgraph.errors import GraphBubbleUp
+from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from .pr_tracking import _cipher
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
+
+RPC_TIMEOUT = timedelta(seconds=30)
+
+
+def _timed_out(error: BaseException) -> bool:
+    return isinstance(error, (httpx.TimeoutException, TimeoutError)) or (
+        isinstance(error, McpError) and getattr(error.error, "code", None) in (408, -32001)
+    )
 
 
 def endpoint(value: str) -> str:
@@ -29,6 +43,27 @@ def endpoint(value: str) -> str:
     raise Problem(422, "invalid_mcp_url")
 
 
+def _translate_mcp_error(exc: Exception) -> Problem:
+    pending: list[BaseException] = [exc]
+    while pending:
+        error = pending.pop()
+        if isinstance(error, Problem):
+            return error
+        if _timed_out(error):
+            return Problem(504, "mcp_request_timeout")
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status == 401:
+                return Problem(409, "mcp_connection_required")
+            if status == 403:
+                return Problem(403, "mcp_access_denied")
+            if status in (400, 422):
+                return Problem(status, f"mcp_http_{status}")
+    return Problem(502, "mcp_request_failed")
+
+
 @asynccontextmanager
 async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSession, str | None]]:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -36,23 +71,153 @@ async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSess
         async with (
             httpx.AsyncClient(headers=headers, timeout=30, follow_redirects=False) as http,
             streamable_http_client(url, http_client=http) as (read, write, _),
-            ClientSession(read, write) as client,
+            ClientSession(read, write, read_timeout_seconds=RPC_TIMEOUT) as client,
         ):
             initialized = await client.initialize()
             yield client, initialized.instructions
     except Exception as exc:
-        pending: list[BaseException] = [exc]
-        while pending:
-            error = pending.pop()
-            if isinstance(error, Problem):
-                raise error
-            if isinstance(error, BaseExceptionGroup):
-                pending.extend(error.exceptions)
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 403:
-                raise Problem(403, "mcp_access_denied") from exc
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 401:
-                raise Problem(409, "mcp_connection_required") from exc
-        raise Problem(502, "mcp_request_failed") from exc
+        raise _translate_mcp_error(exc) from exc
+
+
+@dataclass
+class OpenSession:
+    identity: tuple[str, str, str, bytes]
+    ready: asyncio.Future[ClientSession]
+    stop: asyncio.Event
+    owner: asyncio.Task[None]
+    in_flight: int = 0
+    retired: bool = False
+
+
+class RunSessions:
+    def __init__(self) -> None:
+        self.opened: dict[str, OpenSession] = {}
+        self.lock = asyncio.Lock()
+
+    async def _close(self, item: OpenSession) -> None:
+        item.stop.set()
+        try:
+            await item.owner
+        except Exception:
+            logging.getLogger(__name__).debug("MCP session teardown failed", exc_info=True)
+
+    async def acquire(
+        self, server_id: str, url: str, member: str, revision: str, token: str | None
+    ) -> tuple[OpenSession, ClientSession, int | None]:
+        identity = (url, member, revision, hashlib.sha256((token or "").encode()).digest())
+        to_close: OpenSession | None = None
+        started = time.monotonic()
+        async with self.lock:
+            previous = self.opened.get(server_id)
+            if previous and previous.identity == identity and not previous.owner.done():
+                previous.in_flight += 1
+                item = previous
+                init_ms: int | None = None
+            else:
+                if previous:
+                    self.opened.pop(server_id, None)
+                    previous.retired = True
+                    if previous.in_flight == 0:
+                        to_close = previous
+                ready: asyncio.Future[ClientSession] = asyncio.get_running_loop().create_future()
+                stop = asyncio.Event()
+
+                async def own() -> None:
+                    try:
+                        async with session(url, token) as (client, _):
+                            ready.set_result(client)
+                            await stop.wait()
+                    except Exception as exc:
+                        if not ready.done():
+                            ready.set_exception(exc)
+                        else:
+                            raise
+
+                item = OpenSession(identity, ready, stop, asyncio.create_task(own()), in_flight=1)
+                self.opened[server_id] = item
+                init_ms = 0
+        if to_close is not None:
+            await self._close(to_close)
+        try:
+            client = await asyncio.shield(item.ready)
+        except (Exception, asyncio.CancelledError):
+            await self.release(server_id, item, failed=True)
+            raise
+        if init_ms is not None:
+            init_ms = round((time.monotonic() - started) * 1000)
+        return item, client, init_ms
+
+    async def release(self, server_id: str, item: OpenSession, *, failed: bool = False) -> None:
+        should_close = False
+        async with self.lock:
+            item.in_flight = max(0, item.in_flight - 1)
+            if failed:
+                item.retired = True
+                if self.opened.get(server_id) is item:
+                    self.opened.pop(server_id, None)
+            if item.retired and item.in_flight == 0:
+                should_close = True
+        if should_close:
+            await self._close(item)
+
+    async def close_server(self, server_id: str) -> None:
+        to_close: OpenSession | None = None
+        async with self.lock:
+            item = self.opened.pop(server_id, None)
+            if item:
+                item.retired = True
+                if item.in_flight == 0:
+                    to_close = item
+        if to_close is not None:
+            await self._close(to_close)
+
+
+_active_sessions: ContextVar[RunSessions | None] = ContextVar("run_mcp_sessions", default=None)
+
+
+@asynccontextmanager
+async def run_sessions() -> AsyncIterator[RunSessions]:
+    pool = RunSessions()
+    reset = _active_sessions.set(pool)
+    try:
+        yield pool
+    finally:
+        _active_sessions.reset(reset)
+        for server_id in list(pool.opened):
+            await pool.close_server(server_id)
+
+
+@asynccontextmanager
+async def execution_client(
+    store: Store, run: Row, srv: Row, member: str, revision: str, token: str | None
+) -> AsyncIterator[ClientSession]:
+    pool = _active_sessions.get()
+    if pool is None:
+        async with session(srv["url"], token) as (client, _):
+            yield client
+        return
+    handle, client, init_ms = await pool.acquire(srv["id"], srv["url"], member, revision, token)
+    if init_ms is not None:
+        await asyncio.to_thread(
+            store.trace, run, "mcp_initialize", {"server": srv["id"], "duration_ms": init_ms}
+        )
+    started = time.monotonic()
+    failed = False
+    try:
+        yield client
+    except (Problem, GraphBubbleUp):
+        raise
+    except Exception as exc:
+        failed = True
+        raise _translate_mcp_error(exc) from exc
+    finally:
+        await pool.release(srv["id"], handle, failed=failed)
+        await asyncio.to_thread(
+            store.trace,
+            run,
+            "mcp_operation",
+            {"server": srv["id"], "duration_ms": round((time.monotonic() - started) * 1000)},
+        )
 
 
 async def discover(url: str, token: str | None) -> tuple[list[Row], str | None]:
@@ -104,14 +269,16 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
         definitions = []
         for row in rows:
             label = f"{row['server_name']} · {row['name']}"
-            description = row["description"]
-            if row["instructions"]:
-                description += f"\nUsage for {label}: {row['instructions']}"
-            definitions.append(dict(row) | {
-                "label": label,
-                "description": description,
-                "parameters": json.loads(row["schema"]),
-            })
+            definitions.append(
+                dict(row)
+                | {
+                    "label": label,
+                    "description": row["description"],
+                    "mcp_usage": row["instructions"],
+                    "read_only": bool(row["read_only"]),
+                    "parameters": json.loads(row["schema"]),
+                }
+            )
         return definitions
 
 
@@ -127,16 +294,19 @@ def replace_catalog(
             db.execute("INSERT INTO mcp_server_guidance VALUES (?,?)", (server_id, guidance))
         db.execute("UPDATE mcp_tools SET active=0 WHERE server=?", (server_id,))
         for tool in tools:
+            read_only = int(bool((tool.get("annotations") or {}).get("readOnlyHint")))
             db.execute(
-                """INSERT INTO mcp_tools VALUES (?,?,?,?,?,1)
+                """INSERT INTO mcp_tools(id,server,name,description,schema,active,read_only)
+                VALUES (?,?,?,?,?,1,?)
                 ON CONFLICT(server,name) DO UPDATE SET description=excluded.description,
-                schema=excluded.schema,active=1""",
+                schema=excluded.schema,active=1,read_only=excluded.read_only""",
                 (
                     "mcp_" + uid(),
                     server_id,
                     tool["name"],
                     tool.get("description") or tool["name"],
                     json.dumps(tool["inputSchema"]),
+                    read_only,
                 ),
             )
 
@@ -165,7 +335,7 @@ def stored_grant(store: Store, server_id: str, member: str) -> tuple[Row, str]:
         ).fetchone()
     if row:
         try:
-            return json.loads(_cipher().decrypt(row["secret"])), row["revision"]
+            return json.loads(_cipher().decrypt(row["secret"])), str(row["revision"])
         except InvalidToken:
             pass
     raise Problem(409, "mcp_connection_required")
@@ -196,46 +366,84 @@ def invalidate(
             )
 
 
-async def token_for(store: Store, srv: Row, member: str) -> str | None:
+async def token_with_revision(store: Store, srv: Row, member: str) -> tuple[str | None, str]:
     if srv["auth"] == "anonymous":
-        return None
+        return None, "anonymous"
     grant, revision = await asyncio.to_thread(stored_grant, store, srv["id"], member)
     if grant.get("expires_at", float("inf")) <= time.time() + 15:
         from .mcp_oauth import refresh
 
         try:
             grant = await refresh(store, srv, member, grant, revision)
+            _, revision = await asyncio.to_thread(stored_grant, store, srv["id"], member)
         except Problem as exc:
             if exc.code == "mcp_connection_required":
                 await asyncio.to_thread(invalidate, store, srv["id"], member, revision=revision)
             raise
-    return str(grant["access_token"])
+    return str(grant["access_token"]), revision
 
 
-async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
+async def token_for(store: Store, srv: Row, member: str) -> str | None:
+    token, _ = await token_with_revision(store, srv, member)
+    return token
+
+
+async def invoke(
+    store: Store,
+    run: Row,
+    entry: Row,
+    args: Row,
+    *,
+    idempotency_key: str | None = None,
+    before_call: Callable[[], Awaitable[tuple[bool, object | None] | None]] | None = None,
+) -> object:
     if entry["id"] not in run["tools"] or not entry["active"]:
         raise Problem(403, "invalid_tool")
     srv = await asyncio.to_thread(server, store, run["ws"], entry["server"])
     member = mcp_execution_member(run)
-    token = await token_for(store, srv, member)
+    token, revision = await token_with_revision(store, srv, member)
+    meta = {"io.superagent/idempotency-key": idempotency_key} if idempotency_key else None
+    pub_action: int | None = None
     try:
-        async with session(srv["url"], token) as (client, _):
+        async with execution_client(store, run, srv, member, revision, token) as client:
+            if before_call is not None:
+                cached = await before_call()
+                if cached is not None:
+                    return cached[1]
             if run.get("approval_scope") and entry["name"] in {"add_issue_comment", "post_comment"}:
+                action_id = int(run["approval_scope"]["message"])
 
-                def reserve() -> None:
+                def reserve_pub() -> None:
                     with store.connection(True) as db:
                         if (
                             not store._holds_lease(db, run)
                             or not db.execute(
                                 "INSERT OR IGNORE INTO pr_publications VALUES (?)",
-                                (run["approval_scope"]["message"],),
+                                (action_id,),
                             ).rowcount
                         ):
                             raise Problem(409, "action_already_handled")
 
-                await asyncio.to_thread(reserve)
-            reply = await client.call_tool(entry["name"], args)
+                await asyncio.to_thread(reserve_pub)
+                pub_action = action_id
+            reply = await client.call_tool(
+                entry["name"],
+                args,
+                read_timeout_seconds=RPC_TIMEOUT,
+                meta=meta,
+            )
     except Problem as exc:
+        if pub_action is not None and exc.definite and exc.code in {
+            "mcp_connection_required",
+            "mcp_access_denied",
+            "mcp_http_400",
+            "mcp_http_422",
+        }:
+            def release_pub() -> None:
+                with store.connection(True) as db:
+                    db.execute("DELETE FROM pr_publications WHERE action=?", (pub_action,))
+
+            await asyncio.to_thread(release_pub)
         if exc.code == "mcp_connection_required":
             await asyncio.to_thread(invalidate, store, srv["id"], member, token=token)
         raise
@@ -253,8 +461,8 @@ async def invoke(store: Store, run: Row, entry: Row, args: Row) -> object:
             )
             for item in reply.content
         ):
-            raise Problem(403, "mcp_access_denied")
-        raise Problem(422, "mcp_tool_failed")
+            raise Problem(403, "mcp_access_denied", definite=bool(entry.get("read_only")))
+        raise Problem(422, "mcp_tool_failed", definite=False)
     return (
         reply.structuredContent
         if reply.structuredContent is not None

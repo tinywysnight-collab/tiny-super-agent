@@ -78,7 +78,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
                 one(
                     db,
                     """SELECT w.question FROM mcp_waits w JOIN tasks t ON t.id=w.task
-                    WHERE w.member=? AND w.server=? AND t.thread_id=? AND t.question_id=w.question
+                    WHERE w.member=? AND w.server=? AND t.thread_id=? AND t.status='waiting'
                     AND w.question=?""",
                     (user["id"], srv["id"], thread, question),
                 )

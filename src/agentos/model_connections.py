@@ -12,12 +12,15 @@ from pydantic import BaseModel, Field, SecretStr
 
 from .store import Problem, Row, Store, one
 
+DEFAULT_CONTEXT_WINDOW = 128000
+
 
 class ConnectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=180)
     base_url: str
     model: str = Field(min_length=1, max_length=180)
     api_key: SecretStr | None = None
+    context_window: int | None = Field(default=None, ge=128, le=10_000_000)
     default: bool = False
     input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cached_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -29,7 +32,8 @@ def catalog(db: sqlite3.Connection, ws: str) -> list[Row]:
         dict(row)
         for row in db.execute(
             """
-        SELECT c.id,v.name,v.base_url,v.model,p.input_rate,p.cached_rate,p.output_rate,v.secret IS NOT NULL AS configured,
+        SELECT c.id,v.name,v.base_url,v.model,COALESCE(v.context_window,128000) AS context_window,
+               p.input_rate,p.cached_rate,p.output_rate,v.secret IS NOT NULL AS configured,
                EXISTS(SELECT 1 FROM workspace_model_defaults d WHERE d.ws=c.ws
                       AND d.connection=c.id) AS is_default
         FROM model_connections c JOIN model_connection_revisions v ON v.revision=c.current_revision
@@ -40,36 +44,83 @@ def catalog(db: sqlite3.Connection, ws: str) -> list[Row]:
     ]
 
 
-def resolve(db: sqlite3.Connection, ws: str, default: str, agent: str | None = None) -> Row:
-    choice = db.execute(
-        """
+def resolve(
+    db: sqlite3.Connection,
+    ws: str,
+    default: str,
+    agent: str | None = None,
+    version: int | None = None,
+) -> Row:
+    choice = (
+        db.execute(
+            """
         SELECT v.model,m.connection FROM versions v JOIN agents a ON a.id=v.agent
         LEFT JOIN version_model_connections m USING(agent,version)
-        WHERE v.agent=? AND a.ws=? ORDER BY v.version DESC LIMIT 1""",
-        (agent, ws),
-    ).fetchone()
+        WHERE v.agent=? AND a.ws=? AND (? IS NULL OR v.version=?)
+        ORDER BY v.version DESC LIMIT 1""",
+            (agent, ws, version, version),
+        ).fetchone()
+        if agent is not None
+        else None
+    )
     conn = choice["connection"] if choice else None
     if choice and choice["model"] and not conn:
-        return {"model": choice["model"], "revision": None}
+        return {"model": choice["model"], "revision": None, "context_window": DEFAULT_CONTEXT_WINDOW}
     row = db.execute(
-        """SELECT v.model,v.revision FROM model_connections c
+        """SELECT v.model,v.revision,COALESCE(v.context_window,128000) AS context_window
+        FROM model_connections c
         JOIN model_connection_revisions v ON v.revision=c.current_revision
         WHERE c.ws=? AND c.id=COALESCE(?,(SELECT connection FROM workspace_model_defaults WHERE ws=?))""",
         (ws, conn, ws),
     ).fetchone()
-    return dict(row) if row else {"model": default, "revision": None}
+    return (
+        dict(row)
+        if row
+        else {"model": default, "revision": None, "context_window": DEFAULT_CONTEXT_WINDOW}
+    )
 
 
-def bind(db: sqlite3.Connection, run: str, stage: str, setting: Row) -> None:
+def bind(
+    db: sqlite3.Connection,
+    run: str,
+    stage: str,
+    setting: Row,
+    agent: str | None = None,
+    version: int | None = None,
+) -> None:
     db.execute(
-        "INSERT INTO run_model_bindings VALUES (?,?,?,?)",
+        "INSERT OR REPLACE INTO run_model_bindings VALUES (?,?,?,?)",
         (run, stage, setting["revision"], setting["model"]),
     )
+    fallback_stage = (
+        "fallback"
+        if stage == "agent"
+        else f"sub_fallback:{stage.removeprefix('sub:')}"
+        if stage.startswith("sub:")
+        else None
+    )
+    if fallback_stage is not None:
+        db.execute(
+            """INSERT OR REPLACE INTO run_model_bindings(run,stage,revision,model)
+               SELECT ?,?,v.revision,v.model
+               FROM runs r JOIN tasks t ON t.id=r.task
+               JOIN version_reasoning_policy p
+                 ON p.agent=COALESCE(?,t.agent_id)
+                AND p.version=COALESCE(
+                    ?,
+                    (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent=COALESCE(?,t.agent_id))
+                )
+               JOIN model_connections c ON c.id=p.fallback_connection AND c.ws=t.ws
+               JOIN model_connection_revisions v ON v.revision=c.current_revision
+               WHERE r.id=? AND v.revision IS NOT ?""",
+            (run, fallback_stage, agent, version, agent, run, setting["revision"]),
+        )
 
 
 def binding(db: sqlite3.Connection, run: str, stage: str) -> Row:
     row = db.execute(
-        """SELECT b.model,b.revision,v.name AS connection_name,v.connection AS connection_id
+        """SELECT b.model,b.revision,COALESCE(v.context_window,128000) AS context_window,
+                  v.name AS connection_name,v.connection AS connection_id
         FROM run_model_bindings b LEFT JOIN model_connection_revisions v USING(revision)
         WHERE b.run=? AND b.stage=?""",
         (run, stage),
@@ -100,6 +151,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
         return user
 
     @app.get("/api/model-connections")
+    @app.get("/api/models")
     def choices(user: Annotated[Row, Depends(auth)]) -> list[Row]:
         with store.connection() as db:
             return catalog(db, user["ws"])
@@ -107,6 +159,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
     def save(user: Row, body: ConnectionInput, cid: str | None) -> Row:
         from .pr_tracking import _cipher
 
+        window = body.context_window if body.context_window is not None else DEFAULT_CONTEXT_WINDOW
         base = body.base_url.rstrip("/")
         try:
             parsed = urlsplit(base)
@@ -137,20 +190,24 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             else:
                 old = one(
                     db,
-                    """SELECT v.secret,v.base_url,p.input_rate,p.cached_rate,p.output_rate FROM model_connections c
+                    """SELECT v.secret,v.base_url,COALESCE(v.context_window,128000) AS context_window,
+                              p.input_rate,p.cached_rate,p.output_rate
+                    FROM model_connections c
                     JOIN model_connection_revisions v ON v.revision=c.current_revision
                     LEFT JOIN model_revision_prices p ON p.revision=v.revision
                     WHERE c.id=? AND c.ws=?""",
                     (cid, ws),
                 )
+                if "context_window" not in body.model_fields_set:
+                    window = old["context_window"]
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if body.api_key is None and old["base_url"] == base:
                     secret = old["secret"]
             rev = db.execute(
-                """INSERT INTO model_connection_revisions(connection,name,base_url,model,secret)
-                VALUES (?,?,?,?,?) RETURNING revision""",
-                (cid, body.name, base, body.model, secret),
+                """INSERT INTO model_connection_revisions(connection,name,base_url,model,secret,context_window)
+                VALUES (?,?,?,?,?,?) RETURNING revision""",
+                (cid, body.name, base, body.model, secret, window),
             ).fetchone()[0]
             db.execute(
                 "INSERT INTO model_revision_prices VALUES (:revision,:input_rate,:cached_rate,:output_rate)",

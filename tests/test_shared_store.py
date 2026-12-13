@@ -107,6 +107,7 @@ def test_upgrade_preserves_private_history_and_submission_ids(tmp_path):
     store.initialize()
     # Restore the original single-user layout before seeding a completed run.
     with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("ALTER TABLE tasks DROP COLUMN rubric")
         db.execute("DROP TABLE messages")
         db.execute("""CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
                    run TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, text TEXT NOT NULL)""")

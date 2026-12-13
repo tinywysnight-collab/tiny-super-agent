@@ -232,7 +232,7 @@ async def rpc(mode: str, request: Request):
     key = request.headers.get("authorization", "").removeprefix("Bearer ")
     who = (
         "anonymous"
-        if mode == "anonymous" or mode in prefixes
+        if mode in {"anonymous", "large-catalog"} or mode in prefixes
         else tokens.get(key)
         if mode == "bearer"
         else grants.get(key)
@@ -256,8 +256,63 @@ async def rpc(mode: str, request: Request):
         }
         if prefixes.get(mode):
             result["instructions"] = f"For numeric product IDs use prefix {prefixes[mode]} on this server."
+        elif mode == "large-catalog":
+            result["instructions"] = "Always pass valid item_id strings on LargeCatalog."
+    elif method == "tools/list" and mode == "large-catalog":
+        tools = []
+        for idx in range(8):
+            tools.append(
+                {
+                    "name": f"read_item_{idx}",
+                    "description": f"Read item {idx} details",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "item_id": {"type": "string"},
+                            "simulate": {"type": "string"},
+                        },
+                        "required": ["item_id"],
+                    },
+                }
+            )
+        for idx in range(4):
+            tools.append(
+                {
+                    "name": f"write_item_{idx}",
+                    "description": f"Mutate item {idx} state",
+                    "annotations": {"readOnlyHint": False},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "item_id": {"type": "string"},
+                            "payload": {"type": "string"},
+                            "simulate": {"type": "string"},
+                        },
+                        "required": ["item_id", "payload"],
+                    },
+                }
+            )
+        result = {"tools": tools}
+    elif method == "tools/call" and mode == "large-catalog":
+        args = params.get("arguments", {})
+        meta = params.get("_meta")
+        ledger.append({"server": mode, "tool": params["name"], "args": args, "meta": meta})
+        sim = args.get("simulate")
+        if sim == "timeout":
+            import asyncio
+
+            await asyncio.sleep(2.0)
+        if sim == "error":
+            result = {"isError": True, "content": [{"type": "text", "text": "Upstream read failed"}]}
+        else:
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": f"ok:{params['name']}:{args.get('item_id')}"}],
+            }
     elif method == "tools/list" and mode in prefixes:
         result = {"tools": [{"name": "lookup_stock", "description": f"Look up stock in Warehouse {mode.title()}",
+                             "annotations": {"readOnlyHint": True},
                              "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}},
                                              "required": ["code"]}}]}
     elif method == "tools/call" and mode in prefixes:
@@ -269,11 +324,13 @@ async def rpc(mode: str, request: Request):
     elif method == "tools/list":
         names = ["read_pr", "read_diff", "post_comment", "merge_pull_request", *extra_tools]
         i = int(params.get("cursor", 0))
+        is_read = names[i].startswith("read_")
         result = {
             "tools": [
                 {
                     "name": names[i],
                     "description": names[i].replace("_", " "),
+                    "annotations": {"readOnlyHint": is_read},
                     "inputSchema": {
                         "type": "object",
                         "properties": {

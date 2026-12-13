@@ -44,9 +44,15 @@ async def test_model_receives_tool_specific_guidance(tmp_path, graph):
     assert "github_readme" not in definitions
 
 
-def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
+async def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
+    from agentos.deep_graph import _business_tool
+    from agentos.deep_model import MeteredChatModel
+
     store = Store(Settings(tmp_path / "db", password="test"))
     store.initialize()
+    user = {"ws": "workspace", "id": "owner"}
+    store.enqueue(user, "Check stock", "refresh-1", agent="general")
+    run = store.claim()
     with store.connection(True) as db:
         for name in ["East", "West"]:
             db.execute(
@@ -54,16 +60,35 @@ def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
                 (name, "workspace", name, "http://localhost/" + name, "anonymous", 0, "", None, ""),
             )
     definition = {"name": "stock", "inputSchema": {"type": "object"}, "description": "Stock lookup"}
+    definition_b = {"name": "quote", "inputSchema": {"type": "object"}, "description": "Quote lookup"}
     mcp.replace_catalog(store, "West", [definition])
+
+    async def noop(*_args):
+        return {}
+
     for hint in ["Use E-17", "Use NEW-17", None]:
-        mcp.replace_catalog(store, "East", [definition], hint)
-        east, west = mcp.catalog(store, "workspace")
-        assert west["description"] == "Stock lookup"
-        assert "Stock lookup" in east["description"]
+        mcp.replace_catalog(store, "East", [definition, definition_b], hint)
+        entries = mcp.catalog(store, "workspace")
+        east_tools = [e for e in entries if e["server"] == "East"]
+        (west,) = [e for e in entries if e["server"] == "West"]
+        assert west["description"] == "Stock lookup" and west["mcp_usage"] is None
+        assert all(e["description"] == "Stock lookup" or e["description"] == "Quote lookup" for e in east_tools)
+        assert all(e["mcp_usage"] == hint for e in east_tools)
+        async with httpx.AsyncClient() as http:
+            model = MeteredChatModel(
+                http=http,
+                base_url="http://localhost/v1",
+                api_key=None,
+                model_name="glm-5.4",
+                store=store,
+                run=run,
+            )
+            bound = model.bind_tools([_business_tool(e["id"], e, noop) for e in entries])
+        bound_descs = [t["function"]["description"] for t in bound.kwargs["tools"]]
         if hint:
-            assert hint in east["description"] and "East" in east["description"]
+            assert sum(f"Usage for all tools on East: {hint}" in d for d in bound_descs) == 1
         else:
-            assert east["description"] == "Stock lookup"
+            assert all("Usage for all tools on East:" not in d for d in bound_descs)
 
 
 def test_fixture_merge_authority_and_state():

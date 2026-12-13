@@ -4,12 +4,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from demo_tools import Adapter
+from demo_tools import Adapter, WeatherObservation
 from fastapi.testclient import TestClient
 
 from agentos.api import create_app
 from agentos.runtime import ModelReply, Worker
-from agentos.store import Settings, Store, WeatherObservation
+from agentos.store import Settings, Store
 
 pytestmark = pytest.mark.usefixtures("demo_tools")
 

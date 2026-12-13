@@ -4,18 +4,17 @@ import asyncio
 import json
 import logging
 import os
-import re
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlsplit
 
 import httpx
 
-from .store import Problem, Row, Store, WeatherObservation, uid
+from . import model_recovery
+from .store import Problem, Row, Store, uid
 from .worker_plugins import WorkerPlugins
 
 LOG = logging.getLogger(__name__)
@@ -25,128 +24,6 @@ TOOL_PARAMS = {
         "Ask for a missing input. End the current run and wait for the user's answer.",
     ),
 }
-
-
-# Match whole URLs first so paths inside unrelated URLs never become owner/repo references.
-REPOSITORY = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+"
-REFERENCES = re.compile(
-    r"(?:https?://|(?<![a-zA-Z0-9_.-])github\.com/)[^\s<>\[\]()`，。！？、；]+"
-    rf"|(?<![a-zA-Z0-9_./\\:@%-]){REPOSITORY}(?![a-zA-Z0-9_./\\%-])",
-    re.IGNORECASE,
-)
-REPOSITORY_PREFIX = re.compile(
-    r"(?:\brepo(?:sitory)?(?:\s+to)?|仓库|\breadme(?:\s+(?:for|of|from|in))?|\bswitch to|切换到)"
-    r"\s*[:：]?\s*$",
-    re.IGNORECASE,
-)
-FILE_PREFIX = re.compile(
-    r"(?:\bfile|\bpath|\bdirectory|文件|路径|目录|"
-    r"\b(?:this|that|current|same|original)\s+repo(?:sitory)?|"
-    r"(?:当前|原来?|同一[个個]?|这个|刚才)的?仓库)\s*[:：]?\s*`?$",
-    re.IGNORECASE,
-)
-REPOSITORY_SUFFIX = re.compile(
-    r"^`?\s*(?:['’]s\s+|的\s*)?(?:readme\b|repository\b|仓库)", re.IGNORECASE
-)
-
-
-def repository_id(value: str) -> str:
-    repo = value.strip().rstrip("/")
-    if "://" in repo:
-        address = urlsplit(repo)
-        if address.scheme != "https" or address.netloc.lower() != "github.com":
-            raise ValueError("invalid_repository")
-        repo = address.path.strip("/")
-    repo = repo.removesuffix(".git")
-    if not re.fullmatch(REPOSITORY, repo) or repo.split("/")[1] in (".", ".."):
-        raise ValueError("invalid_repository")
-    return repo.lower()
-
-
-def repository_mentions(text: str, has_target: bool = False) -> set[str]:
-    # With a repository in scope, a relative path alone in follow-up prose is
-    # ambiguous. A URL, a bare target, or an explicit repository request selects it.
-    groups: list[set[str]] = []
-    named_groups: list[set[str]] = []
-    leading_text = ""
-    previous_end = 0
-    for match in REFERENCES.finditer(text):
-        ref = match.group().rstrip(".,;:!?'\"")
-        if ref.lower().startswith("github.com/"):
-            ref = "https://" + ref
-        is_url = "://" in ref
-        if is_url:
-            if REPOSITORY_SUFFIX.match(text[match.end() :]):
-                ref = re.sub(r"['’]s$", "", ref)
-            try:
-                url = urlsplit(ref)
-            except ValueError:
-                continue
-            if url.netloc.lower() != "github.com":
-                continue
-            ref = "/".join(url.path.strip("/").split("/")[:2])
-        elif FILE_PREFIX.search(text[: match.start()]):
-            continue
-        try:
-            repo = repository_id(ref)
-        except ValueError:
-            continue
-        separator = text[previous_end : match.start()].strip(" \t\n`")
-        if not groups:
-            leading_text = separator
-        if not groups or not re.search(
-            r"^(?:[,，、]\s*)?(?:and|vs\.?|with|和|与|以及)?$|\bcompare (?:it )?with$",
-            separator,
-            re.IGNORECASE,
-        ):
-            groups.append(set())
-        groups[-1].add(repo)
-        if (
-            is_url
-            or REPOSITORY_PREFIX.search(separator)
-            or REPOSITORY_SUFFIX.match(text[match.end() :])
-            or (
-                not has_target
-                and (not separator or re.search(r"(?:\bread|读取?)\s*$", separator, re.IGNORECASE))
-            )
-        ):
-            named_groups.append(groups[-1])
-        previous_end = match.end()
-    if named_groups:
-        return set().union(*named_groups)
-    if groups and not has_target:
-        return groups[0]
-    # A bare target or comparison list can select repositories. A plain request
-    # to read a relative path stays within the current repository.
-    if (
-        len(groups) == 1
-        and not text[previous_end:].strip(" \t\n`.,!?，。！？")
-        and (
-            not leading_text
-            or (
-                len(groups[0]) > 1
-                and leading_text.casefold() in ("compare", "对比", "比较", "请对比", "请比较")
-            )
-        )
-    ):
-        return groups[0]
-    return set()
-
-
-def requested_repositories(history: list[Row]) -> set[str]:
-    repositories: set[str] = set()
-    for message in history:
-        if message["role"] == "user":
-            repositories = repository_mentions(message["text"], bool(repositories)) or repositories
-    return repositories
-
-
-def weather_location(value: str) -> tuple[str, str]:
-    city, _, region = value.replace("，", ",").partition(",")
-    return city.strip(), region.strip()
-
-
-type WeatherLookup = Callable[[str, list[WeatherObservation]], Awaitable[tuple[Row, int | None]]]
 
 
 class Adapter:
@@ -203,6 +80,8 @@ class ChatModel:
         keyfile = Path(os.getenv("AGENTOS_MODEL_KEY_FILE", ".secrets/zai-key"))
         if not self.key and keyfile.is_file():
             self.key = keyfile.read_text().strip()
+        self.default_base = self.base
+        self.default_key = self.key
 
     async def route(self, model: str, text: str, agents: list[Row]) -> ModelReply:
         catalog = [
@@ -391,12 +270,9 @@ class Worker:
         self,
         store: Store,
         model: Model,
-        tool: Callable[[str, Row], Awaitable[object]],
-        *,
-        weather_lookup: WeatherLookup | None = None,
+        tool: Callable[[str, Row], Awaitable[object]] | None,
     ):
         self.store, self.model, self.tool = store, model, tool
-        self.weather_lookup = weather_lookup
 
     async def heartbeat(self, run: Row) -> None:
         while True:
@@ -451,15 +327,38 @@ class Worker:
     async def execute(self, run: Row) -> None:
         model = await self.turn_model(run)
         if run["candidates"]:
+            router_scope = (
+                model_recovery.binding_scope(run, model.base, model.key)
+                if isinstance(model, ChatModel)
+                else None
+            )
+            if router_scope is not None:
+                cooled = await asyncio.to_thread(
+                    model_recovery.blocked, self.store, run, router_scope, "router"
+                )
+                if cooled is not None:
+                    await asyncio.to_thread(self.store.finish, run, "failed", cooled)
+                    return
             await asyncio.to_thread(
                 self.store.trace,
                 run,
                 "model_request",
                 {"stage": "router", "model": run["model"]},
             )
-            reply = await model.route(
-                run["model"], run["route_prompt"], run["candidates"]
-            )
+            try:
+                reply = await model.route(
+                    run["model"], run["route_prompt"], run["candidates"]
+                )
+            except httpx.HTTPError as exc:
+                if router_scope is not None:
+                    kind, code, _ = model_recovery.classify(exc, False)
+                    if kind == "quota":
+                        await asyncio.to_thread(
+                            model_recovery.open_cooldown, self.store, router_scope, exc
+                        )
+                        await asyncio.to_thread(self.store.finish, run, "failed", code)
+                        return
+                raise
             selected_id = reply.action.get("agent_id")
             agent = next((a for a in run["candidates"] if a["id"] == selected_id), None)
             decision: Row = {"stage": "router", "action": "select", "selected_id": selected_id}
@@ -487,7 +386,7 @@ class Worker:
         if isinstance(model, ChatModel):
             from .deep_execution import execute_graph
 
-            await execute_graph(self.store, run, model, self.tool, self.weather_lookup)
+            await execute_graph(self.store, run, model, self.tool)
             return
         history = run["history"].copy()
         for _ in range(8):
@@ -535,28 +434,6 @@ class Worker:
             ):
                 await asyncio.to_thread(self.store.finish, run, "failed", "invalid_tool")
                 return
-            github_calls = [c for c in commands if c["name"] == "github_readme"]
-            if github_calls:
-                allowed = requested_repositories(history)
-                if not allowed:
-                    question = (
-                        "请提供要读取的 GitHub 仓库链接或 owner/repository。"
-                        if run["locale"] == "zh-CN"
-                        else "Which GitHub repository should I read? Send its URL or owner/repository."
-                    )
-                    await asyncio.to_thread(self.store.finish, run, "waiting", question)
-                    return
-                try:
-                    targets = {
-                        repository_id(str(c["arguments"].get("repo", ""))) for c in github_calls
-                    }
-                except ValueError:
-                    targets = {""}
-                if not targets <= allowed:
-                    await asyncio.to_thread(
-                        self.store.finish, run, "failed", "repository_not_requested"
-                    )
-                    return
             results = []
             for command in commands:
                 if not await asyncio.to_thread(self.store.renew, run):
@@ -567,6 +444,8 @@ class Worker:
                     self.store.trace, run, "tool_request", {"name": name, "id": call_id}
                 )
                 try:
+                    if self.tool is None:
+                        raise ValueError("invalid_tool")
                     result = await self.tool(name, args)
                 except (httpx.HTTPError, ValueError, KeyError) as exc:
                     code = (

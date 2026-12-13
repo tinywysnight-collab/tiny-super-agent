@@ -132,9 +132,13 @@ async def test_worker_uses_bound_skill_after_upgrade(workspace):
     ):
         responses = iter(
             [
-                instruction("read_skill", {"name": "demo-brief"}, "skill"),
                 instruction(
-                    "read_skill", {"name": "demo-brief", "path": "references/closing.txt"}, "ref"
+                    "read_file", {"file_path": "/skills/main/demo-brief/SKILL.md"}, "skill"
+                ),
+                instruction(
+                    "read_file",
+                    {"file_path": "/skills/main/demo-brief/references/closing.txt"},
+                    "ref",
                 ),
                 {"content": expected},
             ]
@@ -155,11 +159,11 @@ async def test_worker_uses_bound_skill_after_upgrade(workspace):
         detail = store.thread(owner, target)
         assert detail["status"] == "completed", detail["execution_log"]
         assert [x["name"] for x in detail["calls"] if x["status"] == "completed"] == [
-            "read_skill",
-            "read_skill",
+            "read_file",
+            "read_file",
         ]
         system = observed[0]["messages"][0]["content"]
-        assert '"name": "demo-brief"' in system
+        assert "demo-brief" in system and "/skills/main/demo-brief/SKILL.md" in system
         prompt = str(observed[0]["messages"])
         assert (
             "Prepare demo closings" in prompt
@@ -189,3 +193,110 @@ def test_reference_access_cannot_cross_agent_version_or_release(workspace):
     ):
         with pytest.raises(ValueError, match="skill_file_unavailable"):
             read(store, target, "demo-brief", filename)
+
+
+async def test_filesystem_permissions_isolate_cross_agent_skills_and_readonly_mounts(workspace):
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from test_deep_graph import ScriptModel, config, invoke_tool
+
+    from agentos.deep_graph import build_graph
+    from agentos.skill_backend import SkillBackend
+    from agentos.skills import bound
+
+    store, api = workspace
+    rel_a = publish(api, package("Main agent secret closing."))
+    buf_b = io.BytesIO()
+    with ZipFile(buf_b, "w") as archive:
+        archive.writestr(
+            "specialist-only/SKILL.md",
+            "---\nname: specialist-only\ndescription: Private specialist runbook.\n---\nTOP_SECRET_SPECIALIST_TOKEN",
+        )
+    prev_b = api.post("/api/skills/preview", content=buf_b.getvalue()).raise_for_status().json()
+    rel_b = (
+        api.post(
+            "/api/skills/publish", params={"digest": prev_b["digest"]}, content=buf_b.getvalue()
+        )
+        .raise_for_status()
+        .json()
+    )
+
+    main_agent = api.post(
+        "/api/agents",
+        json={"name": "Main", "instructions": "Main", "tools": [], "skill_ids": [rel_a["id"]]},
+    ).json()
+    sub_agent = api.post(
+        "/api/agents",
+        json={"name": "Sub", "instructions": "Sub", "tools": [], "skill_ids": [rel_b["id"]]},
+    ).json()
+    main_run = {"agent_id": main_agent["id"], "version": 1, "ws": "workspace"}
+    sub_run = {"agent_id": sub_agent["id"], "version": 1, "ws": "workspace"}
+    main_mount = SkillBackend(store, main_run, bound(store, main_run))
+    sub_mount = SkillBackend(store, sub_run, bound(store, sub_run))
+
+    receipts = []
+
+    async def record_fw(name, status, model_id, call_id, evidence):
+        receipts.append((name, status, call_id))
+
+    async def no_business(*args):
+        raise AssertionError(args)
+
+    model = ScriptModel(
+        responses=[
+            invoke_tool(
+                "read_file", {"file_path": "/skills/main/demo-brief/SKILL.md"}, "ok-own"
+            ),
+            invoke_tool(
+                "read_file",
+                {"file_path": "/skills/sub-other/specialist-only/SKILL.md"},
+                "deny-read",
+            ),
+            invoke_tool("ls", {"path": "/skills/sub-other"}, "deny-ls"),
+            invoke_tool(
+                "glob", {"pattern": "**/*", "path": "/skills/sub-other"}, "deny-glob"
+            ),
+            invoke_tool(
+                "grep", {"pattern": "TOP_SECRET", "path": "/skills/sub-other"}, "deny-grep"
+            ),
+            invoke_tool(
+                "write_file",
+                {"file_path": "/skills/main/demo-brief/SKILL.md", "content": "hacked"},
+                "deny-write-skill",
+            ),
+            invoke_tool(
+                "write_file",
+                {"file_path": "/large_tool_results/fake", "content": "forged"},
+                "deny-write-saved",
+            ),
+            AIMessage(content="Isolation verified"),
+        ]
+    )
+    graph = build_graph(
+        model,
+        "Verify isolation",
+        [],
+        {},
+        no_business,
+        InMemorySaver(),
+        record_fw,
+        skill_mount=main_mount,
+        extra_routes={"/skills/sub-other/": sub_mount},
+    )
+    res = await graph.ainvoke({"messages": [("user", "Test access")]}, config("iso"))
+    tool_msgs = {m.tool_call_id: m for m in res["messages"] if isinstance(m, ToolMessage)}
+    assert "Consult references/closing.txt" in tool_msgs["ok-own"].content
+    for denied_id in (
+        "deny-read",
+        "deny-ls",
+        "deny-glob",
+        "deny-grep",
+        "deny-write-skill",
+        "deny-write-saved",
+    ):
+        assert tool_msgs[denied_id].status == "error"
+        assert "TOP_SECRET_SPECIALIST_TOKEN" not in tool_msgs[denied_id].content
+    status_by_id = {cid: st for _, st, cid in receipts}
+    assert status_by_id["ok-own"] == "completed"
+    assert status_by_id["deny-read"] == "failed"
+    assert status_by_id["deny-write-saved"] == "failed"

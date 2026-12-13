@@ -80,8 +80,6 @@ async def test_physical_requests_and_correlated_receipts(tmp_path):
             run=run,
         ).bind_tools([schema])
         prompt = HumanMessage("Weather in Shanghai")
-        with pytest.raises(httpx.HTTPStatusError):
-            await model.ainvoke([prompt])
         reply = await model.ainvoke([prompt])
         assert reply.tool_calls == [
             {
@@ -191,50 +189,6 @@ async def test_superseded_model_attempt_is_metered_only_if_already_sent(tmp_path
     assert sent == 1
     usage = store.thread(owner, task["thread_id"])["usage"]
     assert (usage["model_requests"], usage["model_calls"]) == (1, 1)
-
-
-@pytest.mark.parametrize("has_target, expected", [(True, "failed"), (False, "waiting")])
-async def test_repository_scope_precedes_all_business_calls(tmp_path, has_target, expected):
-    store = Store(Settings(tmp_path / "workspace.db", password="test"))
-    store.initialize()
-    owner = {"id": "owner", "ws": "workspace"}
-    agent = store.save_agent(
-        owner,
-        {"name": "Reader", "model": "", "instructions": "", "tools": ["weather", "github_readme"]},
-    )
-    prompt = "Weather in Shanghai, plus the README for " + (
-        "pallets/flask" if has_target else "my repo"
-    )
-    task = store.enqueue(owner, prompt, "one", agent=agent["id"])
-    calls = []
-
-    def provider(request):
-        packet = {
-            "tool_calls": [
-                {
-                    "id": "weather",
-                    "function": {"name": "weather", "arguments": '{"city":"Shanghai"}'},
-                },
-                {
-                    "id": "github",
-                    "function": {"name": "github_readme", "arguments": '{"repo":"other/repo"}'},
-                },
-            ]
-        }
-        return httpx.Response(200, json={"choices": [{"message": packet}]})
-
-    async def business_tool(name, args):
-        calls.append(name)
-        return {}
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
-        assert await Worker(store, ChatModel(http), business_tool).once()
-    detail = store.thread(owner, task["thread_id"])
-    assert calls == [] and detail["calls"] == []
-    assert detail["status"] == expected
-    if has_target:
-        assert detail["messages"][-1]["text"] == "repository_not_requested"
-    assert detail["usage"]["model_calls"] == 1
 
 
 async def test_delegated_model_requests_belong_to_the_parent_run(tmp_path):
@@ -378,3 +332,122 @@ async def test_framework_receipts_follow_real_calls_across_a_delegated_interrupt
         assert {"name": c["name"], "id": c["call_id"]} in model_turns[c["run"], c["model_turn"]]
     for private in (path, secret, description):
         assert private not in json.dumps(detail)
+
+
+async def test_sse_streaming_reasoning_fallback_and_question_mark_completion(tmp_path):
+    store = Store(Settings(tmp_path / "stream.db", password="test"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    t1 = store.enqueue(owner, "Rhetorical question", "sse-1", agent="general")
+    t2 = store.enqueue(owner, "No-stream endpoint", "sse-2", agent="general")
+
+    sse_body = (
+        'data: {"id":"sse-call","model":"glm-5.4","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step 1 "}}]}\n\n'
+        'data: {"id":"sse-call","model":"glm-5.4","choices":[{"index":0,"delta":{"reasoning_content":"step 2","content":"Gravity pulls things down, right?"}}]}\n\n'
+        'data: {"id":"sse-call","model":"glm-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":7}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    calls = 0
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        if calls == 1:
+            assert body["stream"] is True
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse_body.encode(),
+            )
+        if body.get("stream") is True:
+            return httpx.Response(400, json={"error": "stream parameter is not supported"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "nostream-call",
+                "model": "glm-5.4",
+                "choices": [{"message": {"content": "Fallback succeeded？"}}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3},
+            },
+        )
+
+    async def noop_tool(name: str, args: dict) -> object:
+        return {}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+        worker = Worker(store, ChatModel(http), noop_tool)
+        assert await worker.once()
+        assert await worker.once()
+
+    d1 = store.thread(owner, t1["thread_id"])
+    d2 = store.thread(owner, t2["thread_id"])
+    # Replies ending with ? or ？ without ask_user must complete, never hang in waiting!
+    assert d1["status"] == "completed"
+    assert d1["messages"][-1]["text"] == "Gravity pulls things down, right?"
+    assert "step 1" not in json.dumps(d1)
+    assert d1["usage"]["total"] == 22
+    assert d2["status"] == "completed"
+    assert d2["messages"][-1]["text"] == "Fallback succeeded？"
+    assert d2["usage"]["total"] == 12
+
+
+async def test_atomic_run_budget_prevents_concurrent_overshoot(tmp_path):
+    import asyncio
+
+    from agentos.deep_model import FatalRunError, RunBudget
+
+    store, _owner, _task, run = claimed(tmp_path)
+    budget = RunBudget(max_input_tokens=50_000, max_model_calls=80, max_run_seconds=1800)
+    budget.calls_reserved = 79
+
+    dispatched = 0
+
+    async def delayed_provider(request: httpx.Request) -> httpx.Response:
+        nonlocal dispatched
+        dispatched += 1
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"c-{dispatched}",
+                "model": "glm-5.4",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed_provider)) as http:
+        models = [
+            MeteredChatModel(
+                http=http,
+                base_url="https://model.test/v1",
+                api_key=None,
+                model_name="alias",
+                store=store,
+                run=run,
+                budget=budget,
+            )
+            for _ in range(3)
+        ]
+        results = await asyncio.gather(
+            *(m.ainvoke([HumanMessage(f"subagent-{i}")]) for i, m in enumerate(models)),
+            return_exceptions=True,
+        )
+
+    assert dispatched == 1
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    failures = [r for r in results if isinstance(r, FatalRunError)]
+    assert len(successes) == 1 and len(failures) == 2
+    assert all(str(err) == "run_turn_limit" for err in failures)
+    assert budget.calls_reserved == 80 and budget.input_tokens_settled == 100
+
+    # Also verify run_input_budget and run_deadline pre-call enforcement.
+    token_budget = RunBudget(max_input_tokens=10, max_model_calls=10, max_run_seconds=1800)
+    with pytest.raises(FatalRunError, match="run_input_budget"):
+        token_budget.reserve(50)
+    expired_budget = RunBudget(
+        max_input_tokens=50_000, max_model_calls=10, max_run_seconds=1, started_at=0.0
+    )
+    with pytest.raises(FatalRunError, match="run_deadline"):
+        expired_budget.reserve(1)

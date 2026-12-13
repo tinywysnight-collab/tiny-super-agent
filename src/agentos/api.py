@@ -21,6 +21,8 @@ from .store import TOOL_NAMES, Problem, Row, Store
 from .workspace_events import WorkspaceEvents
 
 Locale = Literal["en", "zh-CN"]
+ApiCompatibility = Literal["openai", "claude"]
+ReasoningEffort = Literal["low", "medium", "high", "max"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
@@ -43,8 +45,19 @@ class AgentName(Payload):
     name: Id
 
 
+class HarnessLimits(Payload):
+    max_input_tokens: int | None = Field(default=None, ge=1, le=50_000_000)
+    max_model_calls: int | None = Field(default=None, ge=1, le=10_000)
+    max_run_seconds: int | None = Field(default=None, ge=1, le=86_400)
+
+
 class Definition(AgentName):
     model_connection: Id | None = None
+    fallback_model_connection: Id | None = None
+    api_compatibility: ApiCompatibility = "openai"
+    reasoning_enabled: bool = False
+    reasoning_effort: ReasoningEffort = "medium"
+    harness_limits: HarnessLimits | None = None
     instructions: Text
     tools: list[str]
     model: str = Field(default="", max_length=180)
@@ -55,6 +68,7 @@ class Definition(AgentName):
 class Message(Payload):
     text: Text
     request_id: Id
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class TaskInput(Message):
@@ -63,6 +77,10 @@ class TaskInput(Message):
 
 class Reply(Message):
     question_id: str | None = None
+
+
+class RunRerun(Payload):
+    request_id: Id
 
 
 class ReviewDecision(Payload):
@@ -209,8 +227,21 @@ def create_app(store: Store) -> FastAPI:
 
     @app.put("/api/agents/{agent}")
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
-        omitted = {"delegate_ids", "skill_ids", "model_connection"} - body.model_fields_set
-        return store.save_agent(user, body.model_dump(exclude=omitted), agent)
+        omitted = {
+            "delegate_ids",
+            "skill_ids",
+            "model",
+            "model_connection",
+            "fallback_model_connection",
+            "api_compatibility",
+            "reasoning_enabled",
+            "reasoning_effort",
+            "harness_limits",
+        } - body.model_fields_set
+        payload = body.model_dump(exclude=omitted)
+        if body.harness_limits is not None and "harness_limits" in body.model_fields_set:
+            payload["harness_limits"] = body.harness_limits.model_dump(exclude_unset=True)
+        return store.save_agent(user, payload, agent)
 
     @app.get("/api/usage")
     def usage(user: Annotated[Row, Depends(auth)]) -> Usage:
@@ -222,7 +253,17 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/tasks")
     def dispatch(body: TaskInput, user: Annotated[Row, Depends(auth)]) -> Row:
-        return store.enqueue(user, body.text, body.request_id, agent=body.agent_id)
+        return store.enqueue(
+            user,
+            body.text,
+            body.request_id,
+            agent=body.agent_id,
+            reasoning_effort=body.reasoning_effort,
+        )
+
+    @app.post("/api/tasks/{task_id}/rerun")
+    def rerun_task(task_id: str, body: RunRerun, user: Annotated[Row, Depends(auth)]) -> Row:
+        return store.rerun(user, task_id, body.request_id)
 
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
@@ -236,7 +277,12 @@ def create_app(store: Store) -> FastAPI:
     @app.post("/api/threads/{thread}/messages")
     def reply(thread: str, body: Reply, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.enqueue(
-            user, body.text, body.request_id, thread=thread, question=body.question_id
+            user,
+            body.text,
+            body.request_id,
+            thread=thread,
+            question=body.question_id,
+            reasoning_effort=body.reasoning_effort,
         )
 
     @app.get("/")

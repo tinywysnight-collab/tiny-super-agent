@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS version_delegates(
     PRIMARY KEY(agent,version,delegate), FOREIGN KEY(agent,version) REFERENCES versions(agent,version),
     CHECK(agent!=delegate)
 );
-CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL REFERENCES routers, ws TEXT NOT NULL REFERENCES workspaces, owner TEXT NOT NULL REFERENCES users, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL, FOREIGN KEY(agent_id,version) REFERENCES versions(agent,version));
+CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL REFERENCES routers, ws TEXT NOT NULL REFERENCES workspaces, owner TEXT NOT NULL REFERENCES users, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL, rubric TEXT, FOREIGN KEY(agent_id,version) REFERENCES versions(agent,version));
 CREATE TABLE IF NOT EXISTS task_members(member TEXT NOT NULL REFERENCES users, task TEXT NOT NULL REFERENCES tasks, PRIMARY KEY(member,task));
 CREATE VIEW IF NOT EXISTS delegation_links AS
     SELECT d.child_task,b.parent_task,d.batch,d.position
@@ -20,16 +20,13 @@ CREATE VIEW IF NOT EXISTS delegation_links AS
 CREATE VIEW IF NOT EXISTS effective_task_members AS
     SELECT member,task FROM task_members
     UNION ALL SELECT m.member,l.child_task FROM delegation_links l JOIN task_members m ON m.task=l.parent_task;
-CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL REFERENCES tasks, ws TEXT NOT NULL REFERENCES workspaces, author TEXT NOT NULL REFERENCES users, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL, UNIQUE(author,request_id));
+CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL REFERENCES tasks, ws TEXT NOT NULL REFERENCES workspaces, author TEXT NOT NULL REFERENCES users, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL, reasoning_effort TEXT, mode TEXT NOT NULL DEFAULT 'normal', UNIQUE(author,request_id));
 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks, run TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
 CREATE TABLE IF NOT EXISTS thread_checkpoints(
     task TEXT PRIMARY KEY REFERENCES tasks, checkpoint_ref TEXT NOT NULL,
     interrupt_id TEXT, input_seq INTEGER NOT NULL REFERENCES messages(seq)
 );
 CREATE TABLE IF NOT EXISTS tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, model_turn TEXT, call_id TEXT, framework INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS delegated_readme_findings(
-    receipt INTEGER PRIMARY KEY REFERENCES tool_calls(seq), finding TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS model_calls(id TEXT NOT NULL, run TEXT NOT NULL REFERENCES runs(id), model TEXT NOT NULL, input INTEGER, output INTEGER, PRIMARY KEY(run,id));
 CREATE TABLE IF NOT EXISTS pending_routes(run TEXT PRIMARY KEY REFERENCES runs(id), task TEXT UNIQUE NOT NULL REFERENCES tasks(id), candidates TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
@@ -114,6 +111,7 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_settings(
 CREATE TABLE IF NOT EXISTS mcp_tools(
     id TEXT PRIMARY KEY, server TEXT NOT NULL REFERENCES mcp_servers, name TEXT NOT NULL,
     description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL,
+    read_only INTEGER NOT NULL DEFAULT 0,
     UNIQUE(server,name)
 );
 CREATE TABLE IF NOT EXISTS mcp_credentials(
@@ -165,7 +163,8 @@ CREATE TABLE IF NOT EXISTS model_connections(
 );
 CREATE TABLE IF NOT EXISTS model_connection_revisions(
     revision INTEGER PRIMARY KEY, connection TEXT NOT NULL REFERENCES model_connections,
-    name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, secret BLOB
+    name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, secret BLOB,
+    context_window INTEGER NOT NULL DEFAULT 128000
 );
 CREATE TABLE IF NOT EXISTS workspace_model_defaults(
     ws TEXT PRIMARY KEY REFERENCES workspaces, connection TEXT NOT NULL REFERENCES model_connections
@@ -182,4 +181,46 @@ CREATE TABLE IF NOT EXISTS run_model_bindings(
 CREATE TABLE IF NOT EXISTS model_revision_prices(
     revision INTEGER PRIMARY KEY REFERENCES model_connection_revisions(revision),
     input_rate REAL, cached_rate REAL, output_rate REAL
+);
+
+CREATE TABLE IF NOT EXISTS version_reasoning_policy(
+    agent TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    api_compatibility TEXT NOT NULL DEFAULT 'openai',
+    reasoning_enabled INTEGER NOT NULL DEFAULT 0,
+    reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+    fallback_connection TEXT REFERENCES model_connections(id),
+    max_input_tokens INTEGER NOT NULL DEFAULT 2000000,
+    max_model_calls INTEGER NOT NULL DEFAULT 80,
+    max_run_seconds INTEGER NOT NULL DEFAULT 1800,
+    PRIMARY KEY(agent,version),
+    FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
+);
+
+CREATE TABLE IF NOT EXISTS model_cooldowns(
+    scope TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    until REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_delegate_versions(
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    delegate TEXT NOT NULL REFERENCES agents(id),
+    version INTEGER NOT NULL,
+    subagent_name TEXT,
+    PRIMARY KEY(task,delegate),
+    FOREIGN KEY(delegate,version) REFERENCES versions(agent,version)
+);
+
+CREATE TABLE IF NOT EXISTS pending_tool_writes(
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    call_key TEXT NOT NULL,
+    run TEXT NOT NULL REFERENCES runs(id),
+    tool TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result_json TEXT,
+    updated_at REAL NOT NULL,
+    args_hash TEXT,
+    PRIMARY KEY(task,call_key)
 );

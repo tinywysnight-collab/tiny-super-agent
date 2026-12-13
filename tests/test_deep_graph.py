@@ -141,8 +141,8 @@ async def test_parent_and_child_run_only_authorized_wheel(tmp_path):
     ]
     assert "task" in model.exposures[0]
     for names in model.exposures:
-        assert {"convert_timezone", "read_file", "write_file", "ask_user"} <= names
-        assert not {"execute", "write_todos", "github_readme", "weather"} & names
+        assert {"convert_timezone", "read_file", "write_file", "write_todos", "ask_user"} <= names
+        assert not {"execute", "read_skill", "github_readme", "weather"} & names
 
     old_model = ScriptModel(
         responses=[
@@ -238,3 +238,134 @@ async def test_question_resume_and_virtual_files_stay_in_their_thread(tmp_path):
         for m in original["messages"]
         if getattr(m, "tool_call_id", "") == "read-original"
     )
+
+
+async def test_lazy_mcp_disclosure_survives_summarization_compaction():
+    from langchain_core.messages import HumanMessage
+
+    from agentos.skill_backend import operation_slug
+
+    mcp_plugins = {
+        f"mcp_item_{i}": {
+            "server": "srv_large",
+            "server_name": "Large",
+            "label": f"Large · op_{i}",
+            "description": f"Execute remote operation {i}",
+            "read_only": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"item_id": {"type": "string"}},
+                "required": ["item_id"],
+            },
+        }
+        for i in range(10)
+    }
+    target_tool = "mcp_item_3"
+    slug = operation_slug(target_tool)
+    calls = []
+
+    async def execute(name, args, call_id, model_id):
+        calls.append((name, args))
+        return {"ok": args["item_id"], "pad": "x" * 24_000}
+
+    class CompactModel(ScriptModel):
+        profile: dict = Field(default_factory=lambda: {"max_input_tokens": 16_000})
+        seen_summaries: list = Field(default_factory=list)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if "exposed" not in kwargs:
+                # SummarizationMiddleware internal summary call (no tools bound).
+                return ChatResult(
+                    generations=[ChatGeneration(message=AIMessage(content="Compacted summary."))]
+                )
+            self.seen_summaries.append(
+                any(m.additional_kwargs.get("lc_source") == "summarization" for m in messages)
+            )
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = CompactModel(
+        responses=[
+            invoke_tool(
+                "read_file",
+                {"file_path": f"/mcp-tools/main/{slug}/SKILL.md"},
+                "unlock-3",
+            ),
+            invoke_tool(target_tool, {"item_id": "first"}, "call-1"),
+            invoke_tool(target_tool, {"item_id": "second"}, "call-2"),
+            invoke_tool(target_tool, {"item_id": "after-summary"}, "call-3"),
+            AIMessage(content="Completed with lazy MCP tool"),
+        ]
+    )
+    graph = build_graph(
+        model,
+        "Use MCP tools lazily.",
+        list(mcp_plugins),
+        mcp_plugins,
+        execute,
+        InMemorySaver(),
+        ignore_framework_receipt,
+    )
+    res = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Run item 3 twice " + "context " * 120)]},
+        config("lazy-mcp"),
+    )
+    assert res["messages"][-1].content == "Completed with lazy MCP tool"
+    # Turn 1 exposes 0 of the 10 MCP tools eagerly.
+    assert not (set(mcp_plugins) & model.exposures[0])
+    # Turns 2..4 expose ONLY mcp_item_3 (even after SummarizationMiddleware compacts history!).
+    for exposed in model.exposures[1:]:
+        assert set(mcp_plugins) & exposed == {target_tool}
+    assert any(model.seen_summaries), "Expected SummarizationMiddleware to compact earlier turns"
+    assert [c[0] for c in calls] == [target_tool, target_tool, target_tool]
+
+
+async def test_budget_notice_appends_to_ephemeral_tail_only_preserving_prefix():
+    from langchain_core.messages import HumanMessage
+
+    from agentos.deep_model import RunBudget
+
+    seen_requests = []
+
+    class RecordingModel(ScriptModel):
+        profile: dict = Field(default_factory=lambda: {"max_input_tokens": 32_000})
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_requests.append([(type(m).__name__, m.content) for m in messages])
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    budget = RunBudget(max_input_tokens=100_000, max_model_calls=4, max_run_seconds=300)
+    model = RecordingModel(
+        responses=[
+            invoke_tool("write_file", {"file_path": "/draft.txt", "content": "hello"}, "w1"),
+            AIMessage(content="All set"),
+        ]
+    )
+    saver = InMemorySaver()
+    graph = build_graph(
+        model,
+        "Keep prefix stable.",
+        [],
+        {},
+        lambda *a: None,
+        saver,
+        ignore_framework_receipt,
+        budget=budget,
+    )
+    out = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Prepare draft")]},
+        config("budget-tail"),
+    )
+    assert len(seen_requests) == 2
+    # Turn 1: SystemMessage untouched; tail HumanMessage gets budget + context window cue.
+    sys_1, user_1 = seen_requests[0][0][1], seen_requests[0][-1][1]
+    assert "[Remaining budget:" not in str(sys_1)
+    assert "[Remaining budget: 4 model calls |" in str(user_1)
+    assert "context window tokens available |" in str(user_1)
+    assert "Budget or context space is running low" in str(user_1)
+    # Turn 2: SystemMessage AND earlier HumanMessage in messages[:-1] have NO dynamic budget text!
+    for _, earlier_content in seen_requests[1][:-1]:
+        assert "[Remaining budget:" not in str(earlier_content)
+    assert "[Remaining budget:" in str(seen_requests[1][-1][1])
+    # Persisted checkpoint messages contain zero dynamic budget strings.
+    for msg in out["messages"]:
+        assert "[Remaining budget:" not in str(msg.content)

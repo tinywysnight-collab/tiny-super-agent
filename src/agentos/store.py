@@ -22,25 +22,60 @@ from .metering import Usage, measure
 Row = dict[str, Any]
 TOOL_NAMES: tuple[str, ...] = ()
 RETIRED_TOOL_NAMES = ("weather", "github_readme")
+DEFAULT_MAX_INPUT_TOKENS = 2_000_000
+DEFAULT_MAX_MODEL_CALLS = 80
+DEFAULT_MAX_RUN_SECONDS = 1800
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
-@dataclass(frozen=True)
-class WeatherObservation:
-    receipt: int
-    query: str
-    result: Row
-    member_reply: str = ""
-    run_id: str = ""
+def parse_verify_directive(text: str) -> tuple[str, str | None]:
+    fence: str | None = None
+    kept: list[str] = []
+    rubric: str | None = None
+    for line in text.splitlines():
+        match = _FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)
+            stripped = line.lstrip()
+            if fence is None:
+                fence = marker
+            elif stripped.startswith(fence[0] * len(fence)) and not stripped.lstrip(fence[0]).strip():
+                fence = None
+            kept.append(line)
+            continue
+        if fence is None and re.match(r"^\s*/verify(?:\s|$)", line):
+            if rubric is not None:
+                raise Problem(422, "invalid_verification_criteria")
+            criteria = re.sub(r"^\s*/verify\s*", "", line).strip()
+            if not criteria:
+                raise Problem(422, "invalid_verification_criteria")
+            rubric = criteria
+            continue
+        kept.append(line)
+    if rubric is None:
+        return text, None
+    prompt = "\n".join(kept).strip()
+    if not prompt:
+        raise Problem(422, "invalid_verification_criteria")
+    return prompt, rubric
 
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.tools, v.model,
                            (SELECT connection FROM version_model_connections m WHERE m.agent=v.agent AND m.version=v.version) AS model_connection,
+                           COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
+                           COALESCE(p.reasoning_enabled, 0) AS reasoning_enabled,
+                           COALESCE(p.reasoning_effort, 'medium') AS reasoning_effort,
+                           p.fallback_connection AS fallback_model_connection,
+                           COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
+                           COALESCE(p.max_model_calls, 80) AS max_model_calls,
+                           COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
                            (SELECT json_group_array(vs.release) FROM version_skills vs
                             WHERE vs.agent=v.agent AND vs.version=v.version) AS skill_ids,
                            (SELECT json_group_array(d.delegate) FROM version_delegates d
                             WHERE d.agent=v.agent AND d.version=v.version) AS delegate_ids
                     FROM agents a JOIN versions v ON v.agent=a.id
+                    LEFT JOIN version_reasoning_policy p ON p.agent=v.agent AND p.version=v.version
                     WHERE a.ws=? AND v.version=(SELECT MAX(version) FROM versions WHERE agent=a.id)"""
 
 
@@ -72,10 +107,11 @@ class Settings:
 
 
 class Problem(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, *, definite: bool = True):
         super().__init__(code)
         self.status = status
         self.code = code
+        self.definite = definite
 
 
 def uid() -> str:
@@ -247,6 +283,7 @@ class Store:
                 db.execute("ALTER TABLE agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
                 db.execute("""UPDATE agents SET display_name=(SELECT name FROM versions
                               WHERE agent=agents.id ORDER BY version DESC LIMIT 1)""")
+            self._migrate(db)
             # Restore the approver on consent waits still open from an older Worker.
             db.execute("""UPDATE mcp_waits AS w SET member=a.approver
                 FROM tasks t JOIN runs r ON r.task=t.id
@@ -283,6 +320,91 @@ class Store:
                     json.dumps(TOOL_NAMES),
                 ),
             )
+
+    @staticmethod
+    def _migrate(db: sqlite3.Connection) -> None:
+        if "context_window" not in {
+            c["name"] for c in db.execute("PRAGMA table_info(model_connection_revisions)")
+        }:
+            db.execute(
+                "ALTER TABLE model_connection_revisions ADD COLUMN context_window INTEGER NOT NULL DEFAULT 128000"
+            )
+        if "rubric" not in {c["name"] for c in db.execute("PRAGMA table_info(tasks)")}:
+            db.execute("ALTER TABLE tasks ADD COLUMN rubric TEXT")
+        run_cols = {c["name"] for c in db.execute("PRAGMA table_info(runs)")}
+        if "reasoning_effort" not in run_cols:
+            db.execute("ALTER TABLE runs ADD COLUMN reasoning_effort TEXT")
+        if "mode" not in run_cols:
+            db.execute("ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'normal'")
+        if "read_only" not in {c["name"] for c in db.execute("PRAGMA table_info(mcp_tools)")}:
+            db.execute("ALTER TABLE mcp_tools ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+        if "subagent_name" not in {
+            c["name"] for c in db.execute("PRAGMA table_info(task_delegate_versions)")
+        }:
+            db.execute("ALTER TABLE task_delegate_versions ADD COLUMN subagent_name TEXT")
+        if "args_hash" not in {
+            c["name"] for c in db.execute("PRAGMA table_info(pending_tool_writes)")
+        }:
+            db.execute("ALTER TABLE pending_tool_writes ADD COLUMN args_hash TEXT")
+        legacy_writes = db.execute(
+            "SELECT task,call_key,run,tool FROM pending_tool_writes WHERE args_hash IS NULL"
+        ).fetchall()
+        if legacy_writes:
+            from .pending_writes import args_digest, write_keys
+
+            for w in legacy_writes:
+                receipts = db.execute(
+                    """SELECT args,call_id,model_turn FROM tool_calls
+                       WHERE run=? AND name=? AND call_id IS NOT NULL""",
+                    (w["run"], w["tool"]),
+                ).fetchall()
+                for rc in receipts:
+                    try:
+                        parsed = json.loads(rc["args"])
+                    except ValueError:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    key_new, _ = write_keys(
+                        {"id": w["run"]}, w["tool"], str(rc["call_id"]), None, parsed
+                    )
+                    if key_new == w["call_key"]:
+                        db.execute(
+                            "UPDATE pending_tool_writes SET args_hash=? WHERE task=? AND call_key=?",
+                            (args_digest(parsed), w["task"], w["call_key"]),
+                        )
+                        break
+        db.execute(
+            """INSERT OR IGNORE INTO task_delegate_versions(task,delegate,version)
+               SELECT t.id,d.delegate,(SELECT MAX(v.version) FROM versions v WHERE v.agent=d.delegate)
+               FROM tasks t JOIN version_delegates d ON d.agent=t.agent_id AND d.version=t.version
+               WHERE NOT EXISTS(SELECT 1 FROM pending_routes p WHERE p.task=t.id)"""
+        )
+
+    @staticmethod
+    def _pin_task_delegates(
+        db: sqlite3.Connection, task_id: str, ws: str, agent_id: str, version: int
+    ) -> None:
+        from .deep_graph import specialist_subagent_names
+
+        db.execute("DELETE FROM task_delegate_versions WHERE task=?", (task_id,))
+        rows = [
+            dict(r)
+            for r in db.execute(
+                """SELECT a.id, a.display_name AS name,
+                          (SELECT MAX(v.version) FROM versions v WHERE v.agent=d.delegate) AS version
+                   FROM version_delegates d JOIN agents a ON a.id=d.delegate
+                   WHERE d.agent=? AND d.version=? AND a.ws=?
+                   ORDER BY a.id""",
+                (agent_id, version, ws),
+            ).fetchall()
+        ]
+        names = specialist_subagent_names(rows)
+        db.executemany(
+            """INSERT INTO task_delegate_versions(task,delegate,version,subagent_name)
+               VALUES (?,?,?,?)""",
+            [(task_id, r["id"], r["version"], names[str(r["id"])]) for r in rows],
+        )
 
     def add_member(self, username: str, password: str) -> None:
         if not username.strip() or len(username.strip()) > 180 or not 1 <= len(password) <= 1024:
@@ -380,6 +502,36 @@ class Store:
             db.execute("UPDATE users SET locale=? WHERE id=?", (locale, user["id"]))
         return {**user, "locale": locale}
 
+    @staticmethod
+    def _format_agent(row: sqlite3.Row | Row, effective_model: str | None = None) -> Row:
+        item = dict(row)
+        limits = {
+            "max_input_tokens": int(item.pop("max_input_tokens", DEFAULT_MAX_INPUT_TOKENS)),
+            "max_model_calls": int(item.pop("max_model_calls", DEFAULT_MAX_MODEL_CALLS)),
+            "max_run_seconds": int(item.pop("max_run_seconds", DEFAULT_MAX_RUN_SECONDS)),
+        }
+        result = item | {
+            "tools": json.loads(item["tools"]) if isinstance(item["tools"], str) else item["tools"],
+            "delegate_ids": (
+                json.loads(item["delegate_ids"])
+                if isinstance(item["delegate_ids"], str)
+                else item["delegate_ids"]
+            ),
+            "skill_ids": (
+                json.loads(item["skill_ids"])
+                if isinstance(item["skill_ids"], str)
+                else item["skill_ids"]
+            ),
+            "api_compatibility": str(item.get("api_compatibility") or "openai"),
+            "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
+            "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
+            "fallback_model_connection": item.get("fallback_model_connection"),
+            "harness_limits": limits,
+        }
+        if effective_model is not None:
+            result["effective_model"] = effective_model
+        return result
+
     def agents(self, user: Row) -> list[Row]:
         from .model_connections import resolve
 
@@ -389,32 +541,131 @@ class Store:
                 (user["ws"],),
             )
             return [
-                dict(r)
-                | {
-                    "tools": json.loads(r["tools"]),
-                    "delegate_ids": json.loads(r["delegate_ids"]),
-                    "skill_ids": json.loads(r["skill_ids"]),
-                    "effective_model": resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
-                }
+                self._format_agent(
+                    r, resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"]
+                )
                 for r in rows
             ]
 
-    @staticmethod
-    def _delegate_candidates(db: sqlite3.Connection, run: Row) -> list[Row]:
+    def _delegate_candidates(self, db: sqlite3.Connection, run: Row) -> list[Row]:
+        from .model_connections import binding, resolve
+
         rows = db.execute(
-            CURRENT_AGENTS + """ AND a.id IN (
-                SELECT d.delegate FROM tasks t
-                JOIN version_delegates d ON d.agent=t.agent_id AND d.version=t.version
-                JOIN users u ON u.id=? AND u.ws=t.ws
-                WHERE t.id=? AND t.ws=a.ws AND NOT EXISTS (
-                    SELECT 1 FROM delegated_tasks child WHERE child.child_task=t.id)) ORDER BY a.id""",
-            (run["ws"], run["author"], run["task"]),
-        )
-        return [dict(row) | {"tools": json.loads(row["tools"])} for row in rows]
+            """SELECT a.id, v.agent, a.display_name AS name, tdv.subagent_name,
+                      v.version, v.instructions, v.tools, v.model,
+                      (SELECT connection FROM version_model_connections m
+                       WHERE m.agent=v.agent AND m.version=v.version) AS model_connection,
+                      COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
+                      COALESCE(p.reasoning_enabled, 0) AS reasoning_enabled,
+                      COALESCE(p.reasoning_effort, 'medium') AS reasoning_effort,
+                      p.fallback_connection AS fallback_model_connection,
+                      COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
+                      COALESCE(p.max_model_calls, 80) AS max_model_calls,
+                      COALESCE(p.max_run_seconds, 1800) AS max_run_seconds
+               FROM tasks t
+               JOIN version_delegates d ON d.agent=t.agent_id AND d.version=t.version
+               JOIN agents a ON a.id=d.delegate AND a.ws=t.ws
+               JOIN users u ON u.id=? AND u.ws=t.ws
+               LEFT JOIN task_delegate_versions tdv ON tdv.task=t.id AND tdv.delegate=a.id
+               JOIN versions v ON v.agent=a.id AND v.version=COALESCE(
+                   tdv.version,
+                   (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent=a.id)
+               )
+               LEFT JOIN version_reasoning_policy p ON p.agent=v.agent AND p.version=v.version
+               WHERE t.id=?
+               ORDER BY a.id""",
+            (run["author"], run["task"]),
+        ).fetchall()
+        result: list[Row] = []
+        for row in rows:
+            sub_id = str(row["id"])
+            bound = (
+                binding(db, run["id"], f"sub:{sub_id}")
+                if run.get("id")
+                else {}
+            )
+            if not bound:
+                bound = resolve(db, run["ws"], self.cfg.default_model, sub_id)
+            result.append(
+                dict(row)
+                | {
+                    "tools": json.loads(row["tools"]),
+                    "model_binding": bound,
+                }
+            )
+        return result
 
     def delegate_candidates(self, run: Row) -> list[Row]:
         with self.connection() as db:
             return self._delegate_candidates(db, run)
+
+    def _bind_delegate_models(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        ws: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        version: int | None = None,
+    ) -> None:
+        from .model_connections import bind, resolve
+
+        if agent_id is None or version is None:
+            t = one(db, "SELECT agent_id, version FROM tasks WHERE id=?", (task_id,))
+            agent_id, version = str(t["agent_id"]), int(t["version"])
+        delegates = db.execute(
+            """SELECT d.delegate,
+                      COALESCE(
+                          tdv.version,
+                          (SELECT MAX(v.version) FROM versions v WHERE v.agent=d.delegate)
+                      ) AS version
+               FROM version_delegates d
+               LEFT JOIN task_delegate_versions tdv ON tdv.task=? AND tdv.delegate=d.delegate
+               WHERE d.agent=? AND d.version=?""",
+            (task_id, agent_id, version),
+        ).fetchall()
+        for row in delegates:
+            sub_id = str(row["delegate"])
+            setting = resolve(db, ws, self.cfg.default_model, sub_id)
+            bind(db, run_id, f"sub:{sub_id}", setting, agent=sub_id)
+
+    @staticmethod
+    def _active_pending_questions(
+        db: sqlite3.Connection,
+        task_id: str,
+        fallback_interrupt_id: str | None = None,
+    ) -> list[Row]:
+        row = db.execute(
+            """SELECT json_extract(e.data, '$.question_id') AS qid,
+                      json_extract(e.data, '$.question_options') AS opts,
+                      json_extract(e.data, '$.pending_questions') AS pending
+               FROM run_events e JOIN runs r ON r.id=e.run
+               WHERE r.task=? AND e.kind='waiting'
+               ORDER BY e.seq DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return []
+        event_qid = row["qid"]
+        if row["pending"]:
+            items: list[Row] = json.loads(row["pending"])
+            if len(items) == 1:
+                items[0] = {
+                    **items[0],
+                    "question_id": event_qid,
+                    "interrupt_id": items[0].get("interrupt_id") or fallback_interrupt_id,
+                }
+            return items
+        return [
+            {
+                "question_id": event_qid,
+                "interrupt_id": fallback_interrupt_id,
+                "text": "",
+                "options": json.loads(row["opts"]) if row["opts"] else [],
+                "mcp_server": None,
+            }
+        ]
 
     def rename_agent(self, user: Row, agent_id: str, name: str) -> Row:
         with self.connection(True) as db:
@@ -427,6 +678,8 @@ class Store:
     def save_agent(self, user: Row, data: Row, agent_id: str | None = None) -> Row:
         with self.connection(True) as db:
             current = one(db, CURRENT_AGENTS + " AND a.id=?", (user["ws"], agent_id)) if agent_id else None
+            if current and "model" not in data:
+                data = data | {"model": current["model"]}
             connection = data.get("model_connection")
             if current and "model_connection" not in data and current["model"] == data["model"]:
                 connection = current["model_connection"]
@@ -436,6 +689,42 @@ class Store:
                 if linked is None:
                     raise Problem(422, "invalid_model_connection")
                 data = data | {"model": linked["model"], "model_connection": connection}
+            if current and "fallback_model_connection" not in data:
+                fallback = current["fallback_model_connection"]
+            else:
+                fallback = data.get("fallback_model_connection")
+            if fallback:
+                exists = db.execute(
+                    "SELECT 1 FROM model_connections WHERE id=? AND ws=?",
+                    (fallback, user["ws"]),
+                ).fetchone()
+                if exists is None:
+                    raise Problem(422, "invalid_model_connection")
+            api_compat = str(
+                data["api_compatibility"]
+                if "api_compatibility" in data
+                else (current["api_compatibility"] if current else "openai")
+            )
+            reasoning_enabled = bool(
+                data["reasoning_enabled"]
+                if "reasoning_enabled" in data
+                else (current["reasoning_enabled"] if current else False)
+            )
+            reasoning_effort = str(
+                data["reasoning_effort"]
+                if "reasoning_effort" in data
+                else (current["reasoning_effort"] if current else "medium")
+            )
+            prior_limits = {
+                "max_input_tokens": int(current["max_input_tokens"]) if current else DEFAULT_MAX_INPUT_TOKENS,
+                "max_model_calls": int(current["max_model_calls"]) if current else DEFAULT_MAX_MODEL_CALLS,
+                "max_run_seconds": int(current["max_run_seconds"]) if current else DEFAULT_MAX_RUN_SECONDS,
+            }
+            raw_limits = data.get("harness_limits")
+            limits = {
+                key: int(raw_limits[key]) if isinstance(raw_limits, dict) and raw_limits.get(key) is not None else prior_limits[key]
+                for key in ("max_input_tokens", "max_model_calls", "max_run_seconds")
+            }
             previous = json.loads(current["delegate_ids"]) if current else []
             delegates = sorted(set(data.get("delegate_ids", previous)))
             if delegates:
@@ -450,7 +739,16 @@ class Store:
                     (user["ws"], json.dumps(skills))).fetchall()
                 if len(chosen) != len(skills):
                     raise Problem(422, "invalid_skill_selection")
-            data = data | {"delegate_ids": delegates, "skill_ids": skills}
+            data = data | {
+                "model_connection": connection,
+                "fallback_model_connection": fallback,
+                "api_compatibility": api_compat,
+                "reasoning_enabled": reasoning_enabled,
+                "reasoning_effort": reasoning_effort,
+                "harness_limits": limits,
+                "delegate_ids": delegates,
+                "skill_ids": skills,
+            }
             available = set(TOOL_NAMES)
             if user["ws"] == "workspace":
                 available.update(
@@ -472,6 +770,11 @@ class Store:
                     current["instructions"] == data["instructions"]
                     and current["model"] == data["model"]
                     and current["model_connection"] == connection
+                    and current["fallback_model_connection"] == fallback
+                    and current["api_compatibility"] == api_compat
+                    and bool(current["reasoning_enabled"]) == reasoning_enabled
+                    and current["reasoning_effort"] == reasoning_effort
+                    and prior_limits == limits
                     and set(json.loads(current["tools"])) == set(data["tools"])
                     and set(previous_skills) == set(skills)
                     and set(previous) == set(delegates)
@@ -506,6 +809,23 @@ class Store:
             )
             if connection:
                 db.execute("INSERT INTO version_model_connections VALUES (?,?,?)", (agent_id,version,connection))
+            db.execute(
+                """INSERT INTO version_reasoning_policy(
+                       agent,version,api_compatibility,reasoning_enabled,reasoning_effort,
+                       fallback_connection,max_input_tokens,max_model_calls,max_run_seconds
+                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    agent_id,
+                    version,
+                    api_compat,
+                    int(reasoning_enabled),
+                    reasoning_effort,
+                    fallback,
+                    limits["max_input_tokens"],
+                    limits["max_model_calls"],
+                    limits["max_run_seconds"],
+                ),
+            )
             db.executemany("INSERT INTO version_skills VALUES (?,?,?)",
                            ((agent_id, version, release) for release in skills))
             db.executemany(
@@ -522,27 +842,55 @@ class Store:
         agent: str | None = None,
         thread: str | None = None,
         question: str | None = None,
-        *, transaction: sqlite3.Connection | None = None, consent: bool = False,
+        *,
+        transaction: sqlite3.Connection | None = None,
+        consent: bool = False,
+        reasoning_effort: str | None = None,
     ) -> Row:
         from .model_connections import bind, resolve
 
+        explicit_new_task = not thread
+        rubric: str | None = None
+        if explicit_new_task:
+            text, rubric = parse_verify_directive(text)
         with (nullcontext(transaction) if transaction is not None else self.connection(True)) as db:
             old = db.execute(
-                """SELECT t.*,r.input FROM runs r JOIN tasks t ON t.id=r.task
+                """SELECT t.*,r.input,r.mode AS run_mode,r.reasoning_effort AS run_reasoning_effort,
+                          (SELECT json_extract(e.data,'$.rubric') FROM run_events e
+                           WHERE e.run=r.id AND e.kind='queued' LIMIT 1) AS run_rubric,
+                          (SELECT json_type(e.data,'$.rubric') IS NOT NULL FROM run_events e
+                           WHERE e.run=r.id AND e.kind='queued' LIMIT 1) AS has_run_rubric,
+                          (SELECT json_extract(e.data,'$.question_id') FROM run_events e
+                           WHERE e.run=r.id AND e.kind='queued' LIMIT 1) AS run_question_id
+                   FROM runs r JOIN tasks t ON t.id=r.task
                    JOIN effective_task_members m ON m.task=t.id AND m.member=r.author
                    WHERE r.ws=? AND r.author=? AND r.request_id=?""",
                 (user["ws"], user["id"], request_id),
             ).fetchone()
             if old:
+                old_rubric = (
+                    old["run_rubric"]
+                    if old["has_run_rubric"]
+                    else (old["rubric"] if explicit_new_task else None)
+                )
                 if (
-                    old["input"] != text
+                    old["run_mode"] != "normal"
+                    or old["input"] != text
+                    or (explicit_new_task and old_rubric != rubric)
+                    or old["run_reasoning_effort"] != reasoning_effort
+                    or old["run_question_id"] != question
                     or (thread and thread != old["thread_id"])
                     or (agent and agent != old["agent_id"])
                 ):
                     raise Problem(409, "request_conflict")
-                return dict(old)
-            batch_question = None
-            resumes_synthesis = False
+                result = dict(old)
+                result.pop("input", None)
+                result.pop("run_mode", None)
+                result.pop("run_reasoning_effort", None)
+                result.pop("run_rubric", None)
+                result.pop("has_run_rubric", None)
+                result.pop("run_question_id", None)
+                return result
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
             run = uid()
@@ -577,19 +925,19 @@ class Store:
                     wait = db.execute("SELECT member FROM mcp_waits WHERE question=?", (question,)).fetchone()
                     if wait and (not consent or wait["member"] != user["id"]):
                         raise Problem(403, "personal_authorization_required")
-                if question != task["question_id"]:
-                    raise Problem(409, "stale_question")
-                if question:
-                    batch_question = db.execute(
-                        "SELECT batch FROM delegation_questions WHERE question_id=? AND reply_run IS NULL",
-                        (question,),
-                    ).fetchone()
-                    if batch_question is None:
-                        from .delegation import synthesis_question
-
-                        batch_question = synthesis_question(db, task["id"], question)
-                        resumes_synthesis = batch_question is not None
-                if question is not None and not batch_question:
+                    valid_qids = (
+                        {
+                            q["question_id"]
+                            for q in self._active_pending_questions(db, task["id"])
+                            if q.get("question_id")
+                        }
+                        if task["question_id"] is not None
+                        else set()
+                    )
+                    if task["question_id"] is not None:
+                        valid_qids.add(task["question_id"])
+                    if question not in valid_qids:
+                        raise Problem(409, "stale_question")
                     # Inputs already queued when we asked are context for this answer,
                     # not separate turns that can consume or repeat the question.
                     included = db.execute(
@@ -600,7 +948,9 @@ class Store:
                         record(
                             db, item["id"], "included", {"answer_run": run, "question_id": question}
                         )
-                if task["status"] not in ("running", "awaiting_children"):
+                elif task["question_id"] is not None:
+                    raise Problem(409, "stale_question")
+                if task["status"] != "running":
                     task["status"] = "queued"
                 task["question_id"] = None
                 db.execute(
@@ -650,7 +1000,9 @@ class Store:
                 )
                 task_id = uid()
                 db.execute(
-                    "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                    """INSERT INTO tasks(
+                           id,thread_id,router_id,ws,owner,agent_id,version,model,title,status,question_id,created,rubric
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,?)""",
                     (
                         task_id,
                         uid(),
@@ -663,15 +1015,19 @@ class Store:
                         text[:90],
                         "queued",
                         time.time(),
+                        rubric,
                     ),
                 )
+                if not options:
+                    self._pin_task_delegates(db, task_id, user["ws"], av["id"], av["version"])
                 task = one(db, "SELECT * FROM tasks WHERE id=?", (task_id,))
                 db.execute(
                     "INSERT INTO task_members(member,task) VALUES (?,?)", (user["id"], task_id)
                 )
             db.execute(
-                "INSERT INTO runs(id,task,ws,author,request_id,input,state) VALUES (?,?,?,?,?,?,'queued')",
-                (run, task["id"], user["ws"], user["id"], request_id, text),
+                """INSERT INTO runs(id,task,ws,author,request_id,input,state,reasoning_effort,mode)
+                   VALUES (?,?,?,?,?,?,'queued',?,'normal')""",
+                (run, task["id"], user["ws"], user["id"], request_id, text, reasoning_effort),
             )
             db.execute(
                 "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)",
@@ -683,7 +1039,15 @@ class Store:
                     WHERE event.kind='waiting' AND json_extract(event.data,'$.question_id')=?""",(run,question))
             stage = "router" if options else "agent"
             setting = resolve(db, user["ws"], self.cfg.default_model, None if options else task["agent_id"])
-            bind(db, run, stage, setting)
+            bind(
+                db,
+                run,
+                stage,
+                setting,
+                agent=None if options else task["agent_id"],
+            )
+            if not options:
+                self._bind_delegate_models(db, run, user["ws"], task["id"])
             if options and not thread:
                 db.execute(
                     "INSERT INTO pending_routes VALUES (?,?,?)",
@@ -699,24 +1063,27 @@ class Store:
                 )
             if question is not None:
                 event["question_id"] = question
-            if resumes_synthesis and batch_question:
-                event.update(mode="synthesis", dispatch_run=batch_question["batch"])
+                wait_rubric_row = db.execute(
+                    """SELECT json_extract(q.data,'$.rubric') AS rubric,
+                              json_type(q.data,'$.rubric') IS NOT NULL AS has_rubric
+                       FROM run_events w
+                       JOIN run_events q ON q.run=w.run AND q.kind='queued'
+                       WHERE w.kind='waiting'
+                         AND (
+                             json_extract(w.data,'$.question_id')=?
+                             OR EXISTS (
+                                 SELECT 1 FROM json_each(w.data,'$.pending_questions') pq
+                                 WHERE json_extract(pq.value,'$.question_id')=?
+                             )
+                         )
+                       ORDER BY w.seq DESC LIMIT 1""",
+                    (question, question),
+                ).fetchone()
+                if wait_rubric_row and wait_rubric_row["has_rubric"]:
+                    event["rubric"] = wait_rubric_row["rubric"]
+            elif explicit_new_task:
+                event["rubric"] = rubric
             record(db, run, "queued", event)
-            if batch_question:
-                from .delegation import publish_batch_question
-
-                batch = batch_question["batch"]
-                db.execute("UPDATE delegation_questions SET reply_run=? WHERE question_id=?", (run, question))
-                if resumes_synthesis:
-                    db.execute("UPDATE delegation_batches SET synthesis_run=? WHERE dispatch_run=?", (run, batch))
-                    return task
-                db.execute("UPDATE runs SET state='included' WHERE id=?", (run,))
-                record(db, run, "included", {"dispatch_run": batch})
-                db.execute("""UPDATE tasks SET status=(SELECT CASE WHEN synthesis_run IS NULL
-                               THEN 'awaiting_children' ELSE 'queued' END FROM delegation_batches
-                               WHERE dispatch_run=?) WHERE id=?""", (batch, task["id"]))
-                publish_batch_question(db, batch)
-                return one(db, "SELECT * FROM tasks WHERE id=?", (task["id"],))
             return task
 
     def claim(self, worker: tuple[str, str] | None = None) -> Row | None:
@@ -728,18 +1095,25 @@ class Store:
                 if not can_claim(db, worker, now):
                     return None
                 row = db.execute(
-                    """SELECT r.*,t.thread_id,t.model,t.owner,t.agent_id,t.version,v.instructions,v.tools,
-                           (SELECT locale FROM users WHERE id=r.author) AS locale
-                    FROM runs r JOIN tasks t ON r.task=t.id JOIN versions v ON v.agent=t.agent_id AND v.version=t.version
+                    """SELECT r.*,t.thread_id,t.model,t.owner,t.agent_id,t.version,t.rubric,
+                              v.instructions,v.tools,
+                              COALESCE(p.api_compatibility,'openai') AS api_compatibility,
+                              COALESCE(p.reasoning_enabled,0) AS reasoning_enabled,
+                              COALESCE(p.reasoning_effort,'medium') AS default_reasoning_effort,
+                              p.fallback_connection AS fallback_model_connection,
+                              COALESCE(p.max_input_tokens,2000000) AS max_input_tokens,
+                              COALESCE(p.max_model_calls,80) AS max_model_calls,
+                              COALESCE(p.max_run_seconds,1800) AS max_run_seconds,
+                              (SELECT locale FROM users WHERE id=r.author) AS locale
+                    FROM runs r JOIN tasks t ON r.task=t.id
+                    JOIN versions v ON v.agent=t.agent_id AND v.version=t.version
+                    LEFT JOIN version_reasoning_policy p ON p.agent=v.agent AND p.version=v.version
                     WHERE (r.state='queued' OR (r.state='running' AND r.lease_until<?))
                     AND t.question_id IS NULL
-                    AND NOT EXISTS (
-                        SELECT 1 FROM delegation_batches b LEFT JOIN runs s ON s.id=b.synthesis_run
-                        WHERE b.parent_task=r.task AND (s.id IS NULL OR
-                            (s.id!=r.id AND s.state IN ('queued','running'))))
-                    AND (EXISTS(SELECT 1 FROM delegation_batches WHERE synthesis_run=r.id)
-                        OR NOT EXISTS(SELECT 1 FROM runs prior WHERE prior.task=r.task
-                            AND prior.seq<r.seq AND prior.state IN ('queued','running')))
+                    AND NOT EXISTS(
+                        SELECT 1 FROM runs prior WHERE prior.task=r.task
+                        AND prior.seq<r.seq AND prior.state IN ('queued','running')
+                    )
                     ORDER BY r.seq LIMIT 1""",
                     (now,),
                 ).fetchone()
@@ -761,7 +1135,6 @@ class Store:
 
     @staticmethod
     def _start(db: sqlite3.Connection, row: sqlite3.Row, now: float) -> Row:
-        from .delegation import accepted_results, repository_history
         from .model_connections import binding
 
         record(db, row["id"], "started", {"reclaimed": row["state"] == "running"})
@@ -776,8 +1149,6 @@ class Store:
                JOIN runs original ON original.id=p.run WHERE p.task=?""",
             (row["task"],),
         ).fetchone()
-        # A committed mismatch retires the interrupt, including for pre-upgrade failures.
-        # The checkpoint itself still holds the thread's files and conversation history.
         checkpoint = db.execute(
             """SELECT c.checkpoint_ref,c.input_seq,
                       CASE WHEN event.kind='failed' THEN NULL ELSE c.interrupt_id END AS interrupt_id,
@@ -785,79 +1156,97 @@ class Store:
                FROM thread_checkpoints c LEFT JOIN run_events event
                  ON c.interrupt_id IS NOT NULL AND event.seq=(
                      SELECT e.seq FROM run_events e JOIN runs r ON r.id=e.run
-                     WHERE r.task=c.task AND (e.kind IN ('waiting','delegated') OR
+                     WHERE r.task=c.task AND (e.kind='waiting' OR
                          (e.kind='failed' AND json_extract(e.data,'$.error')='checkpoint_answer_missing'))
                      ORDER BY e.seq DESC LIMIT 1)
                WHERE c.task=?""",
             (row["task"],),
         ).fetchone()
-        # Supplements queued during execution belong to a later run, even if their
-        # message sequence precedes the assistant's published answer.
-        synthesis = db.execute(
-            """SELECT r.id,r.seq FROM delegation_batches b JOIN runs r ON r.id=b.dispatch_run
-               WHERE b.synthesis_run=?""", (row["id"],),
-        ).fetchone()
-        # Earlier queued supplements can precede the synthetic run in the queue.
-        # They remain ordinary turns and must not move the synthesis input cursor.
-        through = synthesis["seq"] if synthesis else row["seq"]
         inputs = db.execute(
             """SELECT m.seq,m.text,
                       (SELECT json_extract(e.data,'$.question_id') FROM run_events e
                        WHERE e.run=r.id AND e.kind='queued' ORDER BY e.seq LIMIT 1) AS question_id
                FROM runs r JOIN messages m ON m.run=r.id
                WHERE r.task=? AND r.seq<=? AND m.role='user' AND m.seq>?
-               AND NOT EXISTS(SELECT 1 FROM delegation_questions q WHERE q.reply_run=r.id) ORDER BY m.seq""",
-            (row["task"], through, checkpoint["input_seq"] if checkpoint else 0),
+               ORDER BY m.seq""",
+            (row["task"], row["seq"], checkpoint["input_seq"] if checkpoint else 0),
         )
-        forwarded = db.execute(
-            "SELECT json_extract(data, '$.questions') FROM run_events WHERE run=? AND kind='queued'",
+        active_interrupt = checkpoint["interrupt_id"] if checkpoint else None
+        pending_questions = (
+            Store._active_pending_questions(db, row["task"], active_interrupt)
+            if active_interrupt
+            else []
+        )
+        queued_ev_row = db.execute(
+            """SELECT json_extract(data,'$.question_id') AS qid,
+                      json_extract(data,'$.rubric') AS rubric,
+                      json_type(data,'$.rubric') IS NOT NULL AS has_rubric
+               FROM run_events WHERE run=? AND kind='queued' LIMIT 1""",
             (row["id"],),
         ).fetchone()
-        clarifications = db.execute(
-            """SELECT q.interrupt_id,q.prompt,r.input AS answer FROM delegation_questions q
-               JOIN runs r ON r.id=q.reply_run WHERE q.batch=? ORDER BY q.position""",
-            (synthesis["id"],),
-        ).fetchall() if synthesis else []
-        history = model_history(db, row["task"], through)
-        # Only replies accepted for this batch extend its authority. A queued
-        # supplement belongs to a later turn even if it arrived before the answer.
-        repositories = (
-            history + [{"role": "user", "text": q["answer"]} for q in clarifications]
-            if synthesis else repository_history(db, row["task"], through)
+        answered_qid = (
+            queued_ev_row["qid"]
+            if queued_ev_row and queued_ev_row["qid"]
+            else (checkpoint["question_id"] if checkpoint else None)
         )
+        run_rubric = (
+            queued_ev_row["rubric"]
+            if queued_ev_row and queued_ev_row["has_rubric"]
+            else row["rubric"]
+        )
+        history = model_history(db, row["task"], row["seq"])
+        checkpoint_ref = json.loads(checkpoint["checkpoint_ref"]) if checkpoint else None
+        rerun_from_checkpoint = False
+        if row["mode"] == "rerun":
+            failed_ev = db.execute(
+                """SELECT json_extract(e.data, '$.failed_checkpoint_ref') AS ref
+                   FROM run_events e JOIN runs r ON r.id=e.run
+                   WHERE r.task=? AND r.seq<? AND e.kind='failed'
+                   ORDER BY e.seq DESC LIMIT 1""",
+                (row["task"], row["seq"]),
+            ).fetchone()
+            if failed_ev and failed_ev["ref"]:
+                checkpoint_ref = json.loads(failed_ev["ref"])
+                active_interrupt = None
+                pending_questions = []
+                rerun_from_checkpoint = True
         return dict(row) | binding(db, row["id"], "router" if pending_route else "agent") | {
-            "delegated_assignment": history[0]["text"] if synthesis is None and repositories is not None else None,
-            "forwarded_questions": json.loads(forwarded[0]) if forwarded and forwarded[0] else [],
-            "dispatch_answers": {q["interrupt_id"]: q["answer"] for q in clarifications},
-            "dispatch_clarifications": [{"prompt": q["prompt"], "answer": q["answer"]} for q in clarifications],
-            "checkpoint_ref": json.loads(checkpoint["checkpoint_ref"]) if checkpoint else None,
-            "interrupt_id": checkpoint["interrupt_id"] if checkpoint else None,
+            "rubric": run_rubric,
+            "checkpoint_ref": checkpoint_ref,
+            "rerun_from_checkpoint": rerun_from_checkpoint,
+            "interrupt_id": active_interrupt,
             "checkpoint_question_id": checkpoint["question_id"] if checkpoint else None,
+            "pending_questions": pending_questions,
             "checkpoint_input_seq": checkpoint["input_seq"] if checkpoint else None,
             "engine_inputs": [dict(m) for m in inputs],
             "candidates": json.loads(pending_route["candidates"]) if pending_route else [],
             "route_prompt": pending_route["input"] if pending_route else None,
-            "approval_scope": (dict(scope) if (scope := db.execute("""SELECT a.message,a.destination,a.approver,p.repo,p.number FROM pr_approval_runs ar
-                JOIN pr_actions a ON a.message=ar.action JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
-                (row["id"],)).fetchone()) else None),
-            "declined_mcp_server": (decline[0] if (decline := db.execute("""SELECT server FROM mcp_waits
-                WHERE question=? AND member=? AND task=? AND ?='Connection declined'""",
-                (checkpoint["question_id"] if checkpoint else None,row["author"],row["task"],row["input"])).fetchone()) else None),
+            "approval_scope": (
+                dict(scope)
+                if (
+                    scope := db.execute(
+                        """SELECT a.message,a.destination,a.approver,p.repo,p.number
+                           FROM pr_approval_runs ar JOIN pr_actions a ON a.message=ar.action
+                           JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
+                        (row["id"],),
+                    ).fetchone()
+                )
+                else None
+            ),
+            "declined_mcp_server": (
+                decline[0]
+                if (
+                    decline := db.execute(
+                        """SELECT server FROM mcp_waits
+                           WHERE question=? AND member=? AND task=? AND ?='Connection declined'""",
+                        (answered_qid, row["author"], row["task"], row["input"]),
+                    ).fetchone()
+                )
+                else None
+            ),
             "lease": lease,
             "tools": json.loads(row["tools"]),
             "history": history,
-            "delegation_results": accepted_results(db, synthesis["id"]) if synthesis else None,
-            "dispatch_receipts": [
-                {"name": r["name"], "result": json.loads(r["result"])}
-                for r in db.execute(
-                    """SELECT c.name,c.result FROM tool_calls c JOIN runs r ON r.id=c.run
-                       WHERE r.task=? AND c.status='completed' AND NOT c.framework AND
-                          (c.run=? OR EXISTS(SELECT 1 FROM run_events e WHERE e.run=c.run AND e.kind='queued'
-                              AND json_extract(e.data,'$.dispatch_run')=?))
-                       ORDER BY c.seq""", (row["task"], synthesis["id"], synthesis["id"]),
-                )
-            ] if synthesis else [],
-            "repository_history": repositories,
         }
 
     def bind_route(self, run: Row, agent: Row) -> bool:
@@ -869,8 +1258,37 @@ class Store:
             setting = resolve(db, run["ws"], self.cfg.default_model, agent["id"])
             for waiting in db.execute("""SELECT r.id FROM runs r WHERE r.task=? AND r.state IN ('running','queued')
                 AND NOT EXISTS(SELECT 1 FROM run_model_bindings b WHERE b.run=r.id AND b.stage='agent')""",(run["task"],)):
-                bind(db, waiting["id"], "agent", setting)
-            run.update(binding(db, run["id"], "agent"),agent_id=agent["id"],version=agent["version"])
+                bind(db, waiting["id"], "agent", setting, agent=agent["id"], version=agent["version"])
+            self._pin_task_delegates(db, run["task"], run["ws"], agent["id"], agent["version"])
+            for waiting in db.execute(
+                "SELECT r.id FROM runs r WHERE r.task=? AND r.state IN ('running','queued')",
+                (run["task"],),
+            ):
+                self._bind_delegate_models(
+                    db,
+                    waiting["id"],
+                    run["ws"],
+                    run["task"],
+                    agent_id=agent["id"],
+                    version=agent["version"],
+                )
+            policy = db.execute(
+                """SELECT COALESCE(api_compatibility,'openai') AS api_compatibility,
+                          COALESCE(reasoning_enabled,0) AS reasoning_enabled,
+                          COALESCE(reasoning_effort,'medium') AS default_reasoning_effort,
+                          fallback_connection AS fallback_model_connection,
+                          COALESCE(max_input_tokens,2000000) AS max_input_tokens,
+                          COALESCE(max_model_calls,80) AS max_model_calls,
+                          COALESCE(max_run_seconds,1800) AS max_run_seconds
+                   FROM version_reasoning_policy WHERE agent=? AND version=?""",
+                (agent["id"], agent["version"]),
+            ).fetchone()
+            run.update(
+                binding(db, run["id"], "agent"),
+                agent_id=agent["id"],
+                version=agent["version"],
+                **(dict(policy) if policy else {}),
+            )
             db.execute(
                 "UPDATE tasks SET agent_id=?,version=?,model=? WHERE id=?",
                 (
@@ -932,34 +1350,6 @@ class Store:
             (run["task"], json.dumps(ref), interrupt_id, input_seq),
         )
 
-    def delegate(
-        self, run: Row, assignments: list[Row], *, checkpoint_ref: Row, interrupt_id: str,
-        checkpoint_input_seq: int | None = None, questions: list[Row] | None = None,
-    ) -> bool:
-        from .delegation import create_children, publish_batch_question
-
-        with self.connection(True) as db:
-            if not self._holds_lease(db, run):
-                return False
-            if run.get("delegation_results") is not None:
-                raise Problem(422, "invalid_delegation")
-            candidates = self._delegate_candidates(db, run)
-            create_children(db, run, assignments, candidates, self.cfg.default_model)
-            self._save_checkpoint(db, run, checkpoint_ref, checkpoint_input_seq, interrupt_id)
-            db.execute("UPDATE runs SET state='awaiting_children',lease=NULL,lease_until=NULL WHERE id=?",
-                       (run["id"],))
-            db.execute("UPDATE tasks SET status='awaiting_children',question_id=NULL WHERE id=?",
-                       (run["task"],))
-            if questions:
-                db.executemany(
-                    """INSERT INTO delegation_questions(question_id,batch,interrupt_id,position,prompt,options)
-                       VALUES (?,?,?,?,?,?)""",
-                    [(uid(), run["id"], q["id"], i, q["text"], json.dumps(q["options"]))
-                     for i, q in enumerate(questions)],
-                )
-                publish_batch_question(db, run["id"])
-            return True
-
     def finish(
         self,
         run: Row,
@@ -972,7 +1362,9 @@ class Store:
         question_options: list[str] | None = None,
         partial_text: str | None = None,
         auth_server: str | None = None,
-        readme_origin: tuple[str, str] | None = None,
+        pending_questions: list[Row] | None = None,
+        failed_checkpoint_ref: Row | None = None,
+        rubric_summary: Row | None = None,
     ) -> None:
         with self.connection(True) as db:
             changed = db.execute(
@@ -983,44 +1375,96 @@ class Store:
                 return
             if checkpoint_ref is not None:
                 self._save_checkpoint(db, run, checkpoint_ref, checkpoint_input_seq, interrupt_id)
+            elif state == "failed" and failed_checkpoint_ref is not None:
+                has_cp = db.execute(
+                    "SELECT 1 FROM thread_checkpoints WHERE task=?", (run["task"],)
+                ).fetchone()
+                if has_cp is None:
+                    self._save_checkpoint(db, run, failed_checkpoint_ref, checkpoint_input_seq, None)
+            draft_seq: int | None = None
             if partial_text is not None:
-                db.execute(
+                cur = db.execute(
                     "INSERT INTO messages(task,run,role,text) VALUES (?,?,'assistant',?)",
                     (run["task"], run["id"], partial_text),
                 )
-            self._publish_outcome(db, run, state, text, question_options, readme_origin)
-            if auth_server and state == "waiting":
-                db.execute("""INSERT INTO mcp_waits SELECT question_id,id,?,? FROM tasks WHERE id=?""",
-                           (auth_server, mcp_execution_member(run), run["task"]))
+                draft_seq = cur.lastrowid
+            published = self._publish_outcome(
+                db,
+                run,
+                state,
+                text,
+                question_options,
+                interrupt_id=interrupt_id,
+                auth_server=auth_server,
+                pending_questions=pending_questions,
+                failed_checkpoint_ref=failed_checkpoint_ref,
+                draft_seq=draft_seq,
+                rubric_summary=rubric_summary,
+            )
+            if state == "waiting":
+                member = mcp_execution_member(run)
+                for q in published.get("pending_questions") or ():
+                    if q.get("mcp_server") and q.get("question_id"):
+                        db.execute(
+                            "INSERT OR IGNORE INTO mcp_waits(question,task,server,member) VALUES (?,?,?,?)",
+                            (q["question_id"], run["task"], q["mcp_server"], member),
+                        )
 
     @staticmethod
     def _publish_outcome(
-        db: sqlite3.Connection, run: Row, state: str, text: str,
+        db: sqlite3.Connection,
+        run: Row,
+        state: str,
+        text: str,
         question_options: list[str] | None = None,
-        readme_origin: tuple[str, str] | None = None,
-    ) -> None:
-        from .delegation import child_finished
-
+        *,
+        interrupt_id: str | None = None,
+        auth_server: str | None = None,
+        pending_questions: list[Row] | None = None,
+        failed_checkpoint_ref: Row | None = None,
+        draft_seq: int | None = None,
+        rubric_summary: Row | None = None,
+    ) -> Row:
         event: Row = {"error": text} if state == "failed" else {}
         if state == "failed":
-            # A failed synthesis can keep the parent's saved files and context;
-            # its completed batch no longer owns a pending graph interrupt.
-            db.execute(
-                """UPDATE thread_checkpoints SET interrupt_id=NULL WHERE task=?
-                   AND EXISTS(SELECT 1 FROM delegation_batches WHERE synthesis_run=?)""",
-                (run["task"], run["id"]),
-            )
+            if failed_checkpoint_ref is not None:
+                event["failed_checkpoint_ref"] = failed_checkpoint_ref
+            if draft_seq is not None:
+                event["unverified"] = True
+                event["draft_message_seq"] = draft_seq
+        if rubric_summary:
+            event.update(rubric_summary)
         if state == "waiting":
-            event["question_id"] = uid()
-            if question_options:
-                event["question_options"] = question_options
-            if readme_origin:
-                event["readme_request"], event["repository"] = readme_origin
+            if pending_questions:
+                first = pending_questions[0]
+                event["question_id"] = first["question_id"]
+                if first.get("options"):
+                    event["question_options"] = first["options"]
+                event["pending_questions"] = pending_questions
+            else:
+                qid = uid()
+                event["question_id"] = qid
+                if question_options:
+                    event["question_options"] = question_options
+                event["pending_questions"] = [
+                    {
+                        "question_id": qid,
+                        "interrupt_id": interrupt_id,
+                        "text": text,
+                        "options": question_options or [],
+                        "mcp_server": auth_server,
+                    }
+                ]
         record(db, run["id"], state, event)
-        db.execute(
+        cur = db.execute(
             "INSERT INTO messages(task,run,role,text) VALUES (?,?,'assistant',?)",
             (run["task"], run["id"], text),
         )
+        if state == "completed" and event.get("unverified"):
+            db.execute(
+                "UPDATE run_events SET data=json_set(data, '$.unverified_message_seq', ?) WHERE run=? AND kind='completed'",
+                (cur.lastrowid, run["id"]),
+            )
         pending = db.execute(
             "SELECT 1 FROM runs WHERE task=? AND state='queued'", (run["task"],)
         ).fetchone()
@@ -1032,46 +1476,195 @@ class Store:
                 run["task"],
             ),
         )
-        if not pending and state in ("completed", "failed"):
-            child_finished(db, run)
+        return event
 
-    def assignment_evidence(self, run: Row) -> list[Row]:
-        from .delegation import assignment_evidence
-
+    def task_completed_tool_calls(self, task_id: str) -> set[tuple[str, str]]:
         with self.connection() as db:
-            return assignment_evidence(db, run["task"], run["seq"])
+            rows = db.execute(
+                """SELECT DISTINCT c.model_turn, c.call_id
+                   FROM tool_calls c JOIN runs r ON r.id=c.run
+                   WHERE r.task=? AND NOT c.framework AND c.status='completed'
+                     AND c.model_turn IS NOT NULL AND c.call_id IS NOT NULL""",
+                (task_id,),
+            ).fetchall()
+        return {(str(r["model_turn"]), str(r["call_id"])) for r in rows}
 
-    def save_delegated_readme_finding(self, run: Row, receipt: int, finding: str) -> bool:
-        with self.connection(True) as db:
-            if not self._holds_lease(db, run):
-                return False
-            db.execute("INSERT INTO delegated_readme_findings VALUES (?,?)", (receipt, finding))
+    def task_business_receipts(self, task_id: str) -> list[Row]:
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT c.seq, c.run, COALESCE(mt.name, c.name) AS tool, c.name AS tool_id,
+                          c.status, c.args, c.result
+                   FROM tool_calls c JOIN runs r ON r.id=c.run
+                   LEFT JOIN mcp_tools mt ON mt.id=c.name
+                   WHERE r.task=? AND NOT c.framework AND c.status != 'superseded'
+                   ORDER BY c.seq""",
+                (task_id,),
+            ).fetchall()
+            return [
+                {
+                    "seq": r["seq"],
+                    "run": r["run"],
+                    "tool": r["tool"],
+                    "tool_id": r["tool_id"],
+                    "status": r["status"],
+                    "args": json.loads(r["args"]),
+                    "result": json.loads(r["result"]),
+                }
+                for r in rows
+            ]
+
+    @staticmethod
+    def _rerun_blocked_by_writes(
+        db: sqlite3.Connection, task_id: str, latest_run_id: str, failed_err: str | None
+    ) -> bool:
+        from .pending_writes import has_uncertain_writes
+
+        if failed_err in {"tool_outcome_unknown", "write_replay_ambiguous"} or has_uncertain_writes(
+            db, task_id
+        ):
             return True
+        completed_write = db.execute(
+            "SELECT 1 FROM pending_tool_writes WHERE task=? AND run=? AND state='completed' LIMIT 1",
+            (task_id, latest_run_id),
+        ).fetchone()
+        if completed_write is None:
+            return False
+        failed_cp = db.execute(
+            """SELECT json_extract(data, '$.failed_checkpoint_ref') AS ref FROM run_events
+               WHERE run=? AND kind='failed' ORDER BY seq DESC LIMIT 1""",
+            (latest_run_id,),
+        ).fetchone()
+        return failed_cp is None or failed_cp["ref"] is None
+
+    def rerun(self, user: Row, task_id: str, request_id: str) -> Row:
+        from .model_connections import bind, resolve
+
+        with self.connection(True) as db:
+            existing = db.execute(
+                "SELECT task, input, mode FROM runs WHERE ws=? AND author=? AND request_id=?",
+                (user["ws"], user["id"], request_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["task"] != task_id or existing["mode"] != "rerun":
+                    raise Problem(409, "request_conflict")
+                return one(db, "SELECT * FROM tasks WHERE id=?", (task_id,))
+
+            task = one(
+                db,
+                """SELECT t.* FROM tasks t JOIN effective_task_members m ON m.task=t.id
+                   WHERE t.id=? AND t.ws=? AND m.member=?""",
+                (task_id, user["ws"], user["id"]),
+            )
+            latest = db.execute(
+                "SELECT * FROM runs WHERE task=? ORDER BY seq DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if task["status"] != "failed" or latest is None or latest["state"] != "failed":
+                raise Problem(409, "task_not_failed")
+
+            approval = db.execute(
+                """SELECT ar.action, a.approver FROM pr_approval_runs ar
+                   JOIN pr_actions a ON a.message=ar.action
+                   WHERE ar.run=?""",
+                (latest["id"],),
+            ).fetchone()
+            if approval is not None and approval["approver"] != user["id"]:
+                raise Problem(403, "access_denied")
+
+            now = time.time()
+            db.execute(
+                "UPDATE pending_tool_writes SET state='uncertain', updated_at=? WHERE task=? AND state='pending'",
+                (now, task_id),
+            )
+            failed_err_row = db.execute(
+                """SELECT json_extract(data, '$.error') AS err FROM run_events
+                   WHERE run=? AND kind='failed' ORDER BY seq DESC LIMIT 1""",
+                (latest["id"],),
+            ).fetchone()
+            failed_err = failed_err_row["err"] if failed_err_row else None
+            if self._rerun_blocked_by_writes(db, task_id, latest["id"], failed_err):
+                raise Problem(409, "rerun_write_outcome_unknown")
+
+            new_run = uid()
+            db.execute(
+                """INSERT INTO runs(id,task,ws,author,request_id,input,state,reasoning_effort,mode)
+                   VALUES (?,?,?,?,?,?,'queued',?,'rerun')""",
+                (
+                    new_run,
+                    task_id,
+                    user["ws"],
+                    user["id"],
+                    request_id,
+                    latest["input"],
+                    latest["reasoning_effort"],
+                ),
+            )
+            if approval is not None:
+                db.execute(
+                    "INSERT OR IGNORE INTO pr_approval_runs VALUES (?,?)",
+                    (new_run, approval["action"]),
+                )
+            pending_route = db.execute(
+                "SELECT 1 FROM pending_routes WHERE task=?", (task_id,)
+            ).fetchone()
+            stage = "router" if pending_route else "agent"
+            setting = resolve(
+                db,
+                user["ws"],
+                self.cfg.default_model,
+                None if pending_route else task["agent_id"],
+            )
+            bind(
+                db,
+                new_run,
+                stage,
+                setting,
+                agent=None if pending_route else task["agent_id"],
+            )
+            if not pending_route:
+                self._bind_delegate_models(
+                    db,
+                    new_run,
+                    user["ws"],
+                    task_id,
+                    agent_id=task["agent_id"],
+                    version=task["version"],
+                )
+            latest_rubric_row = db.execute(
+                """SELECT json_extract(data,'$.rubric') AS rubric,
+                          json_type(data,'$.rubric') IS NOT NULL AS has_rubric
+                   FROM run_events WHERE run=? AND kind='queued' LIMIT 1""",
+                (latest["id"],),
+            ).fetchone()
+            name = one(db, "SELECT display_name FROM agents WHERE id=?", (task["agent_id"],))
+            record(
+                db,
+                new_run,
+                "queued",
+                {
+                    "mode": "rerun",
+                    "resumed_from_run": latest["id"],
+                    "agent": name["display_name"],
+                    "agent_id": task["agent_id"],
+                    "version": task["version"],
+                    **(
+                        {"rubric": latest_rubric_row["rubric"]}
+                        if latest_rubric_row and latest_rubric_row["has_rubric"]
+                        else {}
+                    ),
+                },
+            )
+            db.execute(
+                "UPDATE tasks SET status='queued', question_id=NULL WHERE id=?",
+                (task_id,),
+            )
+            return one(db, "SELECT * FROM tasks WHERE id=?", (task_id,))
 
     def trace(self, run: Row, kind: str, data: Row) -> None:
         with self.connection(True) as db:
             if kind == "model_request" and run.get("connection_id"):
                 data = data | {"connection_id": run["connection_id"], "connection_name": run["connection_name"]}
             record(db, run["id"], kind, data)
-
-    def readme_question(self, run: Row, question_id: str) -> Row | None:
-        """Resolve a source clarification using the public question and original run."""
-        with self.connection() as db:
-            row = db.execute(
-                """SELECT original.id,original.input,json_extract(w.data,'$.repository') AS repo
-                   FROM runs r JOIN run_events w ON w.run=r.id AND w.kind='waiting'
-                   JOIN runs original ON original.id=json_extract(w.data,'$.readme_request')
-                   WHERE r.task=? AND original.task=r.task AND json_extract(w.data,'$.question_id')=?""",
-                (run["task"], question_id),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-    def record_readme_source(self, run: Row, decision: Row) -> bool:
-        with self.connection(True) as db:
-            if not self._holds_lease(db, run):
-                return False
-            record(db, run["id"], "readme_source", decision)
-            return True
 
     def model_call(
         self,
@@ -1104,33 +1697,6 @@ class Store:
                         **(decision or {}),
                     },
                 )
-
-    def followup_results(self, run: Row, since_seq: int) -> tuple[set[str], list[WeatherObservation]]:
-        with self.connection() as db:
-            rows = db.execute(
-                """SELECT c.seq,c.run,c.name,json_extract(c.args, '$.city') AS city,
-                          CASE WHEN EXISTS(SELECT 1 FROM run_events e WHERE e.run=r.id AND e.kind='queued'
-                               AND json_extract(e.data,'$.question_id') IS NOT NULL) THEN r.input ELSE '' END AS member_reply,
-                          CASE WHEN c.name='weather' THEN c.result END AS weather
-                   FROM tool_calls c JOIN runs r ON r.id=c.run
-                   WHERE r.task=? AND r.seq BETWEEN ? AND ? AND c.status='completed'
-                   AND NOT c.framework ORDER BY c.seq""",
-                (run["task"], since_seq, run["seq"]),
-            ).fetchall()
-        return {row["name"] for row in rows}, [
-            WeatherObservation(row["seq"], row["city"], json.loads(row["weather"]), row["member_reply"], row["run"])
-            for row in rows if row["weather"] is not None
-        ]
-
-    def weather_observations(self, run_id: str) -> list[WeatherObservation]:
-        with self.connection() as db:
-            rows = db.execute(
-                """SELECT seq, json_extract(args, '$.city'), result FROM tool_calls
-                   WHERE run=? AND name='weather' AND status='completed'
-                   AND json_type(result, '$.current')='object' ORDER BY seq DESC""",
-                (run_id,),
-            )
-            return [WeatherObservation(seq, city, json.loads(result)) for seq, city, result in rows]
 
     def saved_tool_result(self, run: Row, call_id: str, path: str, lines: int) -> None:
         with self.connection(True) as db:
@@ -1346,9 +1912,107 @@ class Store:
             if caller_id:
                 # The first user-role input to a child is supplied by its parent Agent.
                 history[0].update(author_id=None, author_agent_id=caller_id, author_name=caller_name)
+            unverified_seqs: dict[int, Row] = {}
+            for ev in db.execute(
+                """SELECT e.kind, e.data FROM run_events e JOIN runs r ON r.id=e.run
+                   WHERE r.task=? AND e.kind IN ('failed','completed')""",
+                (t["id"],),
+            ):
+                ev_data = json.loads(ev["data"])
+                if ev["kind"] == "failed" and ev_data.get("draft_message_seq"):
+                    unverified_seqs[int(ev_data["draft_message_seq"])] = {
+                        "unverified": True,
+                        "failure_error": ev_data.get("error"),
+                    }
+                elif ev["kind"] == "completed" and ev_data.get("unverified_message_seq"):
+                    unverified_seqs[int(ev_data["unverified_message_seq"])] = {
+                        "unverified": True,
+                        "rubric_result": ev_data.get("rubric_result"),
+                    }
+            for msg in history:
+                if msg["seq"] in unverified_seqs:
+                    msg.update(unverified_seqs[msg["seq"]])
+
+            can_rerun = False
+            rerun_blocked_reason: str | None = None
+            if t["status"] == "failed":
+                last_failed = db.execute(
+                    """SELECT r.id,
+                              (SELECT json_extract(e.data,'$.error') FROM run_events e
+                               WHERE e.run=r.id AND e.kind='failed' ORDER BY e.seq DESC LIMIT 1) AS err,
+                              (SELECT a.approver FROM pr_approval_runs ar JOIN pr_actions a ON a.message=ar.action
+                               WHERE ar.run=r.id) AS approver
+                       FROM runs r WHERE r.task=? ORDER BY r.seq DESC LIMIT 1""",
+                    (t["id"],),
+                ).fetchone()
+                if last_failed is not None:
+                    if self._rerun_blocked_by_writes(
+                        db, t["id"], last_failed["id"], last_failed["err"]
+                    ):
+                        rerun_blocked_reason = "rerun_write_outcome_unknown"
+                    elif last_failed["approver"] and last_failed["approver"] != user["id"]:
+                        rerun_blocked_reason = "approval_owner_required"
+                    else:
+                        can_rerun = True
+            active_questions = (
+                self._active_pending_questions(db, t["id"])
+                if t["status"] == "waiting" and t["question_id"] is not None
+                else []
+            )
+            active_qids = {q["question_id"] for q in active_questions if q.get("question_id")}
+            if t["question_id"]:
+                active_qids.add(t["question_id"])
+            mcp_rows = db.execute(
+                """SELECT DISTINCT s.id,s.name,s.auth,s.github,
+                       (SELECT login FROM mcp_accounts a WHERE a.server=s.id AND a.member=?) AS account,
+                       EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.member=? AND c.server=s.id) AS connected,
+                       EXISTS(SELECT 1 FROM mcp_view_choices v WHERE v.member=? AND v.thread=? AND v.server=s.id) AS viewed
+                   FROM versions v,json_each(v.tools) granted
+                   JOIN mcp_tools tool ON tool.id=granted.value
+                   JOIN mcp_servers s ON s.id=tool.server
+                   WHERE s.ws=? AND s.auth!='anonymous' AND (
+                       (v.agent=? AND v.version=?)
+                       OR EXISTS (
+                           SELECT 1 FROM version_delegates d
+                           LEFT JOIN task_delegate_versions tdv ON tdv.task=? AND tdv.delegate=d.delegate
+                           WHERE d.agent=? AND d.version=? AND v.agent=d.delegate
+                           AND v.version=COALESCE(
+                               tdv.version,
+                               (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent=d.delegate)
+                           )
+                       )
+                   )
+                   ORDER BY s.name""",
+                (
+                    user["id"],
+                    user["id"],
+                    user["id"],
+                    thread_id,
+                    user["ws"],
+                    t["agent_id"],
+                    t["version"],
+                    t["id"],
+                    t["agent_id"],
+                    t["version"],
+                ),
+            ).fetchall()
+            mcp_servers: list[Row] = []
+            for srv in mcp_rows:
+                wait_row = db.execute(
+                    "SELECT question FROM mcp_waits WHERE server=? AND member=? AND task=? ORDER BY rowid DESC",
+                    (srv["id"], user["id"], t["id"]),
+                ).fetchall()
+                pending_q = next(
+                    (w["question"] for w in wait_row if w["question"] in active_qids),
+                    None,
+                )
+                mcp_servers.append(dict(srv) | {"pending_question": pending_q})
             return route_state(t) | {
                 "assignment_closed": bool(t["assignment_closed"]),
+                "can_rerun": can_rerun,
+                "rerun_blocked_reason": rerun_blocked_reason,
                 "question_options": json.loads(t["question_options"] or "[]"),
+                "pending_questions": active_questions,
                 "can_invite": t["owner"] == user["id"] and t["parent_thread_id"] is None,
                 "members": [dict(member) for member in members],
                 "pr_tracking": [dict(r) for r in db.execute("""SELECT p.id,p.repo,p.number,p.interval_minutes,
@@ -1357,17 +2021,7 @@ class Store:
                 "pr_actions": [dict(r) for r in db.execute("""SELECT a.message,a.state,a.destination,p.repo,p.number,u.username AS approver
                     FROM pr_actions a JOIN pr_tracks p ON p.id=a.track LEFT JOIN users u ON u.id=a.approver
                     WHERE p.task=?""",(t["id"],))],
-                "mcp_servers": [dict(s) for s in db.execute("""SELECT DISTINCT s.id,s.name,s.auth,s.github,
-                    (SELECT login FROM mcp_accounts a WHERE a.server=s.id AND a.member=?) AS account,
-                    EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.member=? AND c.server=s.id) AS connected,
-                    EXISTS(SELECT 1 FROM mcp_view_choices v WHERE v.member=? AND v.thread=? AND v.server=s.id) AS viewed,
-                    (SELECT w.question FROM mcp_waits w WHERE w.server=s.id AND w.member=?
-                     AND w.question=?) AS pending_question
-                    FROM versions v,json_each(v.tools) granted JOIN mcp_tools tool ON tool.id=granted.value
-                    JOIN mcp_servers s ON s.id=tool.server WHERE v.agent=? AND v.version=? AND s.ws=?
-                    AND s.auth!='anonymous' ORDER BY s.name""",
-                    (user["id"],user["id"], user["id"], thread_id, user["id"], t["question_id"],
-                     t["agent_id"],t["version"],user["ws"]))],
+                "mcp_servers": mcp_servers,
                 "execution_log": execution_log(db, t["id"]),
                 "messages": history,
                 "calls": [

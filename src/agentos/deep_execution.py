@@ -1,13 +1,16 @@
 """Run a bound Agent version on a lease-private branch of its thread checkpoint."""
 
 import asyncio
-import json
+import inspect
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import httpx
+from deepagents.middleware.rubric import RubricEvaluation
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -17,31 +20,51 @@ from pydantic import SecretStr
 
 from . import mcp_connections as mcp
 from . import skills
-from .deep_graph import build_graph, wire_name
-from .deep_model import BusinessToolError, MeteredChatModel
-from .delegation import AssignmentUnavailable, prepare_assignment
-from .delegation_graph import WorkspaceDelegation, child_answer, grounded_summary, synthesis_context
+from .deep_graph import (
+    BusinessCall,
+    ConversationMiddleware,
+    SpecialistDefinition,
+    build_graph,
+    specialist_subagent_names,
+)
+from .deep_model import BusinessToolError, MeteredChatModel, RunBudget
+from .model_connections import provider
+from .pending_writes import (
+    RecoverableToolError,
+    args_digest,
+    check_existing_write,
+    complete_write,
+    completed_write_signatures,
+    fail_orphaned_writes,
+    mark_uncertain,
+    missing_required_fields,
+    reconcile_cached_write_receipt,
+    release_write,
+    reserve_write,
+    write_keys,
+)
 from .pr_actions import approved_tool
 from .pr_tracking import track
-from .readme import (
-    ReadmeClarification,
-    ReadmeContinuation,
-    ReadmeFollowup,
-    ReadmeMiddleware,
-    check_repositories,
-    ground_delegated_readmes,
-    pending_readme,
-    requested_readme,
-)
 from .runtime import (
+    TOOL_PARAMS,
     ChatModel,
-    WeatherLookup,
     database_busy,
     execution_instructions,
     run_failure_code,
-    weather_location,
 )
-from .store import Problem, Row, Store, WeatherObservation
+from .skill_backend import SkillBackend
+from .store import Problem, Row, Store, uid
+
+_DEFINITE_REJECTION_CODES = {
+    "mcp_connection_required",
+    "mcp_access_denied",
+    "mcp_http_400",
+    "mcp_http_422",
+    "invalid_tool",
+    "action_already_handled",
+    "invalid_mcp_url",
+}
+_DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
 
 
 def branch_file(database: Path, run: Row) -> Path:
@@ -50,8 +73,6 @@ def branch_file(database: Path, run: Row) -> Path:
     target = directory / (str(run["lease"]) + ".sqlite3")
     previous = run["checkpoint_ref"]
     if previous:
-        # Keep subgraph checkpoints and pending interrupt writes together. A previous
-        # or reclaimed lease can only write to its own file.
         source = directory / (previous["lease"] + ".sqlite3")
         with (
             closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old,
@@ -86,62 +107,143 @@ def seed_messages(history: list[Row]) -> list[BaseMessage]:
     return messages
 
 
-def _parent_work(reason: str) -> str:
-    return (f"{reason}: Continue the original task yourself in this thread using your saved "
-            "evidence and authorized tools. The children cannot provide this work.")
-
-
-def graph_input(run: Row) -> dict[str, list[BaseMessage]] | Command[str]:
-    if run.get("delegation_results") is not None:
-        if run["interrupt_id"] in run["dispatch_answers"]:
-            return Command(resume={run["interrupt_id"]: run["dispatch_answers"][run["interrupt_id"]]})
-        return Command(resume={
-            **run["dispatch_answers"], run["interrupt_id"]: synthesis_context(run["delegation_results"]),
-        })
+def graph_input(run: Row) -> dict[str, Any] | Command[str]:
+    rubric_field: dict[str, Any] = {"rubric": run["rubric"]} if run.get("rubric") else {}
     if not run["checkpoint_ref"]:
-        return {"messages": seed_messages(run["history"])}
+        return {"messages": seed_messages(run["history"]), **rubric_field}
     inputs = run["engine_inputs"]
     if run["interrupt_id"]:
-        question_id = run["checkpoint_question_id"]
-        answer = next((item for item in inputs if item["question_id"] == question_id), None)
-        if question_id is None or answer is None:
+        pending_by_qid = {
+            q["question_id"]: q["interrupt_id"]
+            for q in run.get("pending_questions", ())
+            if q.get("question_id") and q.get("interrupt_id")
+        }
+        if not pending_by_qid and run.get("checkpoint_question_id"):
+            pending_by_qid[run["checkpoint_question_id"]] = run["interrupt_id"]
+        answer = next(
+            (item for item in inputs if item["question_id"] in pending_by_qid),
+            None,
+        )
+        if answer is None:
             raise BusinessToolError("checkpoint_answer_missing")
-        return Command(resume={run["interrupt_id"]: answer["text"]})
+        return Command(resume={pending_by_qid[answer["question_id"]]: answer["text"]})
     return {
         "messages": [
             HumanMessage(content=item["text"], id=f"input-{item['seq']}") for item in inputs
-        ]
+        ],
+        **rubric_field,
     }
 
 
-def observed_weather(query: str, observations: list[WeatherObservation]) -> WeatherObservation | None:
-    city, region = weather_location(query.casefold())
-    for observation in observations:
-        prior_city, prior_region = weather_location(observation.query.casefold())
-        result = observation.result
-        if city not in (prior_city, str(result.get("city", "")).casefold()):
-            continue
-        if region == prior_region:
-            return observation
-        countries = {
-            value.casefold()
-            for value in (result.get("country"), result.get("country_code"))
-            if isinstance(value, str) and value
+def _tool_definition(name: str, plugins: dict[str, Row]) -> Row | None:
+    if name in plugins:
+        return plugins[name]
+    if name in TOOL_PARAMS:
+        arg, description = TOOL_PARAMS[name]
+        return {
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {arg: {"type": "string"}},
+                "required": [arg],
+            },
         }
-        # A country can confirm the place an unrestricted search already resolved.
-        # A lookup restricted to a region cannot establish the result of a broader search.
-        if region in countries and (not prior_region or prior_region in countries):
-            return observation
     return None
+
+
+def _extract_candidate_draft(messages: list[Any], start_index: int) -> str | None:
+    for msg in reversed(messages[start_index:]):
+        if isinstance(msg, AIMessage) and not msg.tool_calls:
+            text = msg.text.strip()
+            if text:
+                return text
+    return None
+
+
+def _extract_tool_messages(obj: Any) -> list[ToolMessage]:
+    found: list[ToolMessage] = []
+    if isinstance(obj, ToolMessage):
+        found.append(obj)
+    elif isinstance(obj, dict):
+        if "messages" in obj:
+            found.extend(_extract_tool_messages(obj["messages"]))
+        else:
+            for val in obj.values():
+                found.extend(_extract_tool_messages(val))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            found.extend(_extract_tool_messages(item))
+    elif isinstance(obj, Command) and obj.update is not None:
+        found.extend(_extract_tool_messages(obj.update))
+    return found
+
+
+async def _checkpoint_finished_calls(
+    prior_state: Any,
+    snap: Any,
+    saver: AsyncSqliteSaver,
+    thread_id: str,
+) -> set[tuple[str, str]]:
+    call_to_turn: dict[str, str] = {}
+    finished_ids: set[str] = set()
+
+    def scan_messages(messages: Any) -> None:
+        for msg in messages or ():
+            if isinstance(msg, AIMessage) and msg.id:
+                for call in msg.tool_calls:
+                    if call.get("id"):
+                        call_to_turn[str(call["id"])] = msg.id
+            elif isinstance(msg, ToolMessage) and msg.tool_call_id:
+                finished_ids.add(msg.tool_call_id)
+
+    def scan_pending(pending_writes: Any) -> None:
+        for _, channel, value in pending_writes or ():
+            if channel == "messages" or isinstance(
+                value, (ToolMessage, Command, dict, list, tuple)
+            ):
+                for tm in _extract_tool_messages(value):
+                    if tm.tool_call_id:
+                        finished_ids.add(tm.tool_call_id)
+
+    values = getattr(prior_state, "values", None)
+    if isinstance(values, dict):
+        scan_messages(values.get("messages", ()))
+    for task in getattr(prior_state, "tasks", ()) or ():
+        for tm in _extract_tool_messages(getattr(task, "result", None)):
+            if tm.tool_call_id:
+                finished_ids.add(tm.tool_call_id)
+    if snap is not None:
+        scan_pending(getattr(snap, "pending_writes", ()))
+
+    seen_ns: set[str] = set()
+    async for tup in saver.alist({"configurable": {"thread_id": thread_id}}):
+        ns = str(tup.config.get("configurable", {}).get("checkpoint_ns", ""))
+        if ns in seen_ns:
+            continue
+        seen_ns.add(ns)
+        chan_vals = tup.checkpoint.get("channel_values") if isinstance(tup.checkpoint, dict) else None
+        if isinstance(chan_vals, dict):
+            scan_messages(chan_vals.get("messages", ()))
+        scan_pending(tup.pending_writes)
+
+    return {(call_to_turn[cid], cid) for cid in finished_ids if cid in call_to_turn}
 
 
 async def execute_graph(
     store: Store,
     run: Row,
     chat: ChatModel,
-    tool: Callable[[str, Row], Awaitable[object]],
-    weather_lookup: WeatherLookup | None,
+    tool: Callable[[str, Row], Awaitable[object]] | None,
 ) -> None:
+    if await asyncio.to_thread(fail_orphaned_writes, store, run):
+        await asyncio.to_thread(store.finish, run, "failed", "tool_outcome_unknown")
+        return
+    prior_writes, prior_unhashed_tools = await asyncio.to_thread(
+        completed_write_signatures, store, run
+    )
+    prior_completed_calls = await asyncio.to_thread(store.task_completed_tool_calls, run["task"])
+    budget = await asyncio.to_thread(RunBudget.from_run, run, store)
+
     async def track_pr(pr_url: str | None, interval_minutes: int | None) -> Row:
         if run.get("approval_scope"):
             raise ValueError("invalid_tool")
@@ -153,75 +255,237 @@ async def execute_graph(
     async def saved_result(call_id: str, path: str, lines: int) -> None:
         await asyncio.to_thread(store.saved_tool_result, run, call_id, path, lines)
 
-    async def framework_receipt(name: str, status: str, model_id: str, call_id: str, evidence: Row) -> None:
+    async def framework_receipt(
+        name: str, status: str, model_id: str, call_id: str, evidence: Row
+    ) -> None:
         if not await asyncio.to_thread(
-            store.tool_call, run, name, {}, {}, status, model_id, call_id, framework=True, file_evidence=evidence
+            store.tool_call,
+            run,
+            name,
+            {},
+            {},
+            status,
+            model_id,
+            call_id,
+            framework=True,
+            file_evidence=evidence,
         ):
             raise BusinessToolError("superseded")
 
+    candidates = await asyncio.to_thread(store.delegate_candidates, run)
+    all_selected_tools = set(run["tools"]).union(*(c["tools"] for c in candidates))
     catalog = await asyncio.to_thread(mcp.catalog, store, run["ws"], include_removed=True)
-    remote = {entry["id"]: entry for entry in catalog if entry["id"] in run["tools"]}
-
+    remote = {entry["id"]: entry for entry in catalog if entry["id"] in all_selected_tools}
     enabled = [name for name in run["tools"] if name not in remote or remote[name]["active"]]
+    plugins = chat.plugins | remote
 
-    async def business_call(name: str, args: Row, call_id: str, model_id: str | None) -> object:
-        if run.get("approval_scope") and not approved_tool(run["approval_scope"], remote.get(name), args):
-            raise BusinessToolError("action_outside_approval")
-        if name not in run["tools"]:
-            raise BusinessToolError("invalid_tool")
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
-        observations: list[WeatherObservation] = []
-        existing = None
-        if name == "weather":
-            observations = await asyncio.to_thread(store.weather_observations, run["id"])
-            existing = observed_weather(str(args.get("city", "")), observations)
-        if name == "github_readme":
-            question = check_repositories(run, [str(args.get("repo", ""))])
-            if question:
-                reply = interrupt(question)
-                return {"user_clarification": reply}
-        await asyncio.to_thread(store.trace, run, "tool_request", {"name": name, "id": call_id})
-        try:
-            result: object
-            reused_receipt = None
-            if existing is not None:
-                result, reused_receipt = existing.result, existing.receipt
-            elif observations and weather_lookup is not None:
-                result, reused_receipt = await weather_lookup(str(args["city"]), observations)
-            elif name in remote:
-                if run.get("declined_mcp_server") == remote[name]["server"]:
-                    return {"status": "declined"}
-                try:
-                    result = await mcp.invoke(store, run, remote[name], args)
-                except Problem as exc:
-                    if exc.code != "mcp_connection_required":
-                        raise
-                    answer = interrupt({"text": "Personal connection required: " + remote[name]["server_name"],
-                                        "mcp_server": remote[name]["server"]})
-                    if answer != "Connection authorized":
+    def make_business_call(allowed_tools: set[str]) -> BusinessCall:
+        scoped_run = run | {"tools": list(allowed_tools)}
+
+        async def business_call(
+            name: str, args: Row, call_id: str, model_id: str | None
+        ) -> object:
+            if run.get("approval_scope") and not approved_tool(
+                run["approval_scope"], remote.get(name), args
+            ):
+                raise BusinessToolError("action_outside_approval")
+            if name not in allowed_tools:
+                raise BusinessToolError("invalid_tool")
+            definition = _tool_definition(name, plugins)
+            if definition is None:
+                raise BusinessToolError("invalid_tool")
+            if not await asyncio.to_thread(store.renew, run):
+                raise BusinessToolError("superseded")
+
+            missing = missing_required_fields(definition.get("parameters"), args)
+            if missing:
+                err = {"error": "missing_required_arguments", "missing": missing}
+                await asyncio.to_thread(
+                    store.tool_call, run, name, args, err, "failed", model_id, call_id
+                )
+                raise RecoverableToolError(
+                    "missing_required_arguments",
+                    "Missing required arguments: " + ", ".join(missing),
+                    details={"missing": missing},
+                )
+
+            read_only = bool(definition.get("read_only"))
+            call_key: str | None = None
+            idempotency_key: str | None = None
+            args_hash: str | None = None
+            if not read_only:
+                call_key, idempotency_key = write_keys(run, name, call_id, model_id, args)
+                args_hash = args_digest(args)
+                cached, cached_result = await asyncio.to_thread(
+                    check_existing_write, store, run, call_key
+                )
+                if cached:
+                    await asyncio.to_thread(
+                        reconcile_cached_write_receipt,
+                        store,
+                        run,
+                        name,
+                        args,
+                        cached_result,
+                        call_id,
+                        model_id,
+                    )
+                    return cached_result
+                if (name, args_hash) in prior_writes or name in prior_unhashed_tools:
+                    await asyncio.to_thread(
+                        store.tool_call,
+                        run,
+                        name,
+                        args,
+                        {"error": "write_replay_ambiguous"},
+                        "failed",
+                        model_id,
+                        call_id,
+                    )
+                    raise BusinessToolError("write_replay_ambiguous")
+
+            remaining = budget.deadline - time.monotonic()
+            if remaining <= 0:
+                raise BusinessToolError("run_deadline")
+
+            await asyncio.to_thread(store.trace, run, "tool_request", {"name": name, "id": call_id})
+            reserved = False
+            cached_hit = False
+
+            async def reserve_before_send() -> tuple[bool, object | None] | None:
+                nonlocal reserved, cached_hit
+                if budget.deadline - time.monotonic() <= 0:
+                    raise BusinessToolError("run_deadline")
+                if call_key is not None and idempotency_key is not None and not reserved:
+                    is_new, existing_val = await asyncio.to_thread(
+                        reserve_write, store, run, call_key, name, idempotency_key, args_hash
+                    )
+                    if not is_new:
+                        cached_hit = True
+                        return True, existing_val
+                    reserved = True
+                    if budget.deadline - time.monotonic() <= 0:
+                        await asyncio.to_thread(release_write, store, run["task"], call_key)
+                        reserved = False
+                        raise BusinessToolError("run_deadline")
+                return None
+
+            try:
+                result: object
+                if name in remote:
+                    if run.get("declined_mcp_server") == remote[name]["server"]:
                         return {"status": "declined"}
-                    result = await mcp.invoke(store, run, remote[name], args)
-            else:
-                result = await tool(name, args)
-        except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
-            code = (
-                f"tool_http_{exc.response.status_code}"
-                if isinstance(exc, httpx.HTTPStatusError)
-                else exc.code if isinstance(exc, Problem) else "tool_failed"
-            )
-            await asyncio.to_thread(
-                store.tool_call, run, name, args, {"error": code}, "failed", model_id, call_id
-            )
-            raise BusinessToolError(code) from exc
-        if not await asyncio.to_thread(
-            store.tool_call, run, name, args, result, "completed", model_id, call_id,
-            reused_receipt=reused_receipt,
-        ):
-            raise BusinessToolError("superseded")
-        if results and reused_receipt is None:
-            direct.append({"name": name, "result": result})
-        return result
+                    async def call_mcp() -> object:
+                        params = inspect.signature(mcp.invoke).parameters
+                        if "idempotency_key" in params:
+                            return await mcp.invoke(
+                                store,
+                                scoped_run,
+                                remote[name],
+                                args,
+                                idempotency_key=idempotency_key,
+                                before_call=reserve_before_send,
+                            )
+                        cached_res = await reserve_before_send()
+                        if cached_res is not None:
+                            return cached_res[1]
+                        return await mcp.invoke(store, scoped_run, remote[name], args)
+
+                    try:
+                        result = await call_mcp()
+                    except Problem as exc:
+                        if exc.code != "mcp_connection_required":
+                            raise
+                        if reserved and call_key is not None:
+                            await asyncio.to_thread(release_write, store, run["task"], call_key)
+                            reserved = False
+                        answer = interrupt(
+                            {
+                                "text": "Personal connection required: "
+                                + remote[name]["server_name"],
+                                "mcp_server": remote[name]["server"],
+                            }
+                        )
+                        if answer != "Connection authorized":
+                            return {"status": "declined"}
+                        result = await call_mcp()
+                else:
+                    if tool is None:
+                        raise ValueError("invalid_tool")
+                    cached_res = await reserve_before_send()
+                    if cached_res is not None:
+                        return cached_res[1]
+                    result = await tool(name, args)
+                if cached_hit:
+                    await asyncio.to_thread(
+                        reconcile_cached_write_receipt,
+                        store,
+                        run,
+                        name,
+                        args,
+                        result,
+                        call_id,
+                        model_id,
+                    )
+                    return result
+                if call_key is not None:
+                    await asyncio.to_thread(complete_write, store, run["task"], call_key, result)
+            except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
+                code = (
+                    f"tool_http_{exc.response.status_code}"
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    else exc.code if isinstance(exc, Problem) else "tool_failed"
+                )
+                if read_only:
+                    await asyncio.to_thread(
+                        store.tool_call,
+                        run,
+                        name,
+                        args,
+                        {"error": code},
+                        "failed",
+                        model_id,
+                        call_id,
+                    )
+                    raise RecoverableToolError(code, str(exc)) from exc
+                definite = (
+                    (
+                        isinstance(exc, Problem)
+                        and exc.definite
+                        and exc.code in _DEFINITE_REJECTION_CODES
+                    )
+                    or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code in _DEFINITE_HTTP_REJECTIONS
+                    )
+                )
+                if reserved and call_key is not None and not definite:
+                    await asyncio.to_thread(mark_uncertain, store, run["task"], call_key)
+                    await asyncio.to_thread(
+                        store.tool_call,
+                        run,
+                        name,
+                        args,
+                        {"error": "tool_outcome_unknown"},
+                        "failed",
+                        model_id,
+                        call_id,
+                    )
+                    raise BusinessToolError("tool_outcome_unknown") from exc
+                if reserved and call_key is not None:
+                    await asyncio.to_thread(release_write, store, run["task"], call_key)
+                await asyncio.to_thread(
+                    store.tool_call, run, name, args, {"error": code}, "failed", model_id, call_id
+                )
+                raise BusinessToolError(code) from exc
+
+            if not await asyncio.to_thread(
+                store.tool_call, run, name, args, result, "completed", model_id, call_id
+            ):
+                raise BusinessToolError("superseded")
+            return result
+
+        return business_call
 
     config: RunnableConfig = {"configurable": {"thread_id": run["thread_id"]}}
     model = MeteredChatModel(
@@ -231,178 +495,214 @@ async def execute_graph(
         model_name=run["model"],
         store=store,
         run=run,
+        budget=budget,
     )
+    grader_model: MeteredChatModel | None = None
+    rubric_evaluations: list[Row] = []
+    if run.get("rubric"):
+        grader_model = MeteredChatModel(
+            http=chat.http,
+            base_url=chat.base,
+            api_key=SecretStr(chat.key) if chat.key else None,
+            model_name=run["model"],
+            store=store,
+            run=run,
+            budget=budget,
+            stage="grader",
+            fallback_stage="fallback",
+        )
+
+    def on_rubric_eval(evaluation: RubricEvaluation) -> None:
+        ev = dict(evaluation)
+        rubric_evaluations.append(ev)
+        store.trace(run, "rubric_evaluation", ev)
+
     supplements = tuple(
         HumanMessage(content=item["text"], id=f"input-{item['seq']}")
         for item in run["engine_inputs"]
         if run["interrupt_id"] and item["question_id"] is None
     )
-    workflow = ReadmeMiddleware(run, store, supplements)
-    results = run.get("delegation_results")
-    direct: list[Row] = list(run.get("dispatch_receipts", ()))
-    clarifications = run.get("dispatch_clarifications", ())
-    candidates = await asyncio.to_thread(store.delegate_candidates, run) if results is None else []
-    for candidate in candidates:
-        candidate["remote_tool_names"] = {
-            entry["id"]: entry["label"] for entry in catalog
-            if entry["active"] and entry["id"] in candidate["tools"]
-        }
-    delegation = (
-        WorkspaceDelegation(candidates, results, run["locale"], direct, model.json_reply,
-                            [wire_name(tool) for tool in run["tools"]] if run["dispatch_answers"] else [],
-                            clarifications)
-        if candidates or results else None
-    )
+    conversation = ConversationMiddleware(supplements)
     instructions = execution_instructions(run["instructions"])
     selected_skills = await asyncio.to_thread(skills.bound, store, run)
-    if selected_skills:
-        instructions += "\nSelected skills (pass the exact name to read_skill):\n" + json.dumps(
-            [{k: skill[k] for k in ("name", "version", "description")} for skill in selected_skills],
-            ensure_ascii=False,
-        )
+    skill_mount = SkillBackend(store, run, selected_skills) if selected_skills else None
 
-    async def read_skill(name: str, path: str, model_id: str, call_id: str) -> str:
-        args = {"name": name, "path": path}
-        try:
-            content = await asyncio.to_thread(skills.read, store, run, name, path)
-        except ValueError:
-            await asyncio.to_thread(store.tool_call, run, "read_skill", args, {"error": "skill_file_unavailable"},
-                                    "failed", model_id, call_id, framework=True)
-            raise
-        if not await asyncio.to_thread(store.tool_call, run, "read_skill", args, {"name": name, "path": path},
-                                       "completed", model_id, call_id, framework=True):
-            raise BusinessToolError("superseded")
-        return content
-
-    if candidates:
-        instructions += (
-            "\nUse delegate_to_agents for work that matches your configured workspace specialists. "
-            "Delegate independent parts together; a specialist can ask the user for missing input. "
-            "Use the listed Agent IDs. Handle simple requests directly."
+    subagent_names = specialist_subagent_names(candidates)
+    specialists: list[SpecialistDefinition] = []
+    for candidate in candidates:
+        cid = str(candidate["id"])
+        cver = int(candidate["version"])
+        sub_bind = candidate["model_binding"]
+        if sub_bind.get("revision") is not None:
+            sub_base, sub_key = await asyncio.to_thread(provider, store, sub_bind["revision"])
+        else:
+            sub_base, sub_key = chat.default_base, chat.default_key
+        sub_run = {
+            **run,
+            "agent_id": cid,
+            "version": cver,
+            "tools": list(candidate["tools"]),
+            "model": sub_bind["model"],
+            "revision": sub_bind.get("revision"),
+            "context_window": sub_bind.get("context_window"),
+            "connection_id": sub_bind.get("connection_id"),
+            "connection_name": sub_bind.get("connection_name"),
+            "api_compatibility": candidate["api_compatibility"],
+            "reasoning_enabled": candidate["reasoning_enabled"],
+            "default_reasoning_effort": candidate["reasoning_effort"],
+            "fallback_model_connection": candidate["fallback_model_connection"],
+        }
+        sub_model = MeteredChatModel(
+            http=chat.http,
+            base_url=sub_base,
+            api_key=SecretStr(sub_key) if sub_key else None,
+            model_name=sub_bind["model"],
+            store=store,
+            run=sub_run,
+            budget=budget,
+            stage=f"sub:{cid}",
+            fallback_stage=f"sub_fallback:{cid}",
         )
-    if results:
-        instructions += (
-            "\nYou have received the accepted results of your delegated work. Answer the original "
-            "request in one synthesis. Use the supplied results as evidence. Preserve source URLs, "
-            "concrete readings, units, times and limitations."
-            + (" Use your own authorized tools for work requiring the new answer; reuse existing receipts."
-               if run["dispatch_answers"] else " Do not call tools again.")
-        )
-        if delegation and delegation.grounded:
-            instructions += (
-                ' Return {"sections":["exact passage", ...], "direct_quotes":[["passage"], ...]}. '
-                "Select a verbatim passage from each accepted child answer in assignment order, or "
-                "an empty string to keep it in full. For business tools you called yourself, select "
-                "verbatim passages from each direct README in tool order; use [] if the requested "
-                "steps are absent. The platform includes the readings, findings and sources."
+        sub_skills = await asyncio.to_thread(skills.bound, store, sub_run)
+        sub_skill_mount = SkillBackend(store, sub_run, sub_skills) if sub_skills else None
+        sub_enabled = [
+            name for name in candidate["tools"] if name not in remote or remote[name]["active"]
+        ]
+        summary = str(candidate["instructions"]).strip().splitlines()[0][:240]
+        specialists.append(
+            SpecialistDefinition(
+                agent_id=cid,
+                subagent_name=subagent_names[cid],
+                display_name=str(candidate["name"]),
+                description=(
+                    f"{candidate['name']}: {summary}" if summary else str(candidate["name"])
+                ),
+                instructions=execution_instructions(str(candidate["instructions"])),
+                model=sub_model,
+                enabled=sub_enabled,
+                call=make_business_call(set(sub_enabled)),
+                skill_mount=sub_skill_mount,
             )
-            if clarifications:
-                instructions += (
-                    ' If the member supplied the title for this deliverable, include "title" '
-                    "with their exact answer. Keep other confirmed choices with their question."
-                )
+        )
+    if specialists:
+        listed = ", ".join(f"{s.display_name} (`{s.subagent_name}`)" for s in specialists)
+        instructions += (
+            f"\nConfigured workspace specialists (delegate via `task` with `subagent_type`, "
+            f"dispatching independent work in parallel when helpful): {listed}."
+        )
+
+    failed_ref: Row | None = None
+    candidate_draft: str | None = None
     try:
-        for child in results or ():
-            await ground_delegated_readmes(child, run, store, model.json_reply)
-        inputs = graph_input(run)
-        # Evidence for a mixed README request can be produced by a configured
-        # child. Its business tools stay outside this graph's dispatch grants.
-        evidence_tools = sorted(set(run["tools"]).union(*(c["tools"] for c in candidates)))
-        followup = await requested_readme(run, business_call, model.json_reply, store, evidence_tools)
-        if isinstance(followup, ReadmeClarification):
-            await asyncio.to_thread(
-                store.finish, run, "waiting", followup.prompt,
-                question_options=followup.options, readme_origin=followup.origin,
-            )
-            return
-        if isinstance(followup, ReadmeContinuation) and isinstance(inputs, dict):
-            if not followup.complete_scope or followup.answer is None:
-                await asyncio.to_thread(
-                    store.finish, run, "failed", "incomplete_tool_result", partial_text=followup.answer
-                )
-                return
-            workflow.set_document(
-                followup.answer, followup.remaining, followup.required_tools, inputs["messages"],
-                followup.weather_cities, followup.original_request,
-            )
-        elif isinstance(followup, ReadmeFollowup) and isinstance(inputs, dict):
-            await workflow.prepare(followup, inputs["messages"], model)
+        inputs: dict[str, Any] | Command[str] | None = (
+            None if run.get("rerun_from_checkpoint") else graph_input(run)
+        )
         path = await asyncio.to_thread(branch_file, store.cfg.database.absolute(), run)
-        async with AsyncSqliteSaver.from_conn_string(str(path)) as saver:
+        async with mcp.run_sessions(), AsyncSqliteSaver.from_conn_string(str(path)) as saver:
             graph = build_graph(
                 model,
                 instructions,
                 enabled,
-                chat.plugins | remote,
-                business_call,
+                plugins,
+                make_business_call(set(enabled)),
                 saver,
                 framework_receipt=framework_receipt,
                 saved_result=saved_result,
                 track_pr=track_pr,
-                skill_reader=read_skill if selected_skills else None,
-                conversation=workflow,
-                delegation=delegation,
-                forwarded_questions=run["forwarded_questions"],
+                skill_mount=skill_mount,
+                specialists=specialists,
+                budget=budget,
+                conversation=conversation,
+                grader_model=grader_model,
+                tool_receipts_loader=lambda: store.task_business_receipts(run["task"]),
+                on_rubric_evaluation=on_rubric_eval if grader_model is not None else None,
+                completed_calls=prior_completed_calls,
             )
-            if run["interrupt_id"] and "github_readme" in run["tools"]:
-                prior = await graph.aget_state(config)
-                workflow.partial = pending_readme(prior.values["messages"])
-            while True:
+            prior_state = await graph.aget_state(config)
+            prior_snap = await saver.aget_tuple(config)
+            prior_completed_calls.update(
+                await _checkpoint_finished_calls(
+                    prior_state, prior_snap, saver, str(run["thread_id"])
+                )
+            )
+            prior_count = len(prior_state.values.get("messages", ()))
+            if inputs is None and not prior_state.next:
+                inputs = graph_input(run)
+            if isinstance(inputs, dict) and prior_count == 0:
+                prior_count = len(inputs.get("messages", ()))
+
+            try:
                 result = await graph.ainvoke(inputs, config, durability="sync")
-                checkpoint = await saver.aget_tuple(config)
-                if checkpoint is None:
-                    raise RuntimeError("Deep Agents did not persist the executed thread")
-                ref = {"lease": run["lease"], "checkpoint_id": checkpoint.checkpoint["id"]}
-                pending = result.get("__interrupt__", ())
-                input_seq = None
-                # Keep the cursor until all supplemental messages reach the checkpoint.
-                delivered = {item.id for item in result["messages"]}
-                if pending and any(m.id not in delivered for m in supplements):
-                    input_seq = run["checkpoint_input_seq"]
-                planning = next((p for p in pending if isinstance(p.value, dict)
-                                 and p.value.get("type") == "workspace_delegation"), None)
-                if planning is None:
-                    break
-                questions = [
-                    {"id": item.id, "text": item.value["text"] if isinstance(item.value, dict) else str(item.value),
-                     "options": item.value.get("options", []) if isinstance(item.value, dict) else []}
-                    for item in pending if item.id != planning.id
-                ]
-                try:
-                    await prepare_assignment(store, run, planning.value["assignments"])
-                    await asyncio.to_thread(
-                        store.delegate, run, planning.value["assignments"], checkpoint_ref=ref,
-                        interrupt_id=planning.id, checkpoint_input_seq=input_seq, questions=questions,
+            except Exception as inner_exc:
+                if not (isinstance(inner_exc, BusinessToolError) and str(inner_exc) == "superseded"):
+                    snap = await saver.aget_tuple(config)
+                    st = await graph.aget_state(config)
+                    if snap is not None and st.next:
+                        failed_ref = {
+                            "lease": run["lease"],
+                            "checkpoint_id": snap.checkpoint["id"],
+                        }
+                    candidate_draft = _extract_candidate_draft(
+                        list(st.values.get("messages", ())),
+                        prior_count,
                     )
-                except AssignmentUnavailable as exc:
-                    if delegation is None:
-                        raise
-                    delegation.keep_with_parent = True
-                    await asyncio.to_thread(store.trace, run, "delegation_declined", {"reason": exc.code})
-                    inputs = Command(resume={planning.id: _parent_work(exc.code)})
-                    continue
-                except Problem as exc:
-                    raise BusinessToolError(exc.code) from exc
-                return
-            options = None
-            if pending:
-                prompt = pending[0].value
-                text = prompt["text"] if isinstance(prompt, dict) else str(prompt)
-                options = prompt.get("options") if isinstance(prompt, dict) else None
-                state, interrupt_id = "waiting", pending[0].id
+                raise
+
+            checkpoint = await saver.aget_tuple(config)
+            if checkpoint is None:
+                raise RuntimeError("Deep Agents did not persist the executed thread")
+            ref = {"lease": run["lease"], "checkpoint_id": checkpoint.checkpoint["id"]}
+            pending = result.get("__interrupt__", ())
+            input_seq = None
+            delivered = {item.id for item in result["messages"]}
+            if pending and any(m.id not in delivered for m in supplements):
+                input_seq = run["checkpoint_input_seq"]
+
+            prior_qids = {
+                q["interrupt_id"]: q["question_id"]
+                for q in run.get("pending_questions", ())
+                if q.get("interrupt_id") and q.get("question_id")
+            }
+            questions: list[Row] = []
+            for item in pending:
+                val = item.value
+                q_text = val["text"] if isinstance(val, dict) else str(val)
+                q_opts = val.get("options") if isinstance(val, dict) else None
+                q_srv = val.get("mcp_server") if isinstance(val, dict) else None
+                questions.append(
+                    {
+                        "question_id": prior_qids.get(item.id) or uid(),
+                        "interrupt_id": item.id,
+                        "text": q_text,
+                        "options": list(q_opts) if isinstance(q_opts, list) else [],
+                        "mcp_server": q_srv,
+                    }
+                )
+
+            rubric_summary: Row | None = None
+            if questions:
+                first = questions[0]
+                state = "waiting"
+                text = str(first["text"])
+                options = first["options"] or None
+                interrupt_id = str(first["interrupt_id"])
             else:
-                state, text, interrupt_id = "completed", result["messages"][-1].text, None
-        if results:
-            input_seq = run["checkpoint_input_seq"]
-        if state == "completed" and run["delegated_assignment"] and "github_readme" in run["tools"]:
-            evidence = await asyncio.to_thread(store.assignment_evidence, run)
-            if any(entry["name"] == "github_readme" for entry in evidence):
-                child = {"assignment": run["delegated_assignment"], "evidence": evidence, "answer": text}
-                await ground_delegated_readmes(child, run, store, model.json_reply)
-                text = child_answer(child)
-        partial = None
-        if results and state == "completed" and any(child["status"] == "failed" for child in results):
-            state, partial, text = "failed", text, "child_task_failed"
+                state = "completed"
+                text = result["messages"][-1].text
+                options = None
+                interrupt_id = None
+                if rubric_evaluations:
+                    last_eval = rubric_evaluations[-1]
+                    res_code = last_eval.get("result")
+                    unverified = bool(
+                        last_eval.get("unverified")
+                        or res_code in {"grader_error", "max_iterations_reached", "failed"}
+                    )
+                    rubric_summary = {
+                        "rubric_result": res_code,
+                        **({"unverified": True} if unverified else {}),
+                    }
+
         await asyncio.to_thread(
             store.finish,
             run,
@@ -412,22 +712,28 @@ async def execute_graph(
             checkpoint_input_seq=input_seq,
             interrupt_id=interrupt_id,
             question_options=options,
-            partial_text=partial,
-            auth_server=(pending[0].value.get("mcp_server") if pending and isinstance(pending[0].value, dict) else None),
+            pending_questions=questions or None,
+            rubric_summary=rubric_summary,
         )
     except Exception as exc:
         if isinstance(exc, BusinessToolError):
             code = str(exc)
+            if code == "superseded":
+                return
+            partial = exc.partial_text or candidate_draft
         elif isinstance(exc, GraphRecursionError):
             code = "step_limit"
-        elif (workflow.partial is not None or results) and not database_busy(exc):
+            partial = candidate_draft
+        elif not database_busy(exc):
             code = run_failure_code(exc)
+            partial = candidate_draft
         else:
             raise
-        partial = exc.partial_text if isinstance(exc, BusinessToolError) else None
-        if partial is None:
-            partial = (
-                grounded_summary(results, run["locale"], direct=direct, clarifications=clarifications) if results
-                else workflow.partial.text if workflow.partial is not None else None
-            )
-        await asyncio.to_thread(store.finish, run, "failed", code, partial_text=partial)
+        await asyncio.to_thread(
+            store.finish,
+            run,
+            "failed",
+            code,
+            partial_text=partial,
+            failed_checkpoint_ref=failed_ref,
+        )

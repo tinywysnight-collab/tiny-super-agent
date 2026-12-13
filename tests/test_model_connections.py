@@ -155,24 +155,20 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
     candidate = next(a for a in route["candidates"] if a["id"] == parent["id"])
     assert store.bind_route(route, candidate)
     assert route["connection_id"] == glm["id"]
-    assert store.delegate(
-        route,
-        [{"agent_id": child["id"], "brief": "Analyze", "required_tools": []}],
-        checkpoint_ref={"checkpoint_id": "c", "lease": route["lease"]},
-        interrupt_id="i",
-    )
+    delegates = store.delegate_candidates(route)
+    assert len(delegates) == 1 and delegates[0]["id"] == child["id"]
+    assert delegates[0]["model_binding"]["model"] == "glm"
     api.put(
         "/api/model-connections/" + glm["id"],
         json=update | {"model": "renamed-model", "default": False},
     ).raise_for_status()
-    child_run = store.claim()
-    assert child_run["model"] == "glm"
-    store.finish(child_run, "completed", "Done")
-    synthesis = store.claim()
-    assert synthesis["connection_id"] == glm["id"] and synthesis["model"] == "glm"
-    store.finish(synthesis, "completed", "Summary")
+    # Current bound run keeps its pinned revision for both parent and specialist.
+    assert store.delegate_candidates(route)[0]["model_binding"]["model"] == "glm"
+    store.finish(route, "completed", "Summary")
     store.enqueue(owner, "Continue", "next", thread=task["thread_id"])
-    assert store.claim()["model"] == store.cfg.default_model
+    next_run = store.claim()
+    assert next_run["model"] == store.cfg.default_model
+    assert store.delegate_candidates(next_run)[0]["model_binding"]["model"] == "renamed-model"
 
 
 def test_legacy_pending_work_and_replacement_worker(workspace, monkeypatch):
@@ -248,3 +244,89 @@ def test_optional_connection_prices_and_cache_coverage(workspace):
     assert usage["cached_input"] == 200 and usage["uncached_input"] == 900
     assert usage["cache_partial"] and usage["models"][0]["cache_partial"]
     assert api.put(url, json=payload | {"input_rate": None}).json()["input_rate"] is None
+
+
+def test_context_window_persistence_and_lean_schema_migration(workspace):
+    store, api, _ = workspace
+    created = (
+        api.post(
+            "/api/model-connections",
+            json={
+                "name": "Hosted GLM",
+                "base_url": "https://glm.example/v1",
+                "model": "glm-5.4",
+                "context_window": 64000,
+                "default": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert created["context_window"] == 64000
+    renamed = (
+        api.put(
+            "/api/model-connections/" + created["id"],
+            json={
+                "name": "Hosted GLM 64k",
+                "base_url": "https://glm.example/v1",
+                "model": "glm-5.4",
+                "default": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert renamed["context_window"] == 64000
+    listed = api.get("/api/models").raise_for_status().json()
+    assert any(item["id"] == created["id"] and item["context_window"] == 64000 for item in listed)
+    cleared = (
+        api.put(
+            "/api/model-connections/" + created["id"],
+            json={
+                "name": "Hosted GLM Default",
+                "base_url": "https://glm.example/v1",
+                "model": "glm-5.4",
+                "context_window": None,
+                "default": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert cleared["context_window"] == 128000
+
+    # Verify lean tables, new columns, idempotent re-initialization, and delegate version pinning.
+    owner = {"id": "owner", "ws": "workspace"}
+    specialist = store.save_agent(
+        owner, {"name": "Spec", "instructions": "v1", "tools": [], "model": ""}
+    )
+    parent = store.save_agent(
+        owner,
+        {
+            "name": "Parent",
+            "instructions": "Coord",
+            "tools": [],
+            "model": "",
+            "delegate_ids": [specialist["id"]],
+        },
+    )
+    task = store.enqueue(owner, "Check pinned delegate", "pin-1", agent=parent["id"])
+    store.save_agent(
+        owner, {"name": "Spec", "instructions": "v2", "tools": [], "model": ""}, specialist["id"]
+    )
+    store.initialize()
+    with store.connection() as db:
+        tables = {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert {
+            "version_reasoning_policy",
+            "model_cooldowns",
+            "task_delegate_versions",
+            "pending_tool_writes",
+        }.issubset(tables)
+        pinned = db.execute(
+            "SELECT version FROM task_delegate_versions WHERE task=? AND delegate=?",
+            (task["id"], specialist["id"]),
+        ).fetchone()
+        assert pinned is not None and pinned["version"] == 1

@@ -92,8 +92,17 @@ async def test_followup_reuses_batch_evidence_in_model_history(tmp_path):
         store.enqueue(user, "What was the observation time?", "reply", thread=task["thread_id"])
         assert await worker.once()
 
-    expected = model_requests[1][1:]
-    resumed = model_requests[2][1:]
+    def strip_tail_notice(messages):
+        copied = [dict(m) for m in messages]
+        if copied and isinstance(copied[-1].get("content"), str):
+            copied[-1]["content"] = copied[-1]["content"].split("\n\n[Remaining budget:", 1)[0]
+        return copied
+
+    assert "\n\n[Remaining budget:" in model_requests[1][-1]["content"]
+    assert "\n\n[Remaining budget:" in model_requests[2][-1]["content"]
+    assert all("\n\n[Remaining budget:" not in str(m.get("content")) for m in model_requests[2][1:-1])
+    expected = strip_tail_notice(model_requests[1][1:])
+    resumed = strip_tail_notice(model_requests[2][1:])
     assert resumed[:-2] == expected
     assert [m["role"] for m in resumed] == [
         "user",
@@ -106,7 +115,7 @@ async def test_followup_reuses_batch_evidence_in_model_history(tmp_path):
     assert resumed[-2]["content"] == "Readings ready."
     assert resumed[-1]["content"] == "What was the observation time?"
     assert calls == ["Shanghai", "New York"]
-    assert store.thread(user, task["thread_id"])["status"] == "waiting"
+    assert store.thread(user, task["thread_id"])["status"] == "completed"
 
 
 def test_legacy_tool_receipts_survive_resume_without_incrementing_usage(tmp_path):

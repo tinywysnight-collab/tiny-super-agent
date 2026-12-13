@@ -1,5 +1,6 @@
-import { copy } from "./strings.js?v=a62bb902447e";
-import { modelPage, modelSelector } from "./models.js?v=724aff008105";
+import { copy } from "./strings.js?v=4a7cd7e34319";
+import "./markdown-it.min.js?v=494ba53db1aa";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=12e10699b24d";
 import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=da012e753724";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=c267f4798e5c";
 let mcpServers = [];
@@ -92,6 +93,8 @@ function statusPill(state) {
 }
 
 const drafts = new Map();
+const reasoningEfforts = new Map();
+const rerunRequests = new Map();
 const mentions = new Map();
 // Keep uncertain submissions for this signed-in user's tab until acknowledged.
 const submissions = new Map();
@@ -122,6 +125,8 @@ function clearComposerSession() {
   submissions.clear();
   saveSubmissions();
   drafts.clear();
+  reasoningEfforts.clear();
+  rerunRequests.clear();
   mentions.clear();
 }
 let panelFilter = "all";
@@ -176,9 +181,31 @@ function linkedText(value) {
   return html + esc(text.slice(cursor));
 }
 
-function messageBody(text, id, preview, latest = false) {
-  return '<div class="message-body' + (preview ? ' reply-preview' : '') + '" id="' +
-    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + linkedText(text) + '</div>';
+// Model output is untrusted. Keep raw HTML inert and never fetch embedded resources.
+const markdown = globalThis.markdownit({ html: false, breaks: true });
+markdown.validateLink = url => /^https?:\/\//i.test(url) && URL.canParse(url);
+markdown.renderer.rules.image = (tokens, i) => esc(tokens[i].content);
+markdown.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
+  const link = tokens[i];
+  link.attrSet("class", "inline-url");
+  link.attrSet("target", "_blank");
+  link.attrSet("rel", "noopener noreferrer");
+  env.inLink = true;
+  return renderer.renderToken(tokens, i, options);
+};
+markdown.renderer.rules.link_close = (tokens, i, options, env) => {
+  env.inLink = false;
+  return "</a>";
+};
+markdown.renderer.rules.text = (tokens, i, options, env) =>
+  env.inLink ? esc(tokens[i].content) : linkedText(tokens[i].content);
+markdown.renderer.rules.table_open = () => '<div class="md-table"><table>';
+markdown.renderer.rules.table_close = () => '</table></div>';
+
+function messageBody(text, id, preview, latest = false, useMarkdown = preview) {
+  const content = useMarkdown ? markdown.render(String(text ?? "")).trimEnd() : linkedText(text);
+  return '<div class="message-body' + (preview ? ' reply-preview' : '') + (useMarkdown ? ' markdown' : '') + '" id="' +
+    esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + content + '</div>';
 }
 function githubMessage(d, m) {
   // The sync service appends the source link after the original body.
@@ -202,12 +229,20 @@ function githubMessage(d, m) {
 function threadMessage(d, m, failedReasons, question) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
-  const text = assistant && failedReasons.get(m.run) === m.text ? errorText(m.text) : m.text;
+  const isErrorCode = assistant && !m.unverified && failedReasons.get(m.run) === m.text;
+  const text = isErrorCode ? errorText(m.text) : m.text;
   const authorStyle = m.author_agent_id ? " agent-authored" :
     m.role === "user" && m.author_id === user.id ? " from-me" : "";
-  return '<article class="' + esc(m.role) + authorStyle + '">' +
+  const unverifiedBanner = assistant && m.unverified
+    ? '<aside class="unverified-banner" role="note"><span class="pill unverified-pill">' +
+      esc(t("unverifiedBadge")) + '</span><span>' +
+      esc(m.failure_error ? t("unverifiedFailedNote") + " · " + errorText(m.failure_error) : t("unverifiedRubricNote")) +
+      '</span></aside>'
+    : "";
+  return '<article class="' + esc(m.role) + authorStyle + (m.unverified ? " unverified-draft" : "") + '">' +
     messageByline(assistant ? agentName(d) : m.author_name, "", "", m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
-    messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1)) +
+    messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1), assistant && !isErrorCode) +
+    unverifiedBanner +
     (m === question ? replyChoices(d.question_id, d.question_options) : "") + '</article>';
 }
 
@@ -392,6 +427,7 @@ function routerBody(a) {
     '">@ <span>' +
     t("agent") +
     "</span></button>" +
+    reasoningPicker(activeComposerAgent()) +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
   );
@@ -412,7 +448,10 @@ function updateDraft(input) {
         input.value.slice(shifted) === previous.slice(mention.start)) {
       mention.start = shifted;
     }
-    if (!hasSelectedMention(input.value, mention)) mentions.delete(route);
+    if (!hasSelectedMention(input.value, mention)) {
+      mentions.delete(route);
+      syncReasoningPicker();
+    }
   }
   drafts.set(route, input.value);
 }
@@ -793,6 +832,30 @@ function sendButton() {
     "</button>"
   );
 }
+function syncReasoningPicker() {
+  const toolbar = $("#compose .toolbar");
+  if (!toolbar) return;
+  toolbar.querySelector(".reasoning-control")?.remove();
+  const html = reasoningPicker(activeComposerAgent());
+  if (html) toolbar.querySelector("#send")?.insertAdjacentHTML("beforebegin", html);
+}
+function activeComposerAgent() {
+  const p = path();
+  if (p.startsWith("thread/") && detail) return agents.find(x => x.id === detail.agent_id) || null;
+  if (p.startsWith("start/")) return agents.find(x => x.id === p.split("/")[1]) || null;
+  const m = mentions.get(p);
+  if (m) return agents.find(x => x.id === m.id) || null;
+  return agents.length === 1 ? agents[0] : null;
+}
+function reasoningPicker(agent) {
+  if (!agent?.reasoning_enabled) return "";
+  const current = reasoningEfforts.get(path()) || agent.reasoning_effort || "medium";
+  const opt = (val, label) => '<option value="' + val + '"' + (current === val ? ' selected' : '') + '>' + esc(t(label)) + '</option>';
+  return '<label class="reasoning-control"><span>' + esc(t("reasoningEffort")) +
+    '</span><select id="turn-reasoning-effort" name="reasoning_effort">' +
+    opt("low", "effortLow") + opt("medium", "effortMedium") + opt("high", "effortHigh") + opt("max", "effortMax") +
+    '</select></label>';
+}
 function compose(key) {
   return (
     '<form id="compose"><textarea id="composer" required maxlength="10000" placeholder="' +
@@ -802,6 +865,7 @@ function compose(key) {
     '</textarea><div class="toolbar"><small>' +
     t("sendHint") +
     "</small>" + (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
+    reasoningPicker(activeComposerAgent()) +
     sendButton() +
     "</div></form>"
   );
@@ -859,6 +923,42 @@ function startProgressClock() {
   progressClock = setInterval(tick, 1000);
 }
 
+function pendingQuestionKey(threadId, questionId) {
+  return "pending/" + threadId + "/" + questionId;
+}
+function pendingQuestionsCards(d) {
+  const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.question_id);
+  if (d.status !== "waiting" || items.length <= 1) return "";
+  const cards = items.map((q) => {
+    const key = pendingQuestionKey(d.thread_id, q.question_id);
+    return '<article class="child-assignment" data-pending-question="' + esc(q.question_id) + '">' +
+      '<div class="child-result assistant">' +
+      messageByline(agentName(d), "", "", null, null, d.agent_id) +
+      messageBody(q.text, "pending-q-" + q.question_id, true, true) +
+      '</div><form class="pending-question-reply" data-question-id="' + esc(q.question_id) + '"><label>' +
+      '<input aria-label="' + esc(q.text) + '" name="answer" maxlength="10000" value="' +
+      esc(drafts.get(key) || "") + '" placeholder="' + esc(t("customReply")) +
+      '"></label><div class="child-actions"><button class="child-send" type="submit">' + icon("send") + t("send") + '</button>' +
+      (q.options || []).map((option) =>
+        '<button class="child-option" type="submit" value="' + esc(option) + '">' + icon("check") + esc(option) + '</button>').join("") +
+      '</div></form></article>';
+  });
+  return '<details open id="pending-questions" class="delegated-tasks"><summary>' +
+    t("pendingQuestions") + ' <small>' + items.length + '</small></summary>' + cards.join("") + '</details>';
+}
+function rerunBanner(d) {
+  if (d.status !== "failed") return "";
+  if (d.can_rerun) {
+    return '<div class="rerun-bar" data-rerun-bar><button type="button" id="rerun-task" data-rerun-task="' +
+      esc(d.id) + '">' + icon("refresh") + esc(t("rerunTask")) + '</button><small>' +
+      esc(t("rerunHint")) + '</small></div>';
+  }
+  if (d.rerun_blocked_reason === "rerun_write_outcome_unknown") {
+    return '<div class="rerun-bar" data-rerun-bar><p class="rerun-blocked" role="alert">' +
+      esc(t("rerun_write_outcome_unknown")) + '</p></div>';
+  }
+  return "";
+}
 function childQuestionKey(child) {
   return "child/" + child.thread_id + "/" + child.question_id;
 }
@@ -944,10 +1044,16 @@ function executionLog(d) {
           automatic: "从工作区候选中自动选择",
           sole_candidate: "工作区只有一个候选",
           resumed: "沿用子会话绑定的 Agent",
+          rerun: "从检查点重新运行",
           delegated: "已委派",
           synthesis: "汇总结果",
           router: "协调助手",
           agent: "任务执行",
+          grader: "结果核验",
+          rubric_evaluation: "核验评估",
+          model_cooldown: "共享额度冷却跳过",
+          model_fallback: "切换备用模型",
+          model_attempt_failed: "模型调用重试",
           select: "选择 Agent",
           ask: "向用户追问",
           finish: "生成回复",
@@ -989,10 +1095,16 @@ function executionLog(d) {
           automatic: "Choose from workspace agents",
           sole_candidate: "Only available agent",
           resumed: "Continue with the bound agent",
+          rerun: "Rerun from checkpoint",
           delegated: "Delegated",
           synthesis: "Consolidate results",
           router: "Conductor",
           agent: "Task execution",
+          grader: "Rubric grader",
+          rubric_evaluation: "Rubric evaluation",
+          model_cooldown: "Skipped cooled-down connection",
+          model_fallback: "Switched to fallback model",
+          model_attempt_failed: "Model attempt failed",
           select: "Select agent",
           ask: "Ask for input",
           finish: "Produce answer",
@@ -1308,7 +1420,7 @@ function body() {
       "</textarea></label><label>" +
       t("model") +
       modelSelector(a, catalog, t, esc) +
-      "</label>" + '<fieldset id="tool-choices"><legend>' +
+      "</label>" + modelPolicy(a, catalog, t, esc) + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools) +
@@ -1329,7 +1441,8 @@ function body() {
       u = d.usage;
     const failedReasons = new Map((d.execution_log || [])
       .filter(run => run.error).map(run => [run.run, run.error]));
-    const question = d.question_id && d.question_options?.length
+    const multiPending = d.status === "waiting" && (d.pending_questions || []).filter(q => !q.mcp_server).length > 1;
+    const question = !multiPending && d.question_id && d.question_options?.length
       ? d.messages.findLast((m) => m.role === "assistant")
       : null;
     return (
@@ -1351,7 +1464,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question))
         .join("") +
-      runProgress(d) + "</section>" + childAssignments(d.children) +
+      runProgress(d) + "</section>" + rerunBanner(d) + pendingQuestionsCards(d) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -1485,8 +1598,9 @@ function draw() {
     !prevFeed ||
     prevFeed.scrollHeight - prevFeed.scrollTop - prevFeed.clientHeight < 40;
   const scrollTop = prevFeed?.scrollTop || 0;
-  const typing = sameView && document.activeElement?.matches("#composer, .child-reply input") ? document.activeElement : null;
+  const typing = sameView && document.activeElement?.matches("#composer, .child-reply input, .pending-question-reply input") ? document.activeElement : null;
   const childEditing = typing?.closest("[data-child-thread]")?.dataset.childThread;
+  const pendingEditing = typing?.closest("[data-pending-question]")?.dataset.pendingQuestion;
   const caret = typing && [typing.selectionStart, typing.selectionEnd];
   root.innerHTML =
     '<div class="frame"><div class="rail">' +
@@ -1576,11 +1690,15 @@ function draw() {
   if (view === "new-task" && !sameView)
     $("#composer")?.focus({ preventScroll: true });
   if (caret) {
-    const field = childEditing ? $('[data-child-thread="' + CSS.escape(childEditing) + '"] .child-reply input') : $("#composer");
+    const field = childEditing
+      ? $('[data-child-thread="' + CSS.escape(childEditing) + '"] .child-reply input')
+      : pendingEditing
+        ? $('[data-pending-question="' + CSS.escape(pendingEditing) + '"] .pending-question-reply input')
+        : $("#composer");
     if (field) {
       field.focus({ preventScroll: true });
       field.setSelectionRange(...caret);
-      if (!childEditing) suggestions();
+      if (!childEditing && !pendingEditing) suggestions();
     }
   }
 }
@@ -1638,7 +1756,7 @@ async function load() {
   }
 }
 root.addEventListener("compositionstart", (e) => {
-  if (e.target.matches("#composer, .child-reply input")) composing = true;
+  if (e.target.matches("#composer, .child-reply input, .pending-question-reply input")) composing = true;
 });
 root.addEventListener("compositionend", () => {
   composing = false;
@@ -1654,6 +1772,9 @@ root.addEventListener("beforeinput", ({ target }) => {
   }
 });
 root.addEventListener("input", (e) => {
+  if (e.target.matches(".pending-question-reply input") && root.dataset.view === path() && detail) {
+    drafts.set(pendingQuestionKey(detail.thread_id, e.target.form.dataset.questionId), e.target.value);
+  }
   if (e.target.matches(".child-reply input") && root.dataset.view === path()) {
     const card = e.target.closest("[data-child-thread]");
     const key = childQuestionKey({ thread_id: card.dataset.childThread, question_id: e.target.form.dataset.questionId });
@@ -1696,7 +1817,7 @@ root.addEventListener("keydown", (e) => {
     $("#mobile-" + panel).focus();
     return;
   }
-  if (e.target.matches(".child-reply input") && e.key === "Enter") {
+  if (e.target.matches(".child-reply input, .pending-question-reply input") && e.key === "Enter") {
     e.preventDefault();
     if (!e.repeat) e.target.form.requestSubmit();
     return;
@@ -1746,6 +1867,14 @@ for (const type of ["dragover", "dragleave", "drop"]) {
 }
 
 root.addEventListener("change", async (e) => {
+  if (e.target.matches("#definition [name=reasoning_enabled]")) {
+    e.target.form.elements.reasoning_effort.disabled = !e.target.checked;
+    return;
+  }
+  if (e.target.id === "turn-reasoning-effort") {
+    reasoningEfforts.set(path(), e.target.value);
+    return;
+  }
   if (e.target.id === "plugin-wheel") {
     selectWheel(e.target, e.target.files);
     return;
@@ -1874,6 +2003,7 @@ root.addEventListener("click", async (e) => {
     mentions.set(path(), { id: agent.id, name: agent.name, start });
     input.focus();
     drafts.set(path(), input.value);
+    syncReasoningPicker();
     suggestions();
     return;
   }
@@ -1898,6 +2028,31 @@ root.addEventListener("click", async (e) => {
     const account = $("#account-options");
     account.hidden = !account.hidden;
     $("#account-toggle").setAttribute("aria-expanded", String(!account.hidden));
+  }
+  const rerunBtn = e.target.closest("[data-rerun-task]");
+  if (rerunBtn && detail) {
+    const taskId = rerunBtn.dataset.rerunTask;
+    rerunBtn.disabled = true;
+    notice.hidden = true;
+    let reqId = rerunRequests.get(taskId);
+    if (!reqId) {
+      reqId = crypto.randomUUID();
+      rerunRequests.set(taskId, reqId);
+    }
+    try {
+      await api("tasks/" + encodeURIComponent(taskId) + "/rerun", "POST", { request_id: reqId });
+      rerunRequests.delete(taskId);
+      await load();
+    } catch (err) {
+      if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+        rerunRequests.delete(taskId);
+        await load();
+      }
+      report(err);
+    } finally {
+      if (rerunBtn.isConnected) rerunBtn.disabled = false;
+    }
+    return;
   }
   const decision = e.target.closest("[data-review],[data-takeover]");
   if (decision) {
@@ -2093,8 +2248,48 @@ root.addEventListener("change", e => {
     $("#skill-filename").textContent = e.target.files[0]?.name || t("dropSkill");
   }
 });
+const pendingQuestionRepliesInFlight = new Set();
+async function answerPendingQuestion(form, choice) {
+  const p = path();
+  if (root.dataset.view !== p || !form.isConnected || !detail) return;
+  const qid = form.dataset.questionId;
+  const text = choice || form.elements.answer.value.trim();
+  const key = pendingQuestionKey(detail.thread_id, qid);
+  if (!text || pendingQuestionRepliesInFlight.has(key)) return;
+  let submission = submissions.get(key);
+  if (!submission || submission.body.text !== text) {
+    submission = { body: { text, question_id: qid, request_id: crypto.randomUUID() } };
+    submissions.set(key, submission);
+    saveSubmissions();
+  }
+  notice.hidden = true;
+  pendingQuestionRepliesInFlight.add(key);
+  try {
+    await api("threads/" + encodeURIComponent(detail.thread_id) + "/messages", "POST", submission.body);
+    if (!user || submissions.get(key) !== submission) return;
+    submissions.delete(key);
+    drafts.delete(key);
+    saveSubmissions();
+    if (path() === p) await load();
+  } catch (err) {
+    if (!user || path() !== p) return;
+    if (err.status === 409) {
+      submissions.delete(key);
+      drafts.delete(key);
+      saveSubmissions();
+      await load();
+    }
+    report(err);
+  } finally {
+    pendingQuestionRepliesInFlight.delete(key);
+  }
+}
 root.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (e.target.matches(".pending-question-reply")) {
+    await answerPendingQuestion(e.target, e.submitter?.value);
+    return;
+  }
   if (e.target.matches(".child-reply")) {
     await answerChild(e.target, e.submitter?.value);
     return;
@@ -2109,6 +2304,7 @@ root.addEventListener("submit", async (e) => {
     if (f.matches(".model-connection")) {
       const id = f.dataset.id;
       v.default = f.elements.default.checked;
+      v.context_window = v.context_window === "" || v.context_window == null ? 128000 : Number(v.context_window);
       for (const key of ["input_rate", "cached_rate", "output_rate"]) {
         v[key] = v[key] === "" ? null : Number(v[key]);
       }
@@ -2188,12 +2384,20 @@ root.addEventListener("submit", async (e) => {
       const bound = boundAgent?.skill_ids || [];
       v.model = v.model_connection === "legacy" ? boundAgent?.model : "";
       if (!v.model_connection || v.model_connection === "legacy") v.model_connection = null;
+      const fallbackConn = v.fallback_model_connection || null;
+      const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
+      const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
+      const apiCompat = v.api_compatibility || "openai";
+      const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
+        ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
+        ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
+        ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -2220,16 +2424,20 @@ root.addEventListener("submit", async (e) => {
         !isReply && selected && hasSelectedMention(draft, selected)
           ? selected
           : null;
+      const effortSelect = f.elements.reasoning_effort;
+      const turnEffort = effortSelect ? effortSelect.value : null;
       let submission = submissions.get(p);
       if (
         !submission ||
         submission.body.text !== text ||
         submission.body.agent_id !== mention?.id ||
+        submission.body.reasoning_effort !== (turnEffort || undefined) ||
         (choice && submission.body.question_id !== choice.dataset.question)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
         if (isReply) body.question_id = detail.question_id;
         if (mention) body.agent_id = mention.id;
+        if (turnEffort) body.reasoning_effort = turnEffort;
         submission = {
           body,
           ...(choice ? { choiceDraft: draft } : {}),

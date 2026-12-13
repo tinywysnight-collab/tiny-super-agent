@@ -1,12 +1,42 @@
 """Retired example adapters for historical execution and evidence regression tests."""
 import base64
 import re
+from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
-from agentos.runtime import repository_id, weather_location
-from agentos.store import Row, WeatherObservation
+from agentos.store import Row
 from agentos.worker_plugins import WorkerPlugins
+
+REPOSITORY = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+"
+
+
+@dataclass(frozen=True)
+class WeatherObservation:
+    receipt: int
+    query: str
+    result: Row
+    member_reply: str = ""
+    run_id: str = ""
+
+
+def repository_id(value: str) -> str:
+    repo = value.strip().rstrip("/")
+    if "://" in repo:
+        address = urlsplit(repo)
+        if address.scheme != "https" or address.netloc.lower() != "github.com":
+            raise ValueError("invalid_repository")
+        repo = address.path.strip("/")
+    repo = repo.removesuffix(".git")
+    if not re.fullmatch(REPOSITORY, repo) or repo.split("/")[1] in (".", ".."):
+        raise ValueError("invalid_repository")
+    return repo.lower()
+
+
+def weather_location(value: str) -> tuple[str, str]:
+    city, _, region = value.replace("，", ",").partition(",")
+    return city.strip(), region.strip()
 
 TOOL_PARAMS = {
     "weather": (

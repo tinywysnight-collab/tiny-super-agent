@@ -1057,29 +1057,42 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     store.add_member("teammate", "test-only")
     store.invite(owner, thread, "teammate")
     run = store.claim()
-    store.delegate(run, [
-        {"agent_id": "general", "brief": "Check venue weather", "required_tools": []},
-        {"agent_id": repo["id"], "brief": "Read the README", "required_tools": ["github_readme"]},
-    ], checkpoint_ref={"lease": run["lease"], "checkpoint_id": "demo"}, interrupt_id="demo")
-    weather = store.claim()
-    store.finish(weather, "waiting", "Which city?\nName the venue.\nInclude the city.\nOr choose below.",
-                 question_options=["Shanghai", "London"])
-    readme = store.claim()
-    store.finish(readme, "waiting", "Which repository?\nGive the owner.\nGive the name.\nOr paste the URL.")
+    pending_qs = [
+        {
+            "question_id": "q-weather",
+            "interrupt_id": "int-weather",
+            "text": "Which city?\nName the venue.\nInclude the city.\nOr choose below.",
+            "options": ["Shanghai", "London"],
+            "mcp_server": None,
+        },
+        {
+            "question_id": "q-repo",
+            "interrupt_id": "int-repo",
+            "text": "Which repository?\nGive the owner.\nGive the name.\nOr paste the URL.",
+            "options": [],
+            "mcp_server": None,
+        },
+    ]
+    store.finish(
+        run,
+        "waiting",
+        pending_qs[0]["text"],
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": "demo"},
+        interrupt_id="int-weather",
+        question_options=pending_qs[0]["options"],
+        pending_questions=pending_qs,
+    )
     context = browser.new_context(base_url=base)
     page = context.new_page()
     other = browser.new_page(base_url=base)
     login(page, "thread/" + thread, "teammate")
-    expect(page.locator("#delegated-tasks")).to_be_visible()
+    expect(page.locator("#pending-questions")).to_be_visible()
     login(other, "thread/" + thread)
-    weather_card = page.locator("[data-child-thread]").filter(has_text="Check venue weather")
-    repo_card = page.locator("[data-child-thread]").filter(has_text="Read the README")
+    weather_card = page.locator('[data-pending-question="q-weather"]')
+    repo_card = page.locator('[data-pending-question="q-repo"]')
     expect(other.get_by_role("button", name="Shanghai")).to_be_visible()
     expect(weather_card).to_contain_text("Which city?")
-    expect(weather_card.get_by_role("button", name="Show more")).to_have_attribute("aria-expanded", "false")
     expect(repo_card).to_contain_text("Which repository?")
-    expect(repo_card.get_by_role("button", name="Show less")).to_have_attribute("aria-expanded", "true")
-    repo_card.get_by_role("button", name="Show less").click()
     expect(repo_card.get_by_role("textbox")).to_be_visible()
     expect(page.locator("#thread-index .task-card")).to_have_count(1)
     page.locator("#composer").fill("Parent draft")
@@ -1087,57 +1100,27 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
-    expect(repo_card.get_by_role("button", name="展开全文")).to_have_attribute("aria-expanded", "false")
     expect(repo_card.get_by_role("textbox")).to_have_value("pallets/flask")
     expect(page.locator("#composer")).to_have_value("Parent draft")
-    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/messages")) as sent_resp:
         weather_card.get_by_role("button", name="Shanghai").click()
-    assert sent.value.url.endswith("/threads/" + weather["thread_id"] + "/messages")
-    expect(other.get_by_role("button", name="Shanghai")).to_have_count(0)
-    expect(weather_card.locator(".child-answer")).to_contain_text("teammate 已回复")
-    other_weather = other.locator(f'[data-child-thread="{weather["thread_id"]}"]')
-    expect(other_weather.locator(".child-answer")).to_contain_text("teammate replied")
-    expect(repo_card.locator(".child-result")).to_have_css("background-color", "rgb(244, 245, 247)")
-    expect(weather_card.locator(".child-answer")).to_have_css("background-color", "rgb(232, 246, 237)")
-    expect(other_weather.locator(".child-answer")).to_have_css("background-color", "rgb(237, 245, 253)")
-    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
-    expect(other_weather.locator(".child-answer time")).to_be_visible()
-    expect(other_weather).not_to_contain_text("Which city?")
-    other.reload()
-    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
-    expect(other.locator(f'[data-child-thread="{readme["thread_id"]}"]')).to_contain_text("Which repository?")
-    expect(repo_card.get_by_role("textbox")).to_have_value("pallets/flask")
-    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
-        repo_card.get_by_role("textbox").press("Enter")
-    assert sent.value.url.endswith("/threads/" + readme["thread_id"] + "/messages")
-    assert sent.value.post_data_json["text"] == "pallets/flask"
-    expect(other.locator(f'[data-child-thread="{readme["thread_id"]}"] .child-answer')).to_contain_text("pallets/flask")
-    expect(page.locator("#composer")).to_have_value("Parent draft")
-    store.finish(store.claim(), "completed", "Shanghai has an observation.")
-    store.finish(store.claim(), "completed", "The README cites the installation guide.\nFirst step.\nSecond step.\nThird step.\nLast step.")
-    expect(other.locator("[data-child-thread]").filter(has_text="Read the README")).to_contain_text(
-        "The README cites the installation guide."
+    sent_req = sent_resp.value.request
+    assert sent_req.url.endswith("/threads/" + thread + "/messages")
+    assert sent_req.post_data_json["question_id"] == "q-weather"
+    assert sent_req.post_data_json["text"] == "Shanghai"
+    # Worker resumes q-weather and re-surfaces remaining q-repo:
+    next_run = store.claim()
+    store.finish(
+        next_run,
+        "waiting",
+        pending_qs[1]["text"],
+        checkpoint_ref={"lease": next_run["lease"], "checkpoint_id": "demo-2"},
+        interrupt_id="int-repo",
+        pending_questions=[pending_qs[1]],
     )
-    expect(other_weather).to_contain_text("Shanghai has an observation.")
-    expect(other_weather.locator(".child-answer")).to_contain_text("Shanghai")
-    expect(other_weather.get_by_role("button", name="Show more")).to_have_count(0)
-    expect(repo_card.locator(".child-result .message-sender")).to_have_text("Repository")
-    expect(repo_card.locator(".child-answer .message-sender")).to_contain_text("teammate")
-    result = repo_card.locator(".child-result .message-body")
-    assert_plain_action(repo_card.locator(".child-result .reply-disclosure"))
-    expect(repo_card.get_by_role("button", name="收起")).to_have_attribute("aria-expanded", "true")
-    repo_card.get_by_role("button", name="收起").click()
-    assert result.evaluate("e => Math.abs(e.clientHeight - 3 * parseFloat(getComputedStyle(e).lineHeight)) < 2")
-    repo_card.get_by_role("button", name="展开全文").press("Enter")
-    expect(repo_card.get_by_role("button", name="收起")).to_have_attribute("aria-expanded", "true")
-    assert result.evaluate("e => e.scrollHeight === e.clientHeight")
-    repo_card.get_by_role("button", name="收起").click()
-    repo_card.get_by_role("link").click()
-    expect(page.locator("#messages .user").last).to_contain_text("pallets/flask")
-    expect(page.locator("#composer")).to_have_count(0)
-    page.get_by_role("link", name="返回主任务").click()
-    expect(page.locator("#delegated-tasks")).to_be_visible()
-    assert page.url.endswith("#thread/" + thread)
+    expect(other.get_by_role("button", name="Shanghai")).to_have_count(0)
+    expect(other.locator("#messages")).to_contain_text("Which repository?")
+    expect(page.locator("#composer")).to_have_value("Parent draft")
     context.close()
 
 
@@ -2136,3 +2119,54 @@ def test_refined_commands_have_button_surfaces(page, width):
     expect(page.locator("#register-mcp")).to_be_hidden()
     page.goto("/#router")
     expect(page.locator("#send")).to_have_css("background-color", "rgb(4, 115, 234)")
+
+
+def test_markdown_rendering_unverified_report_and_checkpoint_rerun_controls(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    md_report = (
+        "# Audit Report\n\n"
+        "| Check | Status |\n"
+        "| --- | --- |\n"
+        "| Auth | `PASS` |\n\n"
+        "<script>window.__xss = 1</script>\n"
+        "<iframe src='https://evil.test'></iframe>\n"
+        "[Unsafe](javascript:alert(1)) and [Safe](https://example.com/report)"
+    )
+    t1 = store.enqueue(owner, "Review security", "ui-md-1", agent="general")
+    r1 = store.claim()
+    store.finish(
+        r1,
+        "failed",
+        "run_turn_limit",
+        partial_text=md_report,
+        failed_checkpoint_ref={"lease": r1["lease"], "checkpoint_id": "cp-1"},
+    )
+
+    login(page, "thread/" + t1["thread_id"])
+    draft_article = page.locator("article.assistant.unverified-draft")
+    expect(draft_article.locator("h1")).to_have_text("Audit Report")
+    expect(draft_article.locator(".md-table table td code")).to_have_text("PASS")
+    expect(draft_article.locator("script")).to_have_count(0)
+    expect(draft_article.locator("iframe")).to_have_count(0)
+    assert page.evaluate("() => window.__xss === undefined")
+    links = draft_article.locator("a").evaluate_all("els => els.map(a => a.getAttribute('href'))")
+    assert all(href.startswith("https://") for href in links) and "https://example.com/report" in links
+    expect(draft_article.locator(".unverified-pill")).to_have_text("Unverified")
+    expect(page.locator("#rerun-task")).to_be_visible()
+
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith(f"/api/tasks/{t1['id']}/rerun")) as rerun_req:
+        page.locator("#rerun-task").click()
+    assert "request_id" in rerun_req.value.post_data_json
+    expect(page.locator("[data-thread-status]")).to_have_attribute("data-thread-status", "queued")
+    r1_rerun = store.claim()
+    assert r1_rerun["task"] == t1["id"] and r1_rerun["mode"] == "rerun"
+    store.finish(r1_rerun, "completed", "Audit verified.")
+
+    # Write-outcome-unknown task hides rerun button and displays external-verification alert!
+    t2 = store.enqueue(owner, "Mutate external", "ui-md-2", agent="general")
+    r2 = store.claim()
+    assert r2["task"] == t2["id"]
+    store.finish(r2, "failed", "tool_outcome_unknown")
+    page.goto("/#thread/" + t2["thread_id"])
+    expect(page.locator("#rerun-task")).to_have_count(0)
+    expect(page.locator(".rerun-blocked")).to_contain_text("Verify external state")

@@ -379,7 +379,11 @@ async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monk
             decide(store, bob, item["message"], "approve", "thread")
             responses = iter(
                 [
-                    instruction("read_skill", {"name": "demo-brief"}, "procedure"),
+                    instruction(
+                        "read_file",
+                        {"file_path": "/skills/main/demo-brief/SKILL.md"},
+                        "procedure",
+                    ),
                     instruction("ask_user", {"text": "Which file should I review?"}, "clarify"),
                     instruction(tool_id, {"repo": "demo/billing", "number": 17}, "diff"),
                     {"content": "Reviewed in thread."},
@@ -425,7 +429,7 @@ async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monk
                 and detail["pr_actions"][0]["destination"] == "thread"
             )
             assert [(c["name"], c["status"]) for c in detail["calls"]] == [
-                ("read_skill", "completed"),
+                ("read_file", "completed"),
                 (tool_id, "completed"),
             ]
             assert (
@@ -437,10 +441,13 @@ async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monk
 
 
 async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_path, monkeypatch):
+    import json
+
     import httpx
-    from test_delegation_queue import dispatch
+    from test_deep_worker import instruction, reply
 
     from agentos import mcp_connections as mcp
+    from agentos.runtime import ChatModel, Worker
 
     store = Store(Settings(tmp_path / "delegated", password="testing-secret"))
     store.initialize()
@@ -472,22 +479,34 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_pat
         args = {"repo": "demo/billing", "number": 17}
         for user in (bob, owner):
             store.enqueue(user, "Delegate PR 17", "delegate-" + user["id"], thread=thread)
-            root = store.claim()
-            with pytest.raises(Exception, match="invalid_tool"):
-                await mcp.invoke(store, root, read, args)
-            assert dispatch(store, root, [{"agent_id": child["id"], "brief": "Read PR 17", "required_tools": [read["id"]]}])
-            work = store.claim()
-            assert work["author"] == user["id"] and work["agent_id"] == child["id"]
+            seq = iter(
+                [
+                    instruction(
+                        "task",
+                        {"description": "Read PR 17", "subagent_type": "reader"},
+                        "sub-" + user["id"],
+                    ),
+                    instruction(read["id"], args, "read-" + user["id"]),
+                    {"content": "Denied for bob" if user == bob else "Fix checkout totals"},
+                    {"content": "Reported for " + user["id"]},
+                ]
+            )
+            seen_last = []
+
+            def respond(req, seq=seq, seen_last=seen_last):
+                seen_last.append(json.loads(req.content))
+                return reply(next(seq))
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                assert await Worker(store, ChatModel(client), None).once()
+            detail = store.thread(owner, thread)
+            pr_calls = [c for c in detail["calls"] if c["name"] == read["id"]]
             if user == bob:
-                with pytest.raises(Exception, match="mcp_access_denied"):
-                    await mcp.invoke(store, work, read, args)
-                store.finish(work, "failed", "Repository access denied")
+                assert pr_calls[-1]["status"] == "failed"
+                assert pr_calls[-1]["result"] == {"error": "mcp_access_denied"}
             else:
-                assert (await mcp.invoke(store, work, read, args))[0][
-                    "text"
-                ] == "Fix checkout totals"
-                store.finish(work, "completed", "Fix checkout totals")
-            store.finish(store.claim(), "completed", "Reported")
+                assert pr_calls[-1]["status"] == "completed"
+                assert pr_calls[-1]["result"][0]["text"] == "Fix checkout totals"
 
 
 async def test_two_track_schedules_takeover_and_external_publication(
@@ -672,7 +691,8 @@ async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, m
         assert "prefix W-" not in str(payload)
         _, denied = await turn("Merge PR 17", [instruction(tools["merge_pull_request"], target, "denied")])
         assert denied["calls"][0]["status"] == "failed"
-        assert denied["messages"][-1]["text"] == "mcp_access_denied"
+        assert denied["messages"][-1]["text"] == "tool_outcome_unknown"
+        assert not denied["can_rerun"]
         await http.post("/fixture/change", data={"op": "write", "who": "alice", "number": 17})
         mcp.set_credential(store, server, "owner", {"access_token": "alice-write"})
         _, done = await turn("Merge PR 17", [
@@ -690,4 +710,156 @@ async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, m
         payload, _ = await turn("List available tools", [{"content": "Ready."}])
         assert east["id"] not in str(payload["tools"])
         assert "No longer selected" not in str(payload)
+        await http.post("/reset")
+
+
+async def test_session_reuse_single_guidance_and_three_way_write_safety(provider, tmp_path, monkeypatch):
+    import json
+    from datetime import timedelta
+
+    import httpx
+    import mcp_fixture
+    from test_deep_worker import instruction, reply
+
+    from agentos import mcp_connections as mcp
+    from agentos.runtime import ChatModel, Worker
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    monkeypatch.setattr(mcp, "RPC_TIMEOUT", timedelta(milliseconds=300), raising=False)
+    store = Store(Settings(tmp_path / "safety.db", password="testing-secret"))
+    store.initialize()
+    owner = {"ws": "workspace", "id": "owner"}
+
+    async with httpx.AsyncClient(base_url=provider) as http:
+        await http.post("/reset")
+        with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+            login(api)
+            srv = api.post(
+                "/api/mcp/servers",
+                json={"name": "Large", "url": provider + "/large-catalog", "auth": "anonymous"},
+            ).raise_for_status().json()["id"]
+            api.post(f"/api/mcp/servers/{srv}/refresh").raise_for_status()
+
+        catalog = [c for c in mcp.catalog(store, "workspace") if c["server"] == srv]
+        assert len(catalog) == 12
+        by_name = {c["name"]: c for c in catalog}
+        assert by_name["read_item_0"]["read_only"] is True
+        assert by_name["write_item_0"]["read_only"] is False
+
+        # Select 4 tools (<8 so bound eagerly) from the same server to verify single-copy guidance & session reuse.
+        selected_ids = [
+            by_name["read_item_0"]["id"],
+            by_name["read_item_1"]["id"],
+            by_name["read_item_2"]["id"],
+            by_name["write_item_0"]["id"],
+        ]
+        agent = store.save_agent(
+            owner,
+            {"name": "SafeOp", "instructions": "Operate safely.", "model": "", "tools": selected_ids},
+        )
+
+        # 1) Session reuse + single-copy guidance + missing required arg recovery + readOnlyHint timeout recovery:
+        t1 = store.enqueue(owner, "Read items and recover", "s-1", agent=agent["id"])
+        sent_payloads: list[dict] = []
+        seq_1 = iter(
+            [
+                # Omit required "item_id" -> soft error ToolMessage
+                instruction(by_name["read_item_0"]["id"], {}, "missing-arg"),
+                # Valid read 1 + read 2 + read 3 that times out (readOnlyHint=True -> soft error!)
+                instruction(by_name["read_item_0"]["id"], {"item_id": "A"}, "r-1"),
+                instruction(by_name["read_item_1"]["id"], {"item_id": "B"}, "r-2"),
+                instruction(
+                    by_name["read_item_2"]["id"],
+                    {"item_id": "C", "simulate": "timeout"},
+                    "r-timeout",
+                ),
+                {"content": "Read A and B; C timed out."},
+            ]
+        )
+
+        def model_1(req: httpx.Request) -> httpx.Response:
+            sent_payloads.append(json.loads(req.content))
+            return reply(next(seq_1))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(model_1)) as client:
+            assert await Worker(store, ChatModel(client), None).once()
+
+        # Server guidance must appear ONCE across the 4 bound tools from server "Large", not 4 times!
+        tool_descs = "\n".join(
+            t["function"]["description"] for t in sent_payloads[0]["tools"]
+        )
+        assert tool_descs.count("Always pass valid item_id strings on LargeCatalog.") == 1
+
+        d1 = store.thread(owner, t1["thread_id"])
+        assert d1["status"] == "completed"
+        events_1 = d1["execution_log"][0]["events"]
+        assert sum(1 for e in events_1 if e["kind"] == "mcp_initialize") == 1
+        assert sum(1 for e in events_1 if e["kind"] == "mcp_operation") >= 2
+
+        # 2) Non-read-only write timeout -> persists uncertain reservation with idempotency key and fails closed!
+        t2 = store.enqueue(owner, "Write item", "s-2", agent=agent["id"])
+        seq_2 = iter(
+            [
+                instruction(
+                    by_name["write_item_0"]["id"],
+                    {"item_id": "W1", "payload": "data", "simulate": "timeout"},
+                    "w-timeout",
+                ),
+                {"content": "Should NEVER reach blind retry turn!"},
+            ]
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: reply(next(seq_2)))
+        ) as client:
+            assert await Worker(store, ChatModel(client), None).once()
+
+        d2 = store.thread(owner, t2["thread_id"])
+        assert d2["status"] == "failed"
+        assert d2["messages"][-1]["text"] == "tool_outcome_unknown"
+        write_ledger = [e for e in mcp_fixture.ledger if e.get("tool") == "write_item_0"]
+        assert len(write_ledger) == 1
+        assert (write_ledger[0]["meta"] or {}).get("io.superagent/idempotency-key", "").startswith(
+            "superagent-"
+        )
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT state,idempotency_key FROM pending_tool_writes WHERE task=?",
+                (t2["id"],),
+            ).fetchone()
+            assert row is not None and row["state"] == "uncertain"
+
+        # 3) Sudden Worker exit leaving state='pending' -> reclaimed lease promotes to uncertain & fails closed!
+        t3 = store.enqueue(owner, "Crashed write", "s-3", agent=agent["id"])
+        crashed = store.claim()
+        assert crashed is not None
+        with store.connection(True) as db:
+            db.execute(
+                """INSERT INTO pending_tool_writes(task,call_key,run,tool,idempotency_key,state,result_json,updated_at)
+                   VALUES (?,?,?,?,?,'pending',NULL,0)""",
+                (t3["id"], "ck-1", crashed["id"], by_name["write_item_0"]["id"], "superagent-ck1"),
+            )
+            db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (crashed["id"],))
+
+        model_called_on_reclaim = False
+
+        def should_not_call_model(_: httpx.Request) -> httpx.Response:
+            nonlocal model_called_on_reclaim
+            model_called_on_reclaim = True
+            return reply({"content": "unexpected"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(should_not_call_model)
+        ) as client:
+            assert await Worker(store, ChatModel(client), None).once()
+
+        assert not model_called_on_reclaim
+        d3 = store.thread(owner, t3["thread_id"])
+        assert d3["status"] == "failed"
+        assert d3["messages"][-1]["text"] == "tool_outcome_unknown"
+        with store.connection() as db:
+            st = db.execute(
+                "SELECT state FROM pending_tool_writes WHERE task=?", (t3["id"],)
+            ).fetchone()
+            assert st is not None and st["state"] == "uncertain"
         await http.post("/reset")

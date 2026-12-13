@@ -152,9 +152,13 @@ def main():
         client.delete(prefix + "/credential").raise_for_status()
         body = iter(
             [
-                instruction("read_skill", {"name": "demo-brief"}, "skill"),
                 instruction(
-                    "read_skill", {"name": "demo-brief", "path": "references/closing.txt"}, "ref"
+                    "read_file", {"file_path": "/skills/main/demo-brief/SKILL.md"}, "skill"
+                ),
+                instruction(
+                    "read_file",
+                    {"file_path": "/skills/main/demo-brief/references/closing.txt"},
+                    "ref",
                 ),
                 instruction(tool["id"], {"repo": "demo/billing", "number": 17}, "pr"),
                 {"content": "Fix checkout totals. First edition closing."},
@@ -188,7 +192,7 @@ def main():
         detail = client.get("/api/threads/" + thread).raise_for_status().json()
         assert worker_a.pid != worker_b.pid and worker_b.poll() is None
         completed = [c for c in detail["calls"] if c["status"] == "completed"]
-        assert [c["name"] for c in completed] == ["read_skill", "read_skill", tool["id"]]
+        assert [c["name"] for c in completed] == ["read_file", "read_file", tool["id"]]
         assert (
             completed[-1]["remote_name"] == "read_pr"
             and completed[-1]["server_name"] == "Fixture GitHub"
