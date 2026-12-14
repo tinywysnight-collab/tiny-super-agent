@@ -4,14 +4,13 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-| Change | Manual casebook | What to observe |
-| --- | --- | --- |
-| add-github-review-mcp | [GitHub Review MCP](add-github-review-mcp.md) | GRM-01 to GRM-10, stateless PAT passthrough, strict schema validation, serialized-budget pagination, pinned-blob cache isolation, snapshot drift detection and AgentOS integration |
+No published casebooks are awaiting archive.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| add-github-review-mcp | [GitHub Review MCP](add-github-review-mcp.md) | GRM-01 to GRM-10, stateless PAT passthrough, strict schema validation, serialized-budget pagination, pinned-blob cache isolation, snapshot drift detection and AgentOS integration |
 | enable-conductor-workflow-routing | [Conductor workflow routing](enable-conductor-workflow-routing.md) | CWR-01 to CWR-13, authorized selection, revision binding, interrupted launches and Worker recovery |
 | renew-evidence-and-replan-rejected-tools | [Evidence renewal and rejected tool proposals](renew-evidence-and-replan-rejected-tools.md) | CT-01 to CT-05, OAuth continuity, bounded correction, hard stops and exact initial assessment recovery |
 | preserve-mcp-disclosure-after-compaction | [MCP availability across history reduction](preserve-mcp-disclosure-after-compaction.md) | MC-01 to MC-03, retained operations, recovery, isolation, authorization and tool closure |
