@@ -270,7 +270,8 @@ def main() -> None:
             .json()
         )
         client.put(
-            f"/api/mcp/servers/{reg['id']}/credential", json={"token": "alice-read"}
+            f"/api/mcp/servers/{reg['id']}/credential",
+            json={"token": "alice-read", "url": provider + "/bearer"},
         ).raise_for_status()
         client.post(f"/api/mcp/servers/{reg['id']}/refresh").raise_for_status()
         read_tool = next(

@@ -159,7 +159,7 @@ def read(store: Store, run: Row, name: str, path: str, version: int | None = Non
 
 def mount_skills(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
-        if not user["plugin_admin"]:
+        if not user["admin"]:
             raise Problem(403, "access_denied")
         return user
 

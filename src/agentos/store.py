@@ -232,6 +232,37 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if "author" not in {c["name"] for c in db.execute("PRAGMA table_info(runs)")}:
                 migrate_submissions(db)
+            mcp_cols = {c["name"] for c in db.execute("PRAGMA table_info(mcp_servers)")}
+            mcp_sql = str(
+                (
+                    db.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='mcp_servers'"
+                    ).fetchone()
+                    or {"sql": ""}
+                )["sql"]
+                or ""
+            )
+            if "deleted" not in mcp_cols or "UNIQUE" in mcp_sql.upper():
+                has_secret = "shared_secret" in mcp_cols
+                has_rev = "shared_revision" in mcp_cols
+                has_del = "deleted" in mcp_cols
+                db.execute("""CREATE TABLE new_mcp_servers(
+                    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
+                    url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
+                    client_id TEXT, client_secret BLOB, callback TEXT,
+                    shared_secret BLOB, shared_revision TEXT, deleted INTEGER NOT NULL DEFAULT 0)""")
+                db.execute(
+                    f"""INSERT INTO new_mcp_servers(
+                        id,ws,name,url,auth,github,client_id,client_secret,callback,
+                        shared_secret,shared_revision,deleted)
+                    SELECT id,ws,name,url,auth,github,client_id,client_secret,callback,
+                        {"shared_secret" if has_secret else "NULL"},
+                        {"shared_revision" if has_rev else "NULL"},
+                        {"deleted" if has_del else "0"}
+                    FROM mcp_servers"""
+                )
+                db.execute("DROP TABLE mcp_servers")
+                db.execute("ALTER TABLE new_mcp_servers RENAME TO mcp_servers")
             if db.execute("PRAGMA user_version").fetchone()[0] < 3:
                 db.execute("""UPDATE versions SET tools=(
                     SELECT json_group_array(value) FROM json_each(versions.tools)
@@ -268,7 +299,7 @@ class Store:
             }:
                 db.execute("ALTER TABLE model_calls ADD COLUMN cached_input INTEGER")
             columns = {c["name"] for c in db.execute("PRAGMA table_info(tool_calls)")}
-            for col in ("call_id", "model_turn"):
+            for col in ("call_id", "model_turn", "server_name", "remote_name"):
                 if col not in columns:
                     db.execute(f"ALTER TABLE tool_calls ADD COLUMN {col} TEXT")
             if "framework" not in columns:
@@ -338,6 +369,35 @@ class Store:
             db.execute("ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'normal'")
         if "read_only" not in {c["name"] for c in db.execute("PRAGMA table_info(mcp_tools)")}:
             db.execute("ALTER TABLE mcp_tools ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS mcp_servers_active_name ON mcp_servers(ws,name) WHERE deleted=0"
+        )
+        if "invalidated" not in {c["name"] for c in db.execute("PRAGMA table_info(mcp_waits)")}:
+            db.execute("ALTER TABLE mcp_waits ADD COLUMN invalidated INTEGER NOT NULL DEFAULT 0")
+        db.execute(
+            """UPDATE tool_calls
+               SET server_name=COALESCE(
+                       server_name,
+                       (SELECT s.name FROM runs r
+                        JOIN mcp_tools mt ON mt.id=tool_calls.name
+                        JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
+                        WHERE r.id=tool_calls.run)
+                   ),
+                   remote_name=COALESCE(
+                       remote_name,
+                       (SELECT mt.name FROM runs r
+                        JOIN mcp_tools mt ON mt.id=tool_calls.name
+                        JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
+                        WHERE r.id=tool_calls.run)
+                   )
+               WHERE NOT framework AND (server_name IS NULL OR remote_name IS NULL)
+                 AND EXISTS (
+                     SELECT 1 FROM runs r
+                     JOIN mcp_tools mt ON mt.id=tool_calls.name
+                     JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
+                     WHERE r.id=tool_calls.run
+                 )"""
+        )
         if "subagent_name" not in {
             c["name"] for c in db.execute("PRAGMA table_info(task_delegate_versions)")
         }:
@@ -758,7 +818,7 @@ class Store:
                     )
                 )
             available.update(r[0] for r in db.execute("""SELECT t.id FROM mcp_tools t
-                JOIN mcp_servers s ON s.id=t.server WHERE t.active AND s.ws=?""", (user["ws"],)))
+                JOIN mcp_servers s ON s.id=t.server WHERE t.active AND NOT s.deleted AND s.ws=?""", (user["ws"],)))
             if any(tool not in available for tool in data["tools"]):
                 raise Problem(422, "invalid_tool")
             if current:
@@ -1489,11 +1549,33 @@ class Store:
             ).fetchall()
         return {(str(r["model_turn"]), str(r["call_id"])) for r in rows}
 
+    @staticmethod
+    def _tool_snapshot_names(
+        db: sqlite3.Connection,
+        run_id: str,
+        tool_id: str,
+        *,
+        framework: bool = False,
+    ) -> tuple[str | None, str | None]:
+        if framework:
+            return None, None
+        row = db.execute(
+            """SELECT s.name AS server_name, mt.name AS remote_name
+               FROM runs r
+               JOIN mcp_tools mt ON mt.id=?
+               JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
+               WHERE r.id=?""",
+            (tool_id, run_id),
+        ).fetchone()
+        if row is None:
+            return None, None
+        return str(row["server_name"]), str(row["remote_name"])
+
     def task_business_receipts(self, task_id: str) -> list[Row]:
         with self.connection() as db:
             rows = db.execute(
-                """SELECT c.seq, c.run, COALESCE(mt.name, c.name) AS tool, c.name AS tool_id,
-                          c.status, c.args, c.result
+                """SELECT c.seq, c.run, COALESCE(c.remote_name, mt.name, c.name) AS tool,
+                          c.name AS tool_id, c.status, c.args, c.result
                    FROM tool_calls c JOIN runs r ON r.id=c.run
                    LEFT JOIN mcp_tools mt ON mt.id=c.name
                    WHERE r.task=? AND NOT c.framework AND c.status != 'superseded'
@@ -1774,8 +1856,14 @@ class Store:
                 if source:
                     evidence = file_evidence | {"source_receipt": source[0]}
             receipt_status = status if accepted else "superseded"
+            srv_name, rem_name = self._tool_snapshot_names(
+                db, receipt_run, name, framework=bool(framework)
+            )
             cursor = db.execute(
-                "INSERT INTO tool_calls(run,name,args,result,status,model_turn,call_id,framework) VALUES (?,?,?,?,?,?,?,?)",
+                """INSERT INTO tool_calls(
+                       run,name,args,result,status,model_turn,call_id,framework,
+                       server_name,remote_name
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
                     receipt_run,
                     name,
@@ -1785,6 +1873,8 @@ class Store:
                     model_turn,
                     call_id,
                     framework,
+                    srv_name,
+                    rem_name,
                 ),
             )
 
@@ -1867,9 +1957,14 @@ class Store:
                 (t["id"],),
             )
             calls = db.execute(
-                """SELECT c.*,s.name AS server_name,mt.name AS remote_name FROM tool_calls c JOIN runs r ON c.run=r.id
-                LEFT JOIN mcp_tools mt ON mt.id=c.name LEFT JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
-                WHERE r.task=? ORDER BY c.seq""",
+                """SELECT c.seq, c.run, c.name, c.args, c.result, c.status,
+                          c.model_turn, c.call_id, c.framework,
+                          COALESCE(c.server_name, s.name) AS server_name,
+                          COALESCE(c.remote_name, mt.name) AS remote_name
+                   FROM tool_calls c JOIN runs r ON c.run=r.id
+                   LEFT JOIN mcp_tools mt ON mt.id=c.name
+                   LEFT JOIN mcp_servers s ON s.id=mt.server AND s.ws=r.ws
+                   WHERE r.task=? ORDER BY c.seq""",
                 (t["id"],),
             )
             children = [
@@ -1963,14 +2058,14 @@ class Store:
             if t["question_id"]:
                 active_qids.add(t["question_id"])
             mcp_rows = db.execute(
-                """SELECT DISTINCT s.id,s.name,s.auth,s.github,
+                """SELECT DISTINCT s.id,s.name,s.auth,s.github,s.url,
                        (SELECT login FROM mcp_accounts a WHERE a.server=s.id AND a.member=?) AS account,
                        EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.member=? AND c.server=s.id) AS connected,
                        EXISTS(SELECT 1 FROM mcp_view_choices v WHERE v.member=? AND v.thread=? AND v.server=s.id) AS viewed
                    FROM versions v,json_each(v.tools) granted
                    JOIN mcp_tools tool ON tool.id=granted.value
                    JOIN mcp_servers s ON s.id=tool.server
-                   WHERE s.ws=? AND s.auth!='anonymous' AND (
+                   WHERE s.ws=? AND NOT s.deleted AND tool.active AND s.auth IN ('bearer','oauth') AND (
                        (v.agent=? AND v.version=?)
                        OR EXISTS (
                            SELECT 1 FROM version_delegates d
@@ -1997,16 +2092,43 @@ class Store:
                 ),
             ).fetchall()
             mcp_servers: list[Row] = []
+            seen_mcp: set[str] = set()
             for srv in mcp_rows:
-                wait_row = db.execute(
-                    "SELECT question FROM mcp_waits WHERE server=? AND member=? AND task=? ORDER BY rowid DESC",
+                wait_rows = db.execute(
+                    "SELECT question,invalidated FROM mcp_waits WHERE server=? AND member=? AND task=? ORDER BY rowid DESC",
                     (srv["id"], user["id"], t["id"]),
                 ).fetchall()
-                pending_q = next(
-                    (w["question"] for w in wait_row if w["question"] in active_qids),
-                    None,
+                active_wait = next((w for w in wait_rows if w["question"] in active_qids), None)
+                pending_q = active_wait["question"] if active_wait else None
+                skip_only = bool(active_wait and active_wait["invalidated"])
+                seen_mcp.add(srv["id"])
+                mcp_servers.append(
+                    dict(srv) | {"pending_question": pending_q, "skip_only": skip_only}
                 )
-                mcp_servers.append(dict(srv) | {"pending_question": pending_q})
+            if active_qids:
+                orphan_waits = db.execute(
+                    """SELECT w.server,w.question,w.invalidated,s.name,s.auth,s.github,s.url,s.deleted
+                       FROM mcp_waits w JOIN mcp_servers s ON s.id=w.server
+                       WHERE w.member=? AND w.task=? AND s.ws=? ORDER BY w.rowid DESC""",
+                    (user["id"], t["id"], user["ws"]),
+                ).fetchall()
+                for w in orphan_waits:
+                    if w["question"] in active_qids and w["server"] not in seen_mcp:
+                        seen_mcp.add(w["server"])
+                        mcp_servers.append(
+                            {
+                                "id": w["server"],
+                                "name": w["name"],
+                                "auth": w["auth"],
+                                "github": w["github"],
+                                "url": w["url"],
+                                "account": None,
+                                "connected": 0,
+                                "viewed": 0,
+                                "pending_question": w["question"],
+                                "skip_only": True,
+                            }
+                        )
             return route_state(t) | {
                 "assignment_closed": bool(t["assignment_closed"]),
                 "can_rerun": can_rerun,

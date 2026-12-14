@@ -91,8 +91,11 @@ def test_mcp_management_and_personal_thread_choices(page, store, monkeypatch):
     page.locator("#register-mcp [name=auth]").select_option("bearer")
     page.locator("#register-mcp [name=github]").check()
     page.locator("#register-mcp button[type=submit]").click()
+    page.locator(".connection-settings-link").click()
     page.locator(".mcp-credential input").fill("alice-read")
     page.locator(".mcp-credential button").click()
+    expect(page.locator(".connection-state.connected")).to_be_visible()
+    page.locator("#connections-link").click()
     pending_refresh = []
     page.route("**/refresh", lambda route: pending_refresh.append(route), times=1)
     page.locator("[data-mcp-action=refresh]").click()
@@ -161,13 +164,16 @@ def test_connections_layout_on_phone_and_member_access(page, store):
     page.context.clear_cookies()
     page.reload()
     login(page, "connections", "teammate")
+    expect(page.locator("[data-add-server]")).to_have_count(0)
+    expect(page.locator("[data-mcp-action=refresh]")).to_have_count(0)
+    expect(page.locator(".connection-card [data-mcp-action=authorize]")).to_have_count(0)
+    page.locator(".connection-settings-link").click()
+    expect(page).to_have_url(re.compile("#settings$"))
     expect(page.locator(".connection-card [data-mcp-action=authorize]")).to_be_visible()
     page.locator(".sync-entry").click()
     expect(page.locator("#sync-dialog")).to_be_visible()
     page.locator("#sync-dialog [data-close]").click()
     expect(page.locator("#sync-dialog")).not_to_be_visible()
-    expect(page.locator("[data-add-server]")).to_have_count(0)
-    expect(page.locator("[data-mcp-action=refresh]")).to_have_count(0)
 
 
 def test_connections_registration_draft(page):
@@ -350,14 +356,23 @@ def test_plugin_admin_upload_progress_and_retry(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
-def test_plugin_management_is_hidden_from_an_ordinary_member(page, store):
+def test_plugin_management_is_read_only_for_an_ordinary_member(page, store):
     store.add_member("author", "test-only")
-    diagnostics = []
-    page.on("request", lambda r: diagnostics.append(r.url) if "/api/plugins" in r.url else None)
+    fleet = Rollouts(store)
+    fleet.register("a", "a1")
+    digest = fleet.upload("clock", "1.0", "clock-1.0-py3-none-any.whl", b"test")["digest"]
+    fleet.report(
+        "a",
+        "a1",
+        digest,
+        [{"id": "clock", "label": "Clock", "description": "Time", "parameters": {"type": "object"}}],
+        None,
+    )
     login(page, "plugins", "author")
-    expect(page.locator("#composer")).to_be_visible()
-    expect(page.locator("#plugins-link, #upload-wheel")).to_have_count(0)
-    assert diagnostics == []
+    expect(page.locator("#plugins-link")).to_be_visible()
+    expect(page.locator("#upload-wheel")).to_have_count(0)
+    expect(page.locator(".plugin-release")).to_contain_text("clock")
+    expect(page.locator("[data-retry-worker]")).to_have_count(0)
 
 
 def test_worker_diagnostics_follow_the_selected_language(page, store):
@@ -413,7 +428,7 @@ def test_published_tool_reaches_open_forms_and_reconnecting_editor(browser, base
     writes = []
     page.context.on("request", lambda r: writes.append(r.url)
                     if "/api/agents" in r.url and r.method != "GET" else None)
-    login(page, "new", "author")
+    login(page, "new", "owner")
     create = page.locator("#definition")
     expect(create).to_be_visible()
     editor = page.context.new_page()
@@ -1692,7 +1707,7 @@ def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, stor
     store.add_member("outsider","test-only")
     owner={"id":"owner","ws":"workspace"}
     with store.connection(True) as db:
-        db.execute("INSERT INTO mcp_servers VALUES(?,?,?,?,?,?,?,?,?)", ("local","workspace","GitHub Demo","http://127.0.0.1:5190/oauth","oauth",1,"client",None,"http://localhost/api/mcp/callback"))
+        db.execute("INSERT INTO mcp_servers(id,ws,name,url,auth,github,client_id,client_secret,callback) VALUES(?,?,?,?,?,?,?,?,?)", ("local","workspace","GitHub Demo","http://127.0.0.1:5190/oauth","oauth",1,"client",None,"http://localhost/api/mcp/callback"))
     mcp.replace_catalog(store,"local",[{"name":"read_pr","inputSchema":{"type":"object"}}])
     reader=store.save_agent(owner,{"name":"PR Reader","instructions":"Read PRs","model":"","tools":[mcp.catalog(store,"workspace")[0]["id"]]})
     thread=store.enqueue(owner,"Track this PR","root",agent=reader["id"])["thread_id"]
@@ -1995,7 +2010,8 @@ def test_refined_controls_and_activity(page, store, width, monkeypatch):
     expect(account.locator("#logout svg")).to_have_count(1)
     if folder:
         page.screenshot(path=Path(folder) / f"account-{width}.png")
-    account.get_by_role("link", name="Connections").click()
+    account.get_by_role("link", name="Personal Settings").click()
+    expect(page).to_have_url(re.compile("#settings$"))
     page.locator("[data-sync-settings]").click()
     dialog = page.locator("#sync-dialog")
     expect(dialog.locator(".connection-state.connected")).to_be_visible()
@@ -2064,6 +2080,8 @@ def test_workspace_static_urls_change_with_asset_content(page):
         "nodes => nodes.map(n => n.getAttribute('href') || n.getAttribute('src'))"
     )
     urls.extend(re.findall(r'from "(\./[^"]+)"', (assets / "workspace.js").read_text()))
+    cb_html = page.request.get("/api/mcp/callback").text()
+    urls.extend(re.findall(r'src="(/assets/[^"]+)"', cb_html))
     for url in urls:
         path = urlsplit(url)
         content = (assets / Path(path.path).name).read_bytes()
@@ -2170,3 +2188,90 @@ def test_markdown_rendering_unverified_report_and_checkpoint_rerun_controls(page
     page.goto("/#thread/" + t2["thread_id"])
     expect(page.locator("#rerun-task")).to_have_count(0)
     expect(page.locator(".rerun-blocked")).to_contain_text("Verify external state")
+
+
+def test_grouped_nav_readonly_member_views_and_personal_settings(page, store, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store.add_member("teammate", "test-only")
+    login(page, "models")
+    expect(page.locator("#models-link")).to_be_visible()
+    # Admin registers a model connection, a system workspace_bearer server, and a personal bearer server
+    resp = page.request.post(
+        "/api/model-connections",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Shared GLM", "model": "glm-5.4", "base_url": "https://glm.example/v1", "api_key": "sk-secret-hide"},
+    )
+    assert resp.ok
+    page.goto("/#connections")
+    page.locator("[data-add-server]").click()
+    form = page.locator("#register-mcp")
+    form.locator("[name=name]").fill("Team Shared")
+    form.locator("[name=url]").fill("https://shared.example/mcp")
+    form.locator("[name=auth]").select_option("workspace_bearer")
+    form.locator("[name=shared_token]").fill("secret-shared-pat")
+    form.locator("[data-mcp-submit]").click()
+    team_card = page.locator(".connection-card").filter(has_text="Team Shared")
+    expect(team_card).to_be_visible()
+    expect(team_card).to_contain_text("System")
+    del_btn = team_card.locator(".connection-danger")
+    assert contrast(del_btn) >= 4.5 and contrast(del_btn, "borderTopColor") >= 3
+    icon_box = team_card.locator(".connection-icon").bounding_box()
+    badges_box = team_card.locator(".connection-badges").bounding_box()
+    assert badges_box["x"] > icon_box["x"] + icon_box["width"]
+
+    pers_resp = page.request.post(
+        "/api/mcp/servers",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Personal Bearer", "url": "https://personal-a.example/mcp", "auth": "bearer"},
+    )
+    assert pers_resp.ok
+    pers_id = pers_resp.json()["id"]
+
+    # Switch to ordinary member: verify 3 grouped sidebar sections in EN and zh-CN + read-only Platform & Agents views
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "agents", "teammate")
+    expect(page.locator('[data-nav-group="workspace"] .nav-group-label')).to_have_text("Workspace")
+    expect(page.locator('[data-nav-group="platform"] .nav-group-label')).to_have_text("Platform")
+    expect(page.locator('[data-nav-group="personal"] .nav-group-label')).to_have_text("Personal")
+    # Agents read-only for member: no Create/Edit buttons, #new redirects to #agents, Start still works
+    expect(page.locator("#new-agent")).to_have_count(0)
+    page.locator("[data-agent-card=general]").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    expect(page.locator('a[href^="#edit/"]')).to_have_count(0)
+    page.goto("/#new")
+    expect(page).to_have_url(re.compile("#agents$"))
+    # Models read-only for member with zero secret disclosure
+    page.locator("#models-link").click()
+    expect(page.locator(".model-readonly")).to_contain_text("Shared GLM")
+    expect(page.locator("form.model-connection")).to_have_count(0)
+    assert "sk-secret-hide" not in page.content()
+    # Connections read-only catalog without personal token form or empty action bar on system card
+    page.locator("#connections-link").click()
+    expect(page.locator("[data-add-server], [data-edit-server], [data-delete-server], .mcp-credential")).to_have_count(0)
+    expect(page.locator(".connection-card").filter(has_text="Team Shared").locator(".connection-actions")).to_have_count(0)
+    assert "secret-shared-pat" not in page.content()
+    # Personal Settings shows account, language toggle, and only personal-scope MCP servers
+    page.locator("#settings-link").click()
+    expect(page.locator(".settings-card")).to_have_count(3)
+    expect(page.locator("[data-personal-server]")).to_have_count(1)
+    expect(page.locator("[data-personal-server]")).to_contain_text("Personal Bearer")
+    expect(page.locator(".mcp-credential")).to_have_attribute("data-server-url", "https://personal-a.example/mcp")
+    # Switch language inside Personal Settings -> groups localize in place
+    page.locator("#settings-locale").select_option("zh-CN")
+    expect(page.locator('[data-nav-group="workspace"] .nav-group-label')).to_have_text("工作区")
+    expect(page.locator('[data-nav-group="platform"] .nav-group-label')).to_have_text("平台配置")
+    expect(page.locator('[data-nav-group="personal"] .nav-group-label')).to_have_text("个人")
+    # While teammate's Personal Settings form is still open against personal-a.example, admin edits URL -> personal-b.example
+    with store.connection(True) as db:
+        db.execute("UPDATE mcp_servers SET url='https://personal-b.example/mcp' WHERE id=?", (pers_id,))
+    page.locator(".mcp-credential [name=token]").fill("stale-token-for-a")
+    page.locator(".mcp-credential button").click()
+    expect(page.locator("#notice")).to_be_visible()
+    expect(page.locator("#notice")).to_contain_text("此 MCP 服务器配置已更新")
+    # Form auto-reloaded the updated server URL in place after 409
+    expect(page.locator(".mcp-credential")).to_have_attribute("data-server-url", "https://personal-b.example/mcp")
+    with store.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM mcp_credentials WHERE server=?", (pers_id,)).fetchone()[0] == 0

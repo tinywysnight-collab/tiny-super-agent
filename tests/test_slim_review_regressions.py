@@ -748,6 +748,10 @@ def _tracked_pr(db: Store, text: str = "Track") -> dict:
 
 
 def _setup_github_mcp(db: Store, monkeypatch, client) -> tuple[str, str]:
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+
     @asynccontextmanager
     async def stub_session(url, token):
         yield client, None
@@ -756,8 +760,9 @@ def _setup_github_mcp(db: Store, monkeypatch, client) -> tuple[str, str]:
     with db.connection(True) as conn:
         conn.execute(
             """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-               VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',1)"""
+               VALUES('fixture','workspace','Fixture','http://localhost/mcp','bearer',1)"""
         )
+    mcp.set_credential(db, "fixture", OWNER["id"], {"access_token": "stub-owner-token"})
     mcp.replace_catalog(
         db,
         "fixture",

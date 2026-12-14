@@ -106,10 +106,14 @@ def create_app(store: Store) -> FastAPI:
     rollouts = Rollouts(store)
 
     def permissions(user: Row) -> Row:
-        return user | {
-            "plugin_admin": bool(administrator)
+        plugin_admin = (
+            bool(administrator)
             and user["ws"] == "workspace"
             and user["username"] == administrator
+        )
+        return user | {
+            "plugin_admin": plugin_admin,
+            "admin": (user["ws"] == "workspace" and user["id"] == "owner") or plugin_admin,
         }
 
     @app.exception_handler(Problem)
@@ -135,6 +139,11 @@ def create_app(store: Store) -> FastAPI:
         if request.query_params.get("workspace_id", user["ws"]) != user["ws"]:
             raise Problem(403, "access_denied")
         return permissions(user)
+
+    def workspace_admin(user: Annotated[Row, Depends(auth)]) -> Row:
+        if not user["admin"]:
+            raise Problem(403, "access_denied")
+        return user
 
     mount_plugin_routes(app, rollouts, auth)
     mount_mcp_routes(app, store, auth)
@@ -218,15 +227,15 @@ def create_app(store: Store) -> FastAPI:
         return store.agents(user)
 
     @app.post("/api/agents")
-    def create(body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
+    def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         return store.save_agent(user, body.model_dump())
 
     @app.patch("/api/agents/{agent}")
-    def rename(agent: str, body: AgentName, user: Annotated[Row, Depends(auth)]) -> Row:
+    def rename(agent: str, body: AgentName, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         return store.rename_agent(user, agent, body.name)
 
     @app.put("/api/agents/{agent}")
-    def modify(agent: str, body: Definition, user: Annotated[Row, Depends(auth)]) -> Row:
+    def modify(agent: str, body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         omitted = {
             "delegate_ids",
             "skill_ids",

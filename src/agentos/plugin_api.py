@@ -101,6 +101,18 @@ def admin_release(release: Row) -> Row:
     }
 
 
+def member_release(release: Row) -> Row:
+    return {
+        "digest": release["digest"],
+        "name": release["name"],
+        "version": release["version"],
+        "state": release["state"],
+        "ready": release["ready"],
+        "total": release["total"],
+        "tools": list(release["tools"]),
+    }
+
+
 def worker_response(result: Row) -> Row:
     return {"eligible": result["eligible"], "releases": result["assignments"]}
 
@@ -130,9 +142,19 @@ def mount_plugin_routes(app: FastAPI, rollouts: Rollouts, auth: Callable[[Reques
         ):
             raise Problem(403, "access_denied")
 
-    @app.get("/api/plugins", dependencies=[Depends(administrator)])
-    def releases() -> Row:
-        return {"releases": [admin_release(item) for item in rollouts.list()]}
+    @app.get("/api/plugins")
+    def releases(user: Annotated[Row, Depends(auth)]) -> Row:
+        if user["plugin_admin"]:
+            return {"releases": [admin_release(item) for item in rollouts.list()]}
+        if user["ws"] != "workspace":
+            return {"releases": []}
+        return {
+            "releases": [
+                member_release(item)
+                for item in rollouts.list()
+                if item["state"] == "published"
+            ]
+        }
 
     @app.post("/api/plugins", dependencies=[Depends(administrator)])
     async def upload(request: Request, filename: str) -> Row:

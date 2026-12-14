@@ -1920,7 +1920,7 @@ td a:hover {
 #sync-dialog [role=status]:empty { display: none; }
 .dialog-actions { justify-content: space-between; flex-wrap: wrap; margin-top: 18px; }
 .dialog-actions .primary-action { margin-inline-start: auto; }
-button[data-disconnect], .connection-actions button[data-mcp-action=disconnect] {
+button[data-disconnect], .connection-actions button[data-mcp-action=disconnect], .connection-actions button.connection-danger {
   color: var(--color-danger); border: 1px solid #b77373; background: var(--color-danger-bg);
 }
 .model-card { max-width: 780px; padding: 0; }
@@ -2031,4 +2031,140 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect] 
   margin: 0;
   font-size: 14px;
   color: var(--color-danger);
+}
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+.nav-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+  padding: 4px 10px 2px;
+}
+.read-only-note,
+.settings-intro,
+.wait-invalidated-note {
+  color: var(--color-text-muted);
+  font-size: 14px;
+  margin: 4px 0 14px;
+}
+.scope-badge,
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-alt, #edf5fd);
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.scope-badge.scope-system {
+  background: #edf5fd;
+  color: #020b43;
+  border-color: #b7d3f5;
+}
+.scope-badge.scope-personal {
+  background: #f6f6f6;
+  color: #212121;
+  border-color: #dce2e9;
+}
+.model-readonly {
+  padding: 14px 16px;
+}
+.model-readonly-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.model-readonly-head .scope-badge {
+  margin-left: auto;
+}
+.connection-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.connection-settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-page {
+  max-width: 780px;
+}
+.settings-page svg {
+  flex: none;
+  width: 19px;
+  height: 19px;
+}
+@media (max-width: 640px) {
+  .connection-badges {
+    grid-column: 2;
+    justify-self: start;
+    justify-content: flex-start;
+  }
+  .settings-page button {
+    min-height: 44px;
+  }
+}
+.settings-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  padding: 18px 20px;
+  margin: 14px 0;
+}
+.settings-card h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+.settings-account-row,
+.settings-sync-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+}
+.settings-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+}
+.settings-identity > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-language {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.plugin-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+.plugin-tools code {
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--color-canvas);
+  border: 1px solid var(--color-line);
 }

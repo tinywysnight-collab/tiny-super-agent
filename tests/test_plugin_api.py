@@ -53,12 +53,13 @@ def test_admin_permission_and_wheel_delivery(tmp_path, monkeypatch):
         data = wheel()
         assert client.get("/api/plugins").status_code == 401
         assert signin(client, "author")["plugin_admin"] is False
+        assert client.get("/api/me").json()["admin"] is False
         assert client.get("/api/tools").is_success
-        assert client.get("/api/plugins").status_code == 403
+        assert client.get("/api/plugins").json() == {"releases": []}
         assert upload(client, data).status_code == 403
         assert client.post("/api/plugins/unused/retry/a").status_code == 403
         assert signin(client, "owner")["plugin_admin"] is True
-        assert client.get("/api/me").json()["plugin_admin"] is True
+        assert client.get("/api/me").json()["admin"] is True
         release = upload(client, data).json()
         digest = hashlib.sha256(data).hexdigest()
         assert (release["digest"], release["name"], release["version"]) == (
@@ -89,8 +90,126 @@ def test_admin_permission_and_wheel_delivery(tmp_path, monkeypatch):
 
 def test_unconfigured_admin(tmp_path, monkeypatch):
     with setup_client(tmp_path, monkeypatch, "") as client:
-        assert signin(client, "owner")["plugin_admin"] is False
+        logged = signin(client, "owner")
+        assert logged["admin"] is True and logged["plugin_admin"] is False
         assert upload(client, wheel()).status_code == 403
+        assert client.get("/api/plugins").json() == {"releases": []}
+        # Default owner can preview and publish text skills without AGENTOS_PLUGIN_ADMIN
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr(
+                "guide/SKILL.md",
+                "---\nname: guide\ndescription: Guide.\n---\nFollow steps.",
+            )
+        prev = client.post("/api/skills/preview", content=buf.getvalue())
+        assert prev.is_success, prev.text
+        pub = client.post(
+            "/api/skills/publish",
+            params={"digest": prev.json()["digest"]},
+            content=buf.getvalue(),
+        )
+        assert pub.is_success, pub.text
+
+
+def test_workspace_admin_boundaries_and_sanitized_plugin_summaries(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "ops")
+    monkeypatch.setenv("AGENTOS_WORKER_TOKENS", json.dumps({"a": "test-a"}))
+    store = Store(Settings(tmp_path / "admin.db", password="test"))
+    store.initialize()
+    from agentos.store import salted_password
+
+    store.add_member("ops", "test")
+    store.add_member("member", "test")
+    with store.connection(True) as db:
+        db.execute("INSERT INTO workspaces VALUES ('other')")
+        db.execute(
+            "INSERT INTO users(id,ws,username,password) VALUES ('out','other','outsider',?)",
+            (salted_password("test"),),
+        )
+
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as client:
+        # 1. Designated plugin admin (ops) has both admin=True and plugin_admin=True
+        ops_me = signin(client, "ops")
+        assert ops_me["admin"] is True and ops_me["plugin_admin"] is True
+        auth = {"Authorization": "Bearer test-a"}
+        client.post("/api/worker/a/register", json={"instance_id": "a1"}, headers=auth).raise_for_status()
+        pub_wheel = wheel()
+        pub_digest = upload(client, pub_wheel, FILENAME).raise_for_status().json()["digest"]
+        tool = {
+            "id": "clock",
+            "label": "Clock",
+            "description": "Time",
+            "parameters": {"type": "object", "properties": {}},
+        }
+        client.post(
+            "/api/worker/a/report",
+            json={"instance_id": "a1", "digest": pub_digest, "attempt": 1, "tools": [tool]},
+            headers=auth,
+        ).raise_for_status()
+        # Upload a second wheel that fails install so it stays unpublished with a Worker error string
+        fail_name = "demo_fail-1.0-py3-none-any.whl"
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("demo_fail-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: demo-fail\nVersion: 1.0\n")
+            archive.writestr("demo_fail-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            archive.writestr("demo_fail.py", "x = 1\n")
+        fail_digest = upload(client, buf.getvalue(), fail_name).raise_for_status().json()["digest"]
+        client.post(
+            "/api/worker/a/report",
+            json={"instance_id": "a1", "digest": fail_digest, "attempt": 1, "error": "secret-internal-trace"},
+            headers=auth,
+        ).raise_for_status()
+        ops_releases = client.get("/api/plugins").raise_for_status().json()["releases"]
+        assert len(ops_releases) == 2
+        assert any("workers" in r and any(w.get("error") == "secret-internal-trace" for w in r["workers"]) for r in ops_releases)
+
+        # 2. Provisioned owner retains admin=True even when AGENTOS_PLUGIN_ADMIN=ops, but plugin_admin=False
+        owner_me = signin(client, "owner")
+        assert owner_me["admin"] is True and owner_me["plugin_admin"] is False
+        assert client.get("/api/me").json()["admin"] is True
+        created = client.post(
+            "/api/agents",
+            json={"name": "Owner Agent", "instructions": "Help.", "tools": []},
+        )
+        assert created.is_success, created.text
+        agent_id = created.json()["id"]
+        assert client.patch(f"/api/agents/{agent_id}", json={"name": "Owner Renamed"}).is_success
+        conn = client.post(
+            "/api/model-connections",
+            json={"name": "Owner Model", "base_url": "https://m.example/v1", "model": "m1"},
+        )
+        assert conn.is_success, conn.text
+        assert upload(client, wheel("# owner")).status_code == 403
+        assert client.post(f"/api/plugins/{fail_digest}/retry/a").status_code == 403
+        owner_plugins = client.get("/api/plugins").raise_for_status().json()["releases"]
+        assert len(owner_plugins) == 1
+        assert owner_plugins[0]["digest"] == pub_digest
+        assert "workers" not in owner_plugins[0]
+        assert "secret-internal-trace" not in json.dumps(owner_plugins)
+
+        # 3. Ordinary member has admin=False, plugin_admin=False: read-only across all catalogs, 403 on mutations
+        member_me = signin(client, "member")
+        assert member_me["admin"] is False and member_me["plugin_admin"] is False
+        assert client.get("/api/agents").is_success
+        assert client.get("/api/models").is_success
+        assert client.get("/api/tools").is_success
+        assert client.get("/api/mcp/servers").is_success
+        assert client.get("/api/skills").is_success
+        member_plugins = client.get("/api/plugins").raise_for_status().json()["releases"]
+        assert member_plugins == owner_plugins
+        assert client.post("/api/agents", json={"name": "X", "instructions": "Y", "tools": []}).status_code == 403
+        assert client.put(f"/api/agents/{agent_id}", json={"name": "X", "instructions": "Y", "tools": []}).status_code == 403
+        assert client.patch(f"/api/agents/{agent_id}", json={"name": "X"}).status_code == 403
+        assert client.post("/api/model-connections", json={"name": "M", "base_url": "https://m.example/v1", "model": "m"}).status_code == 403
+        assert client.put(f"/api/model-connections/{conn.json()['id']}", json={"name": "M", "base_url": "https://m.example/v1", "model": "m"}).status_code == 403
+        assert client.post("/api/mcp/servers", json={"name": "S", "url": "https://mcp.example/mcp", "auth": "anonymous"}).status_code == 403
+        assert client.post("/api/skills/preview", content=b"zip").status_code == 403
+        assert client.post("/api/plugins", params={"filename": FILENAME}, content=pub_wheel).status_code == 403
+        assert client.post(f"/api/plugins/{fail_digest}/retry/a").status_code == 403
+
+        # 4. Member in another workspace sees empty plugin list
+        signin(client, "outsider")
+        assert client.get("/api/plugins").raise_for_status().json() == {"releases": []}
 
 
 def test_published_catalog_signal_is_separate_from_task_revisions(tmp_path, monkeypatch):

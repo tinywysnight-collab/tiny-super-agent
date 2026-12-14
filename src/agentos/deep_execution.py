@@ -55,6 +55,15 @@ from .runtime import (
 from .skill_backend import SkillBackend
 from .store import Problem, Row, Store, uid
 
+_FATAL_SHARED_MCP_CODES = {
+    "invalid_tool",
+    "mcp_server_changed",
+    "mcp_shared_credential_invalid",
+    "mcp_shared_auth_failed",
+    "mcp_personal_execution_required",
+    "credential_key_missing",
+    "credential_key_invalid",
+}
 _DEFINITE_REJECTION_CODES = {
     "mcp_connection_required",
     "mcp_access_denied",
@@ -63,6 +72,7 @@ _DEFINITE_REJECTION_CODES = {
     "invalid_tool",
     "action_already_handled",
     "invalid_mcp_url",
+    *_FATAL_SHARED_MCP_CODES,
 }
 _DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
 
@@ -436,7 +446,7 @@ async def execute_graph(
                     if isinstance(exc, httpx.HTTPStatusError)
                     else exc.code if isinstance(exc, Problem) else "tool_failed"
                 )
-                if read_only:
+                if read_only and code not in _FATAL_SHARED_MCP_CODES:
                     await asyncio.to_thread(
                         store.tool_call,
                         run,

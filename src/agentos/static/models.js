@@ -33,7 +33,28 @@ export function modelPolicy(agent, catalog, t, esc) {
     '</option>' + options.join("") + '</select></label></details>';
 }
 
-export function modelPage(catalog, t, esc, icon) {
+export function modelPage(catalog, admin, t, esc, icon) {
+  const connections = catalog.model_connections || [];
+  if (!admin) {
+    const cards = connections.map(c => {
+      const rates = [
+        c.input_rate != null ? t("ordinaryRate") + ": " + c.input_rate : "",
+        c.cached_rate != null ? t("cacheRate") + ": " + c.cached_rate : "",
+        c.output_rate != null ? t("outputRate") + ": " + c.output_rate : "",
+      ].filter(Boolean).join(" · ");
+      return '<article class="panel model-card model-readonly"><div class="model-readonly-head">' +
+        '<span class="model-symbol">' + icon("model") + '</span><span class="model-card-info"><strong>' +
+        esc(c.name) + '</strong><small>' + esc(c.model) + '</small></span>' +
+        (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
+        '<span class="scope-badge">' + t(c.configured ? "keyConfigured" : "keyNotConfigured") + '</span></div>' +
+        '<dl class="connection-meta"><div><dt>' + t("modelUrl") + '</dt><dd>' + esc(c.base_url) + '</dd></div>' +
+        '<div><dt>' + t("contextWindow") + '</dt><dd>' + esc(String(c.context_window ?? 128000)) + '</dd></div>' +
+        (rates ? '<div><dt>' + t("pricingOptional") + '</dt><dd>' + esc(rates) + '</dd></div>' : '') +
+        '</dl></article>';
+    });
+    return '<h1>' + t("models") + '</h1><p class="read-only-note">' + t("readOnlyNotice") + '</p>' +
+      (cards.join("") || '<p>' + esc(t("defaultModel") + " · " + (catalog.default_model || "")) + '</p>');
+  }
   const field = (name, label, value, type = "text", required = true) =>
     '<label>' + t(label) + '<input type="' + type + '" name="' + name + '"' +
     (type === "number" ? ' min="0" step="any"' : '') +
@@ -50,7 +71,7 @@ export function modelPage(catalog, t, esc, icon) {
     field("output_rate", "outputRate", c.output_rate ?? "", "number", false) + '</details>' +
     '<label class="check"><input name="default" type="checkbox"' + (c.is_default ? ' checked' : '') + '>' +
     t("defaultModel") + '</label><button class="primary-action">' + icon("check") + t("save") + '</button></form>';
-  const cards = (catalog.model_connections || []).map(c =>
+  const cards = connections.map(c =>
     '<details class="panel model-card"><summary><span class="model-symbol">' + icon("model") +
     '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' + esc(c.model) +
     '</small></span>' + (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +

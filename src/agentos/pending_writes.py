@@ -215,12 +215,16 @@ def reconcile_cached_write_receipt(
                ORDER BY seq DESC LIMIT 1""",
             (run["id"], tool_name, call_id),
         ).fetchone()
+        srv_name, rem_name = store._tool_snapshot_names(db, run["id"], tool_name)
         if superseded is not None:
             db.execute(
                 """UPDATE tool_calls
-                   SET status='completed', model_turn=COALESCE(?, model_turn)
+                   SET status='completed',
+                       model_turn=COALESCE(?, model_turn),
+                       server_name=COALESCE(server_name, ?),
+                       remote_name=COALESCE(remote_name, ?)
                    WHERE seq=?""",
-                (model_turn, superseded["seq"]),
+                (model_turn, srv_name, rem_name, superseded["seq"]),
             )
             record(
                 db,
@@ -230,8 +234,10 @@ def reconcile_cached_write_receipt(
             )
             return
         cursor = db.execute(
-            """INSERT INTO tool_calls(run,name,args,result,status,model_turn,call_id,framework)
-               VALUES (?,?,?,?,?,?,?,0)""",
+            """INSERT INTO tool_calls(
+                   run,name,args,result,status,model_turn,call_id,framework,
+                   server_name,remote_name
+               ) VALUES (?,?,?,?,?,?,?,0,?,?)""",
             (
                 run["id"],
                 tool_name,
@@ -240,6 +246,8 @@ def reconcile_cached_write_receipt(
                 "completed",
                 model_turn,
                 call_id,
+                srv_name,
+                rem_name,
             ),
         )
         record(

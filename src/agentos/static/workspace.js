@@ -1,11 +1,12 @@
-import { copy } from "./strings.js?v=4a7cd7e34319";
+import { copy } from "./strings.js?v=76103cb2e1f9";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=12e10699b24d";
-import { connectionPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=da012e753724";
-import { skillPage, previewContents, skillChoices } from "./skills.js?v=c267f4798e5c";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
+import { connectionPage, personalSettingsPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=c00289c09fe1";
+import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
 let mcpServers = [];
 let discovery = {};
 let skillReleases = [];
+let syncConnected = false;
 
 const root = document.querySelector("#app");
 const notice = document.querySelector("#notice");
@@ -72,6 +73,7 @@ const iconPaths = {
   back: "m14 5-7 7 7 7",
   mail: "M3 5h18v14H3z M3 6l9 7 9-7",
   bubble: "M4 4h16v13h-9l-6 4v-4H4z",
+  settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6 M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1",
 };
 const icon = (name) =>
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
@@ -523,11 +525,13 @@ async function api(url, method = "GET", body) {
   }
   return data;
 }
-function lang() {
+function lang(id = "locale") {
   return (
     '<select aria-label="' +
     t("language") +
-    '" id="locale"><option value="en" ' +
+    '" id="' +
+    esc(id) +
+    '"><option value="en" ' +
     (locale === "en" ? "selected" : "") +
     '>English</option><option value="zh-CN" ' +
     (locale === "zh-CN" ? "selected" : "") +
@@ -1230,7 +1234,7 @@ function installErrorText(worker) {
 function releaseCards() {
   if (!releases?.length) return "<p>" + t(releases ? "noReleases" : "loading") + "</p>";
   return releases.map((release) => {
-    const workers = release.workers.map((worker) =>
+    const workers = Array.isArray(release.workers) ? release.workers.map((worker) =>
       '<li data-worker-id="' + esc(worker.id) + '"><div class="worker-line"><code>' +
       esc(worker.id) + ' <small title="' + esc(t("workerInstance") + " " + worker.instance) +
       '">#' + esc(worker.instance.slice(0, 8)) + '</small></code><span>' +
@@ -1242,13 +1246,16 @@ function releaseCards() {
       (worker.target ? "" : "<small>" + t("outsideProgress") + "</small>") +
       (worker.error ? '<small class="worker-error">' + esc(installErrorText(worker)) + "</small>" : "") +
       "</li>"
-    ).join("");
+    ).join("") : "";
+    const tools = Array.isArray(release.tools) && release.tools.length
+      ? '<div class="plugin-tools">' + release.tools.map((id) => "<code>" + esc(id) + "</code>").join("") + "</div>"
+      : "";
     return '<section class="plugin-release" data-release-digest="' + esc(release.digest) +
       '"><div class="release-heading"><h3>' + esc(release.name) + ' <small>v' +
       esc(release.version) + '</small></h3><span class="release-state" data-state="' +
       esc(release.state) + '">' + esc(t("release_" + release.state)) + '</span></div>' +
       '<p data-plugin-progress>' + esc(release.ready) + "/" + esc(release.total) + " " +
-      t("workersReady") + "</p>" + (workers ? "<ul>" + workers + "</ul>" : "") + "</section>";
+      t("workersReady") + "</p>" + tools + (workers ? "<ul>" + workers + "</ul>" : "") + "</section>";
   }).join("");
 }
 async function refreshPlugins() {
@@ -1351,9 +1358,20 @@ function body() {
   if (["router", "start", "new-task"].includes(view)) {
     return routerBody(a);
   }
-  if (view === "skills") return skillPage(skillReleases, user.plugin_admin, t, esc, icon);
-  if (view === "models" && user.plugin_admin) return modelPage(catalog, t, esc, icon);
-  if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.plugin_admin, t, esc, icon, linkedText });
+  if (view === "skills") return skillPage(skillReleases, user.admin, t, esc, icon);
+  if (view === "models") return modelPage(catalog, user.admin, t, esc, icon);
+  if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.admin, t, esc, icon, linkedText });
+  if (view === "settings")
+    return personalSettingsPage({
+      user,
+      servers: mcpServers,
+      syncConnected,
+      langHtml: lang("settings-locale"),
+      t,
+      esc,
+      icon,
+      linkedText,
+    });
   if (view === "tasks")
     return (
       title(t("tasks"), t("tasksIntro")) +
@@ -1361,19 +1379,21 @@ function body() {
       catalogTable() +
       modelTable(summary)
     );
-  if (view === "plugins" && user.plugin_admin)
-    return title(t("plugins"), t("pluginIntro")) +
-      '<form id="upload-wheel"><label id="wheel-drop" for="plugin-wheel">' +
-      icon("upload") + '<span id="wheel-filename"></span><span id="wheel-browse"></span>' +
-      '<input id="plugin-wheel" name="wheel" type="file" accept=".whl" required aria-describedby="wheel-message">' +
-      '</label><p id="wheel-message" role="status"></p><button type="submit" disabled>' +
-      icon("upload") + t("uploadWheel") + '</button></form><h2>' +
-      t("releases") + '</h2><div id="plugin-releases">' + releaseCards() + '</div>';
+  if (view === "plugins")
+    return title(t("plugins"), user.plugin_admin ? t("pluginIntro") : t("readOnlyNotice")) +
+      (user.plugin_admin
+        ? '<form id="upload-wheel"><label id="wheel-drop" for="plugin-wheel">' +
+          icon("upload") + '<span id="wheel-filename"></span><span id="wheel-browse"></span>' +
+          '<input id="plugin-wheel" name="wheel" type="file" accept=".whl" required aria-describedby="wheel-message">' +
+          '</label><p id="wheel-message" role="status"></p><button type="submit" disabled>' +
+          icon("upload") + t("uploadWheel") + '</button></form>'
+        : "") +
+      '<h2>' + t("releases") + '</h2><div id="plugin-releases">' + releaseCards() + '</div>';
   if (view === "agents")
     return (
       '<div class="agent-list-head"><div>' + title(t("agents"), t("agentIntro")) +
-      '</div><a class="btn" id="new-agent" href="#new">' + icon("plus") + t("newAgent") +
-      '</a></div><div class="agent-grid">' + agents.map(agent => {
+      '</div>' + (user.admin ? '<a class="btn" id="new-agent" href="#new">' + icon("plus") + t("newAgent") + '</a>' : "") +
+      '</div><div class="agent-grid">' + agents.map(agent => {
         const live = tasks.find(task => task.agent_id === agent.id && !task.routing && inFlight(task.status));
         return '<a class="agent-card" data-agent-card="' + esc(agent.id) + '" href="#agent/' + esc(agent.id) +
           '">' + agentAvatar(agent.id, agent.name) + '<div class="agent-card-info"><strong>' + esc(agent.name) +
@@ -1400,13 +1420,13 @@ function body() {
       esc(id) +
       '">' +
       icon("chat") + t("start") +
-      '</a> <a class="btn" href="#edit/' +
-      esc(id) +
-      '">' +
-      icon("edit") + t("edit") +
-      "</a></section>"
+      '</a>' +
+      (user.admin
+        ? ' <a class="btn" href="#edit/' + esc(id) + '">' + icon("edit") + t("edit") + "</a>"
+        : "") +
+      "</section>"
     );
-  if (view === "new" || (view === "edit" && a))
+  if (user.admin && (view === "new" || (view === "edit" && a)))
     return (
       title(t(view === "new" ? "newAgent" : "edit")) +
       '<form id="definition"><label>' +
@@ -1535,25 +1555,36 @@ function draw() {
     : ["thread", "start", "new-task"].includes(view)
       ? "router"
       : view;
-  const navItems = ["router", "tasks", "agents"];
-  if (user.plugin_admin) navItems.push("plugins", "models");
-  navItems.push("connections", "skills");
+  const navGroups = [
+    { key: "workspace", label: "navWorkspace", items: ["router", "tasks", "agents"] },
+    { key: "platform", label: "navPlatform", items: ["models", "connections", "skills", "plugins"] },
+    { key: "personal", label: "navPersonal", items: ["settings"] },
+  ];
   const navIcons = { router: "chat", tasks: "threads", agents: "agent", skills: "file",
-    models: "model", connections: "plug", plugins: "layout" };
-  const nav = navItems
+    models: "model", connections: "plug", plugins: "layout", settings: "settings" };
+  const nav = navGroups
     .map(
-      (k) =>
-        '<a class="navitem ' +
-        (current === k ? "active" : "") +
-        '" id="' +
-        k +
-        '-link" href="#' +
-        k +
-        '"><i>' +
-        icon(navIcons[k]) +
-        "</i>" +
-        t(k) +
-        "</a>",
+      (group) =>
+        '<div class="nav-group" data-nav-group="' + group.key + '"><div class="nav-group-label">' +
+        t(group.label) +
+        "</div>" +
+        group.items
+          .map(
+            (k) =>
+              '<a class="navitem ' +
+              (current === k ? "active" : "") +
+              '" id="' +
+              k +
+              '-link" href="#' +
+              k +
+              '"><i>' +
+              icon(navIcons[k]) +
+              "</i>" +
+              t(k) +
+              "</a>",
+          )
+          .join("") +
+        "</div>",
     )
     .join("");
   const recent = tasks
@@ -1622,7 +1653,7 @@ function draw() {
     esc(user.username) +
     ' ▾</button><aside id="account-options"' + (menuOpen ? "" : " hidden") + ">" +
     '<label class="account-language">' + icon("globe") + t("language") + lang() + '</label>' +
-    '<a class="account-action" href="#connections">' + icon("plug") + t("connections") +
+    '<a class="account-action" href="#settings">' + icon("settings") + t("settings") +
     '</a><button class="account-action" id="logout">' + icon("logout") + t("signOut") +
     '</button></aside></div></div></div><div class="shell"><header>' +
     t("workspace") +
@@ -1639,10 +1670,20 @@ function draw() {
     const form = $("#register-mcp");
     if (form) {
       form.hidden = false;
-      $("[data-add-server]").setAttribute("aria-expanded", "true");
+      form.dataset.editId = registration.dataset.editId || "";
+      form.dataset.origAuth = registration.dataset.origAuth || "";
+      form.dataset.origUrl = registration.dataset.origUrl || "";
+      $("[data-add-server]")?.setAttribute("aria-expanded", "true");
+      const heading = form.querySelector("[data-mcp-form-title]");
+      const submitBtn = form.querySelector("[data-mcp-submit]");
+      if (form.dataset.editId) {
+        if (heading) heading.textContent = t("editServer");
+        if (submitBtn) submitBtn.innerHTML = icon("check") + t("save");
+      }
       for (const field of registration.elements) {
         if (!field.name) continue;
         const next = form.elements.namedItem(field.name);
+        if (!next) continue;
         if (field.type === "checkbox") next.checked = field.checked;
         else next.value = field.value;
       }
@@ -1718,8 +1759,8 @@ async function load() {
     draw();
     return;
   }
-  if (["plugins","models"].includes(p) && !user.plugin_admin) {
-    location.replace("#router");
+  if ((p === "new" || p.startsWith("edit/")) && !user.admin) {
+    location.replace("#agents");
     return;
   }
   clearTimeout(pluginTimer);
@@ -1729,18 +1770,22 @@ async function load() {
   }
   loading = true;
   try {
-    const [aa, tt, cc, dd, meter, connections, skills] = await Promise.all([
+    const [aa, tt, cc, dd, meter, connections, skills, pluginData, syncState] = await Promise.all([
       api("agents"),
       api("tasks"),
       api("tools"),
       readThread(p),
       p === "tasks" ? api("usage") : null,
-      p === "connections" ? api("mcp/servers") : [],
+      p === "connections" || p === "settings" ? api("mcp/servers") : [],
       /^(skills|agent|new|edit)(\/|$)/.test(p) ? api("skills") : [],
+      p === "plugins" ? api("plugins") : null,
+      p === "settings" ? api("connections/github/sync") : null,
     ]);
     if (n !== revision || p !== path() || !user) return;
     skillReleases = skills;
     mcpServers = connections;
+    if (pluginData) releases = pluginData.releases;
+    if (syncState) syncConnected = Boolean(syncState.connected);
     summary = meter;
     agents = aa;
     tasks = tt;
@@ -1884,7 +1929,7 @@ root.addEventListener("change", async (e) => {
     draw();
     return;
   }
-  if (e.target.id !== "locale") return;
+  if (!["locale", "settings-locale"].includes(e.target.id)) return;
   const next = e.target.value,
     form = $("#definition"),
     saved = form ? new FormData(form) : null;
@@ -2099,6 +2144,10 @@ root.addEventListener("click", async (e) => {
       if (action === "disconnect") await api(resource + "credential", "DELETE");
       else if (action === "authorize") {
         const result = await api(resource + action, "POST", context);
+        sessionStorage.setItem(
+          "mcp_oauth_return",
+          context.thread ? "/#thread/" + encodeURIComponent(context.thread) : "/#settings",
+        );
         location.assign(result.url);
         return;
       } else await api(resource + action, "POST", context);
@@ -2111,15 +2160,61 @@ root.addEventListener("click", async (e) => {
     } finally { control.disabled = false; }
     return;
   }
+  const editServerBtn = e.target.closest("[data-edit-server]");
+  if (editServerBtn) {
+    const srv = mcpServers.find(s => s.id === editServerBtn.dataset.editServer);
+    const form = $("#register-mcp"), toggle = $("[data-add-server]");
+    if (srv && form) {
+      form.reset();
+      form.dataset.editId = srv.id;
+      form.dataset.origAuth = srv.auth;
+      form.dataset.origUrl = srv.url;
+      form.elements.name.value = srv.name || "";
+      form.elements.url.value = srv.url || "";
+      form.elements.auth.value = srv.auth || "anonymous";
+      form.elements.github.checked = Boolean(srv.github);
+      if (form.elements.client_id) form.elements.client_id.value = srv.client_id || "";
+      if (form.elements.issuer) form.elements.issuer.value = srv.issuer || "";
+      if (form.elements.scope) form.elements.scope.value = srv.scope || "";
+      if (form.elements.callback) form.elements.callback.value = srv.callback || (location.origin + "/api/mcp/callback");
+      const heading = form.querySelector("[data-mcp-form-title]");
+      const submitBtn = form.querySelector("[data-mcp-submit]");
+      if (heading) heading.textContent = t("editServer");
+      if (submitBtn) submitBtn.innerHTML = icon("check") + t("save");
+      form.hidden = false;
+      toggle?.setAttribute("aria-expanded", "true");
+      form.elements.auth.dispatchEvent(new Event("change", { bubbles: true }));
+      form.elements.name.focus();
+    }
+    return;
+  }
+  const deleteServerBtn = e.target.closest("[data-delete-server]");
+  if (deleteServerBtn) {
+    const id = deleteServerBtn.dataset.deleteServer;
+    if (!window.confirm(t("confirmDeleteServer"))) return;
+    deleteServerBtn.disabled = true;
+    try {
+      await api("mcp/servers/" + encodeURIComponent(id), "DELETE");
+      await load();
+    } catch (err) { report(err); } finally { deleteServerBtn.disabled = false; }
+    return;
+  }
   if (e.target.closest("[data-add-server],[data-cancel-server]")) {
     const form = $("#register-mcp"), toggle = $("[data-add-server]");
-    form.hidden = !form.hidden;
+    const openingNew = e.target.closest("[data-add-server]") && (form.hidden || form.dataset.editId);
+    form.hidden = !openingNew;
     toggle.setAttribute("aria-expanded", String(!form.hidden));
-    if (form.hidden) {
-      form.reset();
-      form.elements.auth.dispatchEvent(new Event("change", { bubbles: true }));
-      toggle.focus();
-    } else form.elements.name.focus();
+    form.reset();
+    form.dataset.editId = "";
+    form.dataset.origAuth = "";
+    form.dataset.origUrl = "";
+    const heading = form.querySelector("[data-mcp-form-title]");
+    const submitBtn = form.querySelector("[data-mcp-submit]");
+    if (heading) heading.textContent = t("registerServer");
+    if (submitBtn) submitBtn.innerHTML = icon("check") + t("registerServer");
+    form.elements.auth.dispatchEvent(new Event("change", { bubbles: true }));
+    if (form.hidden) toggle.focus();
+    else form.elements.name.focus();
     return;
   }
   if (e.target.closest("[data-github-preset]")) {
@@ -2151,6 +2246,7 @@ root.addEventListener("click", async (e) => {
           await api("connections/github/sync", method, method === "PUT" ?
             { token: dialog.querySelector("[name=token]").value, refresh_token: dialog.querySelector("[name=refresh]").value || null } : undefined);
           dialog.close();
+          if (path() === "settings") await load();
         } catch (err) {
           dialog.querySelector('[role="status"]').textContent = errorText(err.message);
         }
@@ -2161,7 +2257,7 @@ root.addEventListener("click", async (e) => {
       dialog.showModal();
     } catch (err) { report(err); }
   }
-  if (e.target.closest("#logout")) {
+  if (e.target.closest("#logout, #settings-logout")) {
     try {
       await api("logout", "POST");
       if (user) endSession();
@@ -2237,9 +2333,24 @@ async function answerChild(form, choice) {
   }
 }
 root.addEventListener("change", (e) => {
-  if (e.target.matches("#register-mcp [name=auth]")) {
-    const fields = e.target.form.querySelector("[data-oauth]");
-    fields.disabled = fields.hidden = e.target.value !== "oauth";
+  if (e.target.matches("#register-mcp [name=auth], #register-mcp [name=url]")) {
+    const form = e.target.form;
+    const auth = form.elements.auth.value;
+    const oauthFields = form.querySelector("[data-oauth]");
+    oauthFields.disabled = oauthFields.hidden = auth !== "oauth";
+    const sharedFields = form.querySelector("[data-shared-token]");
+    if (sharedFields) {
+      const isShared = auth === "workspace_bearer";
+      sharedFields.disabled = sharedFields.hidden = !isShared;
+      const keepExisting = Boolean(
+        form.dataset.editId &&
+        form.dataset.origAuth === "workspace_bearer" &&
+        form.elements.url.value === form.dataset.origUrl,
+      );
+      form.elements.shared_token.required = isShared && !keepExisting;
+      const lbl = form.querySelector("[data-shared-token-label]");
+      if (lbl) lbl.textContent = t(keepExisting ? "replaceSharedToken" : "sharedToken");
+    }
   }
 });
 root.addEventListener("change", e => {
@@ -2328,10 +2439,21 @@ root.addEventListener("submit", async (e) => {
       return;
     }
     if (f.id === "register-mcp") {
-      await api("mcp/servers", "POST", { ...v, github: f.elements.github.checked });
+      const editId = f.dataset.editId || "";
+      const payload = { ...v, github: f.elements.github.checked };
+      if (!payload.shared_token) delete payload.shared_token;
+      if (!payload.client_secret) delete payload.client_secret;
+      await api(
+        "mcp/servers" + (editId ? "/" + encodeURIComponent(editId) : ""),
+        editId ? "PUT" : "POST",
+        payload,
+      );
       const registeredForm = $("#register-mcp");
       if (registeredForm) {
         registeredForm.reset();
+        registeredForm.dataset.editId = "";
+        registeredForm.dataset.origAuth = "";
+        registeredForm.dataset.origUrl = "";
         registeredForm.hidden = true;
         $("[data-add-server]").setAttribute("aria-expanded", "false");
       }
@@ -2341,7 +2463,14 @@ root.addEventListener("submit", async (e) => {
     if (f.matches(".mcp-credential")) {
       const server = f.dataset.server;
       const prefix = "mcp/servers/" + encodeURIComponent(server) + "/";
-      await api(prefix + "credential", "PUT", { token: v.token });
+      const body = { token: v.token };
+      if (f.dataset.serverUrl) body.url = f.dataset.serverUrl;
+      try {
+        await api(prefix + "credential", "PUT", body);
+      } catch (err) {
+        if (err.status === 409 && user) await load();
+        throw err;
+      }
       f.reset();
       const item = detail?.mcp_servers?.find(s => s.id === server);
       if (path().startsWith("thread/") && item?.pending_question)
@@ -2540,6 +2669,9 @@ async function refreshShared() {
 }
 function endSession() {
   discovery = {};
+  mcpServers = [];
+  skillReleases = [];
+  syncConnected = false;
   lastInvitee = "";
   clearComposerSession();
   const previous = events;
@@ -2550,6 +2682,7 @@ function endSession() {
   releases = null;
   catalogDirty = false;
   inviteDialog.close();
+  document.querySelector("#sync-dialog")?.close();
   user = null;
   tasks = [];
   detail = null;

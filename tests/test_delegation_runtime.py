@@ -442,7 +442,7 @@ async def test_one_subagent_waits_for_mcp_oauth_while_completed_sibling_does_not
 
                         api.put(
                             f"/api/mcp/servers/{srv_id}/credential",
-                            json={"token": "alice-read"},
+                            json={"token": "alice-read", "url": base_provider + "/bearer"},
                         ).raise_for_status()
                         api.post(
                             f"/api/mcp/servers/{srv_id}/resume",

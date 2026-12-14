@@ -137,7 +137,17 @@ def _detail(db: sqlite3.Connection, digest: str, now: float) -> Row:
             }
         )
     state = "published" if wheel.pop("published") else ("installing" if total else "waiting")
-    return wheel | {"workers": workers, "state": state, "ready": ready, "total": total}
+    tools = [
+        str(r[0])
+        for r in db.execute("SELECT id FROM plugin_tools WHERE digest=? ORDER BY id", (digest,))
+    ]
+    return wheel | {
+        "workers": workers,
+        "state": state,
+        "ready": ready,
+        "total": total,
+        "tools": tools,
+    }
 
 
 def _record_tools(db: sqlite3.Connection, digest: str, tools: list[Row]) -> str | None:

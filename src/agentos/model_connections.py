@@ -146,7 +146,7 @@ def provider(store: Store, revision: int) -> tuple[str, str | None]:
 
 def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
-        if not user["plugin_admin"]:
+        if not user["admin"]:
             raise Problem(403, "access_denied")
         return user
 

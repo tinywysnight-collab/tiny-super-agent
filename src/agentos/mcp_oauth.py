@@ -15,7 +15,7 @@ from mcp.client.auth.utils import (
     build_protected_resource_metadata_discovery_urls,
 )
 
-from .mcp_connections import endpoint, server, session
+from .mcp_connections import assert_server_unchanged, endpoint, server_fingerprint, session
 from .pr_tracking import _cipher
 from .store import Problem, Row, Store, one, uid
 
@@ -32,6 +32,7 @@ async def metadata(client: httpx.AsyncClient, urls: list[str]) -> Row:
 async def start(store: Store, srv: Row, user: Row, thread: str, question: str | None) -> str:
     if srv["auth"] != "oauth":
         raise Problem(422, "invalid_auth_mode")
+    snapshot = server_fingerprint(srv)
     if thread:
         detail = await asyncio.to_thread(store.thread, user, thread)
         if question and detail["question_id"] != question:
@@ -74,16 +75,21 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
 
     def persist() -> None:
         with store.connection(True) as db:
+            assert_server_unchanged(db, srv["id"], snapshot)
+            now = time.time()
+            db.execute("DELETE FROM mcp_consents WHERE expires<=?", (now,))
             if question:
                 one(
                     db,
                     """SELECT w.question FROM mcp_waits w JOIN tasks t ON t.id=w.task
                     WHERE w.member=? AND w.server=? AND t.thread_id=? AND t.status='waiting'
-                    AND w.question=?""",
+                    AND w.question=? AND NOT w.invalidated""",
                     (user["id"], srv["id"], thread, question),
                 )
             db.execute(
-                "INSERT INTO mcp_consents VALUES (?,?,?,?,?,?,?,?,?)",
+                """INSERT INTO mcp_consents(
+                       state,server,member,verifier,token_url,resource,thread,question,expires
+                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     state,
                     srv["id"],
@@ -93,7 +99,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
                     root,
                     thread,
                     question,
-                    time.time() + 600,
+                    now + 600,
                 ),
             )
 
@@ -131,16 +137,31 @@ async def exchange(srv: Row, url: str, data: dict[str, str]) -> Row:
 
 
 async def complete(store: Store, user: Row, state: str, code: str) -> str:
-    def lookup() -> Row:
+    def lookup() -> tuple[Row, Row]:
         with store.connection() as db:
-            return one(
+            attempt_row = one(
                 db,
                 "SELECT * FROM mcp_consents WHERE state=? AND member=? AND expires>?",
                 (state, user["id"], time.time()),
             )
+            srv_row = one(
+                db,
+                """SELECT s.*,o.issuer,o.scope FROM mcp_servers s
+                   LEFT JOIN mcp_oauth_settings o ON s.id=o.server
+                   WHERE s.ws=? AND s.id=?""",
+                (user["ws"], attempt_row["server"]),
+            )
+            return attempt_row, srv_row
 
-    attempt = await asyncio.to_thread(lookup)
-    srv = await asyncio.to_thread(server, store, user["ws"], attempt["server"])
+    attempt, srv = await asyncio.to_thread(lookup)
+    if (
+        not bytes(attempt["verifier"])
+        or srv["deleted"]
+        or srv["auth"] != "oauth"
+        or srv["url"] != attempt["resource"]
+    ):
+        raise Problem(409, "mcp_server_changed")
+    snapshot = server_fingerprint(srv)
     grant = await exchange(
         srv,
         attempt["token_url"],
@@ -170,6 +191,7 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
 
     def commit() -> None:
         with store.connection(True) as db:
+            assert_server_unchanged(db, srv["id"], snapshot)
             if not db.execute(
                 "DELETE FROM mcp_consents WHERE state=? AND member=? AND expires>?",
                 (state, user["id"], time.time()),
@@ -186,6 +208,12 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
             if isinstance(login, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", login):
                 db.execute("INSERT INTO mcp_accounts VALUES(?,?,?)", (srv["id"], user["id"], login))
             if attempt["question"]:
+                wait = db.execute(
+                    "SELECT invalidated FROM mcp_waits WHERE question=? AND server=? AND member=?",
+                    (attempt["question"], srv["id"], user["id"]),
+                ).fetchone()
+                if wait is None or wait["invalidated"]:
+                    raise Problem(409, "stale_question")
                 store.enqueue(
                     user,
                     "Connection authorized",
@@ -200,9 +228,18 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
     return str(attempt["thread"])
 
 
-async def refresh(store: Store, srv: Row, member: str, grant: Row, revision: str) -> Row:
+async def refresh(
+    store: Store,
+    srv: Row,
+    member: str,
+    grant: Row,
+    revision: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> Row:
     if not grant.get("refresh_token"):
         raise Problem(409, "mcp_connection_required")
+    snapshot = expected if expected is not None else server_fingerprint(srv)
     updated = await exchange(
         srv,
         grant["token_url"],
@@ -216,6 +253,7 @@ async def refresh(store: Store, srv: Row, member: str, grant: Row, revision: str
 
     def commit() -> None:
         with store.connection(True) as db:
+            assert_server_unchanged(db, srv["id"], snapshot)
             if not db.execute(
                 """UPDATE mcp_credentials SET secret=?,revision=?
                  WHERE server=? AND member=? AND revision=?""",

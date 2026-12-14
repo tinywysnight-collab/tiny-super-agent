@@ -2,7 +2,7 @@ export function skillPage(releases, admin, t, esc, icon) {
   const upload = admin ? `<form id="skill-upload"><label class="skill-drop">${icon("upload")}
     <span id="skill-filename">${t("dropSkill")}</span><input type="file" id="skill-zip" name="archive" accept=".zip" required></label>
     <button class="secondary-action">${icon("eye")}${t("previewSkill")}</button><div id="skill-preview"></div></form>` : "";
-  return `<h1>${t("skills")}</h1>${upload}<h2>${t("releases")}</h2><div id="skill-releases">` +
+  return `<h1>${t("skills")}</h1>${admin ? upload : `<p class="read-only-note">${t("readOnlyNotice")}</p>`}<h2>${t("releases")}</h2><div id="skill-releases">` +
     (releases.map(r => `<article class="row"><div><strong>${esc(r.name)} v${r.version}</strong>
       <p>${esc(r.description)}</p></div></article>`).join("") || `<p>${t("noSkills")}</p>`) + "</div>";
 }

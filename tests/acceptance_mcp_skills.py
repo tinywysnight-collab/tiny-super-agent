@@ -118,10 +118,15 @@ def main():
         page.locator("[name=username]").fill("owner")
         page.locator("[name=password]").fill("acceptance-only")
         page.locator("#login-submit").click()
-        page.goto(base + "/#connections")
+        page.goto(base + "/#settings")
+        page.get_by_role("button", name="Connect GitHub").click()
+        # Simulate a canceled OAuth callback first -> returns cleanly to #settings
+        page.goto(base + "/api/mcp/callback?error=access_denied")
+        page.wait_for_url(base + "/#settings")
+        # Retry from Personal Settings -> authorizes and returns to #settings
         page.get_by_role("button", name="Connect GitHub").click()
         page.get_by_text("Authorize alice").click()
-        page.wait_for_url(base + "/#connections")
+        page.wait_for_url(base + "/#settings")
         client.post(prefix + "/refresh").raise_for_status()
         assert worker_a.poll() is None
         tool = next(

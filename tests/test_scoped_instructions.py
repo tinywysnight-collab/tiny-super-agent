@@ -56,7 +56,7 @@ async def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
     with store.connection(True) as db:
         for name in ["East", "West"]:
             db.execute(
-                "INSERT INTO mcp_servers VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO mcp_servers(id,ws,name,url,auth,github,client_id,client_secret,callback) VALUES(?,?,?,?,?,?,?,?,?)",
                 (name, "workspace", name, "http://localhost/" + name, "anonymous", 0, "", None, ""),
             )
     definition = {"name": "stock", "inputSchema": {"type": "object"}, "description": "Stock lookup"}

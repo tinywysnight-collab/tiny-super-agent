@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS thread_checkpoints(
     task TEXT PRIMARY KEY REFERENCES tasks, checkpoint_ref TEXT NOT NULL,
     interrupt_id TEXT, input_seq INTEGER NOT NULL REFERENCES messages(seq)
 );
-CREATE TABLE IF NOT EXISTS tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, model_turn TEXT, call_id TEXT, framework INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, model_turn TEXT, call_id TEXT, framework INTEGER NOT NULL DEFAULT 0, server_name TEXT, remote_name TEXT);
 CREATE TABLE IF NOT EXISTS model_calls(id TEXT NOT NULL, run TEXT NOT NULL REFERENCES runs(id), model TEXT NOT NULL, input INTEGER, output INTEGER, PRIMARY KEY(run,id));
 CREATE TABLE IF NOT EXISTS pending_routes(run TEXT PRIMARY KEY REFERENCES runs(id), task TEXT UNIQUE NOT NULL REFERENCES tasks(id), candidates TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS pr_seen(
 CREATE TABLE IF NOT EXISTS mcp_servers(
     id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
     url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
-    client_id TEXT, client_secret BLOB, callback TEXT, UNIQUE(ws,name)
+    client_id TEXT, client_secret BLOB, callback TEXT,
+    shared_secret BLOB, shared_revision TEXT, deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS mcp_server_guidance(
     server TEXT PRIMARY KEY REFERENCES mcp_servers, instructions TEXT NOT NULL
@@ -133,7 +134,8 @@ CREATE TABLE IF NOT EXISTS mcp_view_choices(
 );
 CREATE TABLE IF NOT EXISTS mcp_waits(
     question TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
-    server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users
+    server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users,
+    invalidated INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS pr_actions(
     message INTEGER PRIMARY KEY REFERENCES messages(seq),

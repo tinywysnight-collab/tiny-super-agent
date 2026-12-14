@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -232,46 +233,114 @@ async def discover(url: str, token: str | None) -> tuple[list[Row], str | None]:
                 return entries, guidance
 
 
-def server(store: Store, ws: str, server_id: str) -> Row:
+def credential_scope(auth: str) -> str:
+    return "system" if auth in ("anonymous", "workspace_bearer") else "personal"
+
+
+def server_fingerprint(srv: Row) -> tuple[object, ...]:
+    return (
+        srv["url"],
+        srv["auth"],
+        srv.get("client_id") or "",
+        srv.get("callback") or "",
+        srv.get("issuer") or "",
+        srv.get("scope") or "",
+        srv.get("client_secret"),
+        srv.get("shared_revision") or "",
+        bool(srv.get("deleted")),
+    )
+
+
+def assert_server_unchanged(
+    db: sqlite3.Connection, server_id: str, expected: tuple[object, ...]
+) -> None:
+    current = db.execute(
+        """SELECT s.url,s.auth,s.client_id,s.callback,s.client_secret,s.shared_revision,
+                  s.deleted,o.issuer,o.scope
+           FROM mcp_servers s LEFT JOIN mcp_oauth_settings o ON o.server=s.id
+           WHERE s.id=?""",
+        (server_id,),
+    ).fetchone()
+    if current is None or current["deleted"] or server_fingerprint(dict(current)) != expected:
+        raise Problem(409, "mcp_server_changed")
+
+
+def server(store: Store, ws: str, server_id: str, *, include_deleted: bool = False) -> Row:
     with store.connection() as db:
         return one(
             db,
             """SELECT s.*,o.issuer,o.scope FROM mcp_servers s LEFT JOIN mcp_oauth_settings o
-                   ON s.id=o.server WHERE s.ws=? AND s.id=?""",
-            (ws, server_id),
+                   ON s.id=o.server WHERE s.ws=? AND s.id=? AND (? OR NOT s.deleted)""",
+            (ws, server_id, include_deleted),
         )
 
 
 def list_servers(store: Store, user: Row) -> list[Row]:
+    is_admin = bool(user.get("admin"))
     with store.connection() as db:
-        return [
-            dict(r)
-            for r in db.execute(
-                """SELECT s.id,s.name,s.auth,s.github,s.url,
+        rows = db.execute(
+            """SELECT s.id,s.name,s.auth,s.github,s.url,s.client_id,s.callback,
+            s.client_secret IS NOT NULL AS has_client_secret,
+            s.shared_secret IS NOT NULL AS has_shared_token,
+            COALESCE(o.issuer,'') AS issuer,
+            COALESCE(o.scope,'') AS scope,
             (SELECT login FROM mcp_accounts a WHERE a.server=s.id AND a.member=?) AS account,
             EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.server=s.id AND c.member=?) AS has_token,
             (SELECT COUNT(*) FROM mcp_tools t WHERE t.server=s.id AND t.active) AS tool_count
-            FROM mcp_servers s WHERE ws=? ORDER BY s.name""",
-                (user["id"], user["id"], user["ws"]),
+            FROM mcp_servers s LEFT JOIN mcp_oauth_settings o ON o.server=s.id
+            WHERE s.ws=? AND NOT s.deleted ORDER BY s.name""",
+            (user["id"], user["id"], user["ws"]),
+        )
+        items: list[Row] = []
+        for raw in rows:
+            r = dict(raw)
+            has_shared = bool(r.pop("has_shared_token"))
+            has_client_secret = bool(r.pop("has_client_secret"))
+            client_id = r.pop("client_id") or ""
+            callback = r.pop("callback") or ""
+            issuer = r.pop("issuer") or ""
+            oauth_scope = r.pop("scope") or ""
+            connected = (
+                has_shared
+                if r["auth"] == "workspace_bearer"
+                else bool(r["has_token"] or r["auth"] == "anonymous")
             )
-        ]
+            entry: Row = r | {
+                "credential_scope": credential_scope(r["auth"]),
+                "connected": connected,
+                "configured": has_shared if r["auth"] == "workspace_bearer" else has_client_secret,
+            }
+            if is_admin:
+                entry |= {
+                    "client_id": client_id,
+                    "callback": callback,
+                    "issuer": issuer,
+                    "scope": oauth_scope,
+                    "has_client_secret": has_client_secret,
+                    "has_shared_token": has_shared,
+                }
+            items.append(entry)
+        return items
 
 
 def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row]:
     with store.connection() as db:
         rows = db.execute(
-            """SELECT t.*,s.name AS server_name,s.url,s.auth,s.github,g.instructions
+            """SELECT t.*,s.name AS server_name,s.url,s.auth,s.github,s.deleted,g.instructions
             FROM mcp_tools t JOIN mcp_servers s ON s.id=t.server
             LEFT JOIN mcp_server_guidance g ON g.server=s.id
-            WHERE s.ws=? AND (t.active OR ?) ORDER BY s.name,t.name""",
+            WHERE s.ws=? AND ((t.active AND NOT s.deleted) OR ?) ORDER BY s.name,t.name""",
             (ws, include_removed),
         )
         definitions = []
         for row in rows:
             label = f"{row['server_name']} · {row['name']}"
+            item = dict(row)
+            deleted = bool(item.pop("deleted"))
             definitions.append(
-                dict(row)
+                item
                 | {
+                    "active": int(bool(item["active"] and not deleted)),
                     "label": label,
                     "description": row["description"],
                     "mcp_usage": row["instructions"],
@@ -283,9 +352,16 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
 
 
 def replace_catalog(
-    store: Store, server_id: str, tools: list[Row], guidance: str | None = None
+    store: Store,
+    server_id: str,
+    tools: list[Row],
+    guidance: str | None = None,
+    *,
+    expected: tuple[object, ...] | None = None,
 ) -> None:
     with store.connection(True) as db:
+        if expected is not None:
+            assert_server_unchanged(db, server_id, expected)
         db.execute(
             """INSERT INTO mcp_catalog_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
         )
@@ -311,9 +387,33 @@ def replace_catalog(
             )
 
 
-def set_credential(store: Store, server_id: str, member: str, grant: Row) -> None:
+def set_credential(
+    store: Store,
+    server_id: str,
+    member: str,
+    grant: Row,
+    *,
+    ws: str | None = None,
+    expected_url: str | None = None,
+    require_url: bool = False,
+) -> None:
     encrypted = _cipher().encrypt(json.dumps(grant).encode())
+    raw_url = expected_url.strip() if expected_url is not None else ""
+    normalized = endpoint(raw_url) if raw_url else None
     with store.connection(True) as db:
+        if ws is not None:
+            row = db.execute(
+                "SELECT url,auth,deleted FROM mcp_servers WHERE ws=? AND id=?",
+                (ws, server_id),
+            ).fetchone()
+            if row is None or row["deleted"]:
+                raise Problem(404, "not_found")
+            if row["auth"] != "bearer":
+                raise Problem(422, "invalid_auth_mode")
+            if (require_url and normalized is None) or (
+                normalized is not None and row["url"] != normalized
+            ):
+                raise Problem(409, "mcp_server_changed")
         db.execute(
             """INSERT INTO mcp_credentials VALUES (?,?,?,?) ON CONFLICT(server,member)
                    DO UPDATE SET secret=excluded.secret,revision=excluded.revision""",
@@ -327,8 +427,16 @@ def forget(store: Store, server_id: str, member: str) -> None:
         db.execute("DELETE FROM mcp_consents WHERE server=? AND member=?", (server_id, member))
 
 
-def stored_grant(store: Store, server_id: str, member: str) -> tuple[Row, str]:
+def stored_grant(
+    store: Store,
+    server_id: str,
+    member: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> tuple[Row, str]:
     with store.connection() as db:
+        if expected is not None:
+            assert_server_unchanged(db, server_id, expected)
         row = db.execute(
             "SELECT secret,revision FROM mcp_credentials WHERE server=? AND member=?",
             (server_id, member),
@@ -366,16 +474,56 @@ def invalidate(
             )
 
 
-async def token_with_revision(store: Store, srv: Row, member: str) -> tuple[str | None, str]:
+def shared_token_with_revision(srv: Row) -> tuple[str, str]:
+    secret = srv.get("shared_secret")
+    revision = srv.get("shared_revision")
+    if not secret or not revision:
+        raise Problem(503, "mcp_shared_credential_invalid", definite=True)
+    try:
+        grant = json.loads(_cipher().decrypt(secret))
+        token = str(grant["access_token"])
+        if not token:
+            raise ValueError("empty_shared_token")
+        return token, str(revision)
+    except (InvalidToken, ValueError, KeyError, TypeError):
+        raise Problem(503, "mcp_shared_credential_invalid", definite=True) from None
+
+
+async def token_with_revision(
+    store: Store,
+    srv: Row,
+    member: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> tuple[str | None, str]:
+    snapshot = expected if expected is not None else server_fingerprint(srv)
     if srv["auth"] == "anonymous":
+        if expected is not None:
+            def check_anon() -> None:
+                with store.connection() as db:
+                    assert_server_unchanged(db, srv["id"], snapshot)
+
+            await asyncio.to_thread(check_anon)
         return None, "anonymous"
-    grant, revision = await asyncio.to_thread(stored_grant, store, srv["id"], member)
+    if srv["auth"] == "workspace_bearer":
+        if expected is not None:
+            def check_shared() -> None:
+                with store.connection() as db:
+                    assert_server_unchanged(db, srv["id"], snapshot)
+
+            await asyncio.to_thread(check_shared)
+        return shared_token_with_revision(srv)
+    grant, revision = await asyncio.to_thread(
+        stored_grant, store, srv["id"], member, expected=snapshot
+    )
     if grant.get("expires_at", float("inf")) <= time.time() + 15:
         from .mcp_oauth import refresh
 
         try:
-            grant = await refresh(store, srv, member, grant, revision)
-            _, revision = await asyncio.to_thread(stored_grant, store, srv["id"], member)
+            grant = await refresh(store, srv, member, grant, revision, expected=snapshot)
+            _, revision = await asyncio.to_thread(
+                stored_grant, store, srv["id"], member, expected=snapshot
+            )
         except Problem as exc:
             if exc.code == "mcp_connection_required":
                 await asyncio.to_thread(invalidate, store, srv["id"], member, revision=revision)
@@ -383,9 +531,57 @@ async def token_with_revision(store: Store, srv: Row, member: str) -> tuple[str 
     return str(grant["access_token"]), revision
 
 
-async def token_for(store: Store, srv: Row, member: str) -> str | None:
-    token, _ = await token_with_revision(store, srv, member)
+async def token_for(
+    store: Store,
+    srv: Row,
+    member: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> str | None:
+    token, _ = await token_with_revision(store, srv, member, expected=expected)
     return token
+
+
+async def discover_for_server(
+    store: Store,
+    srv: Row,
+    member: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> tuple[list[Row], str | None]:
+    snapshot = expected if expected is not None else server_fingerprint(srv)
+    token = await token_for(store, srv, member, expected=snapshot)
+    try:
+        return await discover(srv["url"], token)
+    except Problem as exc:
+        if srv["auth"] == "workspace_bearer" and exc.code == "mcp_connection_required":
+            raise Problem(502, "mcp_shared_auth_failed", definite=True) from exc
+        raise
+
+
+def _live_invocation_server(store: Store, ws: str, entry: Row) -> Row:
+    with store.connection() as db:
+        row = db.execute(
+            """SELECT t.active AS tool_active, t.name AS live_tool_name,
+                      s.*, o.issuer, o.scope
+               FROM mcp_tools t
+               JOIN mcp_servers s ON s.id=t.server
+               LEFT JOIN mcp_oauth_settings o ON o.server=s.id
+               WHERE s.ws=? AND t.id=? AND t.server=?""",
+            (ws, entry["id"], entry["server"]),
+        ).fetchone()
+    if row is None or row["deleted"]:
+        raise Problem(403, "invalid_tool", definite=True)
+    srv = dict(row)
+    expected_url = entry.get("url")
+    expected_auth = entry.get("auth")
+    if (expected_url is not None and srv["url"] != expected_url) or (
+        expected_auth is not None and srv["auth"] != expected_auth
+    ):
+        raise Problem(409, "mcp_server_changed", definite=True)
+    if not srv.pop("tool_active") or srv.pop("live_tool_name") != entry["name"]:
+        raise Problem(403, "invalid_tool", definite=True)
+    return srv
 
 
 async def invoke(
@@ -398,20 +594,34 @@ async def invoke(
     before_call: Callable[[], Awaitable[tuple[bool, object | None] | None]] | None = None,
 ) -> object:
     if entry["id"] not in run["tools"] or not entry["active"]:
-        raise Problem(403, "invalid_tool")
-    srv = await asyncio.to_thread(server, store, run["ws"], entry["server"])
+        raise Problem(403, "invalid_tool", definite=True)
+    srv = await asyncio.to_thread(_live_invocation_server, store, run["ws"], entry)
+    approval = run.get("approval_scope")
+    if (
+        approval
+        and entry["name"] in {"add_issue_comment", "post_comment"}
+        and credential_scope(srv["auth"]) != "personal"
+    ):
+        raise Problem(403, "mcp_personal_execution_required", definite=True)
     member = mcp_execution_member(run)
-    token, revision = await token_with_revision(store, srv, member)
+    pool_member = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
+    snapshot = server_fingerprint(srv)
+    if srv["auth"] == "anonymous":
+        token, revision = None, "anonymous"
+    elif srv["auth"] == "workspace_bearer":
+        token, revision = shared_token_with_revision(srv)
+    else:
+        token, revision = await token_with_revision(store, srv, member, expected=snapshot)
     meta = {"io.superagent/idempotency-key": idempotency_key} if idempotency_key else None
     pub_action: int | None = None
     try:
-        async with execution_client(store, run, srv, member, revision, token) as client:
+        async with execution_client(store, run, srv, pool_member, revision, token) as client:
             if before_call is not None:
                 cached = await before_call()
                 if cached is not None:
                     return cached[1]
-            if run.get("approval_scope") and entry["name"] in {"add_issue_comment", "post_comment"}:
-                action_id = int(run["approval_scope"]["message"])
+            if approval and entry["name"] in {"add_issue_comment", "post_comment"}:
+                action_id = int(approval["message"])
 
                 def reserve_pub() -> None:
                     with store.connection(True) as db:
@@ -445,6 +655,8 @@ async def invoke(
 
             await asyncio.to_thread(release_pub)
         if exc.code == "mcp_connection_required":
+            if srv["auth"] == "workspace_bearer":
+                raise Problem(502, "mcp_shared_auth_failed", definite=True) from exc
             await asyncio.to_thread(invalidate, store, srv["id"], member, token=token)
         raise
     if reply.isError:
