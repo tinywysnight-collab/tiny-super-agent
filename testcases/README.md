@@ -4,12 +4,13 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-- [Slim native Deep Agents runtime](slim-native-deep-agent.md) covers streaming reasoning, atomic run budgets, isolated `/skills/<scope>/` and lazy `/mcp-tools/<scope>/` mounts, version-pinned in-process subagents, stock `/verify` rubric grading, 3-way write safety, safe Markdown rendering, and in-place checkpoint rerun (`SLM-01` through `SLM-09`).
+None.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| slim-native-deep-agent | [Slim native Deep Agents runtime](slim-native-deep-agent.md) | Streaming reasoning, atomic budgets, isolated `/skills/` and `/mcp-tools/` mounts, in-process subagents, `/verify` rubric, 3-way write safety, Markdown and checkpoint rerun |
 | configure-reasoning-and-api-compatibility | [Reasoning and API compatibility](configure-reasoning-and-api-compatibility.md) | Agent defaults, per-turn effort, provider rejection and bilingual drafts |
 | refine-workspace-ui | [Workspace controls and identity](refine-workspace-ui.md) | Accessible actions, shared conversation colors, model selection and localized activity |
 | redesign-mcp-connections | [Connections management](redesign-mcp-connections.md) | Bilingual server registration, in-button discovery progress, results and draft preservation |
