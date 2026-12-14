@@ -9,7 +9,7 @@ import httpx
 import uvicorn
 
 from .api import create_app
-from .pr_tracking import GitHubPoller
+from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker
 from .store import Settings, Store
 from .worker_plugins import WorkerPlugins, WorkerService
@@ -44,7 +44,7 @@ async def work(store: Store) -> None:
         )
         identity = (service.worker_id, service.instance) if service else None
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(GitHubPoller(store, http).serve(stop))
+            tasks.create_task(ChannelPoller(store, http).serve(stop))
             if service:
                 tasks.create_task(service.serve(stop))
             while not stop.is_set():

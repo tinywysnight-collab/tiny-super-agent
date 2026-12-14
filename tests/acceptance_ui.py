@@ -170,10 +170,7 @@ def test_connections_layout_on_phone_and_member_access(page, store):
     page.locator(".connection-settings-link").click()
     expect(page).to_have_url(re.compile("#settings$"))
     expect(page.locator(".connection-card [data-mcp-action=authorize]")).to_be_visible()
-    page.locator(".sync-entry").click()
-    expect(page.locator("#sync-dialog")).to_be_visible()
-    page.locator("#sync-dialog [data-close]").click()
-    expect(page.locator("#sync-dialog")).not_to_be_visible()
+    expect(page.locator("[data-sync-settings]")).to_have_count(0)
 
 
 def test_connections_registration_draft(page):
@@ -1696,94 +1693,21 @@ def test_skill_preview_publish_and_choose_bound_release(page, store):
     expect(page.locator("#skill-upload [role=alert]")).to_contain_text("无执行权限")
 
 
-def test_invited_member_views_live_pr_and_approves_in_thread(browser, base, store, monkeypatch):
-    from cryptography.fernet import Fernet
-
-    from agentos import mcp_connections as mcp
-    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
-
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store.add_member("teammate","test-only")
-    store.add_member("outsider","test-only")
-    owner={"id":"owner","ws":"workspace"}
-    with store.connection(True) as db:
-        db.execute("INSERT INTO mcp_servers(id,ws,name,url,auth,github,client_id,client_secret,callback) VALUES(?,?,?,?,?,?,?,?,?)", ("local","workspace","GitHub Demo","http://127.0.0.1:5190/oauth","oauth",1,"client",None,"http://localhost/api/mcp/callback"))
-    mcp.replace_catalog(store,"local",[{"name":"read_pr","inputSchema":{"type":"object"}}])
-    reader=store.save_agent(owner,{"name":"PR Reader","instructions":"Read PRs","model":"","tools":[mcp.catalog(store,"workspace")[0]["id"]]})
-    thread=store.enqueue(owner,"Track this PR","root",agent=reader["id"])["thread_id"]
-    run=store.claim()
-    save_sync_token(store,owner,"fixture-only")
-    track(store,run,"https://github.com/demo/billing/pull/17")
-    store.finish(run,"completed","Summary from owner")
-    store.invite(owner,thread,"teammate")
-    page=browser.new_page(base_url=base)
-    login(page,"thread/"+thread,"teammate")
-    page.get_by_role("button",name="View conversation only").click()
-    expect(page.locator("#messages")).to_contain_text("Summary from owner")
-    expect(page.locator("#composer")).to_be_enabled()
-    import httpx
-    with httpx.Client() as unused:
-        poller=GitHubPoller(store,unused)
-        claimed=poller.claim()
-        poller.finish(claimed,[("issues:1:initial","sam: @Agent review the change\nhttps://github.com/demo/billing/pull/17#issuecomment-1")],None,0,True)
-    expect(page.locator("article.external .message-sender")).to_have_text("sam")
-    expect(page.locator("article.external.github-comment .message-source")).to_have_text("GitHub comment")
-    expect(page.get_by_role("link", name="View comment")).to_have_attribute("href", re.compile("#issuecomment-1$"))
-    expect(page.locator(".review-actions button svg")).to_have_count(3)
-    expect(page.locator("article.external .message-body")).to_contain_text("@Agent review the change")
-    expect(page.locator("article.external")).to_contain_text("demo/billing #17")
-    page.locator("#account-toggle").click()
-    page.locator("#locale").select_option("zh-CN")
-    expect(page.get_by_role("button",name="忽略",exact=True)).to_be_visible()
-    page.locator("#account-toggle").click()
-    page.locator("#locale").select_option("en")
-    page.get_by_role("button",name="Approve review in thread").click()
-    expect(page.locator("article.external")).to_contain_text("teammate")
-    assert store.claim()["author"]==store.login("teammate","test-only",None)[1]["id"]
-    with httpx.Client() as client:
-        poller = GitHubPoller(store, client)
-        with store.connection(True) as db:
-            db.execute("UPDATE pr_tracks SET next_due=0")
-        poller.finish(poller.claim(), [("issues:2:new", "pat: Looks good.\nhttps://github.com/demo/billing/pull/17#issuecomment-2")], None, 0, True)
-    comment = page.locator(".github-comment").filter(has_text="Looks good.")
-    comment.get_by_role("button", name="Request agent review").click()
-    expect(comment.get_by_role("button", name="Approve review in thread")).to_be_visible()
-    comment.get_by_role("button", name="Ignore").click()
-    expect(comment).to_contain_text("Ignored")
-    assert store.claim() is None
-    page.reload()
-    expect(page.get_by_role("button",name="View conversation only")).to_have_count(0)
-    outsider=browser.new_page(base_url=base)
-    login(outsider,"thread/"+thread,"outsider")
-    expect(outsider.locator("#composer")).to_have_count(0)
-    expect(outsider.get_by_text("Summary from owner")).to_have_count(0)
-
-
-def test_pr_thread_reload_with_previous_review_module_in_browser_cache(page, store):
-    task = enqueue(store, "Track the PR")
+def test_pr_thread_reload_renders_external_github_card(page, store):
+    task = enqueue(store, "Check PR")
     run = store.claim()
     with store.connection(True) as db:
-        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
-                   (run["task"], run["id"], "Update from GitHub"))
+        db.execute(
+            "INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+            (run["task"], run["id"], "GitHub Pull Request: demo/billing#17 — Fix totals\nURL: https://github.com/demo/billing/pull/17"),
+        )
     store.finish(run, "completed", "Summary ready")
-
-    # The previous module at this URL expected the complete thread as its first argument.
-    page.route(re.compile(r"/assets/mcp\.js$"), lambda route: route.fulfill(
-        content_type="text/javascript",
-        body="""
-        export function connectionPage() { return ""; }
-        export function threadConnections() { return ""; }
-        export function trackingCards() { return ""; }
-        export function reviewCard(thread, message) {
-          return thread.pr_actions?.find(action => action.message === message.seq) || "";
-        }
-        """,
-    ))
     login(page, "router")
     expect(page.locator("#composer")).to_be_visible()
     page.goto("/#thread/" + task["thread_id"])
     page.reload()
-    expect(page.locator("#messages .sync-event")).to_contain_text("Update from GitHub")
+    expect(page.locator("#messages .sync-event")).to_contain_text("demo/billing#17")
+    expect(page.locator("#messages .review-actions")).to_have_count(0)
     expect(page.locator("#notice")).to_be_hidden()
 
 
@@ -1801,14 +1725,13 @@ def test_thread_reply_preview_and_sender(page, store, width):
     run = store.claim()
     with store.connection(True) as db:
         db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
-                   (run["task"], run["id"], "docs: update the guide · " + "a" * 40 + "\nhttps://github.com/demo/billing/pull/17"))
+                   (run["task"], run["id"], "GitHub Pull Request: demo/billing#17 — docs: update the guide\nURL: https://github.com/demo/billing/pull/17"))
     store.finish(run, "completed", "First line\nSecond line\nThird line\nFourth line\nLast line")
     login(page, "thread/" + task["thread_id"])
     expect(page.locator("article.user .message-sender")).to_have_text("owner")
     expect(page.locator("article.sync-event .message-sender")).to_have_text("PR update")
-    expect(page.locator(".sync-event .message-source")).to_have_text("GitHub sync")
-    expect(page.locator(".sync-event code")).to_have_text("aaaaaaa")
-    expect(page.get_by_role("link", name="View pull request")).to_have_attribute("href", "https://github.com/demo/billing/pull/17")
+    expect(page.locator(".sync-event .message-source")).to_have_text("GitHub channel")
+    expect(page.get_by_role("link", name="View on GitHub")).to_have_attribute("href", "https://github.com/demo/billing/pull/17")
     reply = page.locator("article.assistant").first
     expect(reply.locator(".message-sender")).to_have_text("General Agent")
     jump = page.locator("#jump-log")
@@ -1950,13 +1873,10 @@ def test_thread_shows_why_parent_kept_the_assignment(page, store):
 def test_refined_controls_and_activity(page, store, width, monkeypatch):
     from cryptography.fernet import Fernet
 
-    from agentos.pr_tracking import save_sync_token
-
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     page.set_viewport_size({"width": width, "height": 900})
     owner = {"id": "owner", "ws": "workspace"}
     store.save_agent(owner, store.agents(owner)[0] | {"name": "Code Assistant"}, None)
-    save_sync_token(store, owner, "fixture-only")
     task = enqueue(store, "Compare stock and delivery")
     run = store.claim()
     store.model_call(run, "sample-response", "Inventory model", 16384, 843, 9550)
@@ -2012,22 +1932,8 @@ def test_refined_controls_and_activity(page, store, width, monkeypatch):
         page.screenshot(path=Path(folder) / f"account-{width}.png")
     account.get_by_role("link", name="Personal Settings").click()
     expect(page).to_have_url(re.compile("#settings$"))
-    page.locator("[data-sync-settings]").click()
-    dialog = page.locator("#sync-dialog")
-    expect(dialog.locator(".connection-state.connected")).to_be_visible()
-    assert contrast(dialog.locator("[data-disconnect]")) >= 4.5
-    assert dialog.locator("[data-disconnect]").bounding_box()["x"] < dialog.locator(".primary-action").bounding_box()["x"]
-    expect(dialog.locator("[data-close] svg")).to_be_visible()
-    assert contrast(dialog.locator("[data-close]"), "borderTopColor") >= 3
-    assert contrast(dialog.locator(".primary-action")) >= 4.5
-    if folder:
-        page.screenshot(path=Path(folder) / f"polling-{width}.png")
-    page.keyboard.press("Escape")
-    expect(page.locator("[data-sync-settings]")).to_be_focused()
-    page.locator("[data-sync-settings]").click()
-    dialog.locator("[data-close]").focus()
-    page.keyboard.press("Enter")
-    expect(page.locator("[data-sync-settings]")).to_be_focused()
+    expect(page.locator(".settings-card")).to_have_count(2)
+    expect(page.locator("[data-sync-settings]")).to_have_count(0)
 
     for name, model, default in [
         ("Local workspace", "local / workspace-chat", True),
@@ -2253,9 +2159,10 @@ def test_grouped_nav_readonly_member_views_and_personal_settings(page, store, mo
     expect(page.locator("[data-add-server], [data-edit-server], [data-delete-server], .mcp-credential")).to_have_count(0)
     expect(page.locator(".connection-card").filter(has_text="Team Shared").locator(".connection-actions")).to_have_count(0)
     assert "secret-shared-pat" not in page.content()
-    # Personal Settings shows account, language toggle, and only personal-scope MCP servers
+    # Personal Settings shows account, language toggle, and only personal-scope MCP servers (no Personal Sync section)
     page.locator("#settings-link").click()
-    expect(page.locator(".settings-card")).to_have_count(3)
+    expect(page.locator(".settings-card")).to_have_count(2)
+    expect(page.locator("[data-sync-settings]")).to_have_count(0)
     expect(page.locator("[data-personal-server]")).to_have_count(1)
     expect(page.locator("[data-personal-server]")).to_contain_text("Personal Bearer")
     expect(page.locator(".mcp-credential")).to_have_attribute("data-server-url", "https://personal-a.example/mcp")
@@ -2275,3 +2182,122 @@ def test_grouped_nav_readonly_member_views_and_personal_settings(page, store, mo
     expect(page.locator(".mcp-credential")).to_have_attribute("data-server-url", "https://personal-b.example/mcp")
     with store.connection() as db:
         assert db.execute("SELECT COUNT(*) FROM mcp_credentials WHERE server=?", (pers_id,)).fetchone()[0] == 0
+
+
+
+def test_channels_admin_crud_yaml_member_view_and_channel_thread_ui(page, store, tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from agentos.channels import ensure_channel_thread, load_channel_map
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    map_file = tmp_path / "channel-map.yaml"
+    map_file.write_text(
+        """
+users:
+  owner: alice
+  gb1: gh-gb1
+  gb2: gh-gb2
+repositories:
+  demo/billing:
+    developers: [gb1]
+    testers: [gb2]
+  demo/payments:
+    developers: [gb1]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENTOS_CHANNEL_MAP", str(map_file))
+    store.add_member("gb1", "test-only")
+    store.add_member("gb2", "test-only")
+    store.add_member("outsider_dev", "test-only")
+
+    login(page, "channels")
+    expect(page.locator('[data-nav-group="platform"] #channels-link')).to_have_text("Channels")
+    expect(page.locator("[data-channel-map-status=ok]")).to_be_visible()
+
+    # Admin creates a GitHub polling Channel
+    page.locator("[data-add-channel]").click()
+    form = page.locator("#channel-form")
+    expect(form).to_be_visible()
+    expect(form.locator(".channel-helper-note")).to_contain_text("newly created PR/Issue threads")
+    form.locator("[name=name]").fill("Engineering GitHub")
+    form.locator("[name=trigger_handle]").fill("agent")
+    form.locator("[name=interval_seconds]").fill("30")
+    form.locator("[name=token]").fill("ghp_ui_secret_123")
+    form.locator("[name=repositories]").fill("demo/billing\ndemo/payments")
+    form.locator("[data-channel-submit]").click()
+
+    card = page.locator("[data-channel-card]").filter(has_text="Engineering GitHub")
+    expect(card).to_be_visible()
+    expect(card.locator("[data-channel-repos]")).to_contain_text("demo/billing")
+    expect(card.locator("[data-channel-repos]")).to_contain_text("demo/payments")
+    assert "ghp_ui_secret_123" not in page.content()
+
+    # Pause and resume Channel
+    card.locator("[data-toggle-channel]").click()
+    expect(card).to_contain_text("Paused")
+    card.locator("[data-toggle-channel]").click()
+    expect(card).to_contain_text("Enabled")
+
+    # Localize to Simplified Chinese
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#channels-link")).to_have_text("渠道")
+    expect(page.locator(".channels-page h1")).to_have_text("渠道")
+    expect(card).to_contain_text("已启用")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+
+    # Seed one canonical Channel PR thread and inspect as gb2
+    with store.connection(True) as db:
+        task_id, _ = ensure_channel_thread(
+            db,
+            store,
+            ws="workspace",
+            repo="demo/billing",
+            item={
+                "number": 17,
+                "title": "Fix checkout totals",
+                "body": "Rounds totals cleanly.",
+                "user": {"login": "gh-gb1"},
+                "pull_request": {"url": "https://api.github.com/repos/demo/billing/pulls/17"},
+                "html_url": "https://github.com/demo/billing/pull/17",
+            },
+            snap=load_channel_map(),
+            agent_id="general",
+        )
+        thread_id = db.execute("SELECT thread_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+
+    # Switch to ordinary member gb2: sees ONLY demo/billing on #channels, read-only, no admin controls
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "channels", "gb2")
+    expect(page.locator("[data-add-channel], [data-edit-channel], [data-delete-channel], [data-toggle-channel]")).to_have_count(0)
+    expect(page.locator("[data-channel-map-status]")).to_have_count(0)
+    gb2_card = page.locator("[data-channel-card]").filter(has_text="Engineering GitHub")
+    expect(gb2_card.locator("[data-channel-repos]")).to_contain_text("demo/billing")
+    expect(gb2_card.locator("[data-channel-repos]")).not_to_contain_text("demo/payments")
+
+    # Open the Channel thread as gb2: sees external PR card, zero approval buttons, zero Invite button
+    page.goto("/#thread/" + thread_id)
+    expect(page.locator("#messages article.external")).to_contain_text("demo/billing#17")
+    expect(page.locator("#messages .review-actions")).to_have_count(0)
+    expect(page.locator("[data-invite]")).to_have_count(0)
+
+    # Revoke gb2 from YAML -> #channels hides demo/billing and thread returns not found
+    map_file.write_text(
+        "users:\n  gb1: gh-gb1\n  gb2: gh-gb2\nrepositories:\n  demo/billing:\n    developers: [gb1]\n",
+        encoding="utf-8",
+    )
+    page.goto("/#channels")
+    expect(page.locator("[data-channel-card]")).to_have_count(0)
+    expect(page.locator(".connection-empty")).to_be_visible()
+
+    # Admin deletes the Channel cleanly
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "channels")
+    page.on("dialog", lambda d: d.accept())
+    page.locator("[data-delete-channel]").click()
+    expect(page.locator("[data-channel-card]")).to_have_count(0)

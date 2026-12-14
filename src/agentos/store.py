@@ -119,8 +119,7 @@ def uid() -> str:
 
 
 def mcp_execution_member(run: Row) -> str:
-    scope = run.get("approval_scope")
-    return str(scope["approver"] if scope else run["author"])
+    return str(run["author"])
 
 
 def password_hash(password: str, salt: str) -> str:
@@ -315,13 +314,6 @@ class Store:
                 db.execute("""UPDATE agents SET display_name=(SELECT name FROM versions
                               WHERE agent=agents.id ORDER BY version DESC LIMIT 1)""")
             self._migrate(db)
-            # Restore the approver on consent waits still open from an older Worker.
-            db.execute("""UPDATE mcp_waits AS w SET member=a.approver
-                FROM tasks t JOIN runs r ON r.task=t.id
-                JOIN pr_approval_runs ar ON ar.run=r.id JOIN pr_actions a ON a.message=ar.action
-                JOIN run_events e ON e.run=r.id AND e.kind='waiting'
-                WHERE w.task=t.id AND w.question=t.question_id AND w.member!=a.approver
-                AND json_extract(e.data,'$.question_id')=w.question""")
             if db.execute("PRAGMA user_version").fetchone()[0] < 4:
                 db.execute("""INSERT OR IGNORE INTO run_model_bindings(run,stage,model)
                     SELECT r.id,CASE WHEN p.task IS NULL THEN 'agent' ELSE 'router' END,
@@ -440,6 +432,153 @@ class Store:
                FROM tasks t JOIN version_delegates d ON d.agent=t.agent_id AND d.version=t.version
                WHERE NOT EXISTS(SELECT 1 FROM pending_routes p WHERE p.task=t.id)"""
         )
+        has_pr_approval_runs = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_approval_runs'"
+            ).fetchone()
+            is not None
+        )
+        if has_pr_approval_runs:
+            unfinished = db.execute(
+                """SELECT r.id AS run_id, r.task AS task_id, r.state AS run_state,
+                          t.status AS task_status, t.question_id AS task_question_id
+                   FROM pr_approval_runs ar
+                   JOIN runs r ON r.id=ar.run
+                   JOIN tasks t ON t.id=r.task
+                   WHERE r.state IN ('queued','running','awaiting_children')
+                      OR (
+                          r.state='waiting'
+                          AND t.status='waiting'
+                          AND t.question_id IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1 FROM run_events e
+                              WHERE e.run=r.id AND e.kind='waiting'
+                                AND (
+                                    json_extract(e.data,'$.question_id')=t.question_id
+                                    OR (
+                                        json_type(e.data,'$.pending_questions')='array'
+                                        AND EXISTS (
+                                            SELECT 1 FROM json_each(e.data,'$.pending_questions') pq
+                                            WHERE json_extract(pq.value,'$.question_id')=t.question_id
+                                        )
+                                    )
+                                )
+                          )
+                      )"""
+            ).fetchall()
+            for row in unfinished:
+                db.execute(
+                    "UPDATE runs SET state='failed', lease=NULL, lease_until=NULL WHERE id=?",
+                    (row["run_id"],),
+                )
+                record(db, row["run_id"], "failed", {"error": "retired_pr_approval"})
+                other_active = db.execute(
+                    """SELECT 1 FROM runs
+                       WHERE task=? AND id!=? AND state IN ('queued','running','awaiting_children')
+                       LIMIT 1""",
+                    (row["task_id"], row["run_id"]),
+                ).fetchone()
+                if other_active is None and row["task_status"] in (
+                    "queued",
+                    "running",
+                    "waiting",
+                    "awaiting_children",
+                ):
+                    db.execute("DELETE FROM thread_checkpoints WHERE task=?", (row["task_id"],))
+                    db.execute("DELETE FROM mcp_waits WHERE task=?", (row["task_id"],))
+                    db.execute(
+                        "UPDATE tasks SET status='failed', question_id=NULL WHERE id=?",
+                        (row["task_id"],),
+                    )
+
+    @staticmethod
+    def _is_retired_pr_approval(
+        db: sqlite3.Connection, run_id: str, failed_err: str | None
+    ) -> bool:
+        if failed_err == "retired_pr_approval":
+            return True
+        has_table = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_approval_runs'"
+            ).fetchone()
+            is not None
+        )
+        if not has_table:
+            return False
+        return (
+            db.execute(
+                "SELECT 1 FROM pr_approval_runs WHERE run=? LIMIT 1", (run_id,)
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _authorized_channel_scope(user: Row) -> tuple[bool, tuple[str, ...]]:
+        from .channels import authorized_repos_for_user, is_workspace_admin, load_channel_map
+
+        if is_workspace_admin(user):
+            return True, ()
+        snap = load_channel_map()
+        return False, tuple(sorted(authorized_repos_for_user(snap, str(user["username"]))))
+
+    @staticmethod
+    def _channel_thread_repo(db: sqlite3.Connection, task_id: str) -> str | None:
+        row = db.execute(
+            """SELECT ct.repo FROM channel_threads ct
+               WHERE ct.task=?
+                  OR ct.task IN (SELECT parent_task FROM delegation_links WHERE child_task=?)
+               LIMIT 1""",
+            (task_id, task_id),
+        ).fetchone()
+        return str(row["repo"]) if row is not None else None
+
+    @staticmethod
+    def _can_access_task_row(
+        db: sqlite3.Connection,
+        user: Row,
+        task_id: str,
+        task_ws: str,
+        task_owner: str,
+    ) -> bool:
+        from .channels import is_workspace_admin, load_channel_map, repo_authorized
+
+        if task_ws != user["ws"]:
+            return False
+        repo = Store._channel_thread_repo(db, task_id)
+        if repo is not None:
+            if is_workspace_admin(user) or user["id"] == task_owner:
+                return True
+            return repo_authorized(load_channel_map(), str(user["username"]), repo)
+        return (
+            db.execute(
+                "SELECT 1 FROM effective_task_members WHERE task=? AND member=? LIMIT 1",
+                (task_id, user["id"]),
+            ).fetchone()
+            is not None
+        )
+
+    def can_access_task(
+        self,
+        ws: str,
+        user_id: str,
+        task_id: str,
+        *,
+        db: sqlite3.Connection | None = None,
+    ) -> bool:
+        with nullcontext(db) if db is not None else self.connection() as conn:
+            user = conn.execute(
+                "SELECT id, ws, username FROM users WHERE id=? AND ws=?",
+                (user_id, ws),
+            ).fetchone()
+            task = conn.execute(
+                "SELECT id, ws, owner FROM tasks WHERE id=? AND ws=?",
+                (task_id, ws),
+            ).fetchone()
+            if user is None or task is None:
+                return False
+            return self._can_access_task_row(
+                conn, dict(user), str(task["id"]), str(task["ws"]), str(task["owner"])
+            )
 
     @staticmethod
     def _pin_task_delegates(
@@ -483,28 +622,139 @@ class Store:
                 raise ValueError("That login name already exists.")
 
     def session_revisions(self, token_hashes: tuple[str, ...]) -> dict[str, int]:
+        from .channels import load_channel_map
+
         placeholders = ",".join("?" for _ in token_hashes)
+        snap = load_channel_map()
         with self.connection() as db:
-            rows = db.execute(
-                f"""SELECT s.token, COALESCE((
-                       SELECT MAX(e.seq) FROM effective_task_members m JOIN runs r ON r.task=m.task
-                       JOIN run_events e ON e.run=r.id WHERE m.member=s.user AND r.ws=u.ws
-                    ),0) + COALESCE(c.revision,0) AS revision
+            sessions = db.execute(
+                f"""SELECT s.token, u.id AS user_id, u.ws, u.username,
+                           COALESCE(c.revision, 0) AS catalog_rev
                     FROM sessions s JOIN users u ON u.id=s.user
                     LEFT JOIN agent_catalog_revisions c ON c.ws=u.ws
                     WHERE s.token IN ({placeholders}) AND s.expires>?""",
                 (*token_hashes, time.time()),
-            )
-            return {r["token"]: r["revision"] for r in rows}
+            ).fetchall()
+            if not sessions:
+                return {}
+            ws_channel_digests: dict[str, str | None] = {}
+            revisions: dict[str, int] = {}
+            for row in sessions:
+                ws = str(row["ws"])
+                if ws not in ws_channel_digests:
+                    has_channels = (
+                        db.execute(
+                            "SELECT 1 FROM event_channels WHERE ws=? LIMIT 1", (ws,)
+                        ).fetchone()
+                        is not None
+                        or db.execute(
+                            "SELECT 1 FROM channel_threads WHERE ws=? LIMIT 1", (ws,)
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_channels:
+                        ch_rows = [
+                            tuple(r)
+                            for r in db.execute(
+                                """SELECT id,name,agent_id,trigger_handle,events,repositories,
+                                          interval_seconds,enabled,error,last_sync
+                                   FROM event_channels WHERE ws=? ORDER BY id""",
+                                (ws,),
+                            ).fetchall()
+                        ]
+                        ws_channel_digests[ws] = hashlib.sha256(
+                            json.dumps(
+                                {"map": snap.digest, "channels": ch_rows},
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest()
+                    else:
+                        ws_channel_digests[ws] = None
+                user_row: Row = {
+                    "id": str(row["user_id"]),
+                    "ws": ws,
+                    "username": str(row["username"]),
+                }
+                ordinary_seq = int(
+                    db.execute(
+                        """SELECT COALESCE(MAX(e.seq), 0)
+                           FROM effective_task_members m
+                           JOIN runs r ON r.task=m.task
+                           JOIN run_events e ON e.run=r.id
+                           WHERE m.member=? AND r.ws=?
+                             AND r.task NOT IN (SELECT task FROM channel_threads)
+                             AND r.task NOT IN (
+                                 SELECT l.child_task FROM delegation_links l
+                                 JOIN channel_threads ct ON ct.task=l.parent_task
+                             )""",
+                        (user_row["id"], ws),
+                    ).fetchone()[0]
+                )
+                channel_seq = 0
+                if ws_channel_digests[ws] is not None:
+                    is_admin, allowed_repos = self._authorized_channel_scope(user_row)
+                    if allowed_repos:
+                        repo_ph = ",".join("?" for _ in allowed_repos)
+                        repo_pred = f"ct.repo IN ({repo_ph})"
+                        repo_args: tuple[object, ...] = allowed_repos
+                    else:
+                        repo_pred = "0"
+                        repo_args = ()
+                    admin_flag = 1 if is_admin else 0
+                    channel_seq = int(
+                        db.execute(
+                            f"""SELECT COALESCE(MAX(e.seq), 0)
+                                FROM runs r
+                                JOIN run_events e ON e.run=r.id
+                                WHERE r.ws=? AND (
+                                    r.task IN (
+                                        SELECT t.id FROM tasks t
+                                        JOIN channel_threads ct ON ct.task=t.id
+                                        WHERE t.ws=? AND (? OR t.owner=? OR {repo_pred})
+                                    )
+                                    OR r.task IN (
+                                        SELECT l.child_task FROM delegation_links l
+                                        JOIN tasks t ON t.id=l.parent_task
+                                        JOIN channel_threads ct ON ct.task=t.id
+                                        WHERE t.ws=? AND (? OR t.owner=? OR {repo_pred})
+                                    )
+                                )""",
+                            (
+                                ws,
+                                ws,
+                                admin_flag,
+                                user_row["id"],
+                                *repo_args,
+                                ws,
+                                admin_flag,
+                                user_row["id"],
+                                *repo_args,
+                            ),
+                        ).fetchone()[0]
+                    )
+                base_rev = max(ordinary_seq, channel_seq) + int(row["catalog_rev"])
+                ch_digest = ws_channel_digests[ws]
+                if ch_digest is not None:
+                    revisions[str(row["token"])] = (
+                        (int(ch_digest[:8], 16) + 1) * 1_000_000 + base_rev
+                    )
+                else:
+                    revisions[str(row["token"])] = base_rev
+            return revisions
 
     def invite(self, user: Row, thread: str, username: str) -> None:
         with self.connection(True) as db:
             task = one(
                 db,
-                """SELECT t.id,t.owner FROM tasks t JOIN task_members m ON m.task=t.id
-                   WHERE t.thread_id=? AND t.ws=? AND m.member=?""",
-                (thread, user["ws"], user["id"]),
+                "SELECT id,ws,owner FROM tasks WHERE thread_id=? AND ws=?",
+                (thread, user["ws"]),
             )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+            if self._channel_thread_repo(db, str(task["id"])) is not None:
+                raise Problem(403, "channel_membership_managed")
             if task["owner"] != user["id"]:
                 raise Problem(403, "access_denied")
             member = db.execute(
@@ -923,11 +1173,14 @@ class Store:
                           (SELECT json_extract(e.data,'$.question_id') FROM run_events e
                            WHERE e.run=r.id AND e.kind='queued' LIMIT 1) AS run_question_id
                    FROM runs r JOIN tasks t ON t.id=r.task
-                   JOIN effective_task_members m ON m.task=t.id AND m.member=r.author
                    WHERE r.ws=? AND r.author=? AND r.request_id=?""",
                 (user["ws"], user["id"], request_id),
             ).fetchone()
             if old:
+                if not self._can_access_task_row(
+                    db, user, str(old["id"]), str(old["ws"]), str(old["owner"])
+                ):
+                    raise Problem(404, "not_found")
                 old_rubric = (
                     old["run_rubric"]
                     if old["has_run_rubric"]
@@ -954,27 +1207,20 @@ class Store:
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
             run = uid()
-            if not thread:
-                from .pr_actions import routing_target
-                target = routing_target(text)
-                if target:
-                    parts = target.rstrip("/").split("/")
-                    existing = db.execute("""SELECT t.thread_id FROM pr_tracks p JOIN tasks t ON t.id=p.task
-                        JOIN effective_task_members m ON m.task=t.id WHERE p.ws=? AND p.router='main'
-                        AND p.repo=? AND p.number=? AND m.member=? AND (? IS NULL OR t.agent_id=?)""",
-                        (user["ws"],"/".join(parts[3:5]).lower(),parts[-1],user["id"],agent,agent)).fetchone()
-                    if existing:
-                        thread = existing["thread_id"]
             if thread:
                 task = one(
                     db,
                     """SELECT t.*,p.candidates,EXISTS(
                            SELECT 1 FROM delegated_tasks d WHERE d.child_task=t.id AND d.outcome_run IS NOT NULL
-                       ) AS assignment_closed FROM tasks t JOIN effective_task_members m ON m.task=t.id
+                       ) AS assignment_closed FROM tasks t
                        LEFT JOIN pending_routes p ON p.task=t.id
-                       WHERE t.thread_id=? AND t.ws=? AND m.member=?""",
-                    (thread, user["ws"], user["id"]),
+                       WHERE t.thread_id=? AND t.ws=?""",
+                    (thread, user["ws"]),
                 )
+                if not self._can_access_task_row(
+                    db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+                ):
+                    raise Problem(404, "not_found")
                 if task.pop("assignment_closed"):
                     raise Problem(409, "child_completed")
                 pending = task.pop("candidates")
@@ -1093,10 +1339,6 @@ class Store:
                 "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)",
                 (task["id"], run, text),
             )
-            if question:
-                db.execute("""INSERT OR IGNORE INTO pr_approval_runs SELECT ?,scope.action
-                    FROM run_events event JOIN pr_approval_runs scope ON scope.run=event.run
-                    WHERE event.kind='waiting' AND json_extract(event.data,'$.question_id')=?""",(run,question))
             stage = "router" if options else "agent"
             setting = resolve(db, user["ws"], self.cfg.default_model, None if options else task["agent_id"])
             bind(
@@ -1146,7 +1388,137 @@ class Store:
             record(db, run, "queued", event)
             return task
 
+    @staticmethod
+    def task_is_idle(db: sqlite3.Connection, task_id: str) -> bool:
+        t = db.execute("SELECT status, question_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if t is None or t["status"] not in ("completed", "failed") or t["question_id"] is not None:
+            return False
+        active = db.execute(
+            """SELECT 1 FROM runs
+               WHERE task=? AND state IN ('queued','running','awaiting_children')
+               LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        return active is None
+
+    def enqueue_channel_run(
+        self,
+        db: sqlite3.Connection,
+        *,
+        ws: str,
+        task_id: str,
+        author_id: str,
+        request_id: str,
+        prompt: str,
+        source_meta: Row | None = None,
+    ) -> str:
+        from .model_connections import bind, resolve
+
+        task = one(db, "SELECT * FROM tasks WHERE id=? AND ws=?", (task_id, ws))
+        db.execute(
+            "DELETE FROM thread_checkpoints WHERE task=? AND interrupt_id IS NOT NULL",
+            (task_id,),
+        )
+        run_id = uid()
+        db.execute(
+            """INSERT INTO runs(id,task,ws,author,request_id,input,state,reasoning_effort,mode)
+               VALUES (?,?,?,?,?,?,'queued',NULL,'channel')""",
+            (run_id, task_id, ws, author_id, request_id, prompt),
+        )
+        db.execute(
+            "INSERT INTO messages(task,run,role,text) VALUES (?,?,'user',?)",
+            (task_id, run_id, prompt),
+        )
+        db.execute(
+            "UPDATE tasks SET status='queued', question_id=NULL WHERE id=?",
+            (task_id,),
+        )
+        has_pinned = db.execute(
+            "SELECT 1 FROM task_delegate_versions WHERE task=? LIMIT 1", (task_id,)
+        ).fetchone()
+        if has_pinned is None:
+            self._pin_task_delegates(
+                db, task_id, ws, str(task["agent_id"]), int(task["version"])
+            )
+        setting = resolve(db, ws, self.cfg.default_model, str(task["agent_id"]))
+        bind(
+            db,
+            run_id,
+            "agent",
+            setting,
+            agent=str(task["agent_id"]),
+            version=int(task["version"]),
+        )
+        self._bind_delegate_models(
+            db,
+            run_id,
+            ws,
+            task_id,
+            agent_id=str(task["agent_id"]),
+            version=int(task["version"]),
+        )
+        name = one(db, "SELECT display_name FROM agents WHERE id=?", (task["agent_id"],))
+        event: Row = {
+            "mode": "channel",
+            "agent": name["display_name"],
+            "agent_id": task["agent_id"],
+            "version": task["version"],
+        }
+        if source_meta:
+            event.update(source_meta)
+        record(db, run_id, "queued", event)
+        return run_id
+
+    def promote_next_deferred_channel_event(
+        self, db: sqlite3.Connection, task_id: str | None = None
+    ) -> int:
+        if task_id is not None:
+            candidates = [task_id]
+        else:
+            candidates = [
+                str(r[0])
+                for r in db.execute(
+                    """SELECT DISTINCT deferred_task FROM channel_events
+                       WHERE deferred_task IS NOT NULL AND deferred_prompt IS NOT NULL
+                       ORDER BY created ASC, rowid ASC"""
+                ).fetchall()
+            ]
+        promoted = 0
+        for tid in candidates:
+            if not self.task_is_idle(db, tid):
+                continue
+            row = db.execute(
+                """SELECT rowid, ws, provider, repo, event_key, deferred_author, deferred_prompt
+                   FROM channel_events
+                   WHERE deferred_task=? AND deferred_prompt IS NOT NULL
+                   ORDER BY created ASC, rowid ASC
+                   LIMIT 1""",
+                (tid,),
+            ).fetchone()
+            if row is None or not row["deferred_author"] or not row["deferred_prompt"]:
+                continue
+            cleared = db.execute(
+                """UPDATE channel_events
+                   SET deferred_task=NULL, deferred_author=NULL, deferred_prompt=NULL
+                   WHERE rowid=? AND deferred_prompt IS NOT NULL""",
+                (row["rowid"],),
+            ).rowcount
+            if not cleared:
+                continue
+            self.enqueue_channel_run(
+                db,
+                ws=str(row["ws"]),
+                task_id=tid,
+                author_id=str(row["deferred_author"]),
+                request_id=f"ch:{row['provider']}:{row['repo']}:{row['event_key']}",
+                prompt=str(row["deferred_prompt"]),
+                source_meta={"channel_event": str(row["event_key"]), "repo": str(row["repo"])},
+            )
+            promoted += 1
+        return promoted
+
     def claim(self, worker: tuple[str, str] | None = None) -> Row | None:
+        from .channels import reconcile_revoked_channel_waits
         from .rollouts import can_claim
 
         while True:
@@ -1154,6 +1526,8 @@ class Store:
                 now = time.time()
                 if not can_claim(db, worker, now):
                     return None
+                reconcile_revoked_channel_waits(self, db=db)
+                self.promote_next_deferred_channel_event(db)
                 row = db.execute(
                     """SELECT r.*,t.thread_id,t.model,t.owner,t.agent_id,t.version,t.rubric,
                               v.instructions,v.tools,
@@ -1189,7 +1563,9 @@ class Store:
                             "UPDATE runs SET state='failed',lease=NULL,lease_until=NULL WHERE id=?",
                             (row["id"],),
                         )
+                        self._clear_consumed_mcp_interrupt(db, str(row["task"]), str(row["id"]))
                         self._publish_outcome(db, dict(row), "failed", "run_attempts_exhausted")
+                        self.promote_next_deferred_channel_event(db, str(row["task"]))
                         continue
                 return self._start(db, row, now)
 
@@ -1281,18 +1657,6 @@ class Store:
             "engine_inputs": [dict(m) for m in inputs],
             "candidates": json.loads(pending_route["candidates"]) if pending_route else [],
             "route_prompt": pending_route["input"] if pending_route else None,
-            "approval_scope": (
-                dict(scope)
-                if (
-                    scope := db.execute(
-                        """SELECT a.message,a.destination,a.approver,p.repo,p.number
-                           FROM pr_approval_runs ar JOIN pr_actions a ON a.message=ar.action
-                           JOIN pr_tracks p ON p.id=a.track WHERE ar.run=?""",
-                        (row["id"],),
-                    ).fetchone()
-                )
-                else None
-            ),
             "declined_mcp_server": (
                 decline[0]
                 if (
@@ -1410,6 +1774,25 @@ class Store:
             (run["task"], json.dumps(ref), interrupt_id, input_seq),
         )
 
+    @staticmethod
+    def _clear_consumed_mcp_interrupt(
+        db: sqlite3.Connection, task_id: str, run_id: str
+    ) -> None:
+        answered_mcp = db.execute(
+            """SELECT 1 FROM run_events qe
+               JOIN mcp_waits w
+                 ON w.question=json_extract(qe.data,'$.question_id')
+                AND w.task=?
+               WHERE qe.run=? AND qe.kind='queued'
+               LIMIT 1""",
+            (task_id, run_id),
+        ).fetchone()
+        if answered_mcp is not None:
+            db.execute(
+                "DELETE FROM thread_checkpoints WHERE task=? AND interrupt_id IS NOT NULL",
+                (task_id,),
+            )
+
     def finish(
         self,
         run: Row,
@@ -1433,6 +1816,8 @@ class Store:
             ).rowcount
             if not changed:
                 return
+            if state == "failed":
+                self._clear_consumed_mcp_interrupt(db, str(run["task"]), str(run["id"]))
             if checkpoint_ref is not None:
                 self._save_checkpoint(db, run, checkpoint_ref, checkpoint_input_seq, interrupt_id)
             elif state == "failed" and failed_checkpoint_ref is not None:
@@ -1469,6 +1854,8 @@ class Store:
                             "INSERT OR IGNORE INTO mcp_waits(question,task,server,member) VALUES (?,?,?,?)",
                             (q["question_id"], run["task"], q["mcp_server"], member),
                         )
+            elif state in ("completed", "failed"):
+                self.promote_next_deferred_channel_event(db, str(run["task"]))
 
     @staticmethod
     def _publish_outcome(
@@ -1629,29 +2016,32 @@ class Store:
             if existing is not None:
                 if existing["task"] != task_id or existing["mode"] != "rerun":
                     raise Problem(409, "request_conflict")
-                return one(db, "SELECT * FROM tasks WHERE id=?", (task_id,))
+                existing_task = one(db, "SELECT * FROM tasks WHERE id=?", (task_id,))
+                if not self._can_access_task_row(
+                    db,
+                    user,
+                    str(existing_task["id"]),
+                    str(existing_task["ws"]),
+                    str(existing_task["owner"]),
+                ):
+                    raise Problem(404, "not_found")
+                return existing_task
 
             task = one(
                 db,
-                """SELECT t.* FROM tasks t JOIN effective_task_members m ON m.task=t.id
-                   WHERE t.id=? AND t.ws=? AND m.member=?""",
-                (task_id, user["ws"], user["id"]),
+                "SELECT * FROM tasks WHERE id=? AND ws=?",
+                (task_id, user["ws"]),
             )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
             latest = db.execute(
                 "SELECT * FROM runs WHERE task=? ORDER BY seq DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
             if task["status"] != "failed" or latest is None or latest["state"] != "failed":
                 raise Problem(409, "task_not_failed")
-
-            approval = db.execute(
-                """SELECT ar.action, a.approver FROM pr_approval_runs ar
-                   JOIN pr_actions a ON a.message=ar.action
-                   WHERE ar.run=?""",
-                (latest["id"],),
-            ).fetchone()
-            if approval is not None and approval["approver"] != user["id"]:
-                raise Problem(403, "access_denied")
 
             now = time.time()
             db.execute(
@@ -1664,6 +2054,8 @@ class Store:
                 (latest["id"],),
             ).fetchone()
             failed_err = failed_err_row["err"] if failed_err_row else None
+            if self._is_retired_pr_approval(db, str(latest["id"]), failed_err):
+                raise Problem(409, "retired_pr_approval")
             if self._rerun_blocked_by_writes(db, task_id, latest["id"], failed_err):
                 raise Problem(409, "rerun_write_outcome_unknown")
 
@@ -1681,11 +2073,6 @@ class Store:
                     latest["reasoning_effort"],
                 ),
             )
-            if approval is not None:
-                db.execute(
-                    "INSERT OR IGNORE INTO pr_approval_runs VALUES (?,?)",
-                    (new_run, approval["action"]),
-                )
             pending_route = db.execute(
                 "SELECT 1 FROM pending_routes WHERE task=?", (task_id,)
             ).fetchone()
@@ -1889,14 +2276,28 @@ class Store:
 
     def workspace_usage(self, user: Row) -> Usage:
         with self.connection() as db:
-            return measure(db, workspace_member=(user["ws"], user["id"]))
+            return measure(
+                db,
+                workspace_member=(user["ws"], user["id"]),
+                channel_scope=self._authorized_channel_scope(user),
+            )
 
     def tasks(self, user: Row) -> list[Row]:
+        is_admin, allowed_repos = self._authorized_channel_scope(user)
+        if allowed_repos:
+            repo_ph = ",".join("?" for _ in allowed_repos)
+            repo_pred = f"ct.repo IN ({repo_ph})"
+            repo_args: tuple[object, ...] = allowed_repos
+        else:
+            repo_pred = "0"
+            repo_args = ()
         with self.connection() as db:
             return [
                 route_state(dict(t)) | {"usage": measure(db, task=t["id"], include_children=True).model_dump()}
                 for t in db.execute(
-                    """SELECT tasks.*,a.display_name AS agent_name, creator.username AS creator_name,
+                    f"""SELECT tasks.*,a.display_name AS agent_name, creator.username AS creator_name,
+                           ct.provider AS channel_provider, ct.repo AS channel_repo,
+                           ct.item_number AS channel_item_number, ct.item_kind AS channel_item_kind,
                            (SELECT MAX(e.created) FROM runs r JOIN run_events e ON e.run=r.id
                                WHERE r.task=tasks.id AND (e.kind='assigned' OR
                                    (e.kind='failed' AND EXISTS(
@@ -1909,18 +2310,27 @@ class Store:
                            latest.text AS preview, reply.state AS preview_state,
                            EXISTS(SELECT 1 FROM pending_routes p WHERE p.task=tasks.id) AS pending_selection
                            FROM tasks JOIN agents a ON a.id=tasks.agent_id
-                           JOIN task_members m ON m.task=tasks.id JOIN users creator ON creator.id=tasks.owner
+                           JOIN users creator ON creator.id=tasks.owner
+                           LEFT JOIN channel_threads ct ON ct.task=tasks.id
                            LEFT JOIN messages latest ON latest.seq=(
                                SELECT MAX(seq) FROM messages WHERE task=tasks.id AND role='assistant')
                            LEFT JOIN runs reply ON reply.id=latest.run
-                           WHERE tasks.ws=? AND m.member=?
+                           WHERE tasks.ws=?
                            AND NOT EXISTS (SELECT 1 FROM delegated_tasks d WHERE d.child_task=tasks.id)
+                           AND (
+                               (ct.task IS NULL AND EXISTS(
+                                   SELECT 1 FROM task_members m WHERE m.task=tasks.id AND m.member=?
+                               ))
+                               OR (ct.task IS NOT NULL AND (? OR tasks.owner=? OR {repo_pred}))
+                           )
                            ORDER BY tasks.created DESC, tasks.id""",
-                    (user["ws"], user["id"]),
+                    (user["ws"], user["id"], 1 if is_admin else 0, user["id"], *repo_args),
                 )
             ]
 
     def thread(self, user: Row, thread_id: str) -> Row:
+        from .channels import is_workspace_admin, load_channel_map
+
         with self.connection() as db:
             t = one(
                 db,
@@ -1928,6 +2338,8 @@ class Store:
                           a.display_name AS agent_name, creator.username AS creator_name,
                           parent.thread_id AS parent_thread_id, caller.id AS caller_id,
                           caller.display_name AS caller_name,d.outcome_run IS NOT NULL AS assignment_closed,
+                          ct.provider AS channel_provider, ct.repo AS channel_repo,
+                          ct.item_number AS channel_item_number, ct.item_kind AS channel_item_kind,
                           CASE WHEN t.question_id IS NOT NULL THEN (
                               SELECT json_extract(e.data,'$.question_options')
                               FROM runs r JOIN run_events e ON e.run=r.id
@@ -1935,19 +2347,50 @@ class Store:
                               AND json_extract(e.data,'$.question_id')=t.question_id
                           ) END AS question_options
                    FROM tasks t JOIN agents a ON a.id=t.agent_id
-                   JOIN users creator ON creator.id=t.owner JOIN effective_task_members m ON m.task=t.id
+                   JOIN users creator ON creator.id=t.owner
                    LEFT JOIN delegated_tasks d ON d.child_task=t.id
                    LEFT JOIN delegation_batches b ON b.dispatch_run=d.batch
                    LEFT JOIN tasks parent ON parent.id=b.parent_task
                    LEFT JOIN agents caller ON caller.id=parent.agent_id
-                   WHERE t.thread_id=? AND t.ws=? AND m.member=?""",
-                (thread_id, user["ws"], user["id"]),
+                   LEFT JOIN channel_threads ct ON ct.task=COALESCE(b.parent_task, t.id)
+                   WHERE t.thread_id=? AND t.ws=?""",
+                (thread_id, user["ws"]),
             )
-            members = db.execute(
-                """SELECT u.id,u.username FROM effective_task_members m JOIN users u ON u.id=m.member
-                   WHERE m.task=? ORDER BY (u.id=?) DESC,u.username""",
-                (t["id"], t["owner"]),
-            )
+            if not self._can_access_task_row(
+                db, user, str(t["id"]), str(t["ws"]), str(t["owner"])
+            ):
+                raise Problem(404, "not_found")
+            is_channel_thread = t["channel_repo"] is not None
+            if is_channel_thread:
+                snap = load_channel_map()
+                repo_users = (
+                    snap.repo_members.get(str(t["channel_repo"]).lower(), frozenset())
+                    if snap.status == "ok"
+                    else frozenset()
+                )
+                all_ws_users = [
+                    dict(u)
+                    for u in db.execute(
+                        "SELECT id,ws,username FROM users WHERE ws=? ORDER BY (id=?) DESC,username",
+                        (user["ws"], t["owner"]),
+                    ).fetchall()
+                ]
+                members_list = [
+                    {"id": u["id"], "username": u["username"]}
+                    for u in all_ws_users
+                    if is_workspace_admin(u)
+                    or u["id"] == t["owner"]
+                    or u["username"] in repo_users
+                ]
+            else:
+                members_list = [
+                    dict(member)
+                    for member in db.execute(
+                        """SELECT u.id,u.username FROM effective_task_members m JOIN users u ON u.id=m.member
+                           WHERE m.task=? ORDER BY (u.id=?) DESC,u.username""",
+                        (t["id"], t["owner"]),
+                    )
+                ]
             messages = db.execute(
                 """SELECT m.seq,m.role,m.text,m.run,m.created,m.time_source,r.state AS run_state,
                           u.id AS author_id,u.username AS author_name
@@ -2034,19 +2477,17 @@ class Store:
                 last_failed = db.execute(
                     """SELECT r.id,
                               (SELECT json_extract(e.data,'$.error') FROM run_events e
-                               WHERE e.run=r.id AND e.kind='failed' ORDER BY e.seq DESC LIMIT 1) AS err,
-                              (SELECT a.approver FROM pr_approval_runs ar JOIN pr_actions a ON a.message=ar.action
-                               WHERE ar.run=r.id) AS approver
+                               WHERE e.run=r.id AND e.kind='failed' ORDER BY e.seq DESC LIMIT 1) AS err
                        FROM runs r WHERE r.task=? ORDER BY r.seq DESC LIMIT 1""",
                     (t["id"],),
                 ).fetchone()
                 if last_failed is not None:
-                    if self._rerun_blocked_by_writes(
+                    if self._is_retired_pr_approval(db, str(last_failed["id"]), last_failed["err"]):
+                        rerun_blocked_reason = "retired_pr_approval"
+                    elif self._rerun_blocked_by_writes(
                         db, t["id"], last_failed["id"], last_failed["err"]
                     ):
                         rerun_blocked_reason = "rerun_write_outcome_unknown"
-                    elif last_failed["approver"] and last_failed["approver"] != user["id"]:
-                        rerun_blocked_reason = "approval_owner_required"
                     else:
                         can_rerun = True
             active_questions = (
@@ -2135,14 +2576,12 @@ class Store:
                 "rerun_blocked_reason": rerun_blocked_reason,
                 "question_options": json.loads(t["question_options"] or "[]"),
                 "pending_questions": active_questions,
-                "can_invite": t["owner"] == user["id"] and t["parent_thread_id"] is None,
-                "members": [dict(member) for member in members],
-                "pr_tracking": [dict(r) for r in db.execute("""SELECT p.id,p.repo,p.number,p.interval_minutes,
-                    p.pause,p.last_sync,u.username AS sync_owner FROM pr_tracks p JOIN users u ON u.id=p.sync_owner
-                    WHERE p.task=?""",(t["id"],))],
-                "pr_actions": [dict(r) for r in db.execute("""SELECT a.message,a.state,a.destination,p.repo,p.number,u.username AS approver
-                    FROM pr_actions a JOIN pr_tracks p ON p.id=a.track LEFT JOIN users u ON u.id=a.approver
-                    WHERE p.task=?""",(t["id"],))],
+                "can_invite": (
+                    t["owner"] == user["id"]
+                    and t["parent_thread_id"] is None
+                    and not is_channel_thread
+                ),
+                "members": members_list,
                 "mcp_servers": mcp_servers,
                 "execution_log": execution_log(db, t["id"]),
                 "messages": history,

@@ -313,146 +313,6 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
             ) == (0 if decline else 1)
 
 
-@pytest.mark.parametrize("reconnect", [False, True])
-async def test_poll_approval_and_skill_share_one_thread(provider, tmp_path, monkeypatch, reconnect):
-    import httpx
-    from mcp_fixture import ledger
-    from test_deep_worker import instruction, reply
-    from test_skills import package, publish
-
-    from agentos import mcp_connections as mcp
-    from agentos.pr_actions import decide
-    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
-    from agentos.runtime import ChatModel, Worker
-
-    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
-    store = Store(Settings(tmp_path / "integration", password="testing-secret"))
-    store.initialize()
-    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
-    store.add_member("teammate", "test")
-    _, bob = store.login("teammate", "test", None)
-    async with httpx.AsyncClient(base_url=provider) as http:
-        await http.post("/reset")
-        with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
-            login(api)
-            release = publish(api, package())
-            srv = api.post(
-                "/api/mcp/servers",
-                json={
-                    "name": "Test GitHub",
-                    "url": provider + "/bearer",
-                    "github": True,
-                    "auth": "bearer",
-                },
-            ).json()["id"]
-            url = "/api/mcp/servers/" + srv
-            api.put(
-                url + "/credential",
-                json={"token": "alice-read", "url": provider + "/bearer"},
-            ).raise_for_status()
-            api.post(url + "/refresh").raise_for_status()
-            diff = next(t for t in mcp.catalog(store, "workspace") if t["name"] == "read_diff")
-            tool_id = diff["id"]
-            agent = api.post(
-                "/api/agents",
-                json={
-                    "name": "Reviewer",
-                    "instructions": "Review the diff using the selected skill.",
-                    "tools": [tool_id],
-                    "skill_ids": [release["id"]],
-                },
-            ).json()
-            thread = store.enqueue(owner, "Track PR 17", "a", agent=agent["id"])["thread_id"]
-            run = store.claim()
-            save_sync_token(store, owner, "alice-sync")
-            track(store, run, "https://github.com/demo/billing/pull/17")
-            store.finish(run, "completed", "Tracking")
-            store.invite(owner, thread, "teammate")
-            await http.post(
-                "/fixture/change",
-                data={"op": "comment", "number": 17, "who": "sam", "text": "@Agent review it"},
-            )
-            await GitHubPoller(store, http).once()
-            (item,) = store.thread(owner, thread)["pr_actions"]
-            assert item["state"] == "pending" and store.claim() is None
-            mcp.set_credential(store, srv, bob["id"], {"access_token": "bob-read"})
-            with pytest.raises(Exception, match="mcp_access_denied"):
-                await mcp.invoke(
-                    store,
-                    {"ws": "workspace", "author": bob["id"], "tools": [tool_id]},
-                    diff,
-                    {"repo": "demo/billing", "number": 17},
-                )
-            await http.post("/fixture/change", data={"op": "allow", "number": 17, "who": "bob"})
-            decide(store, bob, item["message"], "approve", "thread")
-            responses = iter(
-                [
-                    instruction(
-                        "read_file",
-                        {"file_path": "/skills/main/demo-brief/SKILL.md"},
-                        "procedure",
-                    ),
-                    instruction("ask_user", {"text": "Which file should I review?"}, "clarify"),
-                    instruction(tool_id, {"repo": "demo/billing", "number": 17}, "diff"),
-                    {"content": "Reviewed in thread."},
-                ]
-            )
-
-            async def unavailable(*args):
-                raise AssertionError(args)
-
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(lambda req: reply(next(responses)))
-            ) as model:
-                assert await Worker(store, ChatModel(model), unavailable).once()
-                question = store.thread(owner, thread)["question_id"]
-                assert question
-                if reconnect:
-                    mcp.forget(store, srv, bob["id"])
-                store.enqueue(owner, "Review the README.", "clarification", thread=thread, question=question)
-                ledger.clear()
-                assert await Worker(store, ChatModel(model), unavailable).once()
-                if reconnect:
-                    waiting = store.thread(bob, thread)
-                    assert waiting["status"] == "waiting"
-                    assert waiting["mcp_servers"][0]["pending_question"] == waiting["question_id"]
-                    assert store.thread(owner, thread)["mcp_servers"][0]["pending_question"] is None
-                    assert not any(e.get("tool") == "read_diff" for e in ledger)
-                    # A workspace upgraded during consent may still name the clarifying member.
-                    with store.connection(True) as db:
-                        db.execute("UPDATE mcp_waits SET member=? WHERE question=?", (owner["id"], waiting["question_id"]))
-                    store.initialize()
-                    assert store.thread(bob, thread)["mcp_servers"][0]["pending_question"] == waiting["question_id"]
-                    api.post("/api/login", json={"username": "teammate", "password": "test"}).raise_for_status()
-                    api.put(
-                        url + "/credential",
-                        json={"token": "bob-read", "url": provider + "/bearer"},
-                    ).raise_for_status()
-                    api.post(url + "/resume", json={"thread": thread, "question": waiting["question_id"]}).raise_for_status()
-                    assert await Worker(store, ChatModel(model), unavailable).once()
-            assert [e["user"] for e in ledger if e.get("tool") == "read_diff"] == ["bob"]
-            detail = store.thread(owner, thread)
-            clarification = next(m for m in detail["messages"] if m["text"] == "Review the README.")
-            assert clarification["author_id"] == owner["id"]
-            assert (
-                detail["status"] == "completed"
-                and detail["pr_actions"][0]["approver"] == "teammate"
-                and detail["pr_actions"][0]["destination"] == "thread"
-            )
-            assert [(c["name"], c["status"]) for c in detail["calls"]] == [
-                ("read_file", "completed"),
-                (tool_id, "completed"),
-            ]
-            assert (
-                detail["calls"][-1]["server_name"] == "Test GitHub"
-                and detail["pr_tracking"][0]["sync_owner"] == "owner"
-            )
-            assert "bob-read" not in str(detail)
-        await http.post("/reset")
-
-
 async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_path, monkeypatch):
     import json
 
@@ -520,131 +380,6 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_pat
             else:
                 assert pr_calls[-1]["status"] == "completed"
                 assert pr_calls[-1]["result"][0]["text"] == "Fix checkout totals"
-
-
-async def test_two_track_schedules_takeover_and_external_publication(
-    provider, tmp_path, monkeypatch
-):
-    import asyncio
-    import time
-
-    import httpx
-    import mcp_fixture
-
-    from agentos import mcp_connections as mcp
-    from agentos.pr_actions import decide, takeover
-    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
-    from agentos.store import Problem
-
-    clock = tmp_path / "clock"
-    clock.write_text(str(time.time()))
-    monkeypatch.setattr(mcp_fixture, "clock_path", clock)
-    monkeypatch.setenv("AGENTOS_GITHUB_TEST_CLOCK", str(clock))
-    monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
-    store = Store(Settings(tmp_path / "tracking", password="testing-secret"))
-    store.initialize()
-    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
-    peers = []
-    for name in ("bob", "sam"):
-        store.add_member(name, "test")
-        peers.append(store.login(name, "test", None)[1])
-    async with httpx.AsyncClient(base_url=provider) as http:
-        await http.post("/reset")
-
-        async def change(op, who="alice", **other):
-            response = await http.post(
-                "/fixture/change", data={"op": op, "who": who, "number": 17} | other
-            )
-            assert response.status_code == 303
-
-        with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
-            login(api)
-            key = api.post(
-                "/api/mcp/servers",
-                json={"name": "GH", "url": provider + "/bearer", "auth": "bearer", "github": True},
-            ).json()["id"]
-            mcp.set_credential(store, key, "owner", {"access_token": "alice-read"})
-            api.post("/api/mcp/servers/" + key + "/refresh").raise_for_status()
-            write = next(t for t in mcp.catalog(store, "workspace") if t["name"] == "post_comment")
-            agent = store.save_agent(
-                owner,
-                {
-                    "name": "Review",
-                    "instructions": "Review PRs",
-                    "tools": [write["id"]],
-                    "model": "",
-                },
-            )
-        threads = []
-        save_sync_token(store, owner, "alice-sync")
-        for n in (17, 18):
-            thread = store.enqueue(owner, "Track a PR", str(n), agent=agent["id"])["thread_id"]
-            threads.append(thread)
-            work = store.claim()
-            track(store, work, f"https://github.com/demo/billing/pull/{n}", 10 if n == 18 else None)
-            store.finish(work, "completed", "Tracking")
-        poll = GitHubPoller(store, http)
-        assert await poll.once() and await poll.once() and not await poll.once()
-        for peer in peers:
-            store.invite(owner, threads[0], peer["username"])
-            save_sync_token(store, peer, peer["username"] + "-sync")
-            mcp.set_credential(
-                store, key, peer["id"], {"access_token": peer["username"] + "-write"}
-            )
-        await change("advance", seconds=59)
-        assert not await poll.once()
-        await change("deny")
-        await change("advance", seconds=1)
-        assert await poll.once()
-        (paused,) = store.thread(owner, threads[0])["pr_tracking"]
-        assert paused["pause"] == "sync_access_required"
-        await change("comment", text="@Agent post a review", who="sam")
-        with pytest.raises(Problem, match="sync_access_required"):
-            await takeover(store, peers[0], paused["id"], http)
-        for peer in peers:
-            await change("allow", who=peer["username"])
-            await change("write", who=peer["username"])
-        outcomes = await asyncio.gather(
-            *(takeover(store, p, paused["id"], http) for p in peers), return_exceptions=True
-        )
-        assert sum(isinstance(value, dict) for value in outcomes) == 1
-        assert await GitHubPoller(store, http).once() and not await poll.once()
-        actions = store.thread(owner, threads[0])["pr_actions"]
-        assert len(actions) == 1 and actions[0]["state"] == "pending"
-        assert store.thread(owner, threads[1])["pr_tracking"][0]["sync_owner"] == "owner"
-        decisions = await asyncio.gather(
-            *(
-                asyncio.to_thread(decide, store, p, actions[0]["message"], "approve", "pr")
-                for p in peers
-            ),
-            return_exceptions=True,
-        )
-        assert sum(isinstance(value, dict) for value in decisions) == 1
-        run = store.claim()
-        args = {"repo": "demo/billing", "number": 17, "body": "Review published"}
-        await mcp.invoke(store, run, write, args)
-        with pytest.raises(Problem, match="action_already_handled"):
-            await mcp.invoke(store, run, write, args)
-        assert [x["body"] for x in mcp_fixture.comments[17]].count("Review published") == 1
-        assert mcp_fixture.comments[17][-1]["user"]["login"] == next(
-            p["username"] for p in peers if p["id"] == run["author"]
-        )
-        store.finish(run, "completed", "Published")
-        await change("comment", text="@Agent post another review", who="sam")
-        await change("advance", seconds=60)
-        assert await poll.once()
-        activity = store.thread(owner, threads[0])["pr_actions"]
-        ordinary = next(a for a in activity if a["state"] == "available")
-        decide(store, owner, ordinary["message"], "refer", "thread")
-        decide(store, owner, ordinary["message"], "ignore", "thread")
-        denied = next(a for a in activity if a["state"] == "pending")
-        decide(store, owner, denied["message"], "approve", "pr")
-        with pytest.raises(Problem, match="mcp_access_denied"):
-            await mcp.invoke(store, store.claim(), write, args)
-        assert [x["body"] for x in mcp_fixture.comments[17]].count("Review published") == 1
-        await http.post("/reset")
 
 
 async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, monkeypatch):
@@ -965,10 +700,7 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
     from test_deep_worker import instruction, reply
 
     from agentos import mcp_connections as mcp
-    from agentos.pr_actions import decide
-    from agentos.pr_tracking import GitHubPoller, save_sync_token
     from agentos.runtime import ChatModel, Worker
-    from agentos.store import Problem
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
@@ -1040,9 +772,6 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
 
         shared_tools = {
             r["name"]: r for r in mcp.catalog(store, "workspace") if r["server"] == srv
-        }
-        personal_tools = {
-            r["name"]: r for r in mcp.catalog(store, "workspace") if r["server"] == personal_srv
         }
         agent = store.save_agent(
             owner,
@@ -1154,59 +883,6 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
                     "shared_token": "alice-read",
                 },
             ).raise_for_status()
-        await http.post("/fixture/change", data={"op": "write", "number": "17", "who": "alice"})
-        save_sync_token(store, owner, "alice-sync")
-        mixed_agent = store.save_agent(
-            owner,
-            {
-                "name": "Mixed PR Publisher",
-                "instructions": "Read and publish.",
-                "tools": [
-                    shared_tools["read_diff"]["id"],
-                    shared_tools["post_comment"]["id"],
-                    personal_tools["post_comment"]["id"],
-                ],
-                "model": "",
-            },
-        )
-        t_pr = store.enqueue(owner, "Track https://github.com/demo/billing/pull/17", "sh-pr", agent=mixed_agent["id"])
-        r_pr = store.claim()
-        assert r_pr is not None
-        from agentos.pr_tracking import track
-
-        track(store, r_pr, "https://github.com/demo/billing/pull/17", 1)
-        store.finish(r_pr, "completed", "Tracking")
-        await http.post(
-            "/fixture/change",
-            data={"op": "comment", "number": "17", "who": "sam", "text": "@Agent review"},
-        )
-        assert await GitHubPoller(store, http).once()
-        (action,) = store.thread(owner, t_pr["thread_id"])["pr_actions"]
-        decide(store, owner, action["message"], "approve", "pr")
-        claimed = store.claim()
-        assert claimed is not None and claimed["approval_scope"]["destination"] == "pr"
-        # Shared read_diff succeeds during destination='pr' approval run
-        diff_res = await mcp.invoke(
-            store, claimed, shared_tools["read_diff"], {"repo": "demo/billing", "number": 17}
-        )
-        assert "billing.py" in json.dumps(diff_res)
-        # Shared post_comment fails closed with mcp_personal_execution_required
-        with pytest.raises(Problem, match="mcp_personal_execution_required"):
-            await mcp.invoke(
-                store,
-                claimed,
-                shared_tools["post_comment"],
-                {"repo": "demo/billing", "number": 17, "body": "Nope"},
-            )
-        # Personal post_comment succeeds once under owner's personal Execution credential
-        await mcp.invoke(
-            store,
-            claimed,
-            personal_tools["post_comment"],
-            {"repo": "demo/billing", "number": 17, "body": "Approved review"},
-        )
-        assert [c["body"] for c in mcp_fixture.comments[17]].count("Approved review") == 1
-        store.finish(claimed, "completed", "Published")
         await http.post("/reset")
 
 
@@ -1476,8 +1152,6 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
     from test_deep_worker import instruction, reply
 
     from agentos import mcp_connections as mcp
-    from agentos.pr_actions import decide
-    from agentos.pr_tracking import GitHubPoller, save_sync_token, track
     from agentos.runtime import ChatModel, Worker
     from agentos.store import Problem
 
@@ -1904,70 +1578,3 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
             )
         monkeypatch.setattr(mcp_oauth, "exchange", real_exchange)
 
-        # --- 5. P1-5: Approved external PR publication rejects anonymous MCP server before session or pr_publications ---
-        anon_gh = api2.post(
-            "/api/mcp/servers",
-            json={"name": "Anon GitHub", "url": provider + "/anonymous", "auth": "anonymous", "github": True},
-        ).raise_for_status().json()["id"]
-        # Seed anonymous read_diff + post_comment catalog entries directly
-        mcp.replace_catalog(
-            store2,
-            anon_gh,
-            [
-                {"name": "read_diff", "description": "Diff", "inputSchema": {"type": "object"}},
-                {"name": "post_comment", "description": "Comment", "inputSchema": {"type": "object"}},
-            ],
-        )
-        anon_tools = {
-            e["name"]: e for e in mcp.catalog(store2, "workspace") if e["server"] == anon_gh
-        }
-        anon_pub_agent = store2.save_agent(
-            owner,
-            {
-                "name": "Anon Publisher",
-                "instructions": "Publish PR review.",
-                "tools": [anon_tools["read_diff"]["id"], anon_tools["post_comment"]["id"]],
-                "model": "",
-            },
-        )
-        pr_t = store2.enqueue(owner, "Track PR 17", "anon-track", agent=anon_pub_agent["id"])
-        tr_run = store2.claim()
-        assert tr_run is not None
-        save_sync_token(store2, owner, "alice-sync")
-        track(store2, tr_run, "https://github.com/demo/billing/pull/17")
-        store2.finish(tr_run, "completed", "Tracking PR 17.")
-        async with httpx.AsyncClient(base_url=provider) as gh_http:
-            await gh_http.post(
-                "/fixture/change",
-                data={"op": "comment", "number": 17, "who": "sam", "text": "@Agent review PR"},
-            )
-            await GitHubPoller(store2, gh_http).once()
-        (action_row,) = store2.thread(owner, pr_t["thread_id"])["pr_actions"]
-        decide(store2, owner, action_row["message"], "approve", "pr")
-
-        # Approver has NO personal credentials; anonymous post_comment MUST fail closed with 0 client calls and 0 pr_publications
-        anon_calls: list[str] = []
-        from contextlib import asynccontextmanager as _acm
-
-        @_acm
-        async def fail_if_called(st, run_row, srv_row, pool_m, rev_s, tok_s):
-            anon_calls.append(srv_row["url"])
-            raise AssertionError("Anonymous external PR comment should never open MCP session")
-            yield  # pragma: no cover
-
-        monkeypatch.setattr(mcp, "execution_client", fail_if_called)
-        pub_turns = iter([
-            instruction(
-                anon_tools["post_comment"]["id"],
-                {"repo": "demo/billing", "number": 17, "body": "Anonymous LGTM"},
-                "c-anon-pub",
-            )
-        ])
-        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: reply(next(pub_turns)))) as m_http:
-            assert await Worker(store2, ChatModel(m_http), None).once()
-        failed_pub = store2.thread(owner, pr_t["thread_id"])
-        assert failed_pub["status"] == "failed"
-        assert failed_pub["calls"][-1]["result"] == {"error": "mcp_personal_execution_required"}
-        assert anon_calls == []
-        with store2.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM pr_publications").fetchone()[0] == 0

@@ -60,7 +60,7 @@ export function connectionPage({ servers, admin, discovery, t, esc, icon, linked
     <div class="connection-list">${servers.map(s => serverCard(s, discovery[s.id], admin, t, esc, icon, linkedText)).join("") || `<div class="connection-empty">${icon("plug")}${t("noMcpServers")}</div>`}</div></div>`;
 }
 
-export function personalSettingsPage({ user, servers, syncConnected, langHtml, t, esc, icon, linkedText }) {
+export function personalSettingsPage({ user, servers, langHtml, t, esc, icon, linkedText }) {
   const personal = (servers || []).filter(
     s => (s.credential_scope || (s.auth === "anonymous" || s.auth === "workspace_bearer" ? "system" : "personal")) === "personal"
   );
@@ -82,12 +82,6 @@ export function personalSettingsPage({ user, servers, syncConnected, langHtml, t
     </section>
     <section class="settings-card"><h2>${t("personalMcpConnections")}</h2>
       <div class="connection-list">${personalCards || `<div class="connection-empty">${icon("plug")}${t("noPersonalMcpServers")} <a href="#connections">${t("connections")}</a></div>`}</div>
-    </section>
-    <section class="settings-card"><h2>${t("personalSyncSection")}</h2>
-      <div class="settings-sync-row">
-        <span class="connection-state ${syncConnected ? "connected" : ""}">${t(syncConnected ? "syncConnected" : "syncMissing")}</span>
-        <button type="button" class="sync-entry" data-sync-settings><span class="sync-icon">${icon("refresh")}</span><span>${t("pollingSettings")}</span>${icon("chevron")}</button>
-      </div>
     </section></div>`;
 }
 
@@ -99,28 +93,6 @@ function connectionControls(s, t, esc, icon) {
   if (s.auth === "oauth") return button("authorize", t(s.github ? (s.pending_question ? "reconnectGithub" : "connectGithub") : (s.pending_question ? "reconnectAccount" : "connectAccount")));
   return `<form class="mcp-credential" data-server="${esc(s.id)}" data-server-url="${esc(s.url || "")}"><label>${t("executionToken")}
     <input type="password" name="token" required autocomplete="off"></label><button>${icon("check")}${t("syncSave")}</button></form>`;
-}
-
-export function trackingCards(d, t, esc, icon) {
-  return (d.pr_tracking || []).map(p => `<section class="row"><div><strong>${esc(p.repo)} #${p.number}</strong>
-    <p>${t(p.pause ? "trackingPaused" : "tracking")} · ${esc(p.sync_owner)} · ${p.interval_minutes} ${t("minutes")}</p>
-    ${p.last_sync ? t("lastSync") + " " + esc(new Date(p.last_sync * 1000).toLocaleString()) : ""}
-    ${p.pause ? `<p>${t(p.pause)}</p><button type="button" data-sync-settings>${icon("refresh")}${t("pollingSettings")}</button><button data-takeover="${p.id}">${icon("refresh")}${t("takeOver")}</button>` : ""}</div></section>`).join("");
-}
-
-export function reviewCard(action, t, esc, icon) {
-  if (!action) return "";
-  const button = (op, label, symbol, caption, destination = "thread") =>
-    `<button type="button" data-review="${op}" data-message="${action.message}" data-destination="${destination}"
-      aria-label="${t(label)}" title="${t(label)}">${icon(symbol)}${caption ? t(caption) : ""}</button>`;
-  if (action.state === "available") return '<div class="review-actions">' +
-    button("refer", "requestReview", "review", "requestReview") + '</div>';
-  if (action.state === "pending") return `<section class="review-request"><strong>${t("approvalRequired")}</strong>
-    <p>${esc(action.repo)} #${action.number} · ${t("reviewDest")}</p><div class="review-actions">` +
-    button("approve", "reviewThread", "chat", "reviewHere") +
-    button("approve", "reviewPublish", "pull", "reviewOnPr", "pr") +
-    button("ignore", "ignoreAction", "close") + "</div></section>";
-  return `<small class="review-outcome">${t(action.state)} · ${esc(action.approver)}</small>`;
 }
 
 export function threadConnections(d, t, esc, icon) {

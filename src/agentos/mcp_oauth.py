@@ -15,8 +15,8 @@ from mcp.client.auth.utils import (
     build_protected_resource_metadata_discovery_urls,
 )
 
+from .crypto import cipher as _cipher
 from .mcp_connections import assert_server_unchanged, endpoint, server_fingerprint, session
-from .pr_tracking import _cipher
 from .store import Problem, Row, Store, one, uid
 
 

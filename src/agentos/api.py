@@ -2,7 +2,6 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 
-import httpx
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -10,11 +9,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import mcp_connections, model_connections
+from .channel_api import mount_channel_routes
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
 from .plugin_api import mount_plugin_routes
-from .pr_actions import decide, takeover
-from .pr_tracking import save_sync_token
 from .rollouts import Rollouts
 from .skills import mount_skills
 from .store import TOOL_NAMES, Problem, Row, Store
@@ -83,16 +81,6 @@ class RunRerun(Payload):
     request_id: Id
 
 
-class ReviewDecision(Payload):
-    action: Literal["refer", "ignore", "approve"]
-    destination: Literal["thread", "pr"] = "thread"
-
-
-class SyncToken(Payload):
-    token: Text
-    refresh_token: Text | None = None
-
-
 class Invitation(Payload):
     username: Id
 
@@ -146,6 +134,7 @@ def create_app(store: Store) -> FastAPI:
         return user
 
     mount_plugin_routes(app, rollouts, auth)
+    mount_channel_routes(app, store, auth)
     mount_mcp_routes(app, store, auth)
     mount_skills(app, store, auth)
     model_connections.mount(app, store, auth)
@@ -177,36 +166,6 @@ def create_app(store: Store) -> FastAPI:
     @app.post("/api/preferences")
     def preferences(body: Preference, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.locale(user, body.locale)
-
-    @app.get("/api/connections/github/sync")
-    def sync_status(user: Annotated[Row, Depends(auth)]) -> Row:
-        with store.connection() as db:
-            row = db.execute("SELECT 1 FROM github_sync_connections WHERE ws=? AND member=?",
-                             (user["ws"], user["id"])).fetchone()
-        return {"connected": row is not None}
-
-    @app.put("/api/connections/github/sync")
-    def sync_connect(body: SyncToken, user: Annotated[Row, Depends(auth)]) -> Row:
-        save_sync_token(store, user, body.token, body.refresh_token)
-        return {"connected": True}
-
-    @app.delete("/api/connections/github/sync")
-    def sync_disconnect(user: Annotated[Row, Depends(auth)]) -> Row:
-        with store.connection(True) as db:
-            db.execute("DELETE FROM github_sync_connections WHERE ws=? AND member=?",
-                       (user["ws"], user["id"]))
-            db.execute("""UPDATE pr_tracks SET pause='sync_connection_required',lease=NULL,lease_until=NULL
-                          WHERE ws=? AND sync_owner=?""", (user["ws"], user["id"]))
-        return {"connected": False}
-
-    @app.post("/api/pr-tracking/{track}/takeover")
-    async def resume_tracking(track: int, user: Annotated[Row, Depends(auth)]) -> Row:
-        async with httpx.AsyncClient(timeout=20) as client:
-            return await takeover(store, user, track, client)
-
-    @app.post("/api/pr-actions/{message}")
-    def decide_review(message: int, body: ReviewDecision, user: Annotated[Row, Depends(auth)]) -> Row:
-        return decide(store, user, message, body.action, body.destination)
 
     @app.get("/api/tools")
     def tools(user: Annotated[Row, Depends(auth)]) -> Row:

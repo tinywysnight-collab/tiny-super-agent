@@ -298,7 +298,6 @@ async def test_agent_version_controls_real_plugin_receipts(tmp_path, monkeypatch
         "task",
         "weather",
         "ask_user",
-        "track_pull_request",
         "write_todos",
     }
     assert not store.thread(owner, old["thread_id"])["calls"]

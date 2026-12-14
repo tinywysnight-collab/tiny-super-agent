@@ -43,8 +43,6 @@ from .pending_writes import (
     reserve_write,
     write_keys,
 )
-from .pr_actions import approved_tool
-from .pr_tracking import track
 from .runtime import (
     TOOL_PARAMS,
     ChatModel,
@@ -254,14 +252,6 @@ async def execute_graph(
     prior_completed_calls = await asyncio.to_thread(store.task_completed_tool_calls, run["task"])
     budget = await asyncio.to_thread(RunBudget.from_run, run, store)
 
-    async def track_pr(pr_url: str | None, interval_minutes: int | None) -> Row:
-        if run.get("approval_scope"):
-            raise ValueError("invalid_tool")
-        try:
-            return await asyncio.to_thread(track, store, run, pr_url, interval_minutes)
-        except Problem as exc:
-            raise ValueError(exc.code) from exc
-
     async def saved_result(call_id: str, path: str, lines: int) -> None:
         await asyncio.to_thread(store.saved_tool_result, run, call_id, path, lines)
 
@@ -295,10 +285,6 @@ async def execute_graph(
         async def business_call(
             name: str, args: Row, call_id: str, model_id: str | None
         ) -> object:
-            if run.get("approval_scope") and not approved_tool(
-                run["approval_scope"], remote.get(name), args
-            ):
-                raise BusinessToolError("action_outside_approval")
             if name not in allowed_tools:
                 raise BusinessToolError("invalid_tool")
             definition = _tool_definition(name, plugins)
@@ -409,6 +395,10 @@ async def execute_graph(
                         if reserved and call_key is not None:
                             await asyncio.to_thread(release_write, store, run["task"], call_key)
                             reserved = False
+                        if run.get("mode") == "channel" and not await asyncio.to_thread(
+                            store.can_access_task, run["ws"], run["author"], run["task"]
+                        ):
+                            raise BusinessToolError("mcp_connection_required") from exc
                         answer = interrupt(
                             {
                                 "text": "Personal connection required: "
@@ -618,7 +608,6 @@ async def execute_graph(
                 saver,
                 framework_receipt=framework_receipt,
                 saved_result=saved_result,
-                track_pr=track_pr,
                 skill_mount=skill_mount,
                 specialists=specialists,
                 budget=budget,

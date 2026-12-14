@@ -12,7 +12,6 @@ import pytest
 from fastapi.testclient import TestClient
 from test_deep_worker import instruction, reply
 from test_model_connections import connection, login
-from test_rubric_verification import _grader_verdict
 
 from agentos import deep_execution as execution
 from agentos import mcp_connections as mcp
@@ -615,33 +614,6 @@ async def test_rerun_respects_removed_and_replaced_fallback_on_parent_and_subage
     assert sub_fb is not None and sub_fb["model"] == "third"
 
 
-async def test_verify_survives_pr_auto_routing(db):
-    task = _new_task(db)
-    run = db.claim()
-    db.finish(run, "completed", "Tracking active.")
-    with db.connection(True) as conn:
-        conn.execute(
-            """INSERT INTO pr_tracks(
-               ws,router,task,source_run,publisher,sync_owner,repo,number,interval_minutes,next_due
-            ) VALUES ('workspace','main',?,?,?,?, 'octo/demo', 7, 15, 0)""",
-            (task["id"], run["id"], OWNER["id"], OWNER["id"]),
-        )
-    routed = db.enqueue(
-        OWNER,
-        "Review https://github.com/octo/demo/pull/7\n/verify Cite evidence",
-        "review",
-        agent="general",
-    )
-    claimed = db.claim()
-    assert routed["id"] == task["id"]
-    assert claimed["rubric"] == "Cite evidence"
-    db.finish(claimed, "completed", "Reviewed.")
-    # Subsequent ordinary follow-up on the PR thread does not inherit the one-turn rubric.
-    db.enqueue(OWNER, "Any update?", "followup-no-verify", thread=task["thread_id"])
-    followup = db.claim()
-    assert followup["rubric"] is None
-
-
 async def test_no_new_write_after_deadline(db):
     aid = _agent(db, "Timed", tools=["publish"], harness_limits={"max_run_seconds": 1})
     task = _new_task(db, aid)
@@ -731,20 +703,6 @@ def _batch(*calls):
     return reply(
         {"tool_calls": [instruction("publish", args, cid)["tool_calls"][0] for cid, args in calls]}
     )
-
-
-def _tracked_pr(db: Store, text: str = "Track") -> dict:
-    task = _new_task(db, text=text)
-    run = db.claim()
-    db.finish(run, "completed", "OK")
-    with db.connection(True) as conn:
-        conn.execute(
-            """INSERT INTO pr_tracks(
-               ws,router,task,source_run,publisher,sync_owner,repo,number,interval_minutes,next_due
-            ) VALUES ('workspace','main',?,?,?,?, 'octo/demo', 7, 15, 0)""",
-            (task["id"], run["id"], OWNER["id"], OWNER["id"]),
-        )
-    return task
 
 
 def _setup_github_mcp(db: Store, monkeypatch, client) -> tuple[str, str]:
@@ -926,79 +884,6 @@ async def test_reused_call_id_across_turns_preserves_batch_order(db):
     assert events == ["old", "old done", "a", "a done", "b", "b done"]
 
 
-async def test_retry_approved_pr_after_definite_rejection_releases_pub_lock(db, monkeypatch):
-    sent = []
-
-    class Client:
-        async def call_tool(self, name, args, **kwargs):
-            sent.append(name)
-            if len(sent) == 1:
-                httpx.Response(
-                    422, request=httpx.Request("POST", "https://stub.example")
-                ).raise_for_status()
-            return SimpleNamespace(isError=False, structuredContent={"ok": True})
-
-    aid, wire = _setup_github_mcp(db, monkeypatch, Client())
-    task = _new_task(db, aid)
-    first = db.claim()
-    db.finish(first, "completed", "Tracking")
-    db.enqueue(OWNER, "Review", "approved", thread=task["thread_id"])
-    with db.connection(True) as conn:
-        track = conn.execute(
-            """INSERT INTO pr_tracks(
-               ws,router,task,source_run,publisher,sync_owner,repo,number,interval_minutes,next_due
-            ) VALUES ('workspace','main',?,?,?,?, 'octo/demo', 7, 15, 0)""",
-            (task["id"], first["id"], OWNER["id"], OWNER["id"]),
-        ).lastrowid
-        seq, run = conn.execute("SELECT seq,run FROM messages ORDER BY seq DESC LIMIT 1").fetchone()
-        conn.execute(
-            "INSERT INTO pr_actions(message,track,state,destination,approver,run) VALUES (?,?,'approved','pr',?,?)",
-            (seq, track, OWNER["id"], run),
-        )
-        conn.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (run, seq))
-
-    def respond(req):
-        if json.loads(req.content)["messages"][-1]["role"] == "user":
-            return reply(instruction(wire, {"repo": "octo/demo", "number": 7}, "w"))
-        return reply({"content": "Done"})
-
-    await _step(db, respond)
-    result = _view(db, task)
-    assert result["can_rerun"] and len(sent) == 1
-    db.rerun(OWNER, task["id"], "again")
-    await _step(db, respond)
-    assert (len(sent), _view(db, task)["messages"][-1]["text"]) == (2, "Done")
-
-
-async def test_verify_survives_ask_user_on_routed_pr_thread(db):
-    task = _tracked_pr(db)
-    db.enqueue(
-        OWNER,
-        "Review https://github.com/octo/demo/pull/7\n/verify Cite evidence",
-        "new",
-        agent="general",
-    )
-    await _step(db, lambda _: reply(instruction("ask_user", {"text": "Where?"}, "q")))
-    db.enqueue(
-        OWNER,
-        "Shanghai",
-        "answer",
-        thread=task["thread_id"],
-        question=_view(db, task)["question_id"],
-    )
-    grades = []
-
-    def respond(req):
-        data = json.loads(req.content)
-        if data["messages"][0]["content"].startswith("You are a grader."):
-            grades.append(1)
-            return reply(_grader_verdict("satisfied", "OK", [{"name": "evidence", "passed": True}]))
-        return reply({"content": "Done"})
-
-    await _step(db, respond)
-    assert (_view(db, task)["status"], grades) == ("completed", [1])
-
-
 async def test_missing_usage_retains_estimated_input_budget(db):
     cap = 9000
     aid = _agent(db, "Writer", tools=["publish"], harness_limits={"max_input_tokens": cap})
@@ -1019,15 +904,6 @@ async def test_missing_usage_retains_estimated_input_budget(db):
     assert estimates and estimates[0] < cap
     assert len(estimates) == 1 and estimates[0] > cap / 2
     assert _view(db, task)["messages"][-1]["text"] == "run_input_budget"
-
-
-async def test_no_verify_pr_retry_is_idempotent_when_pr_thread_has_old_rubric(db):
-    task = _tracked_pr(db, "Track\n/verify Old")
-    prompt = "Review https://github.com/octo/demo/pull/7"
-    first = db.enqueue(OWNER, prompt, "new", agent="general")
-    assert first["id"] == task["id"]
-    second = db.enqueue(OWNER, prompt, "new", agent="general")
-    assert second["id"] == first["id"]
 
 
 async def test_normal_enqueue_reusing_rerun_request_id_returns_conflict(db):

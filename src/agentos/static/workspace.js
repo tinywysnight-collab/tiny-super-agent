@@ -1,12 +1,13 @@
-import { copy } from "./strings.js?v=76103cb2e1f9";
+import { copy } from "./strings.js?v=d54ee5c96e7f";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
-import { connectionPage, personalSettingsPage, reviewCard, threadConnections, trackingCards } from "./mcp.js?v=c00289c09fe1";
+import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
+import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
 let mcpServers = [];
+let channelState = { channels: [] };
 let discovery = {};
 let skillReleases = [];
-let syncConnected = false;
 
 const root = document.querySelector("#app");
 const notice = document.querySelector("#notice");
@@ -74,6 +75,7 @@ const iconPaths = {
   mail: "M3 5h18v14H3z M3 6l9 7 9-7",
   bubble: "M4 4h16v13h-9l-6 4v-4H4z",
   settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6 M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1",
+  alert: "M12 9v4 M12 17h.01 M10.3 3.9 1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0",
 };
 const icon = (name) =>
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
@@ -210,22 +212,25 @@ function messageBody(text, id, preview, latest = false, useMarkdown = preview) {
     esc(id) + '"' + (preview && latest ? ' data-latest' : '') + '>' + content + '</div>';
 }
 function githubMessage(d, m) {
-  // The sync service appends the source link after the original body.
-  const source = /\n(https:\/\/github\.com\/[^\s]+)$/.exec(m.text);
-  let text = source ? m.text.slice(0, source.index) : m.text;
-  const action = d.pr_actions?.find(item => item.message === m.seq);
-  const login = action && /^([^:\s]+): /.exec(text);
-  if (login) text = text.slice(login[0].length);
-  const commit = !action && / · ([\da-f]{40})$/i.exec(text);
-  if (commit) text = text.slice(0, commit.index);
-  const byline = messageByline(action ? login?.[1] || t("githubComment") : t("prUpdate"),
-    action ? "" : icon("pull"), t(action ? "sourceComment" : "sourceSync"), m.created, m.time_source);
-  const revision = commit ? ' <code title="' + esc(commit[1]) + '">' + esc(commit[1].slice(0, 7)) + '</code>' : "";
-  const link = source ? '<a class="source-link" href="' + esc(source[1]) + '" target="_blank" rel="noopener noreferrer">' +
-    t(action ? "viewComment" : "viewPr") + icon("externalLink") + '</a>' : "";
-  return '<article class="external ' + (action ? 'github-comment' : 'sync-event') + '">' + byline +
-    '<div class="message-body">' + linkedText(text) + revision + '</div>' + link +
-    reviewCard(action, t, esc, icon) + '</article>';
+  const raw = String(m.text || "");
+  const urlMatch = /^(?:URL:\s*)(https:\/\/github\.com\/[^\s]+)$/m.exec(raw) || /\n(https:\/\/github\.com\/[^\s]+)$/.exec(raw);
+  let text = urlMatch ? raw.replace(urlMatch[0], "").replace(/\n{3,}/g, "\n\n").trim() : raw;
+  const lines = text.split("\n");
+  const heading = lines[0] || t("prUpdate");
+  const isComment = /comment/i.test(heading);
+  const byline = messageByline(
+    isComment ? t("githubComment") : t("prUpdate"),
+    icon("pull"),
+    t("sourceChannel"),
+    m.created,
+    m.time_source,
+  );
+  const link = urlMatch
+    ? '<a class="source-link" href="' + esc(urlMatch[1]) + '" target="_blank" rel="noopener noreferrer">' +
+      t("viewOnGithub") + icon("externalLink") + "</a>"
+    : "";
+  return '<article class="external ' + (isComment ? "github-comment" : "sync-event") + '">' + byline +
+    '<div class="message-body">' + linkedText(text) + "</div>" + link + "</article>";
 }
 
 function threadMessage(d, m, failedReasons, question) {
@@ -1358,6 +1363,7 @@ function body() {
   if (["router", "start", "new-task"].includes(view)) {
     return routerBody(a);
   }
+  if (view === "channels") return channelPage({ state: channelState, agents, admin: user.admin, t, esc, icon });
   if (view === "skills") return skillPage(skillReleases, user.admin, t, esc, icon);
   if (view === "models") return modelPage(catalog, user.admin, t, esc, icon);
   if (view === "connections") return connectionPage({ servers: mcpServers, discovery, admin: user.admin, t, esc, icon, linkedText });
@@ -1365,7 +1371,6 @@ function body() {
     return personalSettingsPage({
       user,
       servers: mcpServers,
-      syncConnected,
       langHtml: lang("settings-locale"),
       t,
       esc,
@@ -1470,7 +1475,7 @@ function body() {
       (d.parent_thread_id
         ? '<a class="btn" href="#thread/' + esc(d.parent_thread_id) + '">' + icon('back') + t("parentThread") + '</a>'
         : '<a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>') +
-      title(d.title) + threadConnections(d, t, esc, icon) + trackingCards(d, t, esc, icon) +
+      title(d.title) + threadConnections(d, t, esc, icon) +
       '<p><strong id="thread-agent">' +
       (esc(agentName(d)) +
         (d.routing || d.routing_failed ? "" : " · v" + d.version)) +
@@ -1557,10 +1562,10 @@ function draw() {
       : view;
   const navGroups = [
     { key: "workspace", label: "navWorkspace", items: ["router", "tasks", "agents"] },
-    { key: "platform", label: "navPlatform", items: ["models", "connections", "skills", "plugins"] },
+    { key: "platform", label: "navPlatform", items: ["channels", "models", "connections", "skills", "plugins"] },
     { key: "personal", label: "navPersonal", items: ["settings"] },
   ];
-  const navIcons = { router: "chat", tasks: "threads", agents: "agent", skills: "file",
+  const navIcons = { router: "chat", tasks: "threads", agents: "agent", channels: "pull", skills: "file",
     models: "model", connections: "plug", plugins: "layout", settings: "settings" };
   const nav = navGroups
     .map(
@@ -1770,7 +1775,7 @@ async function load() {
   }
   loading = true;
   try {
-    const [aa, tt, cc, dd, meter, connections, skills, pluginData, syncState] = await Promise.all([
+    const [aa, tt, cc, dd, meter, connections, skills, pluginData, channelsData] = await Promise.all([
       api("agents"),
       api("tasks"),
       api("tools"),
@@ -1779,13 +1784,13 @@ async function load() {
       p === "connections" || p === "settings" ? api("mcp/servers") : [],
       /^(skills|agent|new|edit)(\/|$)/.test(p) ? api("skills") : [],
       p === "plugins" ? api("plugins") : null,
-      p === "settings" ? api("connections/github/sync") : null,
+      p === "channels" ? api("channels") : null,
     ]);
     if (n !== revision || p !== path() || !user) return;
     skillReleases = skills;
     mcpServers = connections;
     if (pluginData) releases = pluginData.releases;
-    if (syncState) syncConnected = Boolean(syncState.connected);
+    if (channelsData) channelState = channelsData;
     summary = meter;
     agents = aa;
     tasks = tt;
@@ -2099,18 +2104,6 @@ root.addEventListener("click", async (e) => {
     }
     return;
   }
-  const decision = e.target.closest("[data-review],[data-takeover]");
-  if (decision) {
-    decision.disabled = true;
-    try {
-      if (decision.dataset.takeover)
-        await api("pr-tracking/" + decision.dataset.takeover + "/takeover", "POST");
-      else await api("pr-actions/" + decision.dataset.message,"POST", {
-        action: decision.dataset.review, destination: decision.dataset.destination });
-      await load();
-    } catch (err) { report(err); } finally { decision.disabled = false; }
-    return;
-  }
   const control = e.target.closest("[data-mcp-action]");
   if (control) {
     const server = control.dataset.server, action = control.dataset.mcpAction;
@@ -2227,35 +2220,84 @@ root.addEventListener("click", async (e) => {
     form.elements.client_id.focus();
     return;
   }
-  const syncOpener = e.target.closest("[data-sync-settings]");
-  if (syncOpener) {
-    const dialog = document.querySelector("#sync-dialog");
+  const addOrCancelChannel = e.target.closest("[data-add-channel],[data-cancel-channel]");
+  if (addOrCancelChannel) {
+    const form = $("#channel-form"), toggle = $("[data-add-channel]");
+    const openingNew = e.target.closest("[data-add-channel]") && (form.hidden || form.dataset.editId);
+    form.hidden = !openingNew;
+    toggle?.setAttribute("aria-expanded", String(!form.hidden));
+    form.reset();
+    form.dataset.editId = "";
+    const heading = form.querySelector("[data-channel-form-title]");
+    const submitBtn = form.querySelector("[data-channel-submit]");
+    const tokenLabel = form.querySelector("[data-channel-token-label]");
+    if (heading) heading.textContent = t("addChannel");
+    if (submitBtn) submitBtn.innerHTML = icon("check") + t("addChannel");
+    if (tokenLabel) tokenLabel.textContent = t("channelPat");
+    if (form.elements.token) form.elements.token.required = true;
+    if (form.hidden) toggle?.focus();
+    else form.elements.name.focus();
+    return;
+  }
+  const editChannelBtn = e.target.closest("[data-edit-channel]");
+  if (editChannelBtn) {
+    const ch = (channelState.channels || []).find((x) => x.id === editChannelBtn.dataset.editChannel);
+    const form = $("#channel-form"), toggle = $("[data-add-channel]");
+    if (ch && form) {
+      form.reset();
+      form.dataset.editId = ch.id;
+      form.elements.name.value = ch.name || "";
+      form.elements.provider.value = ch.provider || "github";
+      form.elements.agent_id.value = ch.agent_id || "";
+      form.elements.trigger_handle.value = ch.trigger_handle || "agent";
+      form.elements.interval_seconds.value = String(ch.interval_seconds || 60);
+      form.elements.repositories.value = (ch.repositories || []).join("\n");
+      form.elements.ev_pr_mention.checked = (ch.events || []).includes("pr_mention");
+      form.elements.ev_issue_mention.checked = (ch.events || []).includes("issue_mention");
+      form.elements.enabled.checked = Boolean(ch.enabled);
+      form.elements.token.required = false;
+      const heading = form.querySelector("[data-channel-form-title]");
+      const submitBtn = form.querySelector("[data-channel-submit]");
+      const tokenLabel = form.querySelector("[data-channel-token-label]");
+      if (heading) heading.textContent = t("editChannel");
+      if (submitBtn) submitBtn.innerHTML = icon("check") + t("save");
+      if (tokenLabel) tokenLabel.textContent = t("replaceChannelPat");
+      form.hidden = false;
+      toggle?.setAttribute("aria-expanded", "true");
+      form.elements.name.focus();
+    }
+    return;
+  }
+  const toggleChannelBtn = e.target.closest("[data-toggle-channel]");
+  if (toggleChannelBtn) {
+    const ch = (channelState.channels || []).find((x) => x.id === toggleChannelBtn.dataset.toggleChannel);
+    if (!ch) return;
+    toggleChannelBtn.disabled = true;
     try {
-      const { connected } = await api("connections/github/sync");
-      dialog.innerHTML = '<form><div class="invite-heading"><h2 id="sync-title">' +
-        t("pollingSettings") + '</h2><button type="button" data-close aria-label="' +
-        t("close") + '" title="' + t("close") + '">' + icon("close") + '</button></div><p class="connection-state' + (connected ? ' connected' : '') + '">' +
-        t(connected ? "syncConnected" : "syncMissing") + '</p><label>' + t("syncToken") +
-        '<input type="password" required autocomplete="off" name="token"></label><label>' + t("syncRefresh") +
-        '<input type="password" name="refresh" autocomplete="off"></label><div class="dialog-actions">' +
-        (connected ? '<button type="button" data-disconnect>' + icon("unlink") + t("syncDisconnect") + '</button>' : "") +
-        '<button class="primary-action">' + icon("check") + t("syncSave") + '</button></div><p role="status"></p></form>';
-      dialog.querySelector("[data-close]").onclick = () => dialog.close();
-      const change = async (method) => {
-        try {
-          await api("connections/github/sync", method, method === "PUT" ?
-            { token: dialog.querySelector("[name=token]").value, refresh_token: dialog.querySelector("[name=refresh]").value || null } : undefined);
-          dialog.close();
-          if (path() === "settings") await load();
-        } catch (err) {
-          dialog.querySelector('[role="status"]').textContent = errorText(err.message);
-        }
-      };
-      dialog.querySelector("form").onsubmit = (event) => { event.preventDefault(); change("PUT"); };
-      if (connected) dialog.querySelector("[data-disconnect]").onclick = () => change("DELETE");
-      dialog.onclose = () => { dialog.replaceChildren(); syncOpener.focus(); };
-      dialog.showModal();
-    } catch (err) { report(err); }
+      await api("channels/" + encodeURIComponent(ch.id), "PUT", {
+        provider: ch.provider,
+        name: ch.name,
+        agent_id: ch.agent_id,
+        trigger_handle: ch.trigger_handle,
+        events: ch.events,
+        repositories: ch.repositories,
+        interval_seconds: ch.interval_seconds,
+        enabled: !ch.enabled,
+      });
+      await load();
+    } catch (err) { report(err); } finally { toggleChannelBtn.disabled = false; }
+    return;
+  }
+  const deleteChannelBtn = e.target.closest("[data-delete-channel]");
+  if (deleteChannelBtn) {
+    const id = deleteChannelBtn.dataset.deleteChannel;
+    if (!window.confirm(t("confirmDeleteChannel"))) return;
+    deleteChannelBtn.disabled = true;
+    try {
+      await api("channels/" + encodeURIComponent(id), "DELETE");
+      await load();
+    } catch (err) { report(err); } finally { deleteChannelBtn.disabled = false; }
+    return;
   }
   if (e.target.closest("#logout, #settings-logout")) {
     try {
@@ -2436,6 +2478,39 @@ root.addEventListener("submit", async (e) => {
       const bundle = await api(endpoint, "POST", file);
       if (publish) await load();
       else if (f.isConnected && picker.files[0] === file) preview.innerHTML = previewContents(bundle, t, esc, icon);
+      return;
+    }
+    if (f.id === "channel-form") {
+      const editId = f.dataset.editId || "";
+      const repositories = String(f.elements.repositories.value || "")
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const evs = [];
+      if (f.elements.ev_pr_mention.checked) evs.push("pr_mention");
+      if (f.elements.ev_issue_mention.checked) evs.push("issue_mention");
+      const payload = {
+        provider: f.elements.provider.value || "github",
+        name: f.elements.name.value,
+        agent_id: f.elements.agent_id.value,
+        trigger_handle: f.elements.trigger_handle.value,
+        events: evs,
+        repositories,
+        interval_seconds: Number(f.elements.interval_seconds.value || 60),
+        enabled: f.elements.enabled.checked,
+      };
+      const rawToken = String(f.elements.token.value || "").trim();
+      if (rawToken || !editId) payload.token = rawToken;
+      await api(
+        "channels" + (editId ? "/" + encodeURIComponent(editId) : ""),
+        editId ? "PUT" : "POST",
+        payload,
+      );
+      f.reset();
+      f.dataset.editId = "";
+      f.hidden = true;
+      $("[data-add-channel]")?.setAttribute("aria-expanded", "false");
+      await load();
       return;
     }
     if (f.id === "register-mcp") {
@@ -2626,7 +2701,7 @@ async function refreshShared() {
   const p = path(),
     n = revision;
   needsRefresh = false;
-  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit"].includes(p.split("/")[0])) return;
+  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit", "channels"].includes(p.split("/")[0])) return;
   refreshing = true;
   try {
     if ($("#definition")) {
@@ -2635,6 +2710,25 @@ async function refreshShared() {
         agents = latest;
         refreshDelegateChoices(latest);
       }
+      return;
+    }
+    if (p === "channels" && !$("#channel-form:not([hidden])")) {
+      const [latestAgents, rows, latestChannels] = await Promise.all([
+        api("agents"),
+        api("tasks"),
+        api("channels"),
+      ]);
+      if (!user || n !== revision || p !== path()) return;
+      if (
+        JSON.stringify(latestAgents) === JSON.stringify(agents) &&
+        JSON.stringify(rows) === JSON.stringify(tasks) &&
+        JSON.stringify(latestChannels) === JSON.stringify(channelState)
+      )
+        return;
+      agents = latestAgents;
+      tasks = rows;
+      channelState = latestChannels;
+      draw();
       return;
     }
     const [latestAgents, rows, threadDetail, meter] = await Promise.all([
@@ -2670,8 +2764,8 @@ async function refreshShared() {
 function endSession() {
   discovery = {};
   mcpServers = [];
+  channelState = { channels: [] };
   skillReleases = [];
-  syncConnected = false;
   lastInvitee = "";
   clearComposerSession();
   const previous = events;
@@ -2682,7 +2776,6 @@ function endSession() {
   releases = null;
   catalogDirty = false;
   inviteDialog.close();
-  document.querySelector("#sync-dialog")?.close();
   user = null;
   tasks = [];
   detail = null;

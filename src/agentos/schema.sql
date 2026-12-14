@@ -76,27 +76,41 @@ CREATE TABLE IF NOT EXISTS plugin_installs(
 CREATE TABLE IF NOT EXISTS plugin_tools(
     id TEXT PRIMARY KEY, digest TEXT NOT NULL REFERENCES plugin_wheels, definition TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS github_sync_connections(
-    ws TEXT NOT NULL REFERENCES workspaces, member TEXT NOT NULL REFERENCES users,
-    credential BLOB NOT NULL, PRIMARY KEY(ws,member)
+CREATE TABLE IF NOT EXISTS event_channels(
+    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces,
+    provider TEXT NOT NULL, name TEXT NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agents(id),
+    trigger_handle TEXT NOT NULL, events TEXT NOT NULL, repositories TEXT NOT NULL,
+    secret BLOB NOT NULL, secret_revision TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL CHECK(interval_seconds>0),
+    enabled INTEGER NOT NULL DEFAULT 1, error TEXT,
+    next_due REAL NOT NULL, last_sync REAL,
+    lease TEXT, lease_until REAL, created REAL NOT NULL,
+    UNIQUE(ws,name)
 );
-CREATE TABLE IF NOT EXISTS pr_tracks(
-    id INTEGER PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces,
-    router TEXT NOT NULL REFERENCES routers, task TEXT NOT NULL REFERENCES tasks,
-    source_run TEXT NOT NULL REFERENCES runs(id), publisher TEXT NOT NULL REFERENCES users,
-    sync_owner TEXT NOT NULL REFERENCES users, repo TEXT NOT NULL, number INTEGER NOT NULL,
-    interval_minutes INTEGER NOT NULL CHECK(interval_minutes>0), next_due REAL NOT NULL,
-    pause TEXT, lease TEXT, lease_until REAL, last_sync REAL,
-    UNIQUE(ws,router,repo,number)
+CREATE INDEX IF NOT EXISTS event_channels_due ON event_channels(enabled,error,next_due);
+CREATE TABLE IF NOT EXISTS channel_cursors(
+    channel TEXT NOT NULL REFERENCES event_channels(id) ON DELETE CASCADE,
+    repo TEXT NOT NULL, feed TEXT NOT NULL,
+    baseline_ts REAL NOT NULL, cursor_ts REAL NOT NULL,
+    PRIMARY KEY(channel,repo,feed)
 );
-CREATE INDEX IF NOT EXISTS pr_tracks_due ON pr_tracks(pause,next_due);
-CREATE TABLE IF NOT EXISTS pr_comment_cursors(
-    track INTEGER NOT NULL REFERENCES pr_tracks, feed TEXT NOT NULL,
-    updated_at REAL NOT NULL, PRIMARY KEY(track,feed)
+CREATE TABLE IF NOT EXISTS channel_threads(
+    ws TEXT NOT NULL REFERENCES workspaces, provider TEXT NOT NULL,
+    repo TEXT NOT NULL, item_number INTEGER NOT NULL, item_kind TEXT NOT NULL,
+    task TEXT UNIQUE NOT NULL REFERENCES tasks(id), created REAL NOT NULL,
+    PRIMARY KEY(ws,provider,repo,item_number)
 );
-CREATE TABLE IF NOT EXISTS pr_seen(
-    track INTEGER NOT NULL REFERENCES pr_tracks, identity TEXT NOT NULL, PRIMARY KEY(track,identity)
+CREATE TABLE IF NOT EXISTS channel_events(
+    ws TEXT NOT NULL REFERENCES workspaces, provider TEXT NOT NULL,
+    repo TEXT NOT NULL, event_key TEXT NOT NULL,
+    deferred_task TEXT REFERENCES tasks(id),
+    deferred_author TEXT REFERENCES users(id),
+    deferred_prompt TEXT, created REAL NOT NULL,
+    PRIMARY KEY(ws,provider,repo,event_key)
 );
+CREATE INDEX IF NOT EXISTS channel_events_deferred
+    ON channel_events(deferred_task,created) WHERE deferred_prompt IS NOT NULL;
 CREATE TABLE IF NOT EXISTS mcp_servers(
     id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
     url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
@@ -137,18 +151,7 @@ CREATE TABLE IF NOT EXISTS mcp_waits(
     server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users,
     invalidated INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS pr_actions(
-    message INTEGER PRIMARY KEY REFERENCES messages(seq),
-    track INTEGER NOT NULL REFERENCES pr_tracks, state TEXT NOT NULL,
-    destination TEXT, approver TEXT REFERENCES users, run TEXT REFERENCES runs(id)
-);
-CREATE TABLE IF NOT EXISTS pr_approval_runs(
-    run TEXT PRIMARY KEY REFERENCES runs(id), action INTEGER NOT NULL REFERENCES pr_actions(message)
-);
 CREATE TABLE IF NOT EXISTS mcp_catalog_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS pr_publications (
-    action INTEGER PRIMARY KEY REFERENCES pr_actions(message)
-);
 CREATE TABLE IF NOT EXISTS skill_releases (
     id TEXT PRIMARY KEY, ws TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL,
     description TEXT NOT NULL, digest TEXT NOT NULL, files TEXT NOT NULL,

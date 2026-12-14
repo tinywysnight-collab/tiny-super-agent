@@ -129,7 +129,7 @@ def binding(db: sqlite3.Connection, run: str, stage: str) -> Row:
 
 
 def provider(store: Store, revision: int) -> tuple[str, str | None]:
-    from .pr_tracking import _cipher
+    from .crypto import cipher as _cipher
 
     with store.connection() as db:
         row = one(
@@ -157,7 +157,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             return catalog(db, user["ws"])
 
     def save(user: Row, body: ConnectionInput, cid: str | None) -> Row:
-        from .pr_tracking import _cipher
+        from .crypto import cipher as _cipher
 
         window = body.context_window if body.context_window is not None else DEFAULT_CONTEXT_WINDOW
         base = body.base_url.rstrip("/")

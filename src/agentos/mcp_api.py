@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, SecretStr, StringConstraints
 
 from . import mcp_connections as mcp
 from . import mcp_oauth
-from .pr_tracking import _cipher
+from .crypto import cipher as _cipher
 from .store import Problem, Row, Store, one, uid
 
 ServerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]

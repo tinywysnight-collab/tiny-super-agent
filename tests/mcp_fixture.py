@@ -37,6 +37,15 @@ tokens = {
     for purpose in ("read", "sync", "write")
 }
 grants["alice-sync-refresh"] = "alice"
+channel_items: dict[str, list[dict]] = {}
+channel_issue_comments: dict[str, list[dict]] = {}
+channel_pull_comments: dict[str, list[dict]] = {}
+channel_control: dict[str, object] = {
+    "auth_tokens": {"pat-demo-valid"},
+    "force_status": None,
+    "retry_after": None,
+    "page_size": 100,
+}
 
 
 def clock():
@@ -83,6 +92,190 @@ async def change(request: Request):
         temp.write_text(str(value))
         temp.replace(clock_path)
     return RedirectResponse("/", 303)
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_since(raw: str) -> float:
+    if not raw:
+        return 0.0
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _check_channel_auth(request: Request) -> Response | None:
+    key = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    ledger.append({"user": key or None, "purpose": "channel_poll", "path": request.url.path})
+    force = channel_control.get("force_status")
+    if force == 429:
+        headers = {}
+        if channel_control.get("retry_after") is not None:
+            headers["Retry-After"] = str(channel_control["retry_after"])
+        headers["X-RateLimit-Remaining"] = "0"
+        return Response(status_code=429, headers=headers)
+    if force in (401, 403, 404, 500):
+        return Response(status_code=int(force))
+    allowed = channel_control.get("auth_tokens")
+    if isinstance(allowed, set) and key not in allowed and key not in tokens and key not in grants:
+        return Response(status_code=401)
+    if key in revoked:
+        return Response(status_code=401)
+    return None
+
+
+def _paginate_channel(request: Request, rows: list[dict]) -> JSONResponse:
+    page = max(1, int(request.query_params.get("page", "1")))
+    req_per = int(request.query_params.get("per_page", "100"))
+    per_page = min(req_per, int(channel_control.get("page_size") or 100))
+    start = (page - 1) * per_page
+    chunk = rows[start : start + per_page]
+    headers: dict[str, str] = {}
+    if start + per_page < len(rows):
+        base = str(request.url.replace_query_params(page=page + 1, per_page=per_page))
+        headers["Link"] = f'<{base}>; rel="next"'
+    return JSONResponse(chunk, headers=headers)
+
+
+@app.post("/fixture/channel/item")
+async def fixture_channel_item(request: Request):
+    data = await request.json()
+    repo = str(data["repo"]).lower()
+    number = int(data["number"])
+    now = clock()
+    created_ts = float(data.get("created_at", now))
+    updated_ts = float(data.get("updated_at", created_ts))
+    kind = str(data.get("kind", "pr"))
+    item = {
+        "number": number,
+        "title": str(data.get("title", f"Item #{number}")),
+        "body": str(data.get("body", "")),
+        "user": {"login": str(data.get("author", "gh-gb1"))},
+        "created_at": _iso(created_ts),
+        "updated_at": _iso(updated_ts),
+        "html_url": f"https://github.com/{repo}/{'pull' if kind == 'pr' else 'issues'}/{number}",
+    }
+    if kind == "pr":
+        item["pull_request"] = {"url": f"https://api.github.com/repos/{repo}/pulls/{number}"}
+    bucket = channel_items.setdefault(repo, [])
+    bucket[:] = [x for x in bucket if x["number"] != number]
+    bucket.append(item)
+    return item
+
+
+@app.post("/fixture/channel/comment")
+async def fixture_channel_comment(request: Request):
+    data = await request.json()
+    repo = str(data["repo"]).lower()
+    number = int(data["number"])
+    feed = str(data.get("feed", "issue_comments"))
+    now = clock()
+    created_ts = float(data.get("created_at", now))
+    updated_ts = float(data.get("updated_at", created_ts))
+    cid = int(data["id"])
+    kind = str(data.get("kind", "pr"))
+    entry = {
+        "id": cid,
+        "body": str(data.get("body", "")),
+        "user": {"login": str(data.get("author", "gh-gb2"))},
+        "created_at": _iso(created_ts),
+        "updated_at": _iso(updated_ts),
+        "html_url": f"https://github.com/{repo}/{'pull' if kind == 'pr' else 'issues'}/{number}#comment-{cid}",
+    }
+    if feed == "pull_comments":
+        entry["pull_request_url"] = f"https://api.github.com/repos/{repo}/pulls/{number}"
+        entry["path"] = str(data.get("path", "billing.py"))
+        entry["line"] = int(data.get("line", 42))
+        bucket = channel_pull_comments.setdefault(repo, [])
+    else:
+        entry["issue_url"] = f"https://api.github.com/repos/{repo}/issues/{number}"
+        bucket = channel_issue_comments.setdefault(repo, [])
+    bucket[:] = [x for x in bucket if x["id"] != cid]
+    bucket.append(entry)
+    return entry
+
+
+@app.post("/fixture/channel/state")
+async def fixture_channel_state(request: Request):
+    data = await request.json()
+    if "force_status" in data:
+        channel_control["force_status"] = data["force_status"]
+    if "retry_after" in data:
+        channel_control["retry_after"] = data["retry_after"]
+    if "page_size" in data:
+        channel_control["page_size"] = int(data["page_size"])
+    if "auth_tokens" in data:
+        channel_control["auth_tokens"] = set(data["auth_tokens"])
+    return {"ok": True}
+
+
+@app.get("/repos/{owner}/{repo}/issues/comments")
+def channel_list_issue_comments(request: Request, owner: str, repo: str):
+    err = _check_channel_auth(request)
+    if err is not None:
+        return err
+    key = f"{owner}/{repo}".lower()
+    since_ts = _parse_since(request.query_params.get("since", ""))
+    rows = [
+        c
+        for c in channel_issue_comments.get(key, [])
+        if _parse_since(c["updated_at"]) >= since_ts
+    ]
+    rows.sort(key=lambda c: (c["updated_at"], c["id"]))
+    return _paginate_channel(request, rows)
+
+
+@app.get("/repos/{owner}/{repo}/pulls/comments")
+def channel_list_pull_comments(request: Request, owner: str, repo: str):
+    err = _check_channel_auth(request)
+    if err is not None:
+        return err
+    key = f"{owner}/{repo}".lower()
+    since_ts = _parse_since(request.query_params.get("since", ""))
+    rows = [
+        c
+        for c in channel_pull_comments.get(key, [])
+        if _parse_since(c["updated_at"]) >= since_ts
+    ]
+    rows.sort(key=lambda c: (c["updated_at"], c["id"]))
+    return _paginate_channel(request, rows)
+
+
+@app.get("/repos/{owner}/{repo}/issues")
+def channel_list_issues(request: Request, owner: str, repo: str):
+    err = _check_channel_auth(request)
+    if err is not None:
+        return err
+    key = f"{owner}/{repo}".lower()
+    since_ts = _parse_since(request.query_params.get("since", ""))
+    rows = [
+        it
+        for it in channel_items.get(key, [])
+        if _parse_since(it["updated_at"]) >= since_ts
+    ]
+    rows.sort(key=lambda it: (it["updated_at"], it["number"]))
+    return _paginate_channel(request, rows)
+
+
+@app.get("/repos/{owner}/{repo}/issues/{number}")
+def channel_get_issue(request: Request, owner: str, repo: str, number: int):
+    err = _check_channel_auth(request)
+    if err is not None:
+        return err
+    key = f"{owner}/{repo}".lower()
+    for it in channel_items.get(key, []):
+        if it["number"] == number:
+            return it
+    return Response(status_code=404)
 
 
 @app.get("/repos/demo/billing/{feed}/{number}")
@@ -143,6 +336,12 @@ def reset():
     extra_tools.clear()
     writes.clear()
     merged.clear()
+    channel_items.clear()
+    channel_issue_comments.clear()
+    channel_pull_comments.clear()
+    channel_control.update(
+        {"auth_tokens": {"pat-demo-valid"}, "force_status": None, "retry_after": None, "page_size": 100}
+    )
     prefixes.update(east="E-", west="W-")
     permissions.update({17: {"alice"}, 18: {"alice", "bob", "sam"}})
     for number in titles:

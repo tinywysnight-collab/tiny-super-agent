@@ -71,7 +71,7 @@ _FILE_TOOLS: list[FsToolName] = [
     "glob",
     "grep",
 ]
-_FRAMEWORK_TOOLS = {*_FILE_TOOLS, "task", "write_todos", "track_pull_request"}
+_FRAMEWORK_TOOLS = {*_FILE_TOOLS, "task", "write_todos"}
 _RESERVED = {
     *_FRAMEWORK_TOOLS,
     "read_skill",
@@ -587,7 +587,6 @@ def build_graph(
     checkpointer: BaseCheckpointSaver[Any],
     framework_receipt: FrameworkReceipt,
     conversation: ConversationMiddleware | None = None,
-    track_pr: Callable[..., Awaitable[Row]] | None = None,
     saved_result: SavedResult | None = None,
     skill_mount: BackendProtocol | None = None,
     extra_routes: dict[str, BackendProtocol] | None = None,
@@ -599,30 +598,13 @@ def build_graph(
     on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None,
     completed_calls: set[tuple[str, str]] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
-    @tool
-    async def track_pull_request(
-        pr_url: str | None = None,
-        interval_minutes: int | None = None,
-    ) -> str:
-        """Start or update ongoing GitHub PR tracking when explicitly requested by the user.
-
-        For a new subscription supply the full GitHub pull request URL. For an interval
-        change in a thread tracking one PR, omit its URL. Supply a positive interval in
-        minutes only if the user specified it. Otherwise omit it to keep the current
-        schedule (one minute for new tracking). For a one-time read use a read tool.
-        A pause in the result means no polling until the user connects a Sync account.
-        """
-        if track_pr is None:
-            raise ValueError("tracking_unavailable")
-        return json.dumps(await track_pr(pr_url=pr_url, interval_minutes=interval_minutes))
-
     routes: dict[str, BackendProtocol] = dict(extra_routes or {})
     tools, permissions, sources, deferred_mcp = configure_agent_scope(
         scope="main",
         enabled=enabled,
         plugins=plugins,
         call=call,
-        base_tools=[ask_user, track_pull_request],
+        base_tools=[ask_user],
         routes=routes,
         skill_mount=skill_mount,
         completed_calls=completed_calls,

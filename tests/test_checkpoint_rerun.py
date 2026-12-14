@@ -251,7 +251,8 @@ async def test_rerun_blocks_uncertain_writes_and_enforces_membership(tmp_path):
         )
         assert denied.status_code == 404
 
-        # Invited non-approver on a failed PR-approval-scoped run receives 403; original approver succeeds and preserves pr_approval_runs.
+        # Pre-upgrade legacy pr_approval_runs reject rerun with 409 retired_pr_approval,
+        # while a normal follow-up message on the same thread succeeds cleanly.
         store.add_member("teammate", "team-pass")
         pr_task = store.enqueue(owner, "Track PR #7", "pr-init", agent="general")
         init_run = store.claim()
@@ -266,35 +267,26 @@ async def test_rerun_blocks_uncertain_writes_and_enforces_membership(tmp_path):
                 "SELECT seq FROM messages WHERE task=? ORDER BY seq DESC LIMIT 1",
                 (pr_task["id"],),
             ).fetchone()[0]
-            track_id = db.execute(
-                """INSERT INTO pr_tracks(
-                       ws,router,task,source_run,publisher,sync_owner,repo,number,interval_minutes,next_due
-                   ) VALUES ('workspace','main',?,?,?,?, 'octo/demo', 7, 15, 0)""",
-                (pr_task["id"], init_run["id"], owner["id"], owner["id"]),
-            ).lastrowid
             db.execute(
-                """INSERT INTO pr_actions(message,track,state,destination,approver,run)
-                   VALUES (?,?,'approved','thread',?,?)""",
-                (msg_seq, track_id, owner["id"], approved_run["id"]),
+                """CREATE TABLE IF NOT EXISTS pr_approval_runs(
+                       run TEXT PRIMARY KEY REFERENCES runs(id), action INTEGER NOT NULL
+                   )"""
             )
             db.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (approved_run["id"], msg_seq))
         store.finish(approved_run, "failed", "model_http_503")
 
-        api.post(
-            "/api/login", json={"username": "teammate", "password": "team-pass"}
-        ).raise_for_status()
-        non_approver = api.post(
-            f"/api/tasks/{pr_run_task['id']}/rerun", json={"request_id": "teammate-rerun"}
-        )
-        assert non_approver.status_code == 403
-        assert non_approver.json() == {"error": "access_denied"}
-
         login(api)
-        approver_rerun = api.post(
+        detail = api.get(f"/api/threads/{pr_task['thread_id']}").json()
+        assert detail["can_rerun"] is False
+        assert detail["rerun_blocked_reason"] == "retired_pr_approval"
+        blocked = api.post(
             f"/api/tasks/{pr_run_task['id']}/rerun", json={"request_id": "owner-pr-rerun"}
         )
-        assert approver_rerun.status_code == 200
-        claimed_rerun = store.claim()
-        assert claimed_rerun is not None and claimed_rerun["mode"] == "rerun"
-        assert claimed_rerun["approval_scope"] is not None
-        assert claimed_rerun["approval_scope"]["approver"] == owner["id"]
+        assert blocked.status_code == 409
+        assert blocked.json() == {"error": "retired_pr_approval"}
+
+        follow_up = api.post(
+            f"/api/threads/{pr_task['thread_id']}/messages",
+            json={"text": "Continue normal chat", "request_id": "normal-after-retired"},
+        )
+        assert follow_up.status_code == 200

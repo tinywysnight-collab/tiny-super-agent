@@ -38,14 +38,59 @@ def measure(
     db: sqlite3.Connection,
     *,
     workspace_member: tuple[str, str] | None = None,
+    channel_scope: tuple[bool, tuple[str, ...]] | None = None,
     task: str | None = None,
     include_children: bool = False,
 ) -> Usage:
     if (workspace_member is None) == (task is None):
         raise ValueError("Exactly one usage scope is required")
     if workspace_member is not None:
-        scope = "r.ws=? AND r.task IN (SELECT task FROM effective_task_members WHERE member=?)"
-        args: tuple[str | None, ...] = workspace_member
+        ws_id, member_id = workspace_member
+        if channel_scope is None:
+            scope = "r.ws=? AND r.task IN (SELECT task FROM effective_task_members WHERE member=?)"
+            args: tuple[object, ...] = (ws_id, member_id)
+        else:
+            is_admin, allowed_repos = channel_scope
+            if allowed_repos:
+                placeholders = ",".join("?" for _ in allowed_repos)
+                repo_pred = f"ct.repo IN ({placeholders})"
+                repo_args: tuple[object, ...] = allowed_repos
+            else:
+                repo_pred = "0"
+                repo_args = ()
+            admin_flag = 1 if is_admin else 0
+            scope = (
+                "r.ws=? AND ("
+                "(r.task IN (SELECT task FROM effective_task_members WHERE member=?) "
+                "AND r.task NOT IN (SELECT task FROM channel_threads) "
+                "AND r.task NOT IN ("
+                "SELECT l.child_task FROM delegation_links l "
+                "JOIN channel_threads ct ON ct.task=l.parent_task"
+                ")) "
+                "OR r.task IN ("
+                "SELECT t.id FROM tasks t JOIN channel_threads ct ON ct.task=t.id "
+                f"WHERE t.ws=? AND (? OR t.owner=? OR {repo_pred})"
+                ") "
+                "OR r.task IN ("
+                "SELECT l.child_task FROM delegation_links l "
+                "JOIN tasks t ON t.id=l.parent_task "
+                "JOIN channel_threads ct ON ct.task=t.id "
+                f"WHERE t.ws=? AND (? OR t.owner=? OR {repo_pred})"
+                ")"
+                ")"
+            )
+            args = (
+                ws_id,
+                member_id,
+                ws_id,
+                admin_flag,
+                member_id,
+                *repo_args,
+                ws_id,
+                admin_flag,
+                member_id,
+                *repo_args,
+            )
     elif include_children:
         scope = (
             "(r.task=? OR r.task IN (SELECT child_task FROM delegation_links WHERE parent_task=?))"

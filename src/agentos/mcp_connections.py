@@ -19,7 +19,7 @@ from langgraph.errors import GraphBubbleUp
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
-from .pr_tracking import _cipher
+from .crypto import cipher as _cipher
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
 
 RPC_TIMEOUT = timedelta(seconds=30)
@@ -596,13 +596,6 @@ async def invoke(
     if entry["id"] not in run["tools"] or not entry["active"]:
         raise Problem(403, "invalid_tool", definite=True)
     srv = await asyncio.to_thread(_live_invocation_server, store, run["ws"], entry)
-    approval = run.get("approval_scope")
-    if (
-        approval
-        and entry["name"] in {"add_issue_comment", "post_comment"}
-        and credential_scope(srv["auth"]) != "personal"
-    ):
-        raise Problem(403, "mcp_personal_execution_required", definite=True)
     member = mcp_execution_member(run)
     pool_member = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
     snapshot = server_fingerprint(srv)
@@ -613,29 +606,12 @@ async def invoke(
     else:
         token, revision = await token_with_revision(store, srv, member, expected=snapshot)
     meta = {"io.superagent/idempotency-key": idempotency_key} if idempotency_key else None
-    pub_action: int | None = None
     try:
         async with execution_client(store, run, srv, pool_member, revision, token) as client:
             if before_call is not None:
                 cached = await before_call()
                 if cached is not None:
                     return cached[1]
-            if approval and entry["name"] in {"add_issue_comment", "post_comment"}:
-                action_id = int(approval["message"])
-
-                def reserve_pub() -> None:
-                    with store.connection(True) as db:
-                        if (
-                            not store._holds_lease(db, run)
-                            or not db.execute(
-                                "INSERT OR IGNORE INTO pr_publications VALUES (?)",
-                                (action_id,),
-                            ).rowcount
-                        ):
-                            raise Problem(409, "action_already_handled")
-
-                await asyncio.to_thread(reserve_pub)
-                pub_action = action_id
             reply = await client.call_tool(
                 entry["name"],
                 args,
@@ -643,17 +619,6 @@ async def invoke(
                 meta=meta,
             )
     except Problem as exc:
-        if pub_action is not None and exc.definite and exc.code in {
-            "mcp_connection_required",
-            "mcp_access_denied",
-            "mcp_http_400",
-            "mcp_http_422",
-        }:
-            def release_pub() -> None:
-                with store.connection(True) as db:
-                    db.execute("DELETE FROM pr_publications WHERE action=?", (pub_action,))
-
-            await asyncio.to_thread(release_pub)
         if exc.code == "mcp_connection_required":
             if srv["auth"] == "workspace_bearer":
                 raise Problem(502, "mcp_shared_auth_failed", definite=True) from exc
