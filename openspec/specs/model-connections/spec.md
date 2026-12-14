@@ -8,7 +8,7 @@ Workspace model connections let several OpenAI-compatible services coexist and g
 
 ### Requirement: Manage workspace model connections
 
-The platform SHALL let the workspace administrator configure named connections with a base URL, model identifier and optional server-side credential and choose one workspace default. Members who may configure Agents SHALL be able to select workspace connections by name. Stored credentials MUST remain outside browser responses, logs and usage receipts.
+The platform SHALL let workspace administrators configure named connections (base URL, model identifier, `context_window`, optional rates, optional server-side credential) and select one workspace default. All workspace members SHALL be able to view the Models page read-only, while creation and modification SHALL be restricted to administrators. Stored credentials MUST remain outside browser responses, logs and usage receipts.
 
 #### Scenario: Configure two services concurrently
 
@@ -17,8 +17,8 @@ The platform SHALL let the workspace administrator configure named connections w
 
 #### Scenario: A member opens the configuration
 
-- **WHEN** a regular Agent author lists the choices and attempts to modify a workspace connection through the API
-- **THEN** the author can select an existing connection, receives no stored credential and the modification is rejected.
+- **WHEN** an ordinary non-administrator member opens the Models page in the web interface or attempts to create or modify a workspace connection through the API
+- **THEN** the Models page displays the configured connections read-only without edit forms, add controls, or stored credentials, and direct `POST` or `PUT` mutation requests are rejected with HTTP 403 (`access_denied`).
 
 #### Scenario: Upgrade an environment-configured workspace
 

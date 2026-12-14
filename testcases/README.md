@@ -10,6 +10,7 @@ None.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| separate-admin-and-personal-settings | [Separate admin governance and Personal Settings](separate-admin-and-personal-settings.md) | `admin` vs `plugin_admin` roles, grouped navigation, read-only member views, `workspace_bearer` MCP, TOCTOU protection, receipt snapshots and `#settings` |
 | slim-native-deep-agent | [Slim native Deep Agents runtime](slim-native-deep-agent.md) | Streaming reasoning, atomic budgets, isolated `/skills/` and `/mcp-tools/` mounts, in-process subagents, `/verify` rubric, 3-way write safety, Markdown and checkpoint rerun |
 | configure-reasoning-and-api-compatibility | [Reasoning and API compatibility](configure-reasoning-and-api-compatibility.md) | Agent defaults, per-turn effort, provider rejection and bilingual drafts |
 | refine-workspace-ui | [Workspace controls and identity](refine-workspace-ui.md) | Accessible actions, shared conversation colors, model selection and localized activity |

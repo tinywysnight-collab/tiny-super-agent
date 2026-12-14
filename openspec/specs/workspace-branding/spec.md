@@ -267,23 +267,23 @@ While a run is in flight, the thread run line, the task row, the Agent card and 
 
 ### Requirement: Keep the account menu provider-neutral
 
-The account menu SHALL NOT contain an action bound to one provider. Connection management SHALL be reached through a single generic Connections entry that opens the connections page. The menu SHALL present the language selector, the Connections entry and sign-out as distinct tiers with the shared control gap.
+The account menu SHALL NOT contain an action bound to one provider. Personal preferences and personal credential management SHALL be reached through a generic Personal Settings entry (`#settings`) alongside the language selector and sign-out action, presented as distinct tiers with the shared control gap.
 
 #### Scenario: A workspace with no GitHub connection
 
 - **WHEN** a user opens the account menu in a workspace that has no GitHub connection configured
-- **THEN** no GitHub-specific action is shown, and the Connections entry still opens the connections page
+- **THEN** no GitHub-specific action is shown, and activating Personal Settings opens `#settings`
 
 #### Scenario: Manage interim polling from Connections
 
-- **WHEN** a member opens Connections to manage GitHub tracking
-- **THEN** the existing polling credential remains reachable separately from GitHub MCP execution access
-- **AND** the account menu remains provider-neutral throughout the transition to webhook event delivery
+- **WHEN** a member opens Personal Settings (`#settings`) to manage personal connections and GitHub tracking
+- **THEN** personal-level MCP connections (`bearer` and `oauth`) and the interim GitHub Sync polling credential remain reachable separately from one another without mixing into the Platform MCP Servers catalog
+- **AND** the account menu remains provider-neutral
 
 #### Scenario: The menu tiers are distinct
 
 - **WHEN** a user opens the account menu
-- **THEN** the language selector, Connections and sign-out are visually distinct, separated by the shared gap, and each action has a visible control boundary
+- **THEN** the language selector, Personal Settings, and sign-out are visually distinct, separated by the shared gap, and each action has a visible control boundary
 
 ### Requirement: Present a dialog with one primary action
 
@@ -359,3 +359,12 @@ The Agent editor SHALL submit only supported definition fields when a member cha
 
 - **WHEN** a member switches an existing Agent to another model connection or restores the workspace default while the API exposes the original Agent definition fields
 - **THEN** saving succeeds, reopening the editor shows the selected model, and unrelated settings are preserved.
+
+### Requirement: Group sidebar navigation into Workspace, Platform, and Personal sections
+
+The signed-in sidebar SHALL organize navigation links into three localized sections visible to all authenticated members: **Workspace** (Conductor, Tasks, Agents), **Platform** (Models, MCP Servers, Skills, Plugins), and **Personal** (Personal Settings). The Personal Settings page (`#settings`) SHALL provide interface language selection, personal-level MCP credential management, interim GitHub Sync polling settings, and account identity with sign-out.
+
+#### Scenario: Navigate grouped sections as an ordinary member or administrator
+
+- **WHEN** an ordinary member or an administrator signs in and views the sidebar in English or Simplified Chinese
+- **THEN** both accounts see the localized **Workspace**, **Platform**, and **Personal** navigation groups in the same order, can open every Platform page (read-only for ordinary members; editable for workspace administrators on Agents, Models, MCP Servers, and Skills, and editable for `plugin_admin` on Plugins), and can open **Personal Settings** to change language or manage their own personal MCP connections.

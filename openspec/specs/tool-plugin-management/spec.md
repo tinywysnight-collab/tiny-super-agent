@@ -8,7 +8,7 @@ Operators can distribute a trusted Python tool package once to the entire Worker
 
 ### Requirement: Plugin administrator uploads tool packages
 
-In the first VM or local-process release, one configured existing account MUST be able to upload Python wheels, inspect per-Worker installs and retry failures on the tool management page. Each target Worker automatically fetches the same wheel, installs it in its plugin environment and loads it while the API and Workers stay running. The server authorizes management operations by the signed-in identity. The management UI supports English and Simplified Chinese.
+The configured `AGENTOS_PLUGIN_ADMIN` account MUST be able to upload Python wheels, inspect per-Worker installs, and retry failures on the Plugins page, while all workspace members SHALL be able to view published plugin summaries read-only without Worker diagnostics or upload/retry controls. Target Workers fetch, install, and load uploaded wheels without restarting. Management mutations require `plugin_admin` authorization, localized in English and Simplified Chinese.
 
 #### Scenario: Upload once and see the deployment targets
 
@@ -17,8 +17,8 @@ In the first VM or local-process release, one configured existing account MUST b
 
 #### Scenario: An ordinary account requests administrative operations directly
 
-- **WHEN** an ordinary signed-in account opens the workspace or directly requests a package upload, installation diagnostics or an installation retry
-- **THEN** the workspace hides the management entry point and the server rejects those administrative requests, leaving packages, installation tasks and the tool catalog unchanged. The account can still select published tools.
+- **WHEN** an ordinary signed-in account (`plugin_admin=false`) opens the Plugins page or directly requests a package upload or an installation retry
+- **THEN** the Plugins page renders a read-only summary of plugin releases without upload or retry controls or raw Worker error strings, and the server rejects `POST /api/plugins` and `POST /api/plugins/{digest}/retry/{worker_id}` with HTTP 403 (`access_denied`), leaving packages, installation tasks and the tool catalog unchanged.
 
 ### Requirement: Publish when all target Workers are ready
 

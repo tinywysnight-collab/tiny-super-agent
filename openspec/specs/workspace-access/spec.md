@@ -12,8 +12,8 @@ The platform MUST provide a provisioned account and workspace and allow independ
 
 #### Scenario: Enter the workspace with the provisioned account
 
-- **WHEN** the user submits valid credentials
-- **THEN** the user enters the workspace, sees the provisioned general-purpose Agent and can create an Agent.
+- **WHEN** the user submits valid credentials for a workspace administrator account
+- **THEN** the administrator enters the workspace, sees the provisioned general-purpose Agent and can create or edit Agents, while an ordinary non-administrator member entering the workspace can view and start conversations with Agents without permission to create or edit them.
 
 #### Scenario: Invalid credentials and a signed-out session
 
@@ -85,3 +85,17 @@ The workspace MUST show participants the members of the thread they have open, i
 
 - **WHEN** the user opens a thread they can access on a narrow-screen device
 - **THEN** the creator and members are available in the current conversation through the Task threads button on phones and directly on wider screens. The creator can invite colleagues from the same member section.
+
+### Requirement: Separate workspace administrator authority from member read-only visibility
+
+Authenticated sessions SHALL expose `admin` alongside `plugin_admin` on `/api/login` and `/api/me`: the provisioned workspace `owner` (`id="owner"`) and any configured `AGENTOS_PLUGIN_ADMIN` account SHALL hold `admin=true`, while only the explicit `AGENTOS_PLUGIN_ADMIN` account holds `plugin_admin=true`. All members SHALL view Agents, Models, MCP Servers, Skills, and Plugins read-only without secret disclosure; mutations require `admin` (or `plugin_admin` for wheel packages).
+
+#### Scenario: Ordinary member inspects platform configuration read-only
+
+- **WHEN** an ordinary workspace member (`admin=false`, `plugin_admin=false`) signs in and opens Agents, Models, MCP Servers, Skills, or Plugins, or submits a direct `POST`, `PUT`, `PATCH`, or `DELETE` request to mutate any of those resources
+- **THEN** every read endpoint and view renders the workspace's configured items without exposing API keys, OAuth client secrets, shared tokens, or raw Worker plugin diagnostics, hides creation and edit controls, and rejects every mutation request with HTTP 403 (`access_denied`).
+
+#### Scenario: Provisioned owner retains workspace admin authority while wheel upload stays gated on plugin_admin
+
+- **WHEN** a workspace runs with `AGENTOS_PLUGIN_ADMIN` unset or pointing to another developer account
+- **THEN** the provisioned `owner` retains `admin: true` (able to manage Agents, Models, MCP Servers, and Skills) with `plugin_admin: false` (`403` on Python wheel uploads/retries), any account matching `AGENTOS_PLUGIN_ADMIN` receives both `admin: true` and `plugin_admin: true`, and all other members receive `admin: false, plugin_admin: false`.
