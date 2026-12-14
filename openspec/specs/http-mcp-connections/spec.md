@@ -53,54 +53,6 @@ An authenticated thread member without a personal GitHub connection SHALL be off
 - **WHEN** the member selects “Connect GitHub” from a thread or from Personal Settings (`#settings`), or cancels/fails an OAuth attempt
 - **THEN** completing authorization from a thread returns the browser to the original `#thread/<id>` with the connected account and a disconnect action (and an unusable authorization offers “Reconnect GitHub”), completing or canceling authorization from Personal Settings returns to `#settings` instead of `#connections`, and opening a thread with only `workspace_bearer` or `anonymous` GitHub tools triggers no personal entry prompt.
 
-### Requirement: Configure credentials by purpose
-
-Each member SHALL configure, replace, and disconnect their own Sync and personal Execution credentials independently. Background PR reads SHALL use only the selected Sync connection. Approved PR tasks SHALL authenticate personal-level servers with the approver's Execution connection (and require personal Execution auth for external PR comment publication), while allowing Agent-granted `workspace_bearer` tools for reads and thread-only reviews.
-
-#### Scenario: One member supplies two tokens
-
-- **WHEN** a member configures a repository read token for Sync and a second token for Execution
-- **THEN** each activity uses its designated connection. Revoking either token does not grant access through the other. Posting an ordinary workspace task or viewing published content requires only the applicable workspace permission.
-
-### Requirement: Poll a tracked pull request into its thread
-
-Publishing a tracking task SHALL trigger an immediate read using the publisher's Sync connection, then recurring reads at the stored interval subject to provider rate limits. Every Agent SHALL receive the built-in tracking tool outside the configurable business tool catalog. An omitted interval SHALL default to one minute on creation and preserve the saved value on subsequent calls.
-
-#### Scenario: Manage a tracking interval from the original conversation
-
-- **WHEN** a publisher asks a general Agent to track a PR and later asks for updates every ten minutes in that thread
-- **THEN** the first sync is due immediately and the initial interval is one minute. The second request changes the original schedule to ten minutes. Asking to continue tracking keeps ten minutes. Only the publisher or current Sync owner can change the interval.
-- **AND** new commits and comments appear once in the corresponding thread with their source. An unchanged poll adds no message or model call. The schedule survives a Worker replacement. Issue-comment and inline-review-comment feeds resume from independent persisted update timestamps. The Worker commits both positions with the complete poll batch.
-
-### Requirement: Recover a paused tracking task
-
-An unusable Sync credential SHALL pause affected tracking and publish a recovery card with the last successful sync time. Any current thread member SHALL be able to offer their own Sync connection for that task. Successful takeover requires read access to the exact tracked PR.
-
-#### Scenario: Resume from the last successful sync
-
-- **WHEN** the Sync credential can be renewed silently
-- **THEN** polling continues with the renewed grant, the same sync owner and the same schedule.
-- **WHEN** renewal is unavailable or access to this PR is lost
-- **THEN** the task shows the reason and a recovery action. Failed access checks leave the card open. Of two concurrent qualified members only one takes over.
-- **AND** the winner triggers immediate catch-up from the last successful position, publishes still-available updates once and resumes the saved polling interval. The change is confined to this tracking task. Published history, original authorship and Execution connections are preserved.
-
-### Requirement: Approve work requested by an external comment
-
-Ordinary comments SHALL sync as conversation entries. An explicit Agent mention or a member selecting an ordinary comment for Agent work SHALL produce a pending action card. Only a current member authorized to dispatch the specified Agent SHALL approve execution. External authors need no linked workspace identity.
-
-#### Scenario: Approve or ignore the proposed action
-
-- **WHEN** a tracked comment asks the Agent to review a diff
-- **THEN** members see the source comment, proposed action, target PR and result destination. No Agent work is dispatched until approval. Ignoring ends the request.
-- **WHEN** an eligible member approves
-- **THEN** the Agent runs once as that approver. Personal-level MCP calls use that approver's Execution authorization (prompting that member to connect if missing), while Agent-bound `workspace_bearer` read tools may read the approved target PR. Two simultaneous approvals cannot create two runs. Publishing externally to the PR requires explicit approval of that destination, the approver's personal Execution connection, and provider write permission. Approval for a thread-only review does not authorize an external write.
-
-#### Scenario: A teammate clarifies an approved review
-
-- **WHEN** a member approves a review and a different thread member answers the Agent's clarification
-- **THEN** the thread attributes the answer to its author. Personal-level Execution calls and any approved external PR publication continue with the original approver's Execution connection and the approved destination.
-- **AND** if that personal Execution connection is required and unavailable, the review waits for the original approver to reconnect. Resuming on another Worker preserves the same approval.
-
 ### Requirement: Resume authorized work on any Worker
 
 A protected call awaiting personal authorization SHALL release its Worker and preserve its initiating user, task, tool and original thread. Only that user's authorization for the intended server may resume that operation.
@@ -118,14 +70,13 @@ A protected call awaiting personal authorization SHALL release its Worker and pr
 
 ### Requirement: Identify thread senders and preview assistant replies
 
-Thread messages SHALL prominently identify the member, responding Agent or external author, with a decorative avatar and secondary timestamp. GitHub comments SHALL show the login and a GitHub source badge. PR and commit updates SHALL have a distinct localized PR update label.
+Thread messages SHALL prominently identify the member, responding Agent, or external GitHub author, with a decorative avatar and secondary timestamp. Channel-ingested GitHub PR/Issue cards and comments SHALL show the GitHub login, a GitHub source badge, and a labeled source link.
 
 #### Scenario: Scan a conversation and expand a reply
 
-- **WHEN** a member opens a thread containing comments, updates and assistant replies
-- **THEN** the member can distinguish each sender in either locale, including on previously synchronized messages.
-- **AND** automatic PR updates are styled as compact sync events. Imported comments show their original author and a distinct comment label. A recognized source URL is presented as a labeled link. A comment can offer “Request agent review” to create an approval card. The two approval destinations have distinct visible labels and icons, and Ignore has an accessible name in both languages.
-- **AND** the latest thread message starts fully expanded. Earlier assistant replies exceeding three rendered lines start collapsed to three lines. A new message updates these defaults, preserving explicit user choices. Long replies have a keyboard-operable expand and collapse control. Short replies are fully visible. The state is independent per message and survives live updates and language changes in the open thread. Question and approval controls remain available.
+- **WHEN** a member opens a thread containing Channel-ingested GitHub PR/Issue summaries, external comments, and assistant replies
+- **THEN** the member can distinguish each sender in either locale, including external GitHub PR/Issue summary cards and comments with their original author login and labeled source URL.
+- **AND** the latest thread message starts fully expanded. Earlier assistant replies exceeding three rendered lines start collapsed to three lines. A new message updates these defaults, preserving explicit user choices. Long replies have a keyboard-operable expand and collapse control. Short replies are fully visible. The state is independent per message and survives live updates and language changes in the open thread. Question controls remain available.
 
 #### Scenario: Read a delegated reply in the parent thread
 
@@ -155,7 +106,7 @@ The workspace SHALL retain optional server usage instructions from successful MC
 
 ### Requirement: Manage connections from a responsive server list
 
-The Platform MCP Servers page SHALL show each server's identity, endpoint, `credential_scope` (`system` or `personal`), authentication mode, readiness, and active tool count to all members, while restricting registration, editing, deletion, and discovery controls to administrators. Personal MCP credentials and personal GitHub Sync settings SHALL live on Personal Settings (`#settings`), usable in English and Simplified Chinese at desktop and phone widths.
+The Platform MCP Servers page SHALL show each server's identity, endpoint, `credential_scope` (`system` or `personal`), authentication mode, readiness, and active tool count to all members, while restricting registration, editing, deletion, and discovery controls to administrators. Personal MCP credentials SHALL live on Personal Settings (`#settings`), usable in English and Simplified Chinese at desktop and phone widths.
 
 #### Scenario: Register a server from the list
 
@@ -235,12 +186,12 @@ Before dispatching any non-read-only business tool, the Worker SHALL persist an 
 
 ### Requirement: Configure system-level shared bearer MCP credentials
 
-Administrators SHALL be able to register `auth="workspace_bearer"` (`credential_scope="system"`) MCP servers with a Fernet-encrypted workspace token. All members and Workers SHALL invoke Agent-enabled tools using that shared token without per-member setup (while external PR comment publication still requires the approver's personal Execution connection). Missing, corrupt, or 401 shared tokens SHALL fail with distinct admin-action errors without personal waits.
+Administrators SHALL be able to register `auth="workspace_bearer"` (`credential_scope="system"`) MCP servers with a Fernet-encrypted workspace token. All members, Channel-dispatched tasks, and Workers SHALL invoke Agent-enabled tools using that shared token without per-member setup. Missing, corrupt, or 401 shared tokens SHALL fail with distinct admin-action errors without personal waits.
 
 #### Scenario: Register and execute a system-level shared MCP server across ordinary and approved runs
 
-- **WHEN** an administrator registers a `workspace_bearer` server with a shared token, refreshes discovery, and enables tools on an Agent, an ordinary member runs a task, and an approver approves an external PR review publication
-- **THEN** ordinary tasks and approved PR diff reads execute with the encrypted workspace token without personal prompts (`credential_scope: "system"`, `connected: true`, zero secret disclosure), while the actual external PR comment publication step uses the approver's personal Execution connection (or fails closed with `mcp_personal_execution_required` if attempted through `workspace_bearer`).
+- **WHEN** an administrator registers a `workspace_bearer` server with a shared token, refreshes discovery, and enables tools on an Agent, and an ordinary member or a mapped GitHub Channel `@mention` event runs a task on that Agent
+- **THEN** both ordinary workspace tasks and Channel-dispatched PR/Issue runs execute the Agent's enabled tools with the encrypted workspace token without personal prompts (`credential_scope: "system"`, `connected: true`, zero secret disclosure), while the Channel subsystem itself performs no automatic outbound GitHub comment publication.
 
 #### Scenario: Fail cleanly on missing, corrupt, or unauthorized shared credentials
 

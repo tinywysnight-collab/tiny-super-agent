@@ -10,6 +10,7 @@ No published casebooks are awaiting archive.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| add-github-polling-channel | [GitHub polling channels](add-github-polling-channel.md) | GPC-01 to GPC-05, read-only GitHub polling channels, YAML identity/role mapping, canonical PR/Issue threads, sequential `@mention` deferral and retired personal PR Sync |
 | add-github-review-mcp | [GitHub Review MCP](add-github-review-mcp.md) | GRM-01 to GRM-10, stateless PAT passthrough, strict schema validation, serialized-budget pagination, pinned-blob cache isolation, snapshot drift detection and AgentOS integration |
 | separate-admin-and-personal-settings | [Separate admin governance and Personal Settings](separate-admin-and-personal-settings.md) | `admin` vs `plugin_admin` roles, grouped navigation, read-only member views, `workspace_bearer` MCP, TOCTOU protection, receipt snapshots and `#settings` |
 | slim-native-deep-agent | [Slim native Deep Agents runtime](slim-native-deep-agent.md) | Streaming reasoning, atomic budgets, isolated `/skills/` and `/mcp-tools/` mounts, in-process subagents, `/verify` rubric, 3-way write safety, Markdown and checkpoint rerun |
