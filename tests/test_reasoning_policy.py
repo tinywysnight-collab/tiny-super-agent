@@ -8,10 +8,10 @@ from agentos.store import Settings, Store
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(pg_dsn, monkeypatch):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
         login(api)

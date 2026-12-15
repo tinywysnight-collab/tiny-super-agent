@@ -7,8 +7,8 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-def test_versioned_delegate_configuration_through_api(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.db", password="testing"))
+def test_versioned_delegate_configuration_through_api(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
@@ -41,12 +41,12 @@ def test_versioned_delegate_configuration_through_api(tmp_path):
 
 
 @pytest.mark.parametrize("selection", [["external"], ["general", "external"]])
-def test_disallow_cross_workspace_selection(tmp_path, selection):
-    store = Store(Settings(tmp_path / "workspace.db", password="testing"))
+def test_disallow_cross_workspace_selection(pg_dsn, selection):
+    store = Store(Settings(pg_dsn, password="testing"))
     store.initialize()
     with store.connection(True) as db:
         db.execute("INSERT INTO workspaces VALUES ('elsewhere')")
-        db.execute("INSERT INTO agents VALUES ('external','elsewhere','owner','External')")
+        db.execute("INSERT INTO agents(id, ws, owner, display_name) VALUES ('external','elsewhere','owner','External')")
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
         api.post("/api/login", json={"username": "owner", "password": "testing"})
         res = api.post("/api/agents", json={

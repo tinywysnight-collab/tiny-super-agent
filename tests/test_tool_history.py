@@ -12,7 +12,7 @@ pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 @pytest.mark.parametrize("complete", [True, False])
-async def test_readme_receipt_preserves_returned_text_and_extent(tmp_path, complete):
+async def test_readme_receipt_preserves_returned_text_and_extent(pg_dsn, complete):
     readme = ("简介\n" * 11000 + "## Setup\nRun make start.").encode()
     content = readme if complete else readme[:900]
     source = "https://github.com/octo/app/blob/main/README.md"
@@ -34,7 +34,7 @@ async def test_readme_receipt_preserves_returned_text_and_extent(tmp_path, compl
     assert result["truncated"] is (not complete)
     assert result["source"] == source
 
-    store = Store(Settings(tmp_path / "test.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     reader = store.save_agent(
@@ -49,8 +49,8 @@ async def test_readme_receipt_preserves_returned_text_and_extent(tmp_path, compl
     assert json.loads(evidence["text"]) == result
 
 
-async def test_followup_reuses_batch_evidence_in_model_history(tmp_path):
-    store = Store(Settings(tmp_path / "test.db", password="test"))
+async def test_followup_reuses_batch_evidence_in_model_history(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     task = store.enqueue(user, "Compare the two cities", "first", agent="general")
@@ -118,18 +118,15 @@ async def test_followup_reuses_batch_evidence_in_model_history(tmp_path):
     assert store.thread(user, task["thread_id"])["status"] == "completed"
 
 
-def test_legacy_tool_receipts_survive_resume_without_incrementing_usage(tmp_path):
-    store = Store(Settings(tmp_path / "test.db", password="test"))
+def test_legacy_tool_receipts_survive_resume_without_incrementing_usage(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     task = store.enqueue(user, "Look up the weather", "first", agent="general")
     run = store.claim()
     with store.connection(True) as db:
-        db.execute("ALTER TABLE tool_calls DROP COLUMN model_turn")
-        db.execute("ALTER TABLE tool_calls DROP COLUMN call_id")
-        db.execute("ALTER TABLE tool_calls DROP COLUMN framework")
         db.execute(
-            "INSERT INTO tool_calls(run,name,args,result,status) VALUES (?,?,?,?,?)",
+            "INSERT INTO tool_calls(run,name,args,result,status) VALUES (%s,%s,%s::jsonb,%s::jsonb,%s)",
             (run["id"], "weather", '{"city":"Shanghai"}', '{"temperature":15}', "completed"),
         )
     store.initialize()

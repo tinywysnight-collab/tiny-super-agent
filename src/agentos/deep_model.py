@@ -72,61 +72,71 @@ class RunBudget:
         if store is not None and run.get("id"):
             with store.connection() as db:
                 row = db.execute(
-                    """SELECT COUNT(*),
+                    """SELECT COUNT(*) AS call_cnt,
                               COALESCE(
                                   SUM(
                                       COALESCE(
-                                          c.input,
+                                          c.input::bigint,
                                           (
-                                              SELECT json_extract(e.data, '$.estimated_input')
+                                              SELECT (e.data->>'estimated_input')::bigint
                                               FROM run_events e
-                                              WHERE e.run=c.run
-                                                AND e.kind='model_request'
-                                                AND json_extract(e.data, '$.request_id')=c.id
+                                              WHERE e.run = c.run
+                                                AND e.kind = 'model_request'
+                                                AND e.data->>'request_id' = c.id
                                               LIMIT 1
                                           ),
                                           0
                                       )
                                   ),
                                   0
-                              )
-                       FROM model_calls c WHERE c.run=?""",
+                              ) AS tok_sum
+                       FROM model_calls c WHERE c.run = %s""",
                     (run["id"],),
                 ).fetchone()
                 if row is not None:
-                    used_calls, used_tokens = int(row[0]), int(row[1])
+                    used_calls, used_tokens = int(row["call_cnt"]), int(row["tok_sum"])
                 req_row = db.execute(
-                    "SELECT COUNT(*) FROM run_events WHERE run=? AND kind='model_request'",
-                    (run["id"],),
+                    """SELECT GREATEST(
+                           COALESCE((SELECT SUM(count) FROM run_model_requests WHERE run = %s), 0),
+                           (SELECT COUNT(*) FROM run_events WHERE run = %s AND kind = 'model_request')
+                       ) AS req_cnt""",
+                    (run["id"], run["id"]),
                 ).fetchone()
                 if req_row is not None:
-                    used_calls = max(used_calls, int(req_row[0]))
+                    used_calls = max(used_calls, int(req_row["req_cnt"]))
                 unaccounted = db.execute(
-                    """SELECT COALESCE(SUM(COALESCE(json_extract(e.data, '$.estimated_input'), 0)), 0)
+                    """SELECT COALESCE(SUM(COALESCE((e.data->>'estimated_input')::bigint, 0)), 0) AS est_sum
                        FROM run_events e
-                       WHERE e.run=?
-                         AND e.kind='model_request'
-                         AND json_extract(e.data, '$.request_id') IS NOT NULL
+                       WHERE e.run = %s
+                         AND e.kind = 'model_request'
+                         AND e.data->>'request_id' IS NOT NULL
                          AND NOT EXISTS (
                              SELECT 1 FROM model_calls c
-                             WHERE c.run=e.run AND c.id=json_extract(e.data, '$.request_id')
+                             WHERE c.run = e.run AND c.id = e.data->>'request_id'
                          )
                          AND NOT EXISTS (
                              SELECT 1 FROM run_events f
-                             WHERE f.run=e.run
-                               AND f.kind='model_attempt_failed'
-                               AND json_extract(f.data, '$.request_id')=json_extract(e.data, '$.request_id')
+                             WHERE f.run = e.run
+                               AND f.kind = 'model_attempt_failed'
+                               AND f.data->>'request_id' = e.data->>'request_id'
                          )""",
                     (run["id"],),
                 ).fetchone()
                 if unaccounted is not None:
-                    used_tokens += int(unaccounted[0])
-                first_started = db.execute(
-                    "SELECT MIN(created) FROM run_events WHERE run=? AND kind='started'",
-                    (run["id"],),
-                ).fetchone()
-                if first_started is not None and first_started[0] is not None:
-                    elapsed = max(0.0, time.time() - float(first_started[0]))
+                    used_tokens += int(unaccounted["est_sum"])
+                first_ts = run.get("first_started_at")
+                if first_ts is None:
+                    first_started = db.execute(
+                        """SELECT COALESCE(
+                               (SELECT first_started_at FROM runs WHERE id = %s),
+                               (SELECT MIN(created) FROM run_events WHERE run = %s AND kind = 'started')
+                           ) AS first_ts""",
+                        (run["id"], run["id"]),
+                    ).fetchone()
+                    if first_started is not None:
+                        first_ts = first_started["first_ts"]
+                if first_ts is not None:
+                    elapsed = max(0.0, time.time() - float(first_ts))
                     started_at -= elapsed
         return cls(
             max_input_tokens=int(run.get("max_input_tokens") or DEFAULT_MAX_INPUT_TOKENS),

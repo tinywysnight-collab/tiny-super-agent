@@ -23,8 +23,8 @@ def _grader_verdict(result: str, explanation: str, criteria: list[dict], call_id
     )
 
 
-async def test_no_verify_directive_invokes_zero_grader_calls(tmp_path):
-    store = Store(Settings(tmp_path / "no_rubric.sqlite", password="testing-secret"))
+async def test_no_verify_directive_invokes_zero_grader_calls(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     task = store.enqueue(owner, "Summarize Shanghai weather", "nr-1", agent="general")
@@ -42,8 +42,8 @@ async def test_no_verify_directive_invokes_zero_grader_calls(tmp_path):
     assert not any(e.get("data", {}).get("stage") == "grader" for e in events)
 
 
-async def test_rubric_needs_revision_allows_real_tool_fetch_then_satisfies(tmp_path):
-    store = Store(Settings(tmp_path / "revise.sqlite", password="testing-secret"))
+async def test_rubric_needs_revision_allows_real_tool_fetch_then_satisfies(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -124,9 +124,9 @@ async def test_rubric_needs_revision_allows_real_tool_fetch_then_satisfies(tmp_p
 
 
 async def test_grader_reads_early_small_receipt_past_30_messages_and_untruncated_final_answer(
-    tmp_path,
+    pg_dsn,
 ):
-    store = Store(Settings(tmp_path / "long_rubric.sqlite", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -211,9 +211,9 @@ async def test_grader_reads_early_small_receipt_past_30_messages_and_untruncated
 
 
 async def test_ordinary_grader_error_completes_unverified_while_budget_error_fails_with_preserved_draft(
-    tmp_path,
+    pg_dsn,
 ):
-    store = Store(Settings(tmp_path / "priority.sqlite", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 

@@ -26,10 +26,10 @@ def wheel(extra=""):
     return buf.getvalue()
 
 
-def setup_client(tmp_path, monkeypatch, administrator):
+def setup_client(pg_dsn, monkeypatch, administrator):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", administrator)
     monkeypatch.setenv("AGENTOS_WORKER_TOKENS", json.dumps({"a": "test-a", "b": "test-b"}))
-    store = Store(Settings(tmp_path / "test.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     store.add_member("author", "test")
     return TestClient(create_app(store), headers={"X-Workspace-Request": "1"})
@@ -48,8 +48,8 @@ def upload(client, body, filename=FILENAME):
     )
 
 
-def test_admin_permission_and_wheel_delivery(tmp_path, monkeypatch):
-    with setup_client(tmp_path, monkeypatch, "owner") as client:
+def test_admin_permission_and_wheel_delivery(pg_dsn, monkeypatch):
+    with setup_client(pg_dsn, monkeypatch, "owner") as client:
         data = wheel()
         assert client.get("/api/plugins").status_code == 401
         assert signin(client, "author")["plugin_admin"] is False
@@ -88,8 +88,8 @@ def test_admin_permission_and_wheel_delivery(tmp_path, monkeypatch):
         assert client.get(download, params=request, headers=auth).content == data
 
 
-def test_unconfigured_admin(tmp_path, monkeypatch):
-    with setup_client(tmp_path, monkeypatch, "") as client:
+def test_unconfigured_admin(pg_dsn, monkeypatch):
+    with setup_client(pg_dsn, monkeypatch, "") as client:
         logged = signin(client, "owner")
         assert logged["admin"] is True and logged["plugin_admin"] is False
         assert upload(client, wheel()).status_code == 403
@@ -111,10 +111,10 @@ def test_unconfigured_admin(tmp_path, monkeypatch):
         assert pub.is_success, pub.text
 
 
-def test_workspace_admin_boundaries_and_sanitized_plugin_summaries(tmp_path, monkeypatch):
+def test_workspace_admin_boundaries_and_sanitized_plugin_summaries(pg_dsn, monkeypatch):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "ops")
     monkeypatch.setenv("AGENTOS_WORKER_TOKENS", json.dumps({"a": "test-a"}))
-    store = Store(Settings(tmp_path / "admin.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     from agentos.store import salted_password
 
@@ -123,7 +123,7 @@ def test_workspace_admin_boundaries_and_sanitized_plugin_summaries(tmp_path, mon
     with store.connection(True) as db:
         db.execute("INSERT INTO workspaces VALUES ('other')")
         db.execute(
-            "INSERT INTO users(id,ws,username,password) VALUES ('out','other','outsider',?)",
+            "INSERT INTO users(id,ws,username,password) VALUES ('out','other','outsider',%s)",
             (salted_password("test"),),
         )
 
@@ -212,8 +212,8 @@ def test_workspace_admin_boundaries_and_sanitized_plugin_summaries(tmp_path, mon
         assert client.get("/api/plugins").raise_for_status().json() == {"releases": []}
 
 
-def test_published_catalog_signal_is_separate_from_task_revisions(tmp_path, monkeypatch):
-    with setup_client(tmp_path, monkeypatch, "owner") as client:
+def test_published_catalog_signal_is_separate_from_task_revisions(pg_dsn, monkeypatch):
+    with setup_client(pg_dsn, monkeypatch, "owner") as client:
         signin(client, "owner")
         instance = {"instance_id": "incarnation"}
 
@@ -248,8 +248,8 @@ def test_published_catalog_signal_is_separate_from_task_revisions(tmp_path, monk
             assert tool in catalog["definitions"]
 
 
-def test_retry_fences_previous_reports_and_replays_current_ack(tmp_path, monkeypatch):
-    with setup_client(tmp_path, monkeypatch, "owner") as client:
+def test_retry_fences_previous_reports_and_replays_current_ack(pg_dsn, monkeypatch):
+    with setup_client(pg_dsn, monkeypatch, "owner") as client:
         signin(client, "owner")
         headers = {"Authorization": "Bearer test-b"}
         instance = {"instance_id": "b1"}
@@ -294,19 +294,42 @@ def test_retry_fences_previous_reports_and_replays_current_ack(tmp_path, monkeyp
         assert client.get("/api/tools").json()["tools"].count("clock") == 1
 
 
-def test_migrate_worker_attempt_preserves_existing_install(tmp_path):
-    from agentos.rollouts import Rollouts
+def test_migrate_worker_attempt_preserves_existing_install(tmp_path, pg_dsn):
+    import sqlite3
+    from contextlib import closing
 
-    store = Store(Settings(tmp_path / "old.db", password="test"))
+    from agentos.rollouts import Rollouts
+    from agentos.sqlite_import import import_sqlite_workspace
+
+    data = wheel()
+    digest = hashlib.sha256(data).hexdigest()
+    old_db = tmp_path / "old.db"
+    with closing(sqlite3.connect(old_db)) as raw, raw:
+        raw.executescript(
+            """
+            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
+            CREATE TABLE plugin_wheels(digest TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, version TEXT NOT NULL, filename TEXT NOT NULL, content BLOB NOT NULL, manifest TEXT, published INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE plugin_workers(worker_id TEXT PRIMARY KEY, instance TEXT NOT NULL, phase TEXT NOT NULL, last_seen REAL NOT NULL);
+            CREATE TABLE plugin_instances(worker_id TEXT NOT NULL, instance TEXT NOT NULL, PRIMARY KEY(worker_id, instance));
+            CREATE TABLE plugin_installs(digest TEXT NOT NULL, worker_id TEXT NOT NULL, instance TEXT NOT NULL, target INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT, PRIMARY KEY(digest, worker_id, instance));
+            INSERT INTO plugin_workers VALUES ('b', 'b1', 'active', 1700000000.0);
+            INSERT INTO plugin_instances VALUES ('b', 'b1');
+            """
+        )
+        raw.execute(
+            "INSERT INTO plugin_wheels VALUES (?, 'demo-clock', '1.0', ?, ?, NULL, 0)",
+            (digest, FILENAME, data),
+        )
+        raw.execute(
+            "INSERT INTO plugin_installs VALUES (?, 'b', 'b1', 1, 'failed', 'first failure')",
+            (digest,),
+        )
+
+    store = Store(Settings(pg_dsn, password="test"))
+    import_sqlite_workspace(store, old_db)
     store.initialize()
     releases = Rollouts(store)
-    releases.register("b", "b1")
-    digest = releases.upload("demo-clock", "1.0", FILENAME, wheel())["digest"]
-    releases.report("b", "b1", digest, None, "first failure")
-    with store.connection(True) as db:
-        if "attempt" in {c["name"] for c in db.execute("PRAGMA table_info(plugin_installs)")}:
-            db.execute("ALTER TABLE plugin_installs DROP COLUMN attempt")
-    store.initialize()
     assert releases.list()[0]["workers"][0]["error"] == "first failure"
     releases.retry(digest, "b")
     store.initialize()

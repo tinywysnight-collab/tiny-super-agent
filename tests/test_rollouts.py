@@ -15,8 +15,8 @@ OWNER = {"id": "owner", "ws": "workspace"}
 
 
 @pytest.fixture
-def fleet(tmp_path):
-    store = Store(Settings(tmp_path / "agent.db", password="test-only"))
+def fleet(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test-only"))
     store.initialize()
     return Rollouts(store)
 

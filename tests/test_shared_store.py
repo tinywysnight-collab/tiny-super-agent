@@ -11,9 +11,9 @@ pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 @pytest.fixture
-def collaboration(tmp_path):
+def collaboration(pg_dsn):
     store = Store(
-        Settings(tmp_path / "workspace.sqlite", username="alice", password="owner-password")
+        Settings(pg_dsn, username="alice", password="owner-password")
     )
     store.initialize()
     store.add_member("bob", "bob-password")
@@ -77,14 +77,14 @@ def test_unavailable_members_and_revoked_sessions(collaboration):
         db.execute(
             "INSERT INTO users(id,ws,username,password) VALUES ('external','other','external','unused')"
         )
-        db.execute("DELETE FROM sessions WHERE token=?", (sessions[1],))
+        db.execute("DELETE FROM sessions WHERE token=%s", (sessions[1],))
     with pytest.raises(Problem, match="member_not_found"):
         store.invite(alice, tid, "external")
     assert list(store.session_revisions(sessions)) == [sessions[0]]
 
 
-def test_cli_add_member_preserves_existing_password(tmp_path, monkeypatch):
-    settings = Settings(tmp_path / "cli.db", username="alice", password="owner-password")
+def test_cli_add_member_preserves_existing_password(pg_dsn, monkeypatch):
+    settings = Settings(pg_dsn, username="alice", password="owner-password")
     store = Store(settings)
     store.initialize()
     monkeypatch.setenv("AGENTOS_DB", str(settings.database))
@@ -101,35 +101,48 @@ def test_cli_add_member_preserves_existing_password(tmp_path, monkeypatch):
     assert store.login("bob", "first-password", None)[1] == bob
 
 
-def test_upgrade_preserves_private_history_and_submission_ids(tmp_path):
+def test_upgrade_preserves_private_history_and_submission_ids(tmp_path, pg_dsn):
+    from agentos.sqlite_import import import_sqlite_workspace
+    from agentos.store import salted_password
+
     db_path = tmp_path / "old.db"
-    store = Store(Settings(db_path, username="alice", password="pw"))
-    store.initialize()
-    # Restore the original single-user layout before seeding a completed run.
     with closing(sqlite3.connect(db_path)) as db, db:
-        db.execute("ALTER TABLE tasks DROP COLUMN rubric")
-        db.execute("DROP TABLE messages")
-        db.execute("""CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
-                   run TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, text TEXT NOT NULL)""")
-        db.execute("DROP TABLE task_members")
-        db.execute("DROP TABLE runs")
-        db.execute("""CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
-                   task TEXT NOT NULL REFERENCES tasks, ws TEXT NOT NULL REFERENCES workspaces,
-                   request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT,
-                   lease_until REAL, UNIQUE(ws,request_id))""")
-        db.execute("PRAGMA user_version=1")
-        db.execute("""INSERT INTO tasks VALUES
-                   ('t','thread','main','workspace','owner','general',1,'glm-5.4','original','completed',NULL,1)""")
-        db.execute(
-            "INSERT INTO runs VALUES (7,'r','t','workspace','key','original','completed',NULL,NULL)"
+        db.executescript(
+            """
+            PRAGMA user_version=1;
+            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
+            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
+            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL);
+            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
+            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
+            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
+                       task TEXT NOT NULL REFERENCES tasks, ws TEXT NOT NULL REFERENCES workspaces,
+                       request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT,
+                       lease_until REAL, UNIQUE(ws,request_id));
+            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
+                       run TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, text TEXT NOT NULL);
+            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE model_calls(id TEXT NOT NULL, run TEXT NOT NULL, model TEXT NOT NULL, input INTEGER, output INTEGER, PRIMARY KEY(run, id));
+            INSERT INTO workspaces VALUES ('workspace');
+            INSERT INTO routers VALUES ('main','workspace','owner');
+            INSERT INTO agents VALUES ('general','workspace','owner','General Agent');
+            INSERT INTO versions VALUES ('general',1,'General Agent','Help the user with their request.','[]','glm-5.4');
+            INSERT INTO tasks VALUES ('t','thread','main','workspace','owner','general',1,'glm-5.4','original','completed',NULL,1);
+            INSERT INTO runs VALUES (7,'r','t','workspace','key','original','completed',NULL,NULL);
+            INSERT INTO messages VALUES (1,'t','r','user','original');
+            INSERT INTO messages VALUES (2,'t','r','assistant','done');
+            INSERT INTO run_events(run,created,kind,data) VALUES ('r',2,'completed','{}');
+            INSERT INTO model_calls(id,run,model,input,output) VALUES ('m','r','glm-5.4',5,1);
+            """
         )
-        db.execute("INSERT INTO messages VALUES (1,'t','r','user','original')")
-        db.execute("INSERT INTO messages VALUES (2,'t','r','assistant','done')")
-        db.execute("INSERT INTO run_events(run,created,kind,data) VALUES ('r',2,'completed','{}')")
         db.execute(
-            "INSERT INTO model_calls(id,run,model,input,output) VALUES ('m','r','glm-5.4',5,1)"
+            "INSERT INTO users VALUES ('owner','workspace','alice',?,'en')",
+            (salted_password("pw"),),
         )
-    store.initialize()
+
+    store = Store(Settings(pg_dsn, username="alice", password="pw"))
+    import_sqlite_workspace(store, db_path)
     store.initialize()
     _, owner = store.login("alice", "pw", None)
     store.add_member("bob", "pwd")
@@ -140,8 +153,6 @@ def test_upgrade_preserves_private_history_and_submission_ids(tmp_path):
     assert [m["author_name"] for m in messages] == ["alice", None]
     assert [(m["time_source"], m["created"]) for m in messages] == [("publication", 1), ("event", 2)]
     assert store.workspace_usage(owner).total == 6
-    with store.connection() as db:
-        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_task_activity_uses_persisted_events_and_preserves_publication(collaboration):
@@ -155,7 +166,7 @@ def test_task_activity_uses_persisted_events_and_preserves_publication(collabora
     assert first["created"] == older["created"] < second["created"]
     assert first["last_activity_at"] > second["last_activity_at"]
     with store.connection(True) as db:
-        db.execute("DELETE FROM run_events WHERE run IN (SELECT id FROM runs WHERE task=?)", (newer["id"],))
+        db.execute("DELETE FROM run_events WHERE run IN (SELECT id FROM runs WHERE task=%s)", (newer["id"],))
     assert store.tasks(owner)[0]["last_activity_at"] == newer["created"]
 
 

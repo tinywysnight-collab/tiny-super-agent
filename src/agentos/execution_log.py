@@ -1,41 +1,74 @@
-"""Durable run events and the evidence available for older runs."""
+"""Durable partitioned run events and execution-log assembly."""
 
-import json
-import sqlite3
+from __future__ import annotations
+
 import time
 from typing import Any
+
+import psycopg
+
+from .db import TxConn, ensure_run_events_partitions_on_conn, jsonb, utc_month_for_timestamp
 
 Data = dict[str, Any]
 
 
-def record(db: sqlite3.Connection, run: str, kind: str, data: Data) -> None:
-    db.execute(
-        "INSERT INTO run_events(run,created,kind,data) VALUES (?,?,?,?)",
-        (run, time.time(), kind, json.dumps(data, ensure_ascii=False)),
-    )
+def record(
+    db: TxConn,
+    run: str,
+    kind: str,
+    data: Data,
+    *,
+    created: float | None = None,
+) -> None:
+    ts = created if created is not None else time.time()
+    cache = db.database.provisioned_months if db.database is not None else None
+    ensure_run_events_partitions_on_conn(db, (ts,), cache=cache)
+    try:
+        with db._conn.transaction():
+            db.execute(
+                "INSERT INTO run_events (run, created, kind, data) VALUES (%s, %s, %s, %s)",
+                (run, ts, kind, jsonb(data)),
+            )
+    except psycopg.errors.CheckViolation:
+        ym = utc_month_for_timestamp(ts)
+        if cache is not None:
+            cache.discard(ym)
+        db._staged_partitions.discard(ym)
+        ensure_run_events_partitions_on_conn(db, (ts,), cache=cache)
+        db.execute(
+            "INSERT INTO run_events (run, created, kind, data) VALUES (%s, %s, %s, %s)",
+            (run, ts, kind, jsonb(data)),
+        )
 
 
-def execution_log(db: sqlite3.Connection, task: str) -> list[Data]:
-    runs = []
-    for run in db.execute("SELECT id,state FROM runs WHERE task=? ORDER BY seq", (task,)):
+def execution_log(db: TxConn, task: str) -> list[Data]:
+    runs: list[Data] = []
+    for run in db.execute(
+        "SELECT id, state, requests_logged FROM runs WHERE task = %s ORDER BY seq",
+        (task,),
+    ):
         key = (run["id"],)
         events = [
-            dict(e) | {"data": json.loads(e["data"])}
+            {"created": e["created"], "kind": e["kind"], "data": e["data"]}
             for e in db.execute(
-                "SELECT created,kind,data FROM run_events WHERE run=? ORDER BY seq", key
+                "SELECT created, kind, data FROM run_events WHERE run = %s ORDER BY seq",
+                key,
             )
         ]
-        legacy = not events or events[0]["kind"] != "queued"
-        receipts = []
+        legacy = not bool(run["requests_logged"]) and (
+            not events or events[0]["kind"] != "queued"
+        )
+        receipts: list[Data] = []
         if legacy:
             receipts = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id,model,input,output FROM model_calls WHERE run=? ORDER BY rowid", key
+                    "SELECT id, model, input, output FROM model_calls WHERE run = %s ORDER BY seq",
+                    key,
                 )
             ]
         terminal = db.execute(
-            "SELECT text FROM messages WHERE run=? AND role='assistant' ORDER BY seq DESC LIMIT 1",
+            "SELECT text FROM messages WHERE run = %s AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
             key,
         ).fetchone()
         runs.append(

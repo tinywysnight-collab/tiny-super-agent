@@ -1,0 +1,106 @@
+# AgentOS PostgreSQL Database Architecture
+
+This document defines the persistence architecture, schema design, declarative partitioning lifecycle, concurrency fencing, deadlock prevention invariants, three-tier environment topology, and legacy SQLite migration procedure for AgentOS.
+
+## 1. Driver Stack and Connection Pooling
+
+AgentOS uses **PostgreSQL 16+** as its sole operational and graph-checkpoint persistence engine:
+
+- **Operational SQL (`src/agentos/db.py`, `src/agentos/schema.sql`)**: `psycopg[binary,pool]>=3.2` (`ConnectionPool` with `row_factory=dict_row`).
+- **LangGraph Checkpoints (`src/agentos/deep_execution.py`)**: `langgraph-checkpoint-postgres>=3.0` (`AsyncPostgresSaver` over `AsyncConnectionPool` configured with `autocommit=True`, `prepare_threshold=None`, and `row_factory=dict_row`).
+- **Session Guardrails**: Every pooled connection executes:
+  ```sql
+  SET TIME ZONE 'UTC';
+  SET lock_timeout = '5s';
+  SET statement_timeout = '60s';
+  SET idle_in_transaction_session_timeout = '30s';
+  ```
+- **Pool Sizing**: Configurable via `AGENTOS_DB_POOL_MAX` (default `12` per process), preventing connection exhaustion across concurrent FastAPI servers and stateless Worker replicas.
+- **Fail-Fast DSN & Non-`public` Schema Enforcement**: `AGENTOS_DB` MUST be a valid PostgreSQL URI (`postgresql://...` or `postgres://...`; legacy `.sqlite3` file paths fail fast at startup). When `AGENTOS_DB` does not carry an explicit `-csearch_path=<schema>`, AgentOS defaults to dedicated schema **`agentos`** (or `AGENTOS_DB_SCHEMA`, without `,public` fallback), auto-creates that schema (`CREATE SCHEMA IF NOT EXISTS`) during schema bootstrap, and hard-rejects any configuration or session targeting PostgreSQL's `public` schema.
+
+## 2. Three-Tier Environment Topology (`test` / `dev` / `uat`)
+
+Automated tests, development checks, and post-archive runtime validation are strictly isolated across three separate databases, and **none** of the environments ever store tables in `public`:
+
+| Environment | Database Name | Schema | Environment Variable | Purpose & Lifecycle |
+| :--- | :--- | :--- | :--- | :--- |
+| **Test** | `agentos_test` | `test_<12hex>` | `AGENTOS_TEST_DB_URL` | Automated `pytest` and standalone multi-process acceptance suites (`tests/acceptance_mcp_skills.py`, `tests/acceptance_delegation.py`, `tests/acceptance_tool_wheels.py`, `tests/acceptance_retry.py`). Each test or script creates a disposable schema `test_<12hex>` via `?options=-csearch_path=test_<12hex>` (no `,public`) and runs `DROP SCHEMA IF EXISTS ... CASCADE` on teardown. |
+| **Dev** | `agentos_dev` | `agentos` | `AGENTOS_DB` | Active feature development, UI verification, and pre-archive live acceptance (`tests/acceptance.py`). Database default `search_path` is set to `agentos` (`ALTER DATABASE agentos_dev SET search_path TO agentos;`); `public` stays empty. |
+| **UAT** | `agentos_uat` | `agentos` | `AGENTOS_DB` | Post-archive stable runtime validation populated via one-way `agentos import-sqlite` cutover into dedicated schema `agentos` (`ALTER DATABASE agentos_uat SET search_path TO agentos;`); `public` stays empty. |
+
+**Destructive Reset Safety Guard**: Before executing any `CREATE SCHEMA` or `DROP SCHEMA`, `assert_test_database_dsn()` parses `dbname` from the target DSN and aborts immediately with `RuntimeError` unless `dbname == 'agentos_test'` or `dbname.endswith('_test')`. **Never** run `dropdb` against `agentos_dev`, `agentos_test`, or `agentos_uat`.
+
+## 3. Schema vs. Seed Separation and Owned Sequences
+
+### 3.1 Schema Creation vs. Initial Seeding
+
+- **`Store.initialize_schema()`**: Executes idempotent DDL only (`schema.sql`, rolling UTC monthly `run_events` partitions, and `PostgresSaver.setup()`). Inserts **zero** seed rows. Used directly by `agentos import-sqlite` so default accounts or Agents never collide with imported workspaces.
+- **`Store.initialize()` (`agentos init`)**: Calls `initialize_schema()` and seeds `workspaces('workspace')`, `users('owner')`, `routers('main')`, `agents('general')`, and `versions('general', 1)` **only** when `workspaces` is empty.
+
+### 3.2 Owned Sequences (Zero Implicit `rowid`)
+
+All auto-increment primary keys and insertion-ordered tie-breakers use explicit owned `BIGSERIAL` / `SEQUENCE` columns so `pg_get_serial_sequence(table, column)` resolves non-null in every schema:
+
+1. `runs.seq` (`BIGSERIAL PRIMARY KEY`)
+2. `messages.seq` (`BIGSERIAL PRIMARY KEY`)
+3. `tool_calls.seq` (`BIGSERIAL PRIMARY KEY`)
+4. `run_events.seq` (`BIGINT NOT NULL DEFAULT nextval('run_events_seq_seq')` + `ALTER SEQUENCE run_events_seq_seq OWNED BY run_events.seq`)
+5. `model_connection_revisions.revision` (`BIGSERIAL PRIMARY KEY`)
+6. `users.seq`, `agents.seq`, `model_calls.seq`, `plugin_wheels.seq`, `plugin_installs.seq`, `channel_events.seq`, `mcp_waits.seq` (`BIGSERIAL UNIQUE NOT NULL`)
+
+### 3.3 Native `JSONB`, Encrypted `BYTEA`, and Durable Recovery State
+
+- **`JSONB` Columns**: `versions.tools`, `runs.failed_checkpoint_ref`, `messages.rubric_result`, `thread_checkpoints.checkpoint_ref` / `question_options` / `pending_questions`, `tool_calls.args` / `result`, `pending_routes.candidates`, `run_events.data`, `delegation_questions.options`, `plugin_wheels.manifest`, `plugin_tools.definition`, `event_channels.events` / `repositories`, `mcp_tools.schema`, `skill_releases.files`, and `pending_tool_writes.result_json`.
+- **`BYTEA` Columns**:
+  - Fernet-encrypted credentials (6 columns): `model_connection_revisions.secret`, `event_channels.secret`, `mcp_servers.client_secret`, `mcp_servers.shared_secret`, `mcp_credentials.secret`, and `mcp_consents.verifier` (where empty `'\x'::bytea` marks an invalidated consent verifier).
+  - Binary package payload (1 column): `plugin_wheels.content`.
+- **Durable Control & Metering State (Decoupled from `run_events` Retention)**:
+  - `runs`: `attempts`, `first_started_at`, `question_id`, `answered_interrupt_id`, `rubric`, `has_rubric`, `error_code`, `failed_checkpoint_ref`, `resumed_from_run`, and `requests_logged`.
+  - `thread_checkpoints`: `question_id`, `question_options`, and `pending_questions` (retained across answer enqueue so out-of-order parallel SubAgent question resumption survives Worker crashes, updated only when `Store.finish` publishes the next checkpoint or clears an invalidated interrupt).
+  - `run_model_requests(run, model, count)`: Durable per-run, per-model request counter incremented atomically in `Store.trace(..., 'model_request', ...)` so `metering.py` preserves exact request counts (including timed-out requests without receipts) and `requests_complete` even after old `run_events` partitions are pruned.
+  - **NULL-Safe Cache Metering**: `metering.py` guards `LEAST` with `CASE WHEN m.input IS NOT NULL AND m.cached_input IS NOT NULL THEN LEAST(m.input, m.cached_input) END`, ensuring receipts with unreported cache counts (`cached_input IS NULL`) charge known input tokens at the ordinary `input_rate`.
+
+## 4. Declarative Monthly Partitioning (`run_events`)
+
+`run_events` is append-only high-volume timeline data and is range-partitioned by UTC calendar month (`PARTITION BY RANGE (created)`) with composite primary key `(created, seq)` and **no `DEFAULT` partition**:
+
+- **Why No `DEFAULT` Partition**: PostgreSQL 16–18 forbids `ALTER TABLE run_events DETACH PARTITION ... CONCURRENTLY` whenever a `DEFAULT` partition exists, and stray rows in a `DEFAULT` partition block attaching new monthly partitions.
+- **Automatic Partition Creation (`ensure_run_events_partitions`)**: Rolling partitions (`[prev_month, current_month, next_month, month_after_next]`) are created on initialization, and `execution_log.record()` dynamically provisions `run_events_yYYYYmMM` (`CREATE TABLE IF NOT EXISTS ... PARTITION OF run_events FOR VALUES FROM (...) TO (...)` under transaction-scoped `pg_advisory_xact_lock`) whenever an event timestamp enters an uncached UTC month. Newly created/verified months are staged on `TxConn._staged_partitions` and promoted into `Database.provisioned_months` **only after the enclosing transaction commits**, preventing rolled-back transactions from poisoning the partition cache.
+- **Online Retention Pruning (`prune_run_events_partitions`)**:
+  1. Inspects expired partitions (`bound_end <= cutoff`) and skips any partition referenced by an active run (`r.state IN ('queued', 'running', 'awaiting_children')`), non-terminal task (`t.status NOT IN ('completed', 'failed')` or `t.question_id IS NOT NULL`), or unconsumed checkpoint interrupt (`thread_checkpoints.interrupt_id IS NOT NULL`). Historical `r.state = 'waiting'` rows on already-completed/failed tasks do **not** block pruning.
+  2. Executes `ALTER TABLE run_events DETACH PARTITION run_events_yYYYYmMM CONCURRENTLY;` on an `autocommit=True` connection (zero `ACCESS EXCLUSIVE` stall on live current-month writes), followed by `DROP TABLE IF EXISTS run_events_yYYYYmMM;`.
+
+## 5. Concurrency Control and Wall-Clock Lease Fencing
+
+- **Single-Step Multi-Worker Run Claiming**: `Store.claim()` locks both the parent task and candidate run together using `FOR UPDATE OF t, r SKIP LOCKED`, immediately skipping tasks locked by concurrent `enqueue`/`finish` mutations or sibling Workers without blocking.
+- **Non-Blocking Channel Claiming**: `ChannelPoller._claim_channel()` claims due enabled Channels using `FOR UPDATE SKIP LOCKED`.
+- **Concurrent Request Idempotency (`Store.enqueue`, `Store.rerun`)**: Serializes concurrent submissions sharing `(ws, author, request_id)` via transaction-scoped `pg_advisory_xact_lock` before inspecting existing runs or locking tasks, returning identical `200` idempotent responses (or `409 request_conflict` on payload mismatch) without `UniqueViolation` races.
+- **Wall-Clock Lease-Expiry Fencing (Post-Lock & Pre-Commit)**:
+  - Run state, renewal, message, checkpoint, saved-artifact, write-reservation, and router-assignment mutations (`Store._lock_and_check_lease`, `Store.renew`, `Store.finish`, `Store.saved_tool_result`, `Store.bind_route`, `pending_writes.*`) lock parent `tasks` and `runs` rows `FOR UPDATE` top-down **first**, re-evaluate `time.time()` **after** lock acquisition (and again immediately before commit), and roll back completely if the lease was replaced or expired while waiting on locks.
+  - Physical tool callbacks (`Store.tool_call`) acquire `tasks` and `runs` `FOR UPDATE` before checking ownership and re-verify wall-clock expiry after inserting into `tool_calls`/`run_events`; stale or mid-write-expired callbacks downgrade the receipt to **at most one** deduplicated `(run, model_turn, call_id)` audit row with `status = 'superseded'` and return `False` so stale outputs never enter model context or rubric grading evidence.
+  - Channel poll outcomes (`_commit_poll`, `_record_error`, `_backoff`) lock `event_channels FOR UPDATE` **before** measuring wall-clock `time.time()` and re-check expiry before commit, rolling back all cursor/event/dispatch writes if the lease expired, was reclaimed, or was invalidated by admin edits/PAT rotation.
+
+## 6. Deadlock Prevention and Transient Error Recovery
+
+All database transactions enforce five invariants:
+
+1. **Zero External Network I/O Inside Open Transactions**: Never `await` model HTTP streams, MCP JSON-RPC calls, OAuth token exchanges, or GitHub REST requests while holding a pooled DB connection or open transaction.
+2. **Canonical Top-Down Table Lock Hierarchy**: Multi-table write transactions acquire locks strictly top-down:
+   `workspaces` → `agents` / `versions` / `model_connections` / `mcp_servers` → `event_channels` → `tasks` → `runs` → leaf tables (`messages`, `run_events`, `tool_calls`, `model_calls`, `run_model_requests`, `thread_checkpoints`, `pending_tool_writes`, `mcp_waits`, `mcp_consents`, `channel_cursors`, `channel_events`).
+3. **Ascending Multi-Row Batch Key Ordering**: Sort keys ascending (`sorted(...)`) before multi-row `INSERT` / `UPDATE` / `DELETE` statements.
+4. **FK B-Tree Index Coverage & Bounded SQLSTATE Retry**: Every hot foreign key is indexed, and queue/lease boundaries retry up to 3 times with jitter (`25–120ms`) on transient PostgreSQL SQLSTATEs (`40P01` deadlock, `40001` serialization failure, `55P03` lock timeout, `53300` connection saturation, `08xxx`/`57Pxx` transient connection drops).
+5. **Non-Snapshot Cold-Start Bootstrap Serialization (`Database.schema_init_lock`)**: Concurrent API and Worker startups serialize `schema.sql`, initial `run_events` partition creation, `PostgresSaver.setup()` (`CREATE INDEX CONCURRENTLY`), and initial seeding via `pg_try_advisory_lock` polling on an idle `autocommit=True` session so waiting peers hold no open virtual-transaction snapshot that would deadlock `CREATE INDEX CONCURRENTLY`.
+
+## 7. Shared Stateless Checkpoints (`AsyncPostgresSaver`)
+
+Each claimed run lease executes LangGraph against `AsyncPostgresSaver` under `configurable["thread_id"] = f"{thread_id}:{lease}"`. When resuming an interrupted turn or rerunning a failed checkpoint from a previous lease `prev_lease`, the Worker clones all rows across `checkpoints`, `checkpoint_blobs`, and `checkpoint_writes` (including all nested `SubAgent` `checkpoint_ns` namespaces) from `f"{thread_id}:{prev_lease}"` to `f"{thread_id}:{lease}"` in a single server-side PostgreSQL transaction, enabling stateless cross-host Worker failover without shared local files. Unreferenced superseded lease branches are pruned upon terminal task completion.
+
+## 8. Legacy SQLite Workspace Migration (`agentos import-sqlite`)
+
+```sh
+uv run agentos import-sqlite /path/to/workspace.sqlite3
+```
+
+1. **Stop Legacy Services First**: Permanently stop all legacy SQLite API and Worker processes before final cutover (rehearsals with active Workers MUST use synthetic loopback fixtures only).
+2. **Reuse the Original Master Key**: Export the exact `AGENTOS_CREDENTIAL_KEY` used by the source SQLite workspace. Pre-flight validates **every** active non-empty Fernet ciphertext across all 6 encrypted `BYTEA` columns (reporting only `(table, pk, column)` on failure without printing secrets).
+3. **Schema-Only Initialization, Deep Checkpoint Verification & Conflict Detection**: The importer calls `Store.initialize_schema()` (never `agentos init`), pre-validates every reachable `.sqlite3.checkpoints/<thread_id>/<lease>.sqlite3` file (verifying the exact `thread_id`, root `checkpoint_id`, and msgpack payload integrity while permitting valid pre-graph/router queued reruns with `failed_checkpoint_ref IS NULL`), preserves JSON `'null'::jsonb` vs. SQL `NULL` across `tool_calls.result` and `pending_tool_writes.result_json`, transfers all tables + checkpoints in topological order (detecting any row or checkpoint/blob/write content conflict via savepoint comparison and rolling back), and synchronizes all 12 owned sequences transactionally via `LOCK TABLE ... IN EXCLUSIVE MODE` + `ALTER SEQUENCE ... RESTART WITH ...`.

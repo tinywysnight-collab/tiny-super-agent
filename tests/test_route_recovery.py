@@ -7,8 +7,8 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-async def test_retry_failed_selection_uses_original_candidate_snapshot(tmp_path):
-    store = Store(Settings(tmp_path / "db", password="test"))
+async def test_retry_failed_selection_uses_original_candidate_snapshot(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     reader = store.save_agent(
@@ -70,15 +70,15 @@ async def test_retry_failed_selection_uses_original_candidate_snapshot(tmp_path)
 
 
 @pytest.mark.parametrize("claimed_again", [True, False])
-def test_late_tool_receipt_counted_but_excluded_from_continuation(tmp_path, claimed_again):
-    store = Store(Settings(tmp_path / "db", password="test"))
+def test_late_tool_receipt_counted_but_excluded_from_continuation(pg_dsn, claimed_again):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     task = store.enqueue(user, "Weather", "first", agent="general")
     stale = store.claim()
     store.tool_call(stale, "weather", {}, {"city": "on time"}, "completed")
     with store.connection(True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (stale["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (stale["id"],))
     if claimed_again:
         current = store.claim()
         assert [m["role"] for m in current["history"]] == ["user", "tool"]
@@ -100,8 +100,8 @@ def test_late_tool_receipt_counted_but_excluded_from_continuation(tmp_path, clai
     assert detail["usage"]["tool_calls"] == len(detail["calls"])
 
 
-async def test_worker_stops_when_reclaimed_during_tool_io(tmp_path):
-    store = Store(Settings(tmp_path / "db", password="test"))
+async def test_worker_stops_when_reclaimed_during_tool_io(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     task = store.enqueue(user, "Weather", "first", agent="general")

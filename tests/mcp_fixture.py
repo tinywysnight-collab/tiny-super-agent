@@ -1,6 +1,7 @@
 """Disposable loopback-only MCP/OAuth provider for manual and browser acceptance."""
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -46,6 +47,105 @@ channel_control: dict[str, object] = {
     "retry_after": None,
     "page_size": 100,
 }
+
+
+def _default_endpoint_state(reply: str = "ok") -> dict[str, object]:
+    return {
+        "status": 200,
+        "delay_ms": 0,
+        "reply": reply,
+        "body": None,
+        "calls": 0,
+    }
+
+
+model_control: dict[str, dict[str, object]] = {
+    "default": _default_endpoint_state("ok"),
+    "primary": _default_endpoint_state("ok"),
+    "fallback": _default_endpoint_state("served by fallback"),
+}
+
+
+async def _serve_simulated_chat(slot: str, request: Request) -> JSONResponse:
+    await request.json()
+    cfg = model_control[slot]
+    cfg["calls"] = int(cfg.get("calls", 0)) + 1
+    delay_ms = int(cfg.get("delay_ms", 0) or 0)
+    if delay_ms > 0:
+        await asyncio.sleep(delay_ms / 1000.0)
+    status = int(cfg.get("status", 200) or 200)
+    if status >= 400:
+        err_body = cfg.get("body") or {
+            "error": {"message": "insufficient_quota", "type": "insufficient_quota"}
+        }
+        return JSONResponse(err_body, status_code=status)
+    reply_text = str(cfg.get("reply", "ok"))
+    call_num = int(cfg["calls"])
+    return JSONResponse(
+        {
+            "id": f"chatcmpl-{slot}-{call_num}",
+            "object": "chat.completion",
+            "model": f"glm-{slot}",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+        }
+    )
+
+
+@app.get("/fixture/model/state")
+def get_fixture_model_state() -> dict[str, object]:
+    return {
+        "default_calls": model_control["default"]["calls"],
+        "primary_calls": model_control["primary"]["calls"],
+        "fallback_calls": model_control["fallback"]["calls"],
+        "endpoints": model_control,
+    }
+
+
+@app.post("/fixture/model/state")
+async def set_fixture_model_state(request: Request) -> dict[str, object]:
+    data = await request.json()
+    if data.get("reset_counts"):
+        for slot_cfg in model_control.values():
+            slot_cfg["calls"] = 0
+    for slot in ("default", "primary", "fallback"):
+        if isinstance(data.get(slot), dict):
+            patch = data[slot]
+            target = model_control[slot]
+            for key in ("status", "delay_ms", "reply", "body"):
+                if key in patch:
+                    target[key] = patch[key]
+            if "calls" in patch:
+                target["calls"] = int(patch["calls"])
+    for key in ("status", "delay_ms", "reply", "body"):
+        if key in data:
+            model_control["default"][key] = data[key]
+    return get_fixture_model_state()
+
+
+@app.post("/v1/primary/chat/completions")
+async def primary_chat_completions(request: Request) -> JSONResponse:
+    return await _serve_simulated_chat("primary", request)
+
+
+@app.post("/v1/fallback/chat/completions")
+async def fallback_chat_completions(request: Request) -> JSONResponse:
+    return await _serve_simulated_chat("fallback", request)
+
+
+def install_default_model_route() -> None:
+    if any(getattr(r, "path", None) == "/v1/chat/completions" for r in app.routes):
+        return
+
+    @app.post("/v1/chat/completions")
+    async def default_chat_completions(request: Request) -> JSONResponse:
+        return await _serve_simulated_chat("default", request)
 
 
 def clock():
@@ -591,4 +691,5 @@ if __name__ == "__main__":
     clock_path = args.clock_file
     if clock_path:
         clock_path.write_text(str(time.time()))
+    install_default_model_route()
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)

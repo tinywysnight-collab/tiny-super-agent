@@ -1,7 +1,7 @@
 import asyncio
-import sqlite3
 from unittest.mock import AsyncMock
 
+import psycopg
 import pytest
 
 from agentos.runtime import Worker
@@ -9,15 +9,15 @@ from agentos.store import Settings, Store
 
 
 @pytest.fixture
-def queue(tmp_path):
-    store = Store(Settings(tmp_path / "queue.db", password="test"))
+def queue(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     return store, {"id": "owner", "ws": "workspace"}
 
 
 def expire(store, run):
     with store.connection(True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (run["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (run["id"],))
 
 
 def test_three_expired_leases_fail_once_and_release_the_queue(queue):
@@ -58,28 +58,26 @@ def test_expired_legacy_run_without_start_records_can_be_reclaimed(queue):
     store.enqueue(user, "Read a report", "old", agent="general")
     old = store.claim()
     with store.connection(True) as db:
-        db.execute("DELETE FROM run_events WHERE run=? AND kind='started'", (old["id"],))
+        db.execute("DELETE FROM run_events WHERE run=%s AND kind='started'", (old["id"],))
+        db.execute("UPDATE runs SET attempts=0 WHERE id=%s", (old["id"],))
     expire(store, old)
     recovered = store.claim()
     assert recovered["id"] == old["id"] and recovered["lease"] != old["lease"]
 
 
-@pytest.fixture
-def fast_sqlite(monkeypatch):
-    connect = sqlite3.connect
-    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, **(kw | {"timeout": 0})))
-
-
-async def test_claim_busy_then_process_same_task_after_unlock(queue, fast_sqlite, monkeypatch):
+async def test_claim_busy_then_process_same_task_after_unlock(queue, monkeypatch):
     store, user = queue
-    thread = store.enqueue(user, "Work", "id", agent="general")["thread_id"]
+    task = store.enqueue(user, "Work", "id", agent="general")
+    thread = task["thread_id"]
     worker = Worker(store, None, None)
 
     async def complete(run):
         store.finish(run, "completed", "Done")
 
     monkeypatch.setattr(worker, "execute", complete)
-    with store.connection(True):
+    # Holding FOR UPDATE on the parent task row causes FOR UPDATE OF t, r SKIP LOCKED to skip without blocking.
+    with psycopg.connect(store.cfg.database) as blocker, blocker.transaction():
+        blocker.execute("SELECT 1 FROM tasks WHERE id=%s FOR UPDATE", (task["id"],))
         assert not await worker.once()
     assert await worker.once()
     assert store.thread(user, thread)["status"] == "completed"
@@ -87,7 +85,7 @@ async def test_claim_busy_then_process_same_task_after_unlock(queue, fast_sqlite
 
 @pytest.mark.parametrize("initial_failure", [False, True])
 async def test_busy_terminal_write_preserves_run_for_recovery(
-    queue, fast_sqlite, monkeypatch, initial_failure
+    queue, monkeypatch, initial_failure
 ):
     store, user = queue
     thread = store.enqueue(user, "Work", "first", agent="general")["thread_id"]
@@ -101,10 +99,8 @@ async def test_busy_terminal_write_preserves_run_for_recovery(
         nonlocal locked
         if locked:
             locked = False
-            with store.connection(True):
-                publish(run, state, text)
-        else:
-            publish(run, state, text)
+            raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+        publish(run, state, text)
 
     async def execute(run):
         attempts.append(run)
@@ -134,14 +130,7 @@ async def test_heartbeat_continues_after_locked_transaction(queue, monkeypatch):
     def renew(claimed):
         attempts.append(claimed["lease"])
         if len(attempts) == 1:
-            with store.connection(True) as db:
-                db.execute("CREATE TEMP TABLE heartbeat_test(i)")
-                db.execute("INSERT INTO heartbeat_test VALUES(1),(2)")
-                with_cursor = db.execute("SELECT * FROM heartbeat_test")
-                try:
-                    db.execute("DROP TABLE heartbeat_test")
-                finally:
-                    with_cursor.close()
+            raise psycopg.errors.DeadlockDetected("deadlock detected")
         return False
 
     monkeypatch.setattr(store, "renew", renew)

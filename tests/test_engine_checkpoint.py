@@ -6,8 +6,8 @@ from agentos.store import Problem, Settings, Store
 
 
 @pytest.fixture
-def workspace(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.sqlite3", password="test"))
+def workspace(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     return store, {"id": "owner", "ws": "workspace"}
 
@@ -17,7 +17,7 @@ def test_partial_evidence_and_failure_are_published_once_by_the_current_lease(wo
     task = store.enqueue(owner, "Check the README and the weather", "mixed", agent="general")
     old = store.claim()
     with store.connection(True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (old["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (old["id"],))
     current = store.claim()
     store.finish(old, "failed", "tool_failed", partial_text="stale evidence")
     partial = "Run make serve.\nhttps://github.com/example/service/blob/main/README.md"
@@ -94,7 +94,7 @@ def test_only_winning_lease_publishes_checkpoint_and_completion(workspace):
     thread = store.enqueue(owner, "Weather", "first", agent="general")["thread_id"]
     stale = store.claim()
     with store.connection(True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (stale["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (stale["id"],))
     fresh = store.claim()
     store.finish(stale, "waiting", "Stale?", checkpoint_ref={"lease": stale["lease"]},
                  interrupt_id="stale", question_options=["stale choice"])

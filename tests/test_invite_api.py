@@ -4,8 +4,8 @@ from agentos.api import create_app
 from agentos.store import Settings, Store
 
 
-def test_owner_invites_member_to_one_existing_thread(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.db", password="owner-test"))
+def test_owner_invites_member_to_one_existing_thread(pg_dsn):
+    store = Store(Settings(pg_dsn, password="owner-test"))
     store.initialize()
     app = create_app(store)
     headers = {"X-Workspace-Request": "1"}

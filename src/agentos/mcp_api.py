@@ -2,11 +2,11 @@
 
 import asyncio
 import json
-import sqlite3
 import time
 from collections.abc import Callable
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import Depends, FastAPI
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
@@ -83,14 +83,18 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         with store.connection(True) as db:
             if not srv["deleted"]:
                 db.execute(
-                    "INSERT OR IGNORE INTO mcp_view_choices VALUES (?,?,?)",
+                    """INSERT INTO mcp_view_choices (member, thread, server)
+                       VALUES (%s, %s, %s)
+                       ON CONFLICT (member, thread, server) DO NOTHING""",
                     (user["id"], body.thread, server_id),
                 )
             if body.question:
                 one(
                     db,
-                    """SELECT w.question FROM mcp_waits w JOIN tasks t ON t.id=w.task WHERE
-                    w.question=? AND w.server=? AND w.member=? AND t.thread_id=?""",
+                    """SELECT w.question
+                       FROM mcp_waits w
+                       JOIN tasks t ON t.id = w.task
+                       WHERE w.question = %s AND w.server = %s AND w.member = %s AND t.thread_id = %s""",
                     (body.question, server_id, user["id"], body.thread),
                 )
                 store.enqueue(
@@ -118,8 +122,10 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                 mcp.assert_server_unchanged(db, server_id, snapshot)
                 row = one(
                     db,
-                    """SELECT w.question,w.invalidated FROM mcp_waits w JOIN tasks t ON t.id=w.task
-                       WHERE w.question=? AND w.member=? AND w.server=? AND t.thread_id=?""",
+                    """SELECT w.question, w.invalidated
+                       FROM mcp_waits w
+                       JOIN tasks t ON t.id = w.task
+                       WHERE w.question = %s AND w.member = %s AND w.server = %s AND t.thread_id = %s""",
                     (body.question, user["id"], server_id, body.thread),
                 )
                 if row["invalidated"]:
@@ -170,17 +176,17 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         try:
             with store.connection(True) as db:
                 db.execute(
-                    """INSERT INTO mcp_servers(
-                        id,ws,name,url,auth,github,client_id,client_secret,callback,
-                        shared_secret,shared_revision,deleted
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,0)""",
+                    """INSERT INTO mcp_servers (
+                        id, ws, name, url, auth, github, client_id, client_secret, callback,
+                        shared_secret, shared_revision, deleted
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)""",
                     (
                         key,
                         user["ws"],
                         body.name.strip(),
                         url,
                         body.auth,
-                        body.github or url.rstrip("/") == "https://api.githubcopilot.com/mcp",
+                        bool(body.github or url.rstrip("/") == "https://api.githubcopilot.com/mcp"),
                         body.client_id if body.auth == "oauth" else "",
                         secret,
                         body.callback if body.auth == "oauth" else "",
@@ -190,10 +196,10 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                 )
                 if body.auth == "oauth":
                     db.execute(
-                        "INSERT INTO mcp_oauth_settings VALUES (?,?,?)",
+                        "INSERT INTO mcp_oauth_settings (server, issuer, scope) VALUES (%s, %s, %s)",
                         (key, mcp.endpoint(body.issuer) if body.issuer else "", body.scope.strip()),
                     )
-        except sqlite3.IntegrityError as exc:
+        except psycopg.IntegrityError as exc:
             raise Problem(409, "mcp_name_in_use") from exc
         return {"id": key}
 
@@ -238,9 +244,11 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         try:
             with store.connection(True) as db:
                 row = db.execute(
-                    """SELECT s.*,o.issuer,o.scope FROM mcp_servers s
-                       LEFT JOIN mcp_oauth_settings o ON s.id=o.server
-                       WHERE s.ws=? AND s.id=? AND NOT s.deleted""",
+                    """SELECT s.*, o.issuer, o.scope
+                       FROM mcp_servers s
+                       LEFT JOIN mcp_oauth_settings o ON s.id = o.server
+                       WHERE s.ws = %s AND s.id = %s AND NOT s.deleted
+                       FOR UPDATE OF s""",
                     (user["ws"], server_id),
                 ).fetchone()
                 if row is None:
@@ -266,7 +274,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                         shared_secret = new_shared_secret
                         shared_revision = new_shared_revision
                     elif not url_changed and not auth_changed and current["shared_secret"]:
-                        shared_secret = current["shared_secret"]
+                        shared_secret = bytes(current["shared_secret"])
                         shared_revision = current["shared_revision"]
                     else:
                         raise Problem(422, "invalid_mcp_secret")
@@ -280,7 +288,11 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                         and new_client_id == (current["client_id"] or "")
                         and new_issuer == (current["issuer"] or "")
                     ):
-                        client_secret = current["client_secret"]
+                        client_secret = (
+                            bytes(current["client_secret"])
+                            if current["client_secret"] is not None
+                            else None
+                        )
                     else:
                         client_secret = None
                 else:
@@ -288,14 +300,15 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
 
                 db.execute(
                     """UPDATE mcp_servers
-                       SET name=?,url=?,auth=?,github=?,client_id=?,client_secret=?,callback=?,
-                           shared_secret=?,shared_revision=?
-                       WHERE ws=? AND id=? AND NOT deleted""",
+                       SET name = %s, url = %s, auth = %s, github = %s,
+                           client_id = %s, client_secret = %s, callback = %s,
+                           shared_secret = %s, shared_revision = %s
+                       WHERE ws = %s AND id = %s AND NOT deleted""",
                     (
                         body.name.strip(),
                         url,
                         body.auth,
-                        body.github or url.rstrip("/") == "https://api.githubcopilot.com/mcp",
+                        bool(body.github or url.rstrip("/") == "https://api.githubcopilot.com/mcp"),
                         new_client_id,
                         client_secret,
                         new_callback,
@@ -307,33 +320,42 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                 )
                 if body.auth == "oauth":
                     db.execute(
-                        """INSERT INTO mcp_oauth_settings(server,issuer,scope) VALUES (?,?,?)
-                           ON CONFLICT(server) DO UPDATE SET issuer=excluded.issuer,scope=excluded.scope""",
+                        """INSERT INTO mcp_oauth_settings (server, issuer, scope)
+                           VALUES (%s, %s, %s)
+                           ON CONFLICT (server) DO UPDATE
+                           SET issuer = EXCLUDED.issuer, scope = EXCLUDED.scope""",
                         (server_id, new_issuer, new_scope),
                     )
                 else:
-                    db.execute("DELETE FROM mcp_oauth_settings WHERE server=?", (server_id,))
+                    db.execute("DELETE FROM mcp_oauth_settings WHERE server = %s", (server_id,))
                 if url_changed or auth_changed or oauth_trust_changed or client_secret_changed:
                     now = time.time()
-                    db.execute("DELETE FROM mcp_credentials WHERE server=?", (server_id,))
+                    db.execute("DELETE FROM mcp_credentials WHERE server = %s", (server_id,))
                     db.execute(
-                        "DELETE FROM mcp_consents WHERE server=? AND expires<=?",
+                        "DELETE FROM mcp_consents WHERE server = %s AND expires <= %s",
                         (server_id, now),
                     )
                     db.execute(
-                        "UPDATE mcp_consents SET verifier=X'',token_url='',resource='' WHERE server=?",
+                        "UPDATE mcp_consents SET verifier = %s, token_url = '', resource = '' WHERE server = %s",
+                        (b"", server_id),
+                    )
+                    db.execute("DELETE FROM mcp_view_choices WHERE server = %s", (server_id,))
+                    db.execute(
+                        "UPDATE mcp_waits SET invalidated = TRUE WHERE server = %s",
                         (server_id,),
                     )
-                    db.execute("DELETE FROM mcp_view_choices WHERE server=?", (server_id,))
-                    db.execute("UPDATE mcp_waits SET invalidated=1 WHERE server=?", (server_id,))
                 if url_changed or auth_changed:
-                    db.execute("UPDATE mcp_tools SET active=0 WHERE server=?", (server_id,))
-                    db.execute("DELETE FROM mcp_server_guidance WHERE server=?", (server_id,))
                     db.execute(
-                        """INSERT INTO mcp_catalog_revision VALUES(1,1)
-                           ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
+                        "UPDATE mcp_tools SET active = FALSE WHERE server = %s",
+                        (server_id,),
                     )
-        except sqlite3.IntegrityError as exc:
+                    db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
+                    db.execute(
+                        """INSERT INTO mcp_catalog_revision (id, revision) VALUES (1, 1)
+                           ON CONFLICT (id) DO UPDATE
+                           SET revision = mcp_catalog_revision.revision + 1"""
+                    )
+        except psycopg.IntegrityError as exc:
             raise Problem(409, "mcp_name_in_use") from exc
         return {"id": server_id}
 
@@ -342,29 +364,30 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         with store.connection(True) as db:
             updated = db.execute(
                 """UPDATE mcp_servers
-                   SET deleted=1,shared_secret=NULL,shared_revision=NULL,client_secret=NULL
-                   WHERE ws=? AND id=? AND NOT deleted""",
+                   SET deleted = TRUE, shared_secret = NULL, shared_revision = NULL, client_secret = NULL
+                   WHERE ws = %s AND id = %s AND NOT deleted""",
                 (user["ws"], server_id),
             )
             if not updated.rowcount:
                 raise Problem(404, "not_found")
             now = time.time()
-            db.execute("UPDATE mcp_tools SET active=0 WHERE server=?", (server_id,))
-            db.execute("UPDATE mcp_waits SET invalidated=1 WHERE server=?", (server_id,))
-            db.execute("DELETE FROM mcp_server_guidance WHERE server=?", (server_id,))
-            db.execute("DELETE FROM mcp_credentials WHERE server=?", (server_id,))
+            db.execute("UPDATE mcp_tools SET active = FALSE WHERE server = %s", (server_id,))
+            db.execute("UPDATE mcp_waits SET invalidated = TRUE WHERE server = %s", (server_id,))
+            db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
+            db.execute("DELETE FROM mcp_credentials WHERE server = %s", (server_id,))
             db.execute(
-                "DELETE FROM mcp_consents WHERE server=? AND expires<=?",
+                "DELETE FROM mcp_consents WHERE server = %s AND expires <= %s",
                 (server_id, now),
             )
             db.execute(
-                "UPDATE mcp_consents SET verifier=X'',token_url='',resource='' WHERE server=?",
-                (server_id,),
+                "UPDATE mcp_consents SET verifier = %s, token_url = '', resource = '' WHERE server = %s",
+                (b"", server_id),
             )
-            db.execute("DELETE FROM mcp_view_choices WHERE server=?", (server_id,))
+            db.execute("DELETE FROM mcp_view_choices WHERE server = %s", (server_id,))
             db.execute(
-                """INSERT INTO mcp_catalog_revision VALUES(1,1)
-                   ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
+                """INSERT INTO mcp_catalog_revision (id, revision) VALUES (1, 1)
+                   ON CONFLICT (id) DO UPDATE
+                   SET revision = mcp_catalog_revision.revision + 1"""
             )
         return {"ok": True}
 

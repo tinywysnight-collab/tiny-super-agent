@@ -2,18 +2,15 @@
 
 import asyncio
 import inspect
-import sqlite3
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import closing
-from pathlib import Path
 from typing import Any
 
 import httpx
 from deepagents.middleware.rubric import RubricEvaluation
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, interrupt
 from pydantic import SecretStr
@@ -75,19 +72,51 @@ _DEFINITE_REJECTION_CODES = {
 _DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
 
 
-def branch_file(database: Path, run: Row) -> Path:
-    directory = database.parent / (database.name + ".checkpoints") / str(run["thread_id"])
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / (str(run["lease"]) + ".sqlite3")
-    previous = run["checkpoint_ref"]
-    if previous:
-        source = directory / (previous["lease"] + ".sqlite3")
-        with (
-            closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old,
-            closing(sqlite3.connect(target)) as new,
-        ):
-            old.backup(new)
-    return target
+def clone_checkpoint_branch(store: Store, run: Row) -> str:
+    """Clone prior lease's checkpoint branch into this lease's isolated PostgreSQL branch."""
+    dst_tid = f"{run['thread_id']}:{run['lease']}"
+    previous = run.get("checkpoint_ref")
+    if not previous or not isinstance(previous, dict) or not previous.get("lease"):
+        return dst_tid
+    src_tid = f"{run['thread_id']}:{previous['lease']}"
+    if src_tid == dst_tid:
+        return dst_tid
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO checkpoints (
+                   thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                   type, checkpoint, metadata
+               )
+               SELECT %s, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                      type, checkpoint, metadata
+               FROM checkpoints
+               WHERE thread_id = %s
+               ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id) DO NOTHING""",
+            (dst_tid, src_tid),
+        )
+        db.execute(
+            """INSERT INTO checkpoint_blobs (
+                   thread_id, checkpoint_ns, channel, version, type, blob
+               )
+               SELECT %s, checkpoint_ns, channel, version, type, blob
+               FROM checkpoint_blobs
+               WHERE thread_id = %s
+               ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING""",
+            (dst_tid, src_tid),
+        )
+        db.execute(
+            """INSERT INTO checkpoint_writes (
+                   thread_id, checkpoint_ns, checkpoint_id, task_id, idx,
+                   channel, type, blob, task_path
+               )
+               SELECT %s, checkpoint_ns, checkpoint_id, task_id, idx,
+                      channel, type, blob, task_path
+               FROM checkpoint_writes
+               WHERE thread_id = %s
+               ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING""",
+            (dst_tid, src_tid),
+        )
+    return dst_tid
 
 
 def seed_messages(history: list[Row]) -> list[BaseMessage]:
@@ -126,6 +155,8 @@ def graph_input(run: Row) -> dict[str, Any] | Command[str]:
             for q in run.get("pending_questions", ())
             if q.get("question_id") and q.get("interrupt_id")
         }
+        if not pending_by_qid and run.get("question_id") and run.get("answered_interrupt_id"):
+            pending_by_qid[run["question_id"]] = run["answered_interrupt_id"]
         if not pending_by_qid and run.get("checkpoint_question_id"):
             pending_by_qid[run["checkpoint_question_id"]] = run["interrupt_id"]
         answer = next(
@@ -189,7 +220,7 @@ def _extract_tool_messages(obj: Any) -> list[ToolMessage]:
 async def _checkpoint_finished_calls(
     prior_state: Any,
     snap: Any,
-    saver: AsyncSqliteSaver,
+    saver: AsyncPostgresSaver,
     thread_id: str,
 ) -> set[tuple[str, str]]:
     call_to_turn: dict[str, str] = {}
@@ -487,7 +518,8 @@ async def execute_graph(
 
         return business_call
 
-    config: RunnableConfig = {"configurable": {"thread_id": run["thread_id"]}}
+    branch_tid = f"{run['thread_id']}:{run['lease']}"
+    config: RunnableConfig = {"configurable": {"thread_id": branch_tid}}
     model = MeteredChatModel(
         http=chat.http,
         base_url=chat.base,
@@ -597,8 +629,9 @@ async def execute_graph(
         inputs: dict[str, Any] | Command[str] | None = (
             None if run.get("rerun_from_checkpoint") else graph_input(run)
         )
-        path = await asyncio.to_thread(branch_file, store.cfg.database.absolute(), run)
-        async with mcp.run_sessions(), AsyncSqliteSaver.from_conn_string(str(path)) as saver:
+        await asyncio.to_thread(clone_checkpoint_branch, store, run)
+        async with mcp.run_sessions(), store.db.async_checkpointer_pool() as pg_pool:
+            saver = AsyncPostgresSaver(pg_pool)
             graph = build_graph(
                 model,
                 instructions,
@@ -621,7 +654,7 @@ async def execute_graph(
             prior_snap = await saver.aget_tuple(config)
             prior_completed_calls.update(
                 await _checkpoint_finished_calls(
-                    prior_state, prior_snap, saver, str(run["thread_id"])
+                    prior_state, prior_snap, saver, branch_tid
                 )
             )
             prior_count = len(prior_state.values.get("messages", ()))

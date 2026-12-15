@@ -8,7 +8,6 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -105,7 +104,7 @@ def verify(base: str, password: str, restart_worker) -> None:
 
 def main() -> None:
     with ExitStack() as stack:
-        temp = Path(stack.enter_context(TemporaryDirectory()))
+        stack.enter_context(TemporaryDirectory())
         listener = stack.enter_context(socket.socket())
         listener.bind(("127.0.0.1", 0))
         provider = "http://127.0.0.1:" + str(listener.getsockname()[1])
@@ -201,9 +200,12 @@ def main() -> None:
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
         service = pool.submit(server.run, sockets=[listener])
         stack.callback(setattr, server, "should_exit", True)
+        from pg_harness import temporary_test_schema
+
+        _schema, pg_dsn = stack.enter_context(temporary_test_schema(prefix="acc_del"))
 
         env = os.environ | {
-            "AGENTOS_DB": str(temp / "delegation_qa.sqlite"),
+            "AGENTOS_DB": pg_dsn,
             "AGENTOS_PASSWORD": "acceptance-only",
             "AGENTOS_PLUGIN_ADMIN": "owner",
             "AGENTOS_USER": "owner",

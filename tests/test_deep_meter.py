@@ -14,16 +14,16 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-def claimed(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.db", password="test", default_model="alias"))
+def claimed(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test", default_model="alias"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     task = store.enqueue(owner, "Weather?", "one", agent="general")
     return store, owner, task, store.claim()
 
 
-async def test_physical_requests_and_correlated_receipts(tmp_path):
-    store, owner, task, run = claimed(tmp_path)
+async def test_physical_requests_and_correlated_receipts(pg_dsn):
+    store, owner, task, run = claimed(pg_dsn)
     payloads = []
 
     def provider(request):
@@ -122,10 +122,10 @@ async def test_physical_requests_and_correlated_receipts(tmp_path):
     assert detail["calls"][0]["call_id"] == "call-weather"
 
 
-def test_repeated_superseded_tool_receipt(tmp_path):
-    store, owner, task, run = claimed(tmp_path)
+def test_repeated_superseded_tool_receipt(pg_dsn):
+    store, owner, task, run = claimed(pg_dsn)
     with store.connection(write=True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (run["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (run["id"],))
     assert store.claim()["lease"] != run["lease"]
     args = (run, "weather", {}, {"city": "wrong"}, "completed", "model-turn", "call")
     assert not store.tool_call(*args)
@@ -134,15 +134,15 @@ def test_repeated_superseded_tool_receipt(tmp_path):
     assert [r["status"] for r in detail["calls"]] == ["superseded"]
 
 
-def test_reclaimed_lease_finishes_the_same_delegation_once(tmp_path):
-    store, owner, task, initial = claimed(tmp_path)
+def test_reclaimed_lease_finishes_the_same_delegation_once(pg_dsn):
+    store, owner, task, initial = claimed(pg_dsn)
     store.model_call(initial, "model-turn", "alias", 1, 1)
     store.finish(initial, "waiting", "Continue?")
     question = store.thread(owner, task["thread_id"])["question_id"]
     store.enqueue(owner, "Yes", "reply", thread=task["thread_id"], question=question)
     interrupted = store.claim()
     with store.connection(write=True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (interrupted["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (interrupted["id"],))
     fresh = store.claim()
     args = "task", {}, {}, "completed", "model-turn", "delegate"
     assert not store.tool_call(interrupted, *args, framework=True)
@@ -161,8 +161,8 @@ def test_reclaimed_lease_finishes_the_same_delegation_once(tmp_path):
     assert all(item["role"] != "tool" for item in store.claim()["history"])
 
 
-async def test_superseded_model_attempt_is_metered_only_if_already_sent(tmp_path):
-    store, owner, task, run = claimed(tmp_path)
+async def test_superseded_model_attempt_is_metered_only_if_already_sent(pg_dsn):
+    store, owner, task, run = claimed(pg_dsn)
     sent = 0
 
     def provider(request):
@@ -170,7 +170,7 @@ async def test_superseded_model_attempt_is_metered_only_if_already_sent(tmp_path
         sent += 1
         if sent == 1:
             with store.connection(write=True) as db:
-                db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (run["id"],))
+                db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (run["id"],))
             assert store.claim()["lease"] != run["lease"]
         return httpx.Response(200, json={"choices": [{"message": {"content": "reply"}}]})
 
@@ -191,8 +191,8 @@ async def test_superseded_model_attempt_is_metered_only_if_already_sent(tmp_path
     assert (usage["model_requests"], usage["model_calls"]) == (1, 1)
 
 
-async def test_delegated_model_requests_belong_to_the_parent_run(tmp_path):
-    store, owner, task, run = claimed(tmp_path)
+async def test_delegated_model_requests_belong_to_the_parent_run(pg_dsn):
+    store, owner, task, run = claimed(pg_dsn)
     replies = iter(
         [
             {
@@ -275,8 +275,8 @@ async def test_delegated_model_requests_belong_to_the_parent_run(tmp_path):
     assert child_request["requests"][0]["name"] == "weather"
 
 
-async def test_framework_receipts_follow_real_calls_across_a_delegated_interrupt(tmp_path):
-    store = Store(Settings(tmp_path / "framework.db", password="test"))
+async def test_framework_receipts_follow_real_calls_across_a_delegated_interrupt(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     task = store.enqueue(owner, "Delegate this lookup", "start", agent="general")
@@ -334,8 +334,8 @@ async def test_framework_receipts_follow_real_calls_across_a_delegated_interrupt
         assert private not in json.dumps(detail)
 
 
-async def test_sse_streaming_reasoning_fallback_and_question_mark_completion(tmp_path):
-    store = Store(Settings(tmp_path / "stream.db", password="test"))
+async def test_sse_streaming_reasoning_fallback_and_question_mark_completion(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     t1 = store.enqueue(owner, "Rhetorical question", "sse-1", agent="general")
@@ -392,12 +392,12 @@ async def test_sse_streaming_reasoning_fallback_and_question_mark_completion(tmp
     assert d2["usage"]["total"] == 12
 
 
-async def test_atomic_run_budget_prevents_concurrent_overshoot(tmp_path):
+async def test_atomic_run_budget_prevents_concurrent_overshoot(pg_dsn):
     import asyncio
 
     from agentos.deep_model import FatalRunError, RunBudget
 
-    store, _owner, _task, run = claimed(tmp_path)
+    store, _owner, _task, run = claimed(pg_dsn)
     budget = RunBudget(max_input_tokens=50_000, max_model_calls=80, max_run_seconds=1800)
     budget.calls_reserved = 79
 

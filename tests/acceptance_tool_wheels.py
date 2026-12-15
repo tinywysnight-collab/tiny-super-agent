@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
+from pg_harness import temporary_test_schema
 from playwright.sync_api import expect, sync_playwright
 
 from agentos.store import Settings, Store
@@ -57,12 +58,13 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
     base = f"http://127.0.0.1:{port}"
     password = secrets.token_urlsafe()
     tokens = {name: secrets.token_urlsafe() for name in ("vm-a", "vm-b", "vm-c")}
-    db = tmp / "workspace.db"
-    store = Store(Settings(db, password=password))
+    _schema, pg_dsn = stack.enter_context(temporary_test_schema(prefix="acc_wheels"))
+    store = Store(Settings(pg_dsn, password=password))
+    stack.callback(store.close)
     store.initialize()
     store.add_member("author", password)
     common = os.environ | {
-        "AGENTOS_DB": str(db),
+        "AGENTOS_DB": pg_dsn,
         "AGENTOS_API_URL": base,
         "AGENTOS_USER": "owner",
         "AGENTOS_PLUGIN_ADMIN": "owner",
@@ -111,10 +113,10 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
         def restart_worker(task_id: str) -> None:
             with store.connection() as conn:
                 pointer = conn.execute(
-                    "SELECT checkpoint_ref,interrupt_id FROM thread_checkpoints WHERE task=?",
+                    "SELECT checkpoint_ref,interrupt_id FROM thread_checkpoints WHERE task=%s",
                     (task_id,),
                 ).fetchone()
-                assert pointer and pointer["interrupt_id"] and json.loads(pointer["checkpoint_ref"])
+                assert pointer and pointer["interrupt_id"] and pointer["checkpoint_ref"]
             retire(first)
             replacement = start_worker("vm-b")
 
@@ -140,7 +142,8 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
 
     def both_registered():
         with store.connection() as conn:
-            return conn.execute("SELECT COUNT(*) FROM plugin_workers").fetchone()[0] == 2
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM plugin_workers").fetchone()
+            return bool(row and row["cnt"] == 2)
 
     wait(both_registered)
     second.send_signal(signal.SIGSTOP)
@@ -267,9 +270,10 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
         assert any("weather" in r["tools"] for r in requests)
         assert all("convert_timezone" not in r["tools"] for r in requests)
         with store.connection() as conn:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM tool_calls WHERE name='convert_timezone'"
-            ).fetchone()[0] == 1
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tool_calls WHERE name='convert_timezone'"
+            ).fetchone()
+            assert cnt_row is not None and cnt_row["cnt"] == 1
         retire(first)
         retire(second)
         pending = task(CONVERT, "third-worker")

@@ -8,11 +8,11 @@ from agentos.store import Settings, Store
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(pg_dsn, monkeypatch):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     master = Fernet.generate_key()
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", master.decode())
-    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
         login(api)
@@ -43,10 +43,12 @@ def test_storage_and_permissions(workspace, monkeypatch):
     assert conn["configured"] and fake not in str(conn)
     assert fake not in api.get("/api/model-connections").text
     with store.connection() as db:
-        token = db.execute("SELECT secret FROM model_connection_revisions").fetchone()[0]
+        rows = db.execute("SELECT * FROM model_connection_revisions").fetchall()
+        token = bytes(rows[0]["secret"])
         assert Fernet(master).decrypt(token).decode() == fake
-        assert fake not in " ".join(db.iterdump())
-        assert master.decode() not in " ".join(db.iterdump())
+        raw_dump = repr(rows)
+        assert fake not in raw_dump
+        assert master.decode() not in raw_dump
     replacement = "disposable-replacement"
     update = {
         "name": "Local",
@@ -57,15 +59,15 @@ def test_storage_and_permissions(workspace, monkeypatch):
     result = api.put("/api/model-connections/" + conn["id"], json=update)
     assert result.is_success and replacement not in result.text
     with store.connection() as db:
-        current = db.execute(
-            "SELECT secret FROM model_connection_revisions ORDER BY revision DESC LIMIT 1"
-        ).fetchone()[0]
+        rows = db.execute(
+            "SELECT * FROM model_connection_revisions ORDER BY revision DESC"
+        ).fetchall()
+        current = bytes(rows[0]["secret"])
         assert Fernet(master).decrypt(current).decode() == replacement
-        assert replacement not in " ".join(db.iterdump())
-    for file in store.cfg.database.parent.glob(store.cfg.database.name + "*"):
-        if file.is_file():
-            raw = file.read_bytes()
-            assert all(key not in raw for key in (fake.encode(), replacement.encode(), master))
+        raw_bytes = b"".join(
+            bytes(r["secret"]) for r in rows if r["secret"] is not None
+        ) + repr(rows).encode()
+        assert all(key not in raw_bytes for key in (fake.encode(), replacement.encode(), master))
     monkeypatch.delenv("AGENTOS_CREDENTIAL_KEY")
     payload = {
         "name": "Local",
@@ -78,12 +80,17 @@ def test_storage_and_permissions(workspace, monkeypatch):
     assert api.put("/api/model-connections/" + conn["id"], json=payload).status_code == 503
     with store.connection() as db:
         assert (
-            db.execute(
-                "SELECT secret FROM model_connection_revisions ORDER BY revision DESC LIMIT 1"
-            ).fetchone()[0]
+            bytes(
+                db.execute(
+                    "SELECT secret FROM model_connection_revisions ORDER BY revision DESC LIMIT 1"
+                ).fetchone()["secret"]
+            )
             == current
         )
-        assert db.execute("SELECT COUNT(*) FROM model_connection_revisions").fetchone()[0] == 2
+        assert (
+            db.execute("SELECT COUNT(*) AS cnt FROM model_connection_revisions").fetchone()["cnt"]
+            == 2
+        )
     store.add_member("guest", "test")
     api.post("/api/login", json={"username": "guest", "password": "test"})
     assert api.get("/api/model-connections").is_success
@@ -183,7 +190,6 @@ def test_legacy_pending_work_and_replacement_worker(workspace, monkeypatch):
     task = store.enqueue(owner, "First", "legacy", agent=old["id"])
     with store.connection(True) as db:
         db.execute("DELETE FROM run_model_bindings")
-        db.execute("PRAGMA user_version=3")
     store.initialize()
     run = store.claim()
     assert run["model"] == "old-model" and run["revision"] is None
@@ -192,7 +198,7 @@ def test_legacy_pending_work_and_replacement_worker(workspace, monkeypatch):
     store.enqueue(owner, "Follow up", "later", thread=task["thread_id"])
     run = store.claim()
     with store.connection(True) as db:
-        db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (run["id"],))
+        db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (run["id"],))
     connection(api, "glm", default=True)
     replacement = Store(store.cfg)
     recovered = replacement.claim()
@@ -317,7 +323,10 @@ def test_context_window_persistence_and_lean_schema_migration(workspace):
     store.initialize()
     with store.connection() as db:
         tables = {
-            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            r["table_name"]
+            for r in db.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+            )
         }
         assert {
             "version_reasoning_policy",
@@ -326,7 +335,7 @@ def test_context_window_persistence_and_lean_schema_migration(workspace):
             "pending_tool_writes",
         }.issubset(tables)
         pinned = db.execute(
-            "SELECT version FROM task_delegate_versions WHERE task=? AND delegate=?",
+            "SELECT version FROM task_delegate_versions WHERE task=%s AND delegate=%s",
             (task["id"], specialist["id"]),
         ).fetchone()
         assert pinned is not None and pinned["version"] == 1

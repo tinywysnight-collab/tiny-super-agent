@@ -1,6 +1,5 @@
 """Workspace model connections and immutable provider bindings for execution."""
 
-import sqlite3
 from collections.abc import Callable
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -10,7 +9,8 @@ from cryptography.fernet import InvalidToken
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, Field, SecretStr
 
-from .store import Problem, Row, Store, one
+from .db import TxConn
+from .store import Row, Store
 
 DEFAULT_CONTEXT_WINDOW = 128000
 
@@ -27,25 +27,31 @@ class ConnectionInput(BaseModel):
     output_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
-def catalog(db: sqlite3.Connection, ws: str) -> list[Row]:
+def catalog(db: TxConn, ws: str) -> list[Row]:
     return [
         dict(row)
         for row in db.execute(
             """
-        SELECT c.id,v.name,v.base_url,v.model,COALESCE(v.context_window,128000) AS context_window,
-               p.input_rate,p.cached_rate,p.output_rate,v.secret IS NOT NULL AS configured,
-               EXISTS(SELECT 1 FROM workspace_model_defaults d WHERE d.ws=c.ws
-                      AND d.connection=c.id) AS is_default
-        FROM model_connections c JOIN model_connection_revisions v ON v.revision=c.current_revision
-        LEFT JOIN model_revision_prices p ON p.revision=v.revision
-        WHERE c.ws=? ORDER BY v.name,c.id""",
+        SELECT c.id, v.name, v.base_url, v.model,
+               COALESCE(v.context_window, 128000) AS context_window,
+               p.input_rate, p.cached_rate, p.output_rate,
+               v.secret IS NOT NULL AS configured,
+               EXISTS(
+                   SELECT 1 FROM workspace_model_defaults d
+                   WHERE d.ws = c.ws AND d.connection = c.id
+               ) AS is_default
+        FROM model_connections c
+        JOIN model_connection_revisions v ON v.revision = c.current_revision
+        LEFT JOIN model_revision_prices p ON p.revision = v.revision
+        WHERE c.ws = %s
+        ORDER BY v.name, c.id""",
             (ws,),
         )
     ]
 
 
 def resolve(
-    db: sqlite3.Connection,
+    db: TxConn,
     ws: str,
     default: str,
     agent: str | None = None,
@@ -54,10 +60,13 @@ def resolve(
     choice = (
         db.execute(
             """
-        SELECT v.model,m.connection FROM versions v JOIN agents a ON a.id=v.agent
-        LEFT JOIN version_model_connections m USING(agent,version)
-        WHERE v.agent=? AND a.ws=? AND (? IS NULL OR v.version=?)
-        ORDER BY v.version DESC LIMIT 1""",
+        SELECT v.model, m.connection
+        FROM versions v
+        JOIN agents a ON a.id = v.agent
+        LEFT JOIN version_model_connections m USING (agent, version)
+        WHERE v.agent = %s AND a.ws = %s AND (%s::integer IS NULL OR v.version = %s)
+        ORDER BY v.version DESC
+        LIMIT 1""",
             (agent, ws, version, version),
         ).fetchone()
         if agent is not None
@@ -67,10 +76,11 @@ def resolve(
     if choice and choice["model"] and not conn:
         return {"model": choice["model"], "revision": None, "context_window": DEFAULT_CONTEXT_WINDOW}
     row = db.execute(
-        """SELECT v.model,v.revision,COALESCE(v.context_window,128000) AS context_window
+        """SELECT v.model, v.revision, COALESCE(v.context_window, 128000) AS context_window
         FROM model_connections c
-        JOIN model_connection_revisions v ON v.revision=c.current_revision
-        WHERE c.ws=? AND c.id=COALESCE(?,(SELECT connection FROM workspace_model_defaults WHERE ws=?))""",
+        JOIN model_connection_revisions v ON v.revision = c.current_revision
+        WHERE c.ws = %s
+          AND c.id = COALESCE(%s, (SELECT connection FROM workspace_model_defaults WHERE ws = %s))""",
         (ws, conn, ws),
     ).fetchone()
     return (
@@ -81,7 +91,7 @@ def resolve(
 
 
 def bind(
-    db: sqlite3.Connection,
+    db: TxConn,
     run: str,
     stage: str,
     setting: Row,
@@ -89,7 +99,10 @@ def bind(
     version: int | None = None,
 ) -> None:
     db.execute(
-        "INSERT OR REPLACE INTO run_model_bindings VALUES (?,?,?,?)",
+        """INSERT INTO run_model_bindings (run, stage, revision, model)
+           VALUES (%s, %s, %s, %s)
+           ON CONFLICT (run, stage) DO UPDATE
+           SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
         (run, stage, setting["revision"], setting["model"]),
     )
     fallback_stage = (
@@ -101,28 +114,32 @@ def bind(
     )
     if fallback_stage is not None:
         db.execute(
-            """INSERT OR REPLACE INTO run_model_bindings(run,stage,revision,model)
-               SELECT ?,?,v.revision,v.model
-               FROM runs r JOIN tasks t ON t.id=r.task
+            """INSERT INTO run_model_bindings (run, stage, revision, model)
+               SELECT %s, %s, v.revision, v.model
+               FROM runs r
+               JOIN tasks t ON t.id = r.task
                JOIN version_reasoning_policy p
-                 ON p.agent=COALESCE(?,t.agent_id)
-                AND p.version=COALESCE(
-                    ?,
-                    (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent=COALESCE(?,t.agent_id))
+                 ON p.agent = COALESCE(%s::text, t.agent_id)
+                AND p.version = COALESCE(
+                    %s::integer,
+                    (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = COALESCE(%s::text, t.agent_id))
                 )
-               JOIN model_connections c ON c.id=p.fallback_connection AND c.ws=t.ws
-               JOIN model_connection_revisions v ON v.revision=c.current_revision
-               WHERE r.id=? AND v.revision IS NOT ?""",
+               JOIN model_connections c ON c.id = p.fallback_connection AND c.ws = t.ws
+               JOIN model_connection_revisions v ON v.revision = c.current_revision
+               WHERE r.id = %s AND v.revision IS DISTINCT FROM %s::bigint
+               ON CONFLICT (run, stage) DO UPDATE
+               SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
             (run, fallback_stage, agent, version, agent, run, setting["revision"]),
         )
 
 
-def binding(db: sqlite3.Connection, run: str, stage: str) -> Row:
+def binding(db: TxConn, run: str, stage: str) -> Row:
     row = db.execute(
-        """SELECT b.model,b.revision,COALESCE(v.context_window,128000) AS context_window,
-                  v.name AS connection_name,v.connection AS connection_id
-        FROM run_model_bindings b LEFT JOIN model_connection_revisions v USING(revision)
-        WHERE b.run=? AND b.stage=?""",
+        """SELECT b.model, b.revision, COALESCE(v.context_window, 128000) AS context_window,
+                  v.name AS connection_name, v.connection AS connection_id
+        FROM run_model_bindings b
+        LEFT JOIN model_connection_revisions v USING (revision)
+        WHERE b.run = %s AND b.stage = %s""",
         (run, stage),
     ).fetchone()
     return dict(row) if row else {}
@@ -130,21 +147,24 @@ def binding(db: sqlite3.Connection, run: str, stage: str) -> Row:
 
 def provider(store: Store, revision: int) -> tuple[str, str | None]:
     from .crypto import cipher as _cipher
+    from .store import Problem, one
 
     with store.connection() as db:
         row = one(
             db,
-            "SELECT base_url,secret FROM model_connection_revisions WHERE revision=?",
+            "SELECT base_url, secret FROM model_connection_revisions WHERE revision = %s",
             (revision,),
         )
     try:
-        key = _cipher().decrypt(row["secret"]).decode() if row["secret"] else None
+        key = _cipher().decrypt(bytes(row["secret"])).decode() if row["secret"] else None
     except InvalidToken:
         raise Problem(503, "credential_key_invalid") from None
-    return row["base_url"], key
+    return str(row["base_url"]), key
 
 
 def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
+    from .store import Problem, one
+
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
         if not user["admin"]:
             raise Problem(403, "access_denied")
@@ -178,50 +198,68 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             )
         ):
             raise Problem(422, "invalid_model_url")
-        secret = None
+        secret: bytes | None = None
         if body.api_key and body.api_key.get_secret_value():
             secret = _cipher().encrypt(body.api_key.get_secret_value().encode())
         ws = user["ws"]
         with store.connection(True) as db:
-            rates = {name: getattr(body, name) for name in ("input_rate", "cached_rate", "output_rate")}
+            rates = {
+                name: getattr(body, name)
+                for name in ("input_rate", "cached_rate", "output_rate")
+            }
             if cid is None:
                 cid = uuid4().hex
-                db.execute("INSERT INTO model_connections VALUES (?,?,0)", (cid, ws))
+                db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES (%s, %s, 0)", (cid, ws))
             else:
+                db.execute(
+                    "SELECT id FROM model_connections WHERE id = %s AND ws = %s FOR UPDATE",
+                    (cid, ws),
+                )
                 old = one(
                     db,
-                    """SELECT v.secret,v.base_url,COALESCE(v.context_window,128000) AS context_window,
-                              p.input_rate,p.cached_rate,p.output_rate
+                    """SELECT v.secret, v.base_url, COALESCE(v.context_window, 128000) AS context_window,
+                              p.input_rate, p.cached_rate, p.output_rate
                     FROM model_connections c
-                    JOIN model_connection_revisions v ON v.revision=c.current_revision
-                    LEFT JOIN model_revision_prices p ON p.revision=v.revision
-                    WHERE c.id=? AND c.ws=?""",
+                    JOIN model_connection_revisions v ON v.revision = c.current_revision
+                    LEFT JOIN model_revision_prices p ON p.revision = v.revision
+                    WHERE c.id = %s AND c.ws = %s""",
                     (cid, ws),
                 )
                 if "context_window" not in body.model_fields_set:
                     window = old["context_window"]
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
-                if body.api_key is None and old["base_url"] == base:
-                    secret = old["secret"]
-            rev = db.execute(
-                """INSERT INTO model_connection_revisions(connection,name,base_url,model,secret,context_window)
-                VALUES (?,?,?,?,?,?) RETURNING revision""",
+                if body.api_key is None and old["base_url"] == base and old["secret"] is not None:
+                    secret = bytes(old["secret"])
+            rev_row = db.execute(
+                """INSERT INTO model_connection_revisions (
+                       connection, name, base_url, model, secret, context_window
+                   ) VALUES (%s, %s, %s, %s, %s, %s)
+                   RETURNING revision""",
                 (cid, body.name, base, body.model, secret, window),
-            ).fetchone()[0]
+            ).fetchone()
+            assert rev_row is not None
+            rev = int(rev_row["revision"])
             db.execute(
-                "INSERT INTO model_revision_prices VALUES (:revision,:input_rate,:cached_rate,:output_rate)",
+                """INSERT INTO model_revision_prices (revision, input_rate, cached_rate, output_rate)
+                   VALUES (%(revision)s, %(input_rate)s, %(cached_rate)s, %(output_rate)s)""",
                 {"revision": rev, **rates},
             )
-            db.execute("UPDATE model_connections SET current_revision=? WHERE id=?", (rev, cid))
+            db.execute(
+                "UPDATE model_connections SET current_revision = %s WHERE id = %s",
+                (rev, cid),
+            )
             if body.default:
                 db.execute(
-                    "INSERT INTO workspace_model_defaults VALUES (?,?) ON CONFLICT(ws) DO UPDATE SET connection=excluded.connection",
+                    """INSERT INTO workspace_model_defaults (ws, connection)
+                       VALUES (%s, %s)
+                       ON CONFLICT (ws) DO UPDATE SET connection = EXCLUDED.connection""",
                     (ws, cid),
                 )
             else:
                 db.execute(
-                    "DELETE FROM workspace_model_defaults WHERE ws=? AND connection=?", (ws, cid)
+                    "DELETE FROM workspace_model_defaults WHERE ws = %s AND connection = %s",
+                    (ws, cid),
                 )
             return next(r for r in catalog(db, ws) if r["id"] == cid)
 

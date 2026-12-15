@@ -14,8 +14,8 @@ pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 @pytest.mark.parametrize("graph", [False, True])
-async def test_model_receives_tool_specific_guidance(tmp_path, graph):
-    store = Store(Settings(tmp_path / "db", password="test"))
+async def test_model_receives_tool_specific_guidance(pg_dsn, graph):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     agent = store.save_agent(
@@ -44,11 +44,11 @@ async def test_model_receives_tool_specific_guidance(tmp_path, graph):
     assert "github_readme" not in definitions
 
 
-async def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
+async def test_scoped_server_metadata_replaced_on_refresh(pg_dsn):
     from agentos.deep_graph import _business_tool
     from agentos.deep_model import MeteredChatModel
 
-    store = Store(Settings(tmp_path / "db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     store.enqueue(user, "Check stock", "refresh-1", agent="general")
@@ -56,8 +56,8 @@ async def test_scoped_server_metadata_replaced_on_refresh(tmp_path):
     with store.connection(True) as db:
         for name in ["East", "West"]:
             db.execute(
-                "INSERT INTO mcp_servers(id,ws,name,url,auth,github,client_id,client_secret,callback) VALUES(?,?,?,?,?,?,?,?,?)",
-                (name, "workspace", name, "http://localhost/" + name, "anonymous", 0, "", None, ""),
+                "INSERT INTO mcp_servers(id,ws,name,url,auth,github,client_id,client_secret,callback) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (name, "workspace", name, "http://localhost/" + name, "anonymous", False, "", None, ""),
             )
     definition = {"name": "stock", "inputSchema": {"type": "object"}, "description": "Stock lookup"}
     definition_b = {"name": "quote", "inputSchema": {"type": "object"}, "description": "Quote lookup"}

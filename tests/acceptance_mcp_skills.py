@@ -8,7 +8,6 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -16,6 +15,7 @@ import uvicorn
 from cryptography.fernet import Fernet
 from fastapi import Request
 from mcp_fixture import app, ledger
+from pg_harness import temporary_test_schema
 from playwright.sync_api import expect, sync_playwright
 from test_deep_worker import instruction
 from test_skills import package
@@ -23,7 +23,8 @@ from test_skills import package
 
 def main():
     with ExitStack() as stack:
-        temp = Path(stack.enter_context(TemporaryDirectory()))
+        stack.enter_context(TemporaryDirectory())
+        _schema, pg_dsn = stack.enter_context(temporary_test_schema(prefix="acc_mcp"))
         listener = stack.enter_context(socket.socket())
         listener.bind(("127.0.0.1", 0))
         provider = "http://127.0.0.1:" + str(listener.getsockname()[1])
@@ -44,7 +45,7 @@ def main():
         service = pool.submit(server.run, sockets=[listener])
         stack.callback(setattr, server, "should_exit", True)
         env = os.environ | {
-            "AGENTOS_DB": str(temp / "qa.sqlite"),
+            "AGENTOS_DB": pg_dsn,
             "AGENTOS_PASSWORD": "acceptance-only",
             "AGENTOS_PLUGIN_ADMIN": "owner",
             "AGENTOS_USER": "owner",

@@ -19,7 +19,7 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 
 ## Project boundaries
 
-- `src/agentos/` contains the FastAPI service, SQLite store and independent Python Worker. The live workspace UI is in `src/agentos/static/`. The earlier browser simulation lives in `prototype/` and has its own data and build.
+- `src/agentos/` contains the FastAPI service, PostgreSQL store (`docs/DATABASE.md`), and independent stateless Python Worker. The live workspace UI is in `src/agentos/static/`. The earlier browser simulation lives in `prototype/` and has its own data and build.
 - Configured agents share the Python runtime. Put differences in instructions, model selection and enabled tools. The Worker enforces the tool list of the agent version bound to the thread.
 - A thread can span several runs. Persist the question before releasing a Worker that needs user input. A reply resumes the same thread. Keep messages, tool evidence and reported token usage attributable to their task and run.
 - Derive the acting user and workspace from the authenticated session. Keep provider credentials on the server and out of logs, browser assets and test fixtures.
@@ -28,7 +28,7 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 ## Python and dependencies
 
 - Use Python 3.12+, four-space indentation, PEP 8 and type annotations compatible with strict mypy. Keep dependencies in [pyproject.toml](pyproject.toml) and update `uv.lock` with uv.
-- Use `asyncio` and the existing `httpx.AsyncClient` for model and tool calls. Keep blocking SQLite work off the event loop and transactions short. Release the transaction before awaiting a provider.
+- Use `asyncio` and the existing `httpx.AsyncClient` for model and tool calls. Keep blocking PostgreSQL `psycopg` pool work off the event loop and transactions short. Release the transaction before awaiting a provider, follow the canonical lock hierarchy in [docs/DATABASE.md](docs/DATABASE.md), and use `FOR UPDATE SKIP LOCKED` for multi-Worker queue claiming.
 
 ## Tests and verification
 
@@ -40,7 +40,7 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 
 ### Automated checks
 
-For new behavior or a bug fix, write a failing test, confirm it fails for the intended reason, implement the smallest passing change, then refactor. Use pytest and pytest-asyncio. Keep each test's mutable workspace in a temporary SQLite database. Use controlled model responses and HTTP transports for deterministic tests. Retain the 80% coverage target for core business logic.
+For new behavior or a bug fix, write a failing test, confirm it fails for the intended reason, implement the smallest passing change, then refactor. Use pytest and pytest-asyncio. Keep each test's mutable workspace in an isolated disposable schema inside PostgreSQL `agentos_test` (`AGENTOS_TEST_DB_URL`), keeping `agentos_dev` and `agentos_uat` untouched. Use controlled model responses and HTTP transports for deterministic tests. Retain the 80% coverage target for core business logic.
 
 Run the following from the project root for implementation changes:
 

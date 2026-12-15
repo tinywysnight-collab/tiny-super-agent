@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -20,6 +19,7 @@ from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from .crypto import cipher as _cipher
+from .db import TxConn, jsonb
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
 
 RPC_TIMEOUT = timedelta(seconds=30)
@@ -238,6 +238,7 @@ def credential_scope(auth: str) -> str:
 
 
 def server_fingerprint(srv: Row) -> tuple[object, ...]:
+    raw_secret = srv.get("client_secret")
     return (
         srv["url"],
         srv["auth"],
@@ -245,20 +246,21 @@ def server_fingerprint(srv: Row) -> tuple[object, ...]:
         srv.get("callback") or "",
         srv.get("issuer") or "",
         srv.get("scope") or "",
-        srv.get("client_secret"),
+        bytes(raw_secret) if raw_secret is not None else None,
         srv.get("shared_revision") or "",
         bool(srv.get("deleted")),
     )
 
 
 def assert_server_unchanged(
-    db: sqlite3.Connection, server_id: str, expected: tuple[object, ...]
+    db: TxConn, server_id: str, expected: tuple[object, ...]
 ) -> None:
     current = db.execute(
-        """SELECT s.url,s.auth,s.client_id,s.callback,s.client_secret,s.shared_revision,
-                  s.deleted,o.issuer,o.scope
-           FROM mcp_servers s LEFT JOIN mcp_oauth_settings o ON o.server=s.id
-           WHERE s.id=?""",
+        """SELECT s.url, s.auth, s.client_id, s.callback, s.client_secret, s.shared_revision,
+                  s.deleted, o.issuer, o.scope
+           FROM mcp_servers s
+           LEFT JOIN mcp_oauth_settings o ON o.server = s.id
+           WHERE s.id = %s""",
         (server_id,),
     ).fetchone()
     if current is None or current["deleted"] or server_fingerprint(dict(current)) != expected:
@@ -269,9 +271,11 @@ def server(store: Store, ws: str, server_id: str, *, include_deleted: bool = Fal
     with store.connection() as db:
         return one(
             db,
-            """SELECT s.*,o.issuer,o.scope FROM mcp_servers s LEFT JOIN mcp_oauth_settings o
-                   ON s.id=o.server WHERE s.ws=? AND s.id=? AND (? OR NOT s.deleted)""",
-            (ws, server_id, include_deleted),
+            """SELECT s.*, o.issuer, o.scope
+               FROM mcp_servers s
+               LEFT JOIN mcp_oauth_settings o ON s.id = o.server
+               WHERE s.ws = %s AND s.id = %s AND (%s OR NOT s.deleted)""",
+            (ws, server_id, bool(include_deleted)),
         )
 
 
@@ -279,21 +283,24 @@ def list_servers(store: Store, user: Row) -> list[Row]:
     is_admin = bool(user.get("admin"))
     with store.connection() as db:
         rows = db.execute(
-            """SELECT s.id,s.name,s.auth,s.github,s.url,s.client_id,s.callback,
-            s.client_secret IS NOT NULL AS has_client_secret,
-            s.shared_secret IS NOT NULL AS has_shared_token,
-            COALESCE(o.issuer,'') AS issuer,
-            COALESCE(o.scope,'') AS scope,
-            (SELECT login FROM mcp_accounts a WHERE a.server=s.id AND a.member=?) AS account,
-            EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.server=s.id AND c.member=?) AS has_token,
-            (SELECT COUNT(*) FROM mcp_tools t WHERE t.server=s.id AND t.active) AS tool_count
-            FROM mcp_servers s LEFT JOIN mcp_oauth_settings o ON o.server=s.id
-            WHERE s.ws=? AND NOT s.deleted ORDER BY s.name""",
+            """SELECT s.id, s.name, s.auth, s.github, s.url, s.client_id, s.callback,
+                      s.client_secret IS NOT NULL AS has_client_secret,
+                      s.shared_secret IS NOT NULL AS has_shared_token,
+                      COALESCE(o.issuer, '') AS issuer,
+                      COALESCE(o.scope, '') AS scope,
+                      (SELECT login FROM mcp_accounts a WHERE a.server = s.id AND a.member = %s) AS account,
+                      EXISTS(SELECT 1 FROM mcp_credentials c WHERE c.server = s.id AND c.member = %s) AS has_token,
+                      (SELECT COUNT(*) FROM mcp_tools t WHERE t.server = s.id AND t.active) AS tool_count
+               FROM mcp_servers s
+               LEFT JOIN mcp_oauth_settings o ON o.server = s.id
+               WHERE s.ws = %s AND NOT s.deleted
+               ORDER BY s.name""",
             (user["id"], user["id"], user["ws"]),
         )
         items: list[Row] = []
         for raw in rows:
             r = dict(raw)
+            r["tool_count"] = int(r["tool_count"] or 0)
             has_shared = bool(r.pop("has_shared_token"))
             has_client_secret = bool(r.pop("has_client_secret"))
             client_id = r.pop("client_id") or ""
@@ -326,17 +333,20 @@ def list_servers(store: Store, user: Row) -> list[Row]:
 def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row]:
     with store.connection() as db:
         rows = db.execute(
-            """SELECT t.*,s.name AS server_name,s.url,s.auth,s.github,s.deleted,g.instructions
-            FROM mcp_tools t JOIN mcp_servers s ON s.id=t.server
-            LEFT JOIN mcp_server_guidance g ON g.server=s.id
-            WHERE s.ws=? AND ((t.active AND NOT s.deleted) OR ?) ORDER BY s.name,t.name""",
-            (ws, include_removed),
+            """SELECT t.*, s.name AS server_name, s.url, s.auth, s.github, s.deleted, g.instructions
+               FROM mcp_tools t
+               JOIN mcp_servers s ON s.id = t.server
+               LEFT JOIN mcp_server_guidance g ON g.server = s.id
+               WHERE s.ws = %s AND ((t.active AND NOT s.deleted) OR %s)
+               ORDER BY s.name, t.name""",
+            (ws, bool(include_removed)),
         )
         definitions = []
         for row in rows:
             label = f"{row['server_name']} · {row['name']}"
             item = dict(row)
             deleted = bool(item.pop("deleted"))
+            raw_schema = row["schema"]
             definitions.append(
                 item
                 | {
@@ -345,7 +355,9 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
                     "description": row["description"],
                     "mcp_usage": row["instructions"],
                     "read_only": bool(row["read_only"]),
-                    "parameters": json.loads(row["schema"]),
+                    "parameters": dict(raw_schema)
+                    if isinstance(raw_schema, dict)
+                    else json.loads(str(raw_schema)),
                 }
             )
         return definitions
@@ -363,25 +375,32 @@ def replace_catalog(
         if expected is not None:
             assert_server_unchanged(db, server_id, expected)
         db.execute(
-            """INSERT INTO mcp_catalog_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1"""
+            """INSERT INTO mcp_catalog_revision (id, revision) VALUES (1, 1)
+               ON CONFLICT (id) DO UPDATE SET revision = mcp_catalog_revision.revision + 1"""
         )
-        db.execute("DELETE FROM mcp_server_guidance WHERE server=?", (server_id,))
+        db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
         if guidance:
-            db.execute("INSERT INTO mcp_server_guidance VALUES (?,?)", (server_id, guidance))
-        db.execute("UPDATE mcp_tools SET active=0 WHERE server=?", (server_id,))
-        for tool in tools:
-            read_only = int(bool((tool.get("annotations") or {}).get("readOnlyHint")))
             db.execute(
-                """INSERT INTO mcp_tools(id,server,name,description,schema,active,read_only)
-                VALUES (?,?,?,?,?,1,?)
-                ON CONFLICT(server,name) DO UPDATE SET description=excluded.description,
-                schema=excluded.schema,active=1,read_only=excluded.read_only""",
+                "INSERT INTO mcp_server_guidance (server, instructions) VALUES (%s, %s)",
+                (server_id, guidance),
+            )
+        db.execute("UPDATE mcp_tools SET active = FALSE WHERE server = %s", (server_id,))
+        for tool in sorted(tools, key=lambda t: str(t["name"])):
+            read_only = bool((tool.get("annotations") or {}).get("readOnlyHint"))
+            db.execute(
+                """INSERT INTO mcp_tools (id, server, name, description, schema, active, read_only)
+                   VALUES (%s, %s, %s, %s, %s, TRUE, %s)
+                   ON CONFLICT (server, name) DO UPDATE
+                   SET description = EXCLUDED.description,
+                       schema = EXCLUDED.schema,
+                       active = TRUE,
+                       read_only = EXCLUDED.read_only""",
                 (
                     "mcp_" + uid(),
                     server_id,
                     tool["name"],
                     tool.get("description") or tool["name"],
-                    json.dumps(tool["inputSchema"]),
+                    jsonb(tool["inputSchema"]),
                     read_only,
                 ),
             )
@@ -403,7 +422,7 @@ def set_credential(
     with store.connection(True) as db:
         if ws is not None:
             row = db.execute(
-                "SELECT url,auth,deleted FROM mcp_servers WHERE ws=? AND id=?",
+                "SELECT url, auth, deleted FROM mcp_servers WHERE ws = %s AND id = %s",
                 (ws, server_id),
             ).fetchone()
             if row is None or row["deleted"]:
@@ -415,16 +434,24 @@ def set_credential(
             ):
                 raise Problem(409, "mcp_server_changed")
         db.execute(
-            """INSERT INTO mcp_credentials VALUES (?,?,?,?) ON CONFLICT(server,member)
-                   DO UPDATE SET secret=excluded.secret,revision=excluded.revision""",
+            """INSERT INTO mcp_credentials (server, member, secret, revision)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (server, member) DO UPDATE
+               SET secret = EXCLUDED.secret, revision = EXCLUDED.revision""",
             (server_id, member, encrypted, uid()),
         )
 
 
 def forget(store: Store, server_id: str, member: str) -> None:
     with store.connection(True) as db:
-        db.execute("DELETE FROM mcp_credentials WHERE server=? AND member=?", (server_id, member))
-        db.execute("DELETE FROM mcp_consents WHERE server=? AND member=?", (server_id, member))
+        db.execute(
+            "DELETE FROM mcp_credentials WHERE server = %s AND member = %s",
+            (server_id, member),
+        )
+        db.execute(
+            "DELETE FROM mcp_consents WHERE server = %s AND member = %s",
+            (server_id, member),
+        )
 
 
 def stored_grant(
@@ -438,12 +465,12 @@ def stored_grant(
         if expected is not None:
             assert_server_unchanged(db, server_id, expected)
         row = db.execute(
-            "SELECT secret,revision FROM mcp_credentials WHERE server=? AND member=?",
+            "SELECT secret, revision FROM mcp_credentials WHERE server = %s AND member = %s",
             (server_id, member),
         ).fetchone()
     if row:
         try:
-            return json.loads(_cipher().decrypt(row["secret"])), str(row["revision"])
+            return json.loads(_cipher().decrypt(bytes(row["secret"]))), str(row["revision"])
         except InvalidToken:
             pass
     raise Problem(409, "mcp_connection_required")
@@ -459,18 +486,20 @@ def invalidate(
 ) -> None:
     with store.connection(True) as db:
         row = db.execute(
-            "SELECT secret,revision FROM mcp_credentials WHERE server=? AND member=?",
+            "SELECT secret, revision FROM mcp_credentials WHERE server = %s AND member = %s",
             (server_id, member),
         ).fetchone()
         if row and (
             revision == row["revision"]
             or (
                 token is not None
-                and json.loads(_cipher().decrypt(row["secret"])).get("access_token") == token
+                and json.loads(_cipher().decrypt(bytes(row["secret"]))).get("access_token")
+                == token
             )
         ):
             db.execute(
-                "DELETE FROM mcp_credentials WHERE server=? AND member=?", (server_id, member)
+                "DELETE FROM mcp_credentials WHERE server = %s AND member = %s",
+                (server_id, member),
             )
 
 
@@ -480,7 +509,7 @@ def shared_token_with_revision(srv: Row) -> tuple[str, str]:
     if not secret or not revision:
         raise Problem(503, "mcp_shared_credential_invalid", definite=True)
     try:
-        grant = json.loads(_cipher().decrypt(secret))
+        grant = json.loads(_cipher().decrypt(bytes(secret)))
         token = str(grant["access_token"])
         if not token:
             raise ValueError("empty_shared_token")
@@ -565,9 +594,9 @@ def _live_invocation_server(store: Store, ws: str, entry: Row) -> Row:
             """SELECT t.active AS tool_active, t.name AS live_tool_name,
                       s.*, o.issuer, o.scope
                FROM mcp_tools t
-               JOIN mcp_servers s ON s.id=t.server
-               LEFT JOIN mcp_oauth_settings o ON o.server=s.id
-               WHERE s.ws=? AND t.id=? AND t.server=?""",
+               JOIN mcp_servers s ON s.id = t.server
+               LEFT JOIN mcp_oauth_settings o ON o.server = s.id
+               WHERE s.ws = %s AND t.id = %s AND t.server = %s""",
             (ws, entry["id"], entry["server"]),
         ).fetchone()
     if row is None or row["deleted"]:

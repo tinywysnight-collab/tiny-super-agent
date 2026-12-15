@@ -16,10 +16,23 @@ from agentos.crypto import cipher
 from agentos.execution_log import record
 from agentos.store import Problem, Settings, Store, uid
 
+_NEXT_PG_DSN = None
 
-def _make_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
+
+def _val(row: object) -> object:
+    assert isinstance(row, dict)
+    return next(iter(row.values()))
+
+
+@pytest.fixture(autouse=True)
+def _bind_channel_dsn_factory(pg_dsn_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("test_channels._NEXT_PG_DSN", pg_dsn_factory)
+
+
+def _make_store(_unused_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
+    assert _NEXT_PG_DSN is not None
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "agentos.db", "owner", "owner-pass", "gpt-test"))
+    store = Store(Settings(_NEXT_PG_DSN(), "owner", "owner-pass", "gpt-test"))
     store.initialize()
     return store
 
@@ -47,33 +60,37 @@ def _create_channel_task(
         db.execute(
             """INSERT INTO tasks(
                    id,thread_id,router_id,ws,owner,agent_id,version,model,title,status,question_id,created,rubric
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,'',?,NULL)""",
+               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'',%s,NULL)""",
             (task_id, thread_id, "main", "workspace", owner_id, "general", 1, "gpt-test", title, "completed", now),
         )
-        db.execute("UPDATE tasks SET question_id=NULL WHERE id=?", (task_id,))
-        db.execute("INSERT INTO task_members(member,task) VALUES (?,?)", (owner_id, task_id))
+        db.execute("UPDATE tasks SET question_id=NULL WHERE id=%s", (task_id,))
+        db.execute("INSERT INTO task_members(member,task) VALUES (%s,%s)", (owner_id, task_id))
         db.execute(
             """INSERT INTO channel_threads(ws,provider,repo,item_number,item_kind,task,created)
-               VALUES ('workspace','github',?,?,?,?,?)""",
+               VALUES ('workspace','github',%s,%s,%s,%s,%s)""",
             (repo.lower(), item_number, item_kind, task_id, now),
         )
         db.execute(
             """INSERT INTO runs(id,task,ws,author,request_id,input,state,mode)
-               VALUES (?,?,'workspace',?,?,?,'completed','channel_ingest')""",
+               VALUES (%s,%s,'workspace',%s,%s,%s,'completed','channel_ingest')""",
             (run_id, task_id, owner_id, f"ingest:{repo}:{item_number}", title),
         )
         db.execute(
-            "INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+            "INSERT INTO messages(task,run,role,text) VALUES (%s,%s,'external',%s)",
             (task_id, run_id, f"GitHub PR {repo}#{item_number}"),
         )
         record(db, run_id, "queued", {"mode": "channel_ingest"})
         record(db, run_id, "model_request", {"model": "gpt-test"})
         db.execute(
-            "INSERT INTO model_calls(id,run,model,input,output) VALUES (?,?,?,?,?)",
+            "INSERT INTO run_model_requests(run,model,count) VALUES (%s,%s,1)",
+            (run_id, "gpt-test"),
+        )
+        db.execute(
+            "INSERT INTO model_calls(id,run,model,input,output) VALUES (%s,%s,%s,%s,%s)",
             ("mc-1", run_id, "gpt-test", 100, 20),
         )
         record(db, run_id, "completed", {})
-        return dict(db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        return dict(db.execute("SELECT * FROM tasks WHERE id=%s", (task_id,)).fetchone())
 
 
 def test_crypto_cipher_helper_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -290,17 +307,22 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
     t1_detail = store.thread(owner, t1["thread_id"])
     t1_qid = t1_detail["question_id"]
     with store.connection(True) as db:
-        msg_seq = db.execute(
-            "SELECT seq FROM messages WHERE task=? ORDER BY seq DESC LIMIT 1", (t1["id"],)
-        ).fetchone()[0]
+        msg_seq = _val(db.execute(
+            "SELECT seq FROM messages WHERE task=%s ORDER BY seq DESC LIMIT 1", (t1["id"],)
+        ).fetchone())
         db.execute(
-            "INSERT INTO thread_checkpoints VALUES (?,?,?,?)",
+            """INSERT INTO thread_checkpoints(task,checkpoint_ref,interrupt_id,input_seq)
+               VALUES (%s,%s::jsonb,%s,%s)
+               ON CONFLICT (task) DO UPDATE
+               SET checkpoint_ref=EXCLUDED.checkpoint_ref,
+                   interrupt_id=EXCLUDED.interrupt_id,
+                   input_seq=EXCLUDED.input_seq""",
             (t1["id"], json.dumps({"cp": 1}), "int-1", msg_seq),
         )
         db.execute(
-            "CREATE TABLE IF NOT EXISTS pr_approval_runs(run TEXT PRIMARY KEY, action INTEGER NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS pr_approval_runs(run TEXT PRIMARY KEY, action BIGINT NOT NULL)"
         )
-        db.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (r1["id"], msg_seq))
+        db.execute("INSERT INTO pr_approval_runs VALUES (%s,%s)", (r1["id"], msg_seq))
 
     # Task 2: Historical completed pr_approval_run followed by a normal waiting question -> must stay untouched!
     t2 = store.enqueue(owner, "Old PR #2 approval", "t2-old", agent="general")
@@ -312,14 +334,19 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
     assert r2_new is not None
     store.finish(r2_new, "waiting", "Normal question?", interrupt_id="int-2")
     with store.connection(True) as db:
-        msg_seq2 = db.execute(
-            "SELECT seq FROM messages WHERE task=? ORDER BY seq LIMIT 1", (t2["id"],)
-        ).fetchone()[0]
+        msg_seq2 = _val(db.execute(
+            "SELECT seq FROM messages WHERE task=%s ORDER BY seq LIMIT 1", (t2["id"],)
+        ).fetchone())
         db.execute(
-            "INSERT INTO thread_checkpoints VALUES (?,?,?,?)",
+            """INSERT INTO thread_checkpoints(task,checkpoint_ref,interrupt_id,input_seq)
+               VALUES (%s,%s::jsonb,%s,%s)
+               ON CONFLICT (task) DO UPDATE
+               SET checkpoint_ref=EXCLUDED.checkpoint_ref,
+                   interrupt_id=EXCLUDED.interrupt_id,
+                   input_seq=EXCLUDED.input_seq""",
             (t2["id"], json.dumps({"cp": 2}), "int-2", msg_seq2),
         )
-        db.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (r2_old["id"], msg_seq2))
+        db.execute("INSERT INTO pr_approval_runs VALUES (%s,%s)", (r2_old["id"], msg_seq2))
 
     # Task 3: Historical failed pr_approval_run -> stays failed, cannot rerun
     t3 = store.enqueue(owner, "Failed old PR #3", "t3-old", agent="general")
@@ -327,7 +354,7 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
     assert r3 is not None
     store.finish(r3, "failed", "model_http_503")
     with store.connection(True) as db:
-        db.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (r3["id"], 999))
+        db.execute("INSERT INTO pr_approval_runs VALUES (%s,%s)", (r3["id"], 999))
 
     # Re-run Store.initialize() to execute _migrate
     store.initialize()
@@ -340,7 +367,7 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
     assert d1["rerun_blocked_reason"] == "retired_pr_approval"
     assert t1_qid is not None
     with store.connection() as db:
-        assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=?", (t1["id"],)).fetchone() is None
+        assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=%s", (t1["id"],)).fetchone() is None
     with pytest.raises(Problem) as err1:
         store.rerun(owner, t1["id"], "t1-rerun")
     assert err1.value.status == 409 and err1.value.code == "retired_pr_approval"
@@ -353,7 +380,7 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
     assert d2["status"] == "waiting"
     assert d2["question_id"] is not None
     with store.connection() as db:
-        assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=?", (t2["id"],)).fetchone() is not None
+        assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=%s", (t2["id"],)).fetchone() is not None
 
     # Verify Task 3 cannot rerun
     d3 = store.thread(owner, t3["thread_id"])
@@ -476,14 +503,14 @@ repositories:
         # Simulate active poller lease + advanced cursor on demo/billing, then PUT with new repo & rotated PAT
         with store.connection(True) as db:
             orig_row = db.execute(
-                "SELECT secret, secret_revision FROM event_channels WHERE id=?", (ch["id"],)
+                "SELECT secret, secret_revision FROM event_channels WHERE id=%s", (ch["id"],)
             ).fetchone()
             db.execute(
-                "UPDATE event_channels SET lease='active-lease', lease_until=9999999999.0, error='channel_auth_failed' WHERE id=?",
+                "UPDATE event_channels SET lease='active-lease', lease_until=9999999999.0, error='channel_auth_failed' WHERE id=%s",
                 (ch["id"],),
             )
             db.execute(
-                "UPDATE channel_cursors SET cursor_ts=1700000123.0 WHERE channel=? AND repo='demo/billing'",
+                "UPDATE channel_cursors SET cursor_ts=1700000123.0 WHERE channel=%s AND repo='demo/billing'",
                 (ch["id"],),
             )
 
@@ -505,7 +532,7 @@ repositories:
         assert upd1.json()["error"] is None
         with store.connection() as db:
             after1 = db.execute(
-                "SELECT lease, lease_until, secret_revision, error FROM event_channels WHERE id=?",
+                "SELECT lease, lease_until, secret_revision, error FROM event_channels WHERE id=%s",
                 (ch["id"],),
             ).fetchone()
             assert after1["lease"] is None and after1["lease_until"] is None
@@ -514,7 +541,7 @@ repositories:
             cursors = {
                 (r["repo"], r["feed"]): (r["baseline_ts"], r["cursor_ts"])
                 for r in db.execute(
-                    "SELECT repo, feed, baseline_ts, cursor_ts FROM channel_cursors WHERE channel=?",
+                    "SELECT repo, feed, baseline_ts, cursor_ts FROM channel_cursors WHERE channel=%s",
                     (ch["id"],),
                 )
             }
@@ -540,7 +567,7 @@ repositories:
         assert "ghp_rotated_pat_2" not in upd2.text
         with store.connection() as db:
             after2 = db.execute(
-                "SELECT secret_revision FROM event_channels WHERE id=?", (ch["id"],)
+                "SELECT secret_revision FROM event_channels WHERE id=%s", (ch["id"],)
             ).fetchone()
             assert after2["secret_revision"] != orig_row["secret_revision"]
 
@@ -569,7 +596,7 @@ repositories:
         assert admin_cli.get("/api/channels").json()["channels"] == []
         assert admin_cli.get(f"/api/threads/{hist['thread_id']}").status_code == 200
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_cursors").fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_cursors").fetchone()) == 0
 
 
 @pytest.mark.asyncio
@@ -1058,16 +1085,16 @@ repositories:
         # Verify ZERO extra queued runs exist; both triggers are deferred in channel_events!
         with store.connection() as db:
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM runs WHERE task=? AND state='queued'", (task_id,)
-                ).fetchone()[0]
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM runs WHERE task=%s AND state='queued'", (task_id,)
+                ).fetchone())
                 == 0
             )
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=? AND deferred_prompt IS NOT NULL",
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=%s AND deferred_prompt IS NOT NULL",
                     (task_id,),
-                ).fetchone()[0]
+                ).fetchone())
                 == 2
             )
 
@@ -1078,16 +1105,16 @@ repositories:
         store.enqueue(gb1, "staging", "ans-staging", thread=thread_id, question=qid)
         with store.connection() as db:
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM runs WHERE task=? AND state='included'", (task_id,)
-                ).fetchone()[0]
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM runs WHERE task=%s AND state='included'", (task_id,)
+                ).fetchone())
                 == 0
             )
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=? AND deferred_prompt IS NOT NULL",
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=%s AND deferred_prompt IS NOT NULL",
                     (task_id,),
-                ).fetchone()[0]
+                ).fetchone())
                 == 2
             )
 
@@ -1100,10 +1127,10 @@ repositories:
         # Exactly ONE oldest deferred mention (501 by gb1) promoted while 502 stays deferred
         with restarted_store.connection() as db:
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=? AND deferred_prompt IS NOT NULL",
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=%s AND deferred_prompt IS NOT NULL",
                     (task_id,),
-                ).fetchone()[0]
+                ).fetchone())
                 == 1
             )
         def1 = restarted_store.claim()
@@ -1258,7 +1285,7 @@ repositories:
         t40 = store.tasks(gb1)[0]
         assert t40["status"] == "failed"
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM mcp_waits WHERE task=?", (t40["id"],)).fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM mcp_waits WHERE task=%s", (t40["id"],)).fetchone()) == 0
 
         # Case B: Authorized member gb2 triggers personal MCP -> enters waiting + mcp_waits + mcp_consents
         await gh.post(
@@ -1287,7 +1314,7 @@ repositories:
         with store.connection(True) as db:
             db.execute(
                 """INSERT INTO mcp_consents(state,server,member,verifier,token_url,resource,thread,question,expires)
-                   VALUES ('st-gb2',?,?,?,'http://127.0.0.1:5999/token','http://127.0.0.1:5999/oauth',?,?,?)""",
+                   VALUES ('st-gb2',%s,%s,%s,'http://127.0.0.1:5999/token','http://127.0.0.1:5999/oauth',%s,%s,%s)""",
                 (srv_id, gb2["id"], b"pkce-secret", t40["thread_id"], wait_qid, time.time() + 600),
             )
 
@@ -1310,7 +1337,7 @@ repositories:
 
         # Pause the Channel so poller won't even poll, revoke gb2 from YAML, and simulate Worker restart!
         with store.connection(True) as db:
-            db.execute("UPDATE event_channels SET enabled=0 WHERE id=?", (ch_id,))
+            db.execute("UPDATE event_channels SET enabled=FALSE WHERE id=%s", (ch_id,))
         map_file.write_text(
             """
 users:
@@ -1330,16 +1357,16 @@ repositories:
         assert promoted is not None and promoted["author"] == gb1["id"]
         assert "gb1 follow-up after revoke" in promoted["input"]
         with restarted.connection() as db:
-            w_row = db.execute("SELECT invalidated FROM mcp_waits WHERE question=?", (wait_qid,)).fetchone()
+            w_row = db.execute("SELECT invalidated FROM mcp_waits WHERE question=%s", (wait_qid,)).fetchone()
             assert w_row is not None and w_row["invalidated"] == 1
             c_row = db.execute("SELECT verifier, token_url, resource FROM mcp_consents WHERE state='st-gb2'").fetchone()
             assert bytes(c_row["verifier"]) == b"" and c_row["token_url"] == ""
-            assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=?", (t40["id"],)).fetchone() is None
+            assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=%s", (t40["id"],)).fetchone() is None
             # Zero forged "Connection declined"/"Connection authorized" user messages!
             user_msgs = [
                 r["text"]
                 for r in db.execute(
-                    "SELECT text FROM messages WHERE task=? AND role='user'", (t40["id"],)
+                    "SELECT text FROM messages WHERE task=%s AND role='user'", (t40["id"],)
                 )
             ]
             assert not any("Connection " in m for m in user_msgs)
@@ -1440,9 +1467,9 @@ async def test_channel_poller_lease_fencing_rate_limit_and_auth_recovery(
         release_http.set()
         await poll_task
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 0
             cur = db.execute(
-                "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='items'", (ch_id,)
+                "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='items'", (ch_id,)
             ).fetchone()
             assert cur["cursor_ts"] == base_ts
 
@@ -1465,7 +1492,7 @@ async def test_channel_poller_lease_fencing_rate_limit_and_auth_recovery(
         assert await ChannelPoller(store, gh).once()
         with store.connection() as db:
             row = db.execute(
-                "SELECT error, next_due FROM event_channels WHERE id=?", (ch_id,)
+                "SELECT error, next_due FROM event_channels WHERE id=%s", (ch_id,)
             ).fetchone()
             assert row["error"] is None and row["next_due"] >= base_ts + 130
 
@@ -1475,7 +1502,7 @@ async def test_channel_poller_lease_fencing_rate_limit_and_auth_recovery(
         assert await ChannelPoller(store, gh).once()
         with store.connection() as db:
             assert (
-                db.execute("SELECT error FROM event_channels WHERE id=?", (ch_id,)).fetchone()["error"]
+                db.execute("SELECT error FROM event_channels WHERE id=%s", (ch_id,)).fetchone()["error"]
                 == "channel_auth_failed"
             )
         await gh.post(
@@ -1499,8 +1526,8 @@ async def test_channel_poller_lease_fencing_rate_limit_and_auth_recovery(
             ).raise_for_status()
         assert await ChannelPoller(store, gh).once()
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 1
-            assert db.execute("SELECT error FROM event_channels WHERE id=?", (ch_id,)).fetchone()["error"] is None
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 1
+            assert db.execute("SELECT error FROM event_channels WHERE id=%s", (ch_id,)).fetchone()["error"] is None
 
 
 @pytest.mark.asyncio
@@ -1816,17 +1843,17 @@ async def test_malformed_yaml_date_non_ascii_pat_and_non_json_upstream_do_not_cr
     ) as bad_gh:
         assert await ChannelPoller(store, bad_gh).once()
     with store.connection() as db:
-        ch_row = db.execute("SELECT error, next_due FROM event_channels WHERE id=?", (ok_ch["id"],)).fetchone()
+        ch_row = db.execute("SELECT error, next_due FROM event_channels WHERE id=%s", (ok_ch["id"],)).fetchone()
         assert ch_row["error"] is None and ch_row["next_due"] >= base_ts + 30
         cur_row = db.execute(
-            "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='items'", (ok_ch["id"],)
+            "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='items'", (ok_ch["id"],)
         ).fetchone()
         assert cur_row["cursor_ts"] == base_ts
 
     # Legacy DB non-ASCII secret also fails gracefully to channel_secret_invalid without crashing
     with store.connection(True) as db:
         db.execute(
-            "UPDATE event_channels SET secret=?, next_due=0 WHERE id=?",
+            "UPDATE event_channels SET secret=%s, next_due=0 WHERE id=%s",
             (cipher().encrypt("ghp_bad—emdash".encode()), ok_ch["id"]),
         )
     async with httpx.AsyncClient(
@@ -1836,7 +1863,7 @@ async def test_malformed_yaml_date_non_ascii_pat_and_non_json_upstream_do_not_cr
         assert await ChannelPoller(store, ok_gh).once()
     with store.connection() as db:
         assert (
-            db.execute("SELECT error FROM event_channels WHERE id=?", (ok_ch["id"],)).fetchone()["error"]
+            db.execute("SELECT error FROM event_channels WHERE id=%s", (ok_ch["id"],)).fetchone()["error"]
             == "channel_secret_invalid"
         )
 
@@ -1950,12 +1977,12 @@ async def test_delete_mcp_server_before_revoking_waiting_member_still_reconciles
         assert claimed is not None and claimed["author"] == gb1["id"]
         assert "gb1 next" in claimed["input"]
         with restarted.connection() as db:
-            assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=?", (claimed["task"],)).fetchone() is None
+            assert db.execute("SELECT 1 FROM thread_checkpoints WHERE task=%s", (claimed["task"],)).fetchone() is None
             assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=? AND deferred_prompt IS NOT NULL",
+                _val(db.execute(
+                    "SELECT COUNT(*) FROM channel_events WHERE deferred_task=%s AND deferred_prompt IS NOT NULL",
                     (claimed["task"],),
-                ).fetchone()[0]
+                ).fetchone())
                 == 0
             )
         restarted.finish(claimed, "completed", "Handled gb1 next.")
@@ -2039,7 +2066,7 @@ async def test_pagination_drift_during_concurrent_edit_does_not_skip_item_101(
         assert await ChannelPoller(store, gh).once()
 
     with store.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 101
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 101
         dispatched = db.execute("SELECT input FROM runs WHERE mode='channel'").fetchall()
         assert len(dispatched) == 1
         assert "handle 101" in dispatched[0]["input"]
@@ -2505,7 +2532,7 @@ async def test_same_second_full_page_drift_and_strict_since_boundary_across_all_
         assert await ChannelPoller(store_a, gh).once()
 
     with store_a.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 201
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 201
         inputs = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
         assert len(inputs) == 3
         assert any("catch 101" in x for x in inputs)
@@ -2566,7 +2593,7 @@ async def test_same_second_full_page_drift_and_strict_since_boundary_across_all_
         assert await ChannelPoller(store_b, strict_gh).once()
 
     with store_b.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 102
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 102
         dispatched = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
         assert len(dispatched) == 1 and "catch strict 101" in dispatched[0]
 
@@ -2681,9 +2708,9 @@ async def test_lazy_parent_fetch_404_and_non_dict_200_remain_retryable_until_rec
         if first_failure == "404":
             with store.connection() as db:
                 assert (
-                    db.execute(
+                    _val(db.execute(
                         "SELECT COUNT(*) FROM channel_threads WHERE item_number=18"
-                    ).fetchone()[0]
+                    ).fetchone())
                     == 1
                 )
 
@@ -2697,7 +2724,7 @@ async def test_lazy_parent_fetch_404_and_non_dict_200_remain_retryable_until_rec
     assert detail_calls == 2
     with store.connection() as db:
         assert (
-            db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone()[0]
+            _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone())
             == 1
         )
         dispatched = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
@@ -2838,23 +2865,23 @@ repositories:
         claimed = store.claim()
         assert claimed is not None
         with store.connection(True) as db:
-            db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (claimed["id"],))
+            db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (claimed["id"],))
     assert store.claim() is None
 
     failed_thread = store.thread(gb1, t46["thread_id"])
     assert failed_thread["status"] == "failed"
     with store.connection() as db:
         err_row = db.execute(
-            """SELECT json_extract(e.data,'$.error') AS err
+            """SELECT e.data->>'error' AS err
                FROM run_events e JOIN runs r ON r.id=e.run
-               WHERE r.task=? AND e.kind='failed'
+               WHERE r.task=%s AND e.kind='failed'
                ORDER BY e.seq DESC LIMIT 1""",
             (t46["id"],),
         ).fetchone()
         assert err_row is not None and err_row["err"] == "run_attempts_exhausted"
         assert (
             db.execute(
-                "SELECT 1 FROM thread_checkpoints WHERE task=? AND interrupt_id IS NOT NULL",
+                "SELECT 1 FROM thread_checkpoints WHERE task=%s AND interrupt_id IS NOT NULL",
                 (t46["id"],),
             ).fetchone()
             is None
@@ -3009,12 +3036,12 @@ async def test_disabled_issue_mention_and_persistent_404_never_stall_high_volume
 
     with store_a.connection() as db:
         cur_ts = db.execute(
-            "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='issue_comments'",
+            "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='issue_comments'",
             (ch_a,),
         ).fetchone()["cursor_ts"]
         assert cur_ts >= base_ts + 40010
-        assert db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=18").fetchone()[0] == 1
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone()) == 0
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=18").fetchone()) == 1
         dispatched_a = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
         assert len(dispatched_a) == 1 and "review pr 18" in dispatched_a[0]
 
@@ -3087,13 +3114,13 @@ async def test_disabled_issue_mention_and_persistent_404_never_stall_high_volume
 
     with store_b.connection() as db:
         cur_ts = db.execute(
-            "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='issue_comments'",
+            "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='issue_comments'",
             (ch_b,),
         ).fetchone()["cursor_ts"]
         assert cur_ts >= base_ts + 40020
-        assert db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=18").fetchone()[0] == 1
-        assert db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=19").fetchone()[0] == 1
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=17").fetchone()) == 0
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=18").fetchone()) == 1
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads WHERE item_number=19").fetchone()) == 1
         # Transient 404 retry row for PR #19 was cleared after recovery; permanent 404 for #17 stays isolated
         r19 = db.execute(
             "SELECT deferred_prompt FROM channel_events WHERE event_key='retry_parent:issue_comment:2'"
@@ -3181,9 +3208,9 @@ async def test_incomplete_http_200_entries_backoff_without_advancing_cursor_or_w
         clock_file.write_text(str(base_ts + 30), encoding="utf-8")
         assert await ChannelPoller(store_a, gh_a).once()
         with store_a.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 0
             cur = db.execute(
-                "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='items'", (ch_a,)
+                "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='items'", (ch_a,)
             ).fetchone()["cursor_ts"]
             assert cur == base_ts
 
@@ -3195,7 +3222,7 @@ async def test_incomplete_http_200_entries_backoff_without_advancing_cursor_or_w
         assert await ChannelPoller(store_a, gh_a).once()
 
     with store_a.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0] == 2
+        assert _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()) == 2
         dispatched_a = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
         assert len(dispatched_a) == 1 and "inspect issue 10" in dispatched_a[0]
 
@@ -3248,17 +3275,17 @@ async def test_incomplete_http_200_entries_backoff_without_advancing_cursor_or_w
         clock_file.write_text(str(base_ts + 30), encoding="utf-8")
         assert await ChannelPoller(store_b, gh_b).once()
         with store_b.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_events").fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_events").fetchone()) == 0
             ext_after_poll1 = [
                 r["text"]
                 for r in db.execute(
-                    "SELECT text FROM messages WHERE task=? AND role='external'", (task50["id"],)
+                    "SELECT text FROM messages WHERE task=%s AND role='external'", (task50["id"],)
                 )
             ]
             assert len(ext_after_poll1) == 1
             assert not any("@unknown" in m for m in ext_after_poll1)
             cur = db.execute(
-                "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='issue_comments'",
+                "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='issue_comments'",
                 (ch_b,),
             ).fetchone()["cursor_ts"]
             assert cur == base_ts
@@ -3274,7 +3301,7 @@ async def test_incomplete_http_200_entries_backoff_without_advancing_cursor_or_w
         ext_msgs = [
             r["text"]
             for r in db.execute(
-                "SELECT text FROM messages WHERE task=? AND role='external' ORDER BY seq ASC",
+                "SELECT text FROM messages WHERE task=%s AND role='external' ORDER BY seq ASC",
                 (task50["id"],),
             )
         ]
@@ -3395,9 +3422,9 @@ repositories:
             assert await ChannelPoller(st, gh).once()
             with st.connection() as db:
                 assert (
-                    db.execute(
+                    _val(db.execute(
                         "SELECT COUNT(*) FROM channel_events WHERE event_key='retry_parent:issue_comment:1'"
-                    ).fetchone()[0]
+                    ).fetchone())
                     == 1
                 )
 
@@ -3469,7 +3496,7 @@ repositories:
                     db.execute(
                         """INSERT INTO channel_events(
                                ws,provider,repo,event_key,deferred_task,deferred_author,deferred_prompt,created
-                           ) VALUES ('workspace','github','demo/billing','retry_parent:issue_comment:99',NULL,NULL,?,?)""",
+                           ) VALUES ('workspace','github','demo/billing','retry_parent:issue_comment:99',NULL,NULL,%s,%s)""",
                         (
                             json.dumps(
                                 {
@@ -3484,14 +3511,14 @@ repositories:
                 assert await ChannelPoller(st, gh).once()
                 with st.connection() as db:
                     assert (
-                        db.execute(
+                        _val(db.execute(
                             "SELECT COUNT(*) FROM channel_events WHERE event_key='retry_parent:issue_comment:99'"
-                        ).fetchone()[0]
+                        ).fetchone())
                         == 0
                     )
 
         with st.connection() as db:
-            threads = db.execute("SELECT COUNT(*) FROM channel_threads").fetchone()[0]
+            threads = _val(db.execute("SELECT COUNT(*) FROM channel_threads").fetchone())
             runs = [
                 str(r["agent_id"])
                 for r in db.execute(
@@ -3668,7 +3695,7 @@ repositories:
 
     with store.connection() as db:
         ch_row = db.execute(
-            "SELECT last_sync, error FROM event_channels WHERE id=?", (ch_id,)
+            "SELECT last_sync, error FROM event_channels WHERE id=%s", (ch_id,)
         ).fetchone()
         assert ch_row["last_sync"] is not None and ch_row["error"] is None
         dispatched = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
@@ -3778,9 +3805,9 @@ async def test_pull_comment_and_issue_comment_missing_required_body_backoff_and_
         clock_file.write_text(str(base_ts + 70), encoding="utf-8")
         assert await ChannelPoller(store, gh).once()
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM channel_events").fetchone()[0] == 0
+            assert _val(db.execute("SELECT COUNT(*) FROM channel_events").fetchone()) == 0
             cur = db.execute(
-                "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='pull_comments'",
+                "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='pull_comments'",
                 (ch_id,),
             ).fetchone()["cursor_ts"]
             assert cur == base_ts
@@ -3794,7 +3821,7 @@ async def test_pull_comment_and_issue_comment_missing_required_body_backoff_and_
 
     with store.connection() as db:
         cur = db.execute(
-            "SELECT cursor_ts FROM channel_cursors WHERE channel=? AND feed='pull_comments'",
+            "SELECT cursor_ts FROM channel_cursors WHERE channel=%s AND feed='pull_comments'",
             (ch_id,),
         ).fetchone()["cursor_ts"]
         assert cur == base_ts + 60
