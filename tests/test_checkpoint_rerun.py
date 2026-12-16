@@ -15,8 +15,8 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-async def test_rerun_resumes_at_rubric_after_agent_without_rerunning_main_agent_or_tools(tmp_path):
-    store = Store(Settings(tmp_path / "rerun_rubric.sqlite", password="testing-secret"))
+async def test_rerun_resumes_at_rubric_after_agent_without_rerunning_main_agent_or_tools(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -108,9 +108,9 @@ async def test_rerun_resumes_at_rubric_after_agent_without_rerunning_main_agent_
 
 
 async def test_rerun_resumes_failed_parallel_subagent_without_rerunning_completed_sibling_or_tools(
-    tmp_path,
+    pg_dsn,
 ):
-    store = Store(Settings(tmp_path / "rerun_sub.sqlite", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -201,8 +201,8 @@ async def test_rerun_resumes_failed_parallel_subagent_without_rerunning_complete
     assert tool_counts == {"weather": 1, "github_readme": 1}
 
 
-async def test_rerun_blocks_uncertain_writes_and_enforces_membership(tmp_path):
-    store = Store(Settings(tmp_path / "rerun_block.sqlite", password="testing-secret"))
+async def test_rerun_blocks_uncertain_writes_and_enforces_membership(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     store.add_member("outsider", "secret-pass")
@@ -264,15 +264,15 @@ async def test_rerun_blocks_uncertain_writes_and_enforces_membership(tmp_path):
         approved_run = store.claim()
         with store.connection(True) as db:
             msg_seq = db.execute(
-                "SELECT seq FROM messages WHERE task=? ORDER BY seq DESC LIMIT 1",
+                "SELECT seq FROM messages WHERE task=%s ORDER BY seq DESC LIMIT 1",
                 (pr_task["id"],),
-            ).fetchone()[0]
+            ).fetchone()["seq"]
             db.execute(
                 """CREATE TABLE IF NOT EXISTS pr_approval_runs(
-                       run TEXT PRIMARY KEY REFERENCES runs(id), action INTEGER NOT NULL
+                       run TEXT PRIMARY KEY REFERENCES runs(id), action BIGINT NOT NULL
                    )"""
             )
-            db.execute("INSERT INTO pr_approval_runs VALUES (?,?)", (approved_run["id"], msg_seq))
+            db.execute("INSERT INTO pr_approval_runs VALUES (%s,%s)", (approved_run["id"], msg_seq))
         store.finish(approved_run, "failed", "model_http_503")
 
         login(api)

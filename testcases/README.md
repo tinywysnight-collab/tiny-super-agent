@@ -10,6 +10,7 @@ No published casebooks are awaiting archive.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| migrate-to-postgresql | [PostgreSQL storage and SQLite migration](migrate-to-postgresql.md) | PGM-01 to PGM-05, dedicated non-`public` `agentos` schema enforcement, `test`/`dev`/`uat` isolation, `FOR UPDATE SKIP LOCKED` and post-lock lease fencing, UTC monthly `run_events` partitioning with online `DETACH CONCURRENTLY`, stateless `AsyncPostgresSaver` checkpoints, and lossless `agentos import-sqlite` cutover |
 | add-github-polling-channel | [GitHub polling channels](add-github-polling-channel.md) | GPC-01 to GPC-05, read-only GitHub polling channels, YAML identity/role mapping, canonical PR/Issue threads, sequential `@mention` deferral and retired personal PR Sync |
 | add-github-review-mcp | [GitHub Review MCP](add-github-review-mcp.md) | GRM-01 to GRM-10, stateless PAT passthrough, strict schema validation, serialized-budget pagination, pinned-blob cache isolation, snapshot drift detection and AgentOS integration |
 | separate-admin-and-personal-settings | [Separate admin governance and Personal Settings](separate-admin-and-personal-settings.md) | `admin` vs `plugin_admin` roles, grouped navigation, read-only member views, `workspace_bearer` MCP, TOCTOU protection, receipt snapshots and `#settings` |
@@ -40,26 +41,26 @@ No published casebooks are awaiting archive.
 
 ## Set up a test workspace
 
-1. From the repository root in terminal A, start a fresh QA workspace. The commands below use zsh and an available port, 5194. Give each account its own test password when prompted. Leave this terminal open.
+1. From the repository root in terminal A, start a fresh QA workspace inside an isolated disposable schema in PostgreSQL `agentos_test` (never `public`, and leaving `agentos_dev` and `agentos_uat` untouched). The commands below use zsh and an available port, 5194. Give each account its own test password when prompted. Leave this terminal open.
 
    ```zsh
    uv sync --locked
-   export AGENTOS_QA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentos-manual.XXXXXX")"
-   export AGENTOS_DB="$AGENTOS_QA_DIR/workspace.sqlite3"
+   export AGENTOS_QA_SCHEMA="qa_$(date +%s)"
+   export AGENTOS_DB="postgresql:///agentos_test?options=-csearch_path%3D${AGENTOS_QA_SCHEMA}"
+   export AGENTOS_CREDENTIAL_KEY="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
    export AGENTOS_USER=owner AGENTOS_HOST=127.0.0.1 AGENTOS_HTTPS=0
    read -rs 'AGENTOS_PASSWORD?Choose a QA owner password: '
    export AGENTOS_PASSWORD
    uv run agentos init
    uv run agentos add-member teammate
    uv run agentos add-member outsider
-   printf 'export AGENTOS_QA_DIR=%q\n' "$AGENTOS_QA_DIR"
+   printf 'export AGENTOS_DB=%q AGENTOS_CREDENTIAL_KEY=%q\n' "$AGENTOS_DB" "$AGENTOS_CREDENTIAL_KEY"
    uv run agentos serve --port 5194
    ```
 
-2. In terminal B, from the same repository, paste the `export AGENTOS_QA_DIR=...` line printed by A. Set the database below, then start one Worker. For wheel distribution, use the managed Worker instructions in that casebook. Use the same database and settings on every restart. A Worker can normally be stopped with Ctrl+C between runs. A case that simulates a sudden disconnect has its own instructions.
+2. In terminal B, from the same repository, paste the `export AGENTOS_DB=...` line printed by A, then start one Worker. For wheel distribution, use the managed Worker instructions in that casebook. Use the same database DSN and settings on every restart. A Worker can normally be stopped with Ctrl+C between runs. A case that simulates a sudden disconnect has its own instructions.
 
    ```zsh
-   export AGENTOS_DB="$AGENTOS_QA_DIR/workspace.sqlite3"
    uv run agentos worker
    ```
 

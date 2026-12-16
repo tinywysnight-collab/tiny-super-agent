@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import signal
 from getpass import getpass
@@ -11,6 +12,7 @@ import uvicorn
 from .api import create_app
 from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker
+from .sqlite_import import import_sqlite_workspace
 from .store import Settings, Store
 from .worker_plugins import WorkerPlugins, WorkerService
 
@@ -64,19 +66,32 @@ def main() -> None:
     commands.add_parser("worker")
     commands.add_parser("init")
     commands.add_parser("add-member").add_argument("username")
+    commands.add_parser("import-sqlite").add_argument("sqlite_path", type=Path)
     args = parser.parse_args()
     store = Store(Settings.environment())
-    store.initialize()
-    if args.command == "add-member":
-        password = os.getenv("AGENTOS_MEMBER_PASSWORD") or getpass("New member password: ")
-        try:
-            store.add_member(args.username, password)
-        except ValueError as exc:
-            parser.error(str(exc))
-    if args.command == "worker":
-        asyncio.run(work(store))
-    if args.command == "serve":
-        uvicorn.run(create_app(store), host=os.getenv("AGENTOS_HOST", "127.0.0.1"), port=args.port, access_log=False)
+    try:
+        if args.command == "import-sqlite":
+            summary = import_sqlite_workspace(store, args.sqlite_path)
+            print(json.dumps(summary, sort_keys=True))
+            return
+        store.initialize()
+        if args.command == "add-member":
+            password = os.getenv("AGENTOS_MEMBER_PASSWORD") or getpass("New member password: ")
+            try:
+                store.add_member(args.username, password)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.command == "worker":
+            asyncio.run(work(store))
+        elif args.command == "serve":
+            uvicorn.run(
+                create_app(store),
+                host=os.getenv("AGENTOS_HOST", "127.0.0.1"),
+                port=args.port,
+                access_log=False,
+            )
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

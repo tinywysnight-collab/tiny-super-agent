@@ -14,13 +14,16 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 import yaml  # type: ignore[import-untyped]
 from fastapi import Depends, FastAPI, Request
 
-from .store import Problem, Row, Store, uid
+from .db import jsonb
+from .store import Row, Store
 
 MAX_BYTES = 2 * 1024 * 1024
 COLUMNS = "id,name,version,description,digest"
 
 
 def preview(data: bytes) -> Row:
+    from .store import Problem
+
     try:
         with ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
@@ -50,7 +53,8 @@ def preview(data: bytes) -> Row:
                 if path.suffix.lower() not in {".md", ".txt"} or mode & 0o111:
                     raise Problem(422, "skill_unsupported_file")
                 if item.filename in documents or item.compress_type not in {
-                    ZIP_STORED, ZIP_DEFLATED
+                    ZIP_STORED,
+                    ZIP_DEFLATED,
                 }:
                     raise ValueError
                 content = archive.read(item).decode("utf-8")
@@ -91,19 +95,25 @@ def preview(data: bytes) -> Row:
 
 
 def publish(store: Store, ws: str, bundle: Row, digest: str) -> Row:
+    from .store import Problem, uid
+
     if bundle["digest"] != digest:
         raise Problem(409, "skill_preview_changed")
     with store.connection(True) as db:
+        db.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (ws,))
         existing = db.execute(
-            f"SELECT {COLUMNS} FROM skill_releases WHERE ws=? AND digest=?", (ws, digest)
+            f"SELECT {COLUMNS} FROM skill_releases WHERE ws = %s AND digest = %s",
+            (ws, digest),
         ).fetchone()
         if existing:
             return dict(existing)
-        version = db.execute(
-            "SELECT COALESCE(MAX(version),0)+1 FROM skill_releases WHERE ws=? AND name=?",
+        ver_row = db.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM skill_releases WHERE ws = %s AND name = %s",
             (ws, bundle["name"]),
-        ).fetchone()[0]
-        release = {
+        ).fetchone()
+        assert ver_row is not None
+        version = int(ver_row["next_version"])
+        release: Row = {
             "id": uid(),
             "name": bundle["name"],
             "version": version,
@@ -111,8 +121,17 @@ def publish(store: Store, ws: str, bundle: Row, digest: str) -> Row:
             "digest": digest,
         }
         db.execute(
-            "INSERT INTO skill_releases(id,name,version,description,digest,ws,files) VALUES(?,?,?,?,?,?,?)",
-            (*release.values(), ws, json.dumps(bundle["files"])),
+            """INSERT INTO skill_releases (id, name, version, description, digest, ws, files)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+            (
+                release["id"],
+                release["name"],
+                release["version"],
+                release["description"],
+                release["digest"],
+                ws,
+                jsonb(bundle["files"]),
+            ),
         )
         return release
 
@@ -122,13 +141,14 @@ def catalog(store: Store, ws: str) -> list[Row]:
         return [
             dict(r)
             for r in db.execute(
-                f"SELECT {COLUMNS} FROM skill_releases WHERE ws=? ORDER BY name,version DESC", (ws,)
+                f"SELECT {COLUMNS} FROM skill_releases WHERE ws = %s ORDER BY name, version DESC",
+                (ws,),
             )
         ]
 
 
-BOUND = """ FROM version_skills v JOIN skill_releases s ON s.id=v.release
-            WHERE v.agent=? AND v.version=? AND s.ws=?"""
+BOUND = """ FROM version_skills v JOIN skill_releases s ON s.id = v.release
+            WHERE v.agent = %s AND v.version = %s AND s.ws = %s"""
 
 
 def bound(store: Store, run: Row) -> list[Row]:
@@ -136,28 +156,32 @@ def bound(store: Store, run: Row) -> list[Row]:
         return [
             dict(r)
             for r in db.execute(
-                "SELECT s.name,s.version,s.description" + BOUND + " ORDER BY s.name",
+                "SELECT s.name, s.version, s.description" + BOUND + " ORDER BY s.name",
                 (run["agent_id"], run["version"], run["ws"]),
             )
         ]
 
 
 def read(store: Store, run: Row, name: str, path: str, version: int | None = None) -> str:
-    query = "SELECT s.files" + BOUND + " AND s.name=?"
+    query = "SELECT s.files" + BOUND + " AND s.name = %s"
     params: tuple[object, ...] = (run["agent_id"], run["version"], run["ws"], name)
     if version is not None:
-        query += " AND s.version=?"
+        query += " AND s.version = %s"
         params = (*params, version)
     with store.connection() as db:
         row = db.execute(query, params).fetchone()
     if row:
-        contents = json.loads(row["files"]).get(path)
+        files_obj = row["files"]
+        files_map = files_obj if isinstance(files_obj, dict) else json.loads(str(files_obj))
+        contents = files_map.get(path)
         if isinstance(contents, str):
             return contents
     raise ValueError("skill_file_unavailable")
 
 
 def mount_skills(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
+    from .store import Problem
+
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
         if not user["admin"]:
             raise Problem(403, "access_denied")
@@ -177,8 +201,13 @@ def mount_skills(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
 
     @app.post("/api/skills/preview")
     async def inspect(request: Request, user: Annotated[Row, Depends(admin)]) -> Row:
+        del user
         return await bundle(request)
 
     @app.post("/api/skills/publish")
-    async def release(request: Request, digest: str, user: Annotated[Row, Depends(admin)]) -> Row:
+    async def release(
+        request: Request,
+        digest: str,
+        user: Annotated[Row, Depends(admin)],
+    ) -> Row:
         return await asyncio.to_thread(publish, store, user["ws"], await bundle(request), digest)

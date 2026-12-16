@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import httpx
 import pytest
 from demo_tools import Adapter
@@ -10,8 +8,8 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
-    store = Store(Settings(tmp_path / "meter.db", password="test", default_model="requested-alias"))
+async def test_request_receipt_pricing_counts_across_scopes(pg_dsn: str):
+    store = Store(Settings(pg_dsn, password="test", default_model="requested-alias"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -54,7 +52,7 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
     legacy_run = store.claim()
     store.model_call(legacy_run, "old-receipt", "glm-5.4", 100, 20)
     with store.connection(write=True) as db:
-        db.execute("DELETE FROM run_events WHERE run=?", (legacy_run["id"],))
+        db.execute("DELETE FROM run_events WHERE run=%s", (legacy_run["id"],))
     legacy = store.thread(owner, old["thread_id"])["usage"]
     assert not legacy["requests_complete"]
     assert (legacy["model_requests"], legacy["model_calls"], legacy["priced_calls"]) == (0, 1, 0)
@@ -65,8 +63,8 @@ async def test_request_receipt_pricing_counts_across_scopes(tmp_path: Path):
     assert {t["id"]: t["usage"] for t in store.tasks(owner)}[current["id"]] == usage
 
 
-async def test_same_thread_retry_counts_only_received_tokens_as_partial(tmp_path):
-    store = Store(Settings(tmp_path / "retry.db", password="test", default_model="alias"))
+async def test_same_thread_retry_counts_only_received_tokens_as_partial(pg_dsn: str):
+    store = Store(Settings(pg_dsn, password="test", default_model="alias"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     thread = store.enqueue(owner, "Hello", "initial", agent="general")["thread_id"]

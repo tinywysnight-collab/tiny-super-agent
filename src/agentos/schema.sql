@@ -1,231 +1,615 @@
-PRAGMA journal_mode=WAL;
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES users, expires REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, owner TEXT NOT NULL REFERENCES users);
-CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, owner TEXT NOT NULL REFERENCES users, display_name TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS agent_catalog_revisions(ws TEXT PRIMARY KEY REFERENCES workspaces, revision INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS versions(agent TEXT NOT NULL REFERENCES agents, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent,version));
-CREATE TABLE IF NOT EXISTS version_delegates(
-    agent TEXT NOT NULL, version INTEGER NOT NULL, delegate TEXT NOT NULL REFERENCES agents,
-    PRIMARY KEY(agent,version,delegate), FOREIGN KEY(agent,version) REFERENCES versions(agent,version),
-    CHECK(agent!=delegate)
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY
 );
-CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL REFERENCES routers, ws TEXT NOT NULL REFERENCES workspaces, owner TEXT NOT NULL REFERENCES users, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL, rubric TEXT, FOREIGN KEY(agent_id,version) REFERENCES versions(agent,version));
-CREATE TABLE IF NOT EXISTS task_members(member TEXT NOT NULL REFERENCES users, task TEXT NOT NULL REFERENCES tasks, PRIMARY KEY(member,task));
-CREATE VIEW IF NOT EXISTS delegation_links AS
-    SELECT d.child_task,b.parent_task,d.batch,d.position
-      FROM delegated_tasks d JOIN delegation_batches b ON b.dispatch_run=d.batch;
-CREATE VIEW IF NOT EXISTS effective_task_members AS
-    SELECT member,task FROM task_members
-    UNION ALL SELECT m.member,l.child_task FROM delegation_links l JOIN task_members m ON m.task=l.parent_task;
-CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL REFERENCES tasks, ws TEXT NOT NULL REFERENCES workspaces, author TEXT NOT NULL REFERENCES users, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL, reasoning_effort TEXT, mode TEXT NOT NULL DEFAULT 'normal', UNIQUE(author,request_id));
-CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks, run TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
-CREATE TABLE IF NOT EXISTS thread_checkpoints(
-    task TEXT PRIMARY KEY REFERENCES tasks, checkpoint_ref TEXT NOT NULL,
-    interrupt_id TEXT, input_seq INTEGER NOT NULL REFERENCES messages(seq)
-);
-CREATE TABLE IF NOT EXISTS tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, model_turn TEXT, call_id TEXT, framework INTEGER NOT NULL DEFAULT 0, server_name TEXT, remote_name TEXT);
-CREATE TABLE IF NOT EXISTS model_calls(id TEXT NOT NULL, run TEXT NOT NULL REFERENCES runs(id), model TEXT NOT NULL, input INTEGER, output INTEGER, PRIMARY KEY(run,id));
-CREATE TABLE IF NOT EXISTS pending_routes(run TEXT PRIMARY KEY REFERENCES runs(id), task TEXT UNIQUE NOT NULL REFERENCES tasks(id), candidates TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS events_by_run ON run_events(run,seq);
-CREATE INDEX IF NOT EXISTS runs_ready ON runs(state,seq);
-CREATE INDEX IF NOT EXISTS runs_task ON runs(task,seq);
-CREATE TABLE IF NOT EXISTS delegation_batches(
-    dispatch_run TEXT PRIMARY KEY REFERENCES runs(id),
-    parent_task TEXT NOT NULL REFERENCES tasks(id),
-    synthesis_run TEXT UNIQUE REFERENCES runs(id)
-);
-CREATE INDEX IF NOT EXISTS delegation_by_parent ON delegation_batches(parent_task);
-CREATE TABLE IF NOT EXISTS delegation_questions(
-    question_id TEXT PRIMARY KEY,
-    batch TEXT NOT NULL REFERENCES delegation_batches(dispatch_run),
-    interrupt_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    prompt TEXT NOT NULL,
-    options TEXT NOT NULL,
-    reply_run TEXT UNIQUE REFERENCES runs(id),
-    UNIQUE(batch,position)
-);
-CREATE TABLE IF NOT EXISTS delegated_tasks(
-    child_task TEXT PRIMARY KEY REFERENCES tasks(id),
-    batch TEXT NOT NULL REFERENCES delegation_batches(dispatch_run),
-    position INTEGER NOT NULL,
-    outcome_run TEXT REFERENCES runs(id),
-    UNIQUE(batch,position)
-);
-CREATE TABLE IF NOT EXISTS plugin_wheels(
-    digest TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, version TEXT NOT NULL, filename TEXT NOT NULL,
-    content BLOB NOT NULL, manifest TEXT, published INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS plugin_workers(
-    worker_id TEXT PRIMARY KEY, instance TEXT NOT NULL, phase TEXT NOT NULL, last_seen REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS plugin_instances(
-    worker_id TEXT NOT NULL REFERENCES plugin_workers, instance TEXT NOT NULL,
-    PRIMARY KEY(worker_id,instance)
-);
-CREATE TABLE IF NOT EXISTS plugin_installs(
-    digest TEXT NOT NULL REFERENCES plugin_wheels, worker_id TEXT NOT NULL, instance TEXT NOT NULL,
-    target INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT,
-    attempt INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY(digest,worker_id,instance), FOREIGN KEY(worker_id,instance) REFERENCES plugin_instances
-);
-CREATE TABLE IF NOT EXISTS plugin_tools(
-    id TEXT PRIMARY KEY, digest TEXT NOT NULL REFERENCES plugin_wheels, definition TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS event_channels(
-    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces,
-    provider TEXT NOT NULL, name TEXT NOT NULL,
-    agent_id TEXT NOT NULL REFERENCES agents(id),
-    trigger_handle TEXT NOT NULL, events TEXT NOT NULL, repositories TEXT NOT NULL,
-    secret BLOB NOT NULL, secret_revision TEXT NOT NULL,
-    interval_seconds INTEGER NOT NULL CHECK(interval_seconds>0),
-    enabled INTEGER NOT NULL DEFAULT 1, error TEXT,
-    next_due REAL NOT NULL, last_sync REAL,
-    lease TEXT, lease_until REAL, created REAL NOT NULL,
-    UNIQUE(ws,name)
-);
-CREATE INDEX IF NOT EXISTS event_channels_due ON event_channels(enabled,error,next_due);
-CREATE TABLE IF NOT EXISTS channel_cursors(
-    channel TEXT NOT NULL REFERENCES event_channels(id) ON DELETE CASCADE,
-    repo TEXT NOT NULL, feed TEXT NOT NULL,
-    baseline_ts REAL NOT NULL, cursor_ts REAL NOT NULL,
-    PRIMARY KEY(channel,repo,feed)
-);
-CREATE TABLE IF NOT EXISTS channel_threads(
-    ws TEXT NOT NULL REFERENCES workspaces, provider TEXT NOT NULL,
-    repo TEXT NOT NULL, item_number INTEGER NOT NULL, item_kind TEXT NOT NULL,
-    task TEXT UNIQUE NOT NULL REFERENCES tasks(id), created REAL NOT NULL,
-    PRIMARY KEY(ws,provider,repo,item_number)
-);
-CREATE TABLE IF NOT EXISTS channel_events(
-    ws TEXT NOT NULL REFERENCES workspaces, provider TEXT NOT NULL,
-    repo TEXT NOT NULL, event_key TEXT NOT NULL,
-    deferred_task TEXT REFERENCES tasks(id),
-    deferred_author TEXT REFERENCES users(id),
-    deferred_prompt TEXT, created REAL NOT NULL,
-    PRIMARY KEY(ws,provider,repo,event_key)
-);
-CREATE INDEX IF NOT EXISTS channel_events_deferred
-    ON channel_events(deferred_task,created) WHERE deferred_prompt IS NOT NULL;
-CREATE TABLE IF NOT EXISTS mcp_servers(
-    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
-    url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
-    client_id TEXT, client_secret BLOB, callback TEXT,
-    shared_secret BLOB, shared_revision TEXT, deleted INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS mcp_server_guidance(
-    server TEXT PRIMARY KEY REFERENCES mcp_servers, instructions TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mcp_oauth_settings(
-    server TEXT PRIMARY KEY REFERENCES mcp_servers, issuer TEXT NOT NULL, scope TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mcp_tools(
-    id TEXT PRIMARY KEY, server TEXT NOT NULL REFERENCES mcp_servers, name TEXT NOT NULL,
-    description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL,
-    read_only INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(server,name)
-);
-CREATE TABLE IF NOT EXISTS mcp_credentials(
-    server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users,
-    secret BLOB NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(server,member)
-);
-CREATE TABLE IF NOT EXISTS mcp_accounts(
-    server TEXT NOT NULL, member TEXT NOT NULL, login TEXT NOT NULL, PRIMARY KEY(server,member),
-    FOREIGN KEY(server,member) REFERENCES mcp_credentials(server,member) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS mcp_consents(
-    state TEXT PRIMARY KEY, server TEXT NOT NULL REFERENCES mcp_servers,
-    member TEXT NOT NULL REFERENCES users, verifier BLOB NOT NULL, token_url TEXT NOT NULL,
-    resource TEXT NOT NULL, thread TEXT NOT NULL, question TEXT, expires REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mcp_view_choices(
-    member TEXT NOT NULL REFERENCES users, thread TEXT NOT NULL, server TEXT NOT NULL REFERENCES mcp_servers,
-    PRIMARY KEY(member,thread,server)
-);
-CREATE TABLE IF NOT EXISTS mcp_waits(
-    question TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
-    server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users,
-    invalidated INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS mcp_catalog_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS skill_releases (
-    id TEXT PRIMARY KEY, ws TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL,
-    description TEXT NOT NULL, digest TEXT NOT NULL, files TEXT NOT NULL,
-    UNIQUE(ws, name, version), UNIQUE(ws, digest)
-);
-CREATE TABLE IF NOT EXISTS version_skills (
-    agent TEXT NOT NULL, version INTEGER NOT NULL, release TEXT NOT NULL REFERENCES skill_releases(id),
-    PRIMARY KEY(agent, version, release), FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
-);
-COMMIT;
 
-CREATE TABLE IF NOT EXISTS model_connections(
-    id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, current_revision INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS users (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    username TEXT UNIQUE NOT NULL,
+    password TEXT NOT NULL,
+    locale TEXT NOT NULL DEFAULT 'en'
 );
-CREATE TABLE IF NOT EXISTS model_connection_revisions(
-    revision INTEGER PRIMARY KEY, connection TEXT NOT NULL REFERENCES model_connections,
-    name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, secret BLOB,
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    "user" TEXT NOT NULL REFERENCES users(id),
+    expires DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routers (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    owner TEXT NOT NULL REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    owner TEXT NOT NULL REFERENCES users(id),
+    display_name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_catalog_revisions (
+    ws TEXT PRIMARY KEY REFERENCES workspaces(id),
+    revision BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS versions (
+    agent TEXT NOT NULL REFERENCES agents(id),
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    tools JSONB NOT NULL DEFAULT '[]'::jsonb,
+    model TEXT NOT NULL,
+    PRIMARY KEY (agent, version)
+);
+
+CREATE TABLE IF NOT EXISTS version_delegates (
+    agent TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    delegate TEXT NOT NULL REFERENCES agents(id),
+    PRIMARY KEY (agent, version, delegate),
+    FOREIGN KEY (agent, version) REFERENCES versions(agent, version),
+    CHECK (agent != delegate)
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT UNIQUE NOT NULL,
+    router_id TEXT NOT NULL REFERENCES routers(id),
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    owner TEXT NOT NULL REFERENCES users(id),
+    agent_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    question_id TEXT,
+    created DOUBLE PRECISION NOT NULL,
+    rubric TEXT,
+    FOREIGN KEY (agent_id, version) REFERENCES versions(agent, version)
+);
+
+CREATE TABLE IF NOT EXISTS task_members (
+    member TEXT NOT NULL REFERENCES users(id),
+    task TEXT NOT NULL REFERENCES tasks(id),
+    PRIMARY KEY (member, task)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    seq BIGSERIAL PRIMARY KEY,
+    id TEXT UNIQUE NOT NULL,
+    task TEXT NOT NULL REFERENCES tasks(id),
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    author TEXT NOT NULL REFERENCES users(id),
+    request_id TEXT NOT NULL,
+    input TEXT NOT NULL,
+    state TEXT NOT NULL,
+    lease TEXT,
+    lease_until DOUBLE PRECISION,
+    reasoning_effort TEXT,
+    mode TEXT NOT NULL DEFAULT 'normal',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    first_started_at DOUBLE PRECISION,
+    question_id TEXT,
+    answered_interrupt_id TEXT,
+    rubric TEXT,
+    has_rubric BOOLEAN NOT NULL DEFAULT FALSE,
+    error_code TEXT,
+    failed_checkpoint_ref JSONB,
+    resumed_from_run TEXT REFERENCES runs(id),
+    requests_logged BOOLEAN NOT NULL DEFAULT TRUE,
+    UNIQUE (author, request_id)
+);
+
+CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
+CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
+
+CREATE TABLE IF NOT EXISTS run_model_requests (
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+    PRIMARY KEY (run, model)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    seq BIGSERIAL PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks(id),
+    run TEXT NOT NULL REFERENCES runs(id),
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created DOUBLE PRECISION,
+    time_source TEXT NOT NULL DEFAULT 'sent',
+    unverified BOOLEAN NOT NULL DEFAULT FALSE,
+    failure_error TEXT,
+    rubric_result JSONB
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_task_seq ON messages (task, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_run ON messages (run);
+
+CREATE OR REPLACE FUNCTION stamp_message_created() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.created IS NULL THEN
+        NEW.created := ROUND(EXTRACT(EPOCH FROM clock_timestamp())::numeric, 3)::double precision;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS stamp_message ON messages;
+CREATE TRIGGER stamp_message BEFORE INSERT ON messages
+    FOR EACH ROW EXECUTE FUNCTION stamp_message_created();
+
+CREATE TABLE IF NOT EXISTS thread_checkpoints (
+    task TEXT PRIMARY KEY REFERENCES tasks(id),
+    checkpoint_ref JSONB NOT NULL,
+    interrupt_id TEXT,
+    input_seq BIGINT NOT NULL REFERENCES messages(seq),
+    question_id TEXT,
+    question_options JSONB,
+    pending_questions JSONB
+);
+
+CREATE TABLE IF NOT EXISTS model_connections (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    current_revision BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_connection_revisions (
+    revision BIGSERIAL PRIMARY KEY,
+    connection TEXT NOT NULL REFERENCES model_connections(id),
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    secret BYTEA,
     context_window INTEGER NOT NULL DEFAULT 128000
 );
-CREATE TABLE IF NOT EXISTS workspace_model_defaults(
-    ws TEXT PRIMARY KEY REFERENCES workspaces, connection TEXT NOT NULL REFERENCES model_connections
-);
-CREATE TABLE IF NOT EXISTS version_model_connections(
-    agent TEXT NOT NULL, version INTEGER NOT NULL, connection TEXT NOT NULL REFERENCES model_connections,
-    PRIMARY KEY(agent,version), FOREIGN KEY(agent,version) REFERENCES versions
-);
-CREATE TABLE IF NOT EXISTS run_model_bindings(
-    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, stage TEXT NOT NULL, revision INTEGER REFERENCES model_connection_revisions,
-    model TEXT NOT NULL, PRIMARY KEY(run,stage)
+
+CREATE TABLE IF NOT EXISTS workspace_model_defaults (
+    ws TEXT PRIMARY KEY REFERENCES workspaces(id),
+    connection TEXT NOT NULL REFERENCES model_connections(id)
 );
 
-CREATE TABLE IF NOT EXISTS model_revision_prices(
-    revision INTEGER PRIMARY KEY REFERENCES model_connection_revisions(revision),
-    input_rate REAL, cached_rate REAL, output_rate REAL
+CREATE TABLE IF NOT EXISTS version_model_connections (
+    agent TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    connection TEXT NOT NULL REFERENCES model_connections(id),
+    PRIMARY KEY (agent, version),
+    FOREIGN KEY (agent, version) REFERENCES versions(agent, version)
 );
 
-CREATE TABLE IF NOT EXISTS version_reasoning_policy(
+CREATE TABLE IF NOT EXISTS run_model_bindings (
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL,
+    revision BIGINT REFERENCES model_connection_revisions(revision),
+    model TEXT NOT NULL,
+    PRIMARY KEY (run, stage)
+);
+
+CREATE TABLE IF NOT EXISTS model_revision_prices (
+    revision BIGINT PRIMARY KEY REFERENCES model_connection_revisions(revision),
+    input_rate DOUBLE PRECISION,
+    cached_rate DOUBLE PRECISION,
+    output_rate DOUBLE PRECISION
+);
+
+CREATE TABLE IF NOT EXISTS version_reasoning_policy (
     agent TEXT NOT NULL,
     version INTEGER NOT NULL,
     api_compatibility TEXT NOT NULL DEFAULT 'openai',
-    reasoning_enabled INTEGER NOT NULL DEFAULT 0,
+    reasoning_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     reasoning_effort TEXT NOT NULL DEFAULT 'medium',
     fallback_connection TEXT REFERENCES model_connections(id),
     max_input_tokens INTEGER NOT NULL DEFAULT 2000000,
     max_model_calls INTEGER NOT NULL DEFAULT 80,
     max_run_seconds INTEGER NOT NULL DEFAULT 1800,
-    PRIMARY KEY(agent,version),
-    FOREIGN KEY(agent,version) REFERENCES versions(agent,version)
+    PRIMARY KEY (agent, version),
+    FOREIGN KEY (agent, version) REFERENCES versions(agent, version)
 );
 
-CREATE TABLE IF NOT EXISTS model_cooldowns(
+CREATE TABLE IF NOT EXISTS model_cooldowns (
     scope TEXT PRIMARY KEY,
     reason TEXT NOT NULL,
-    until REAL NOT NULL
+    until DOUBLE PRECISION NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS task_delegate_versions(
+CREATE TABLE IF NOT EXISTS tool_calls (
+    seq BIGSERIAL PRIMARY KEY,
+    run TEXT NOT NULL REFERENCES runs(id),
+    name TEXT NOT NULL,
+    args JSONB NOT NULL,
+    result JSONB NOT NULL,
+    status TEXT NOT NULL,
+    model_turn TEXT,
+    call_id TEXT,
+    framework BOOLEAN NOT NULL DEFAULT FALSE,
+    server_name TEXT,
+    remote_name TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_run_seq ON tool_calls (run, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_calls_turn_call
+    ON tool_calls (run, model_turn, call_id)
+    WHERE model_turn IS NOT NULL AND call_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS model_calls (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    id TEXT NOT NULL,
+    run TEXT NOT NULL REFERENCES runs(id),
+    model TEXT NOT NULL,
+    input INTEGER,
+    output INTEGER,
+    cached_input INTEGER,
+    price_revision BIGINT REFERENCES model_connection_revisions(revision),
+    PRIMARY KEY (run, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_calls_run_seq ON model_calls (run, seq);
+
+CREATE TABLE IF NOT EXISTS pending_routes (
+    run TEXT PRIMARY KEY REFERENCES runs(id),
+    task TEXT UNIQUE NOT NULL REFERENCES tasks(id),
+    candidates JSONB NOT NULL
+);
+
+CREATE SEQUENCE IF NOT EXISTS run_events_seq_seq;
+
+CREATE TABLE IF NOT EXISTS run_events (
+    seq BIGINT NOT NULL DEFAULT nextval('run_events_seq_seq'),
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    created DOUBLE PRECISION NOT NULL,
+    kind TEXT NOT NULL,
+    data JSONB NOT NULL,
+    PRIMARY KEY (created, seq)
+) PARTITION BY RANGE (created);
+
+DO $$
+BEGIN
+    IF pg_get_serial_sequence('run_events', 'seq') IS NULL THEN
+        ALTER SEQUENCE run_events_seq_seq OWNED BY run_events.seq;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS events_by_run ON run_events (run, seq);
+CREATE INDEX IF NOT EXISTS idx_run_events_run_kind_seq ON run_events (run, kind, seq);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = current_schema()
+          AND p.proname = 'mark_run_unlogged_on_queued_delete'
+    ) THEN
+        CREATE FUNCTION mark_run_unlogged_on_queued_delete() RETURNS TRIGGER AS $fn$
+        BEGIN
+            IF OLD.kind = 'queued' THEN
+                UPDATE runs SET requests_logged = FALSE WHERE id = OLD.run;
+            END IF;
+            RETURN OLD;
+        END;
+        $fn$ LANGUAGE plpgsql;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'run_events'
+          AND t.tgname = 'on_queued_event_deleted'
+    ) THEN
+        CREATE TRIGGER on_queued_event_deleted AFTER DELETE ON run_events
+            FOR EACH ROW EXECUTE FUNCTION mark_run_unlogged_on_queued_delete();
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS delegation_batches (
+    dispatch_run TEXT PRIMARY KEY REFERENCES runs(id),
+    parent_task TEXT NOT NULL REFERENCES tasks(id),
+    synthesis_run TEXT UNIQUE REFERENCES runs(id)
+);
+
+CREATE INDEX IF NOT EXISTS delegation_by_parent ON delegation_batches (parent_task);
+
+CREATE TABLE IF NOT EXISTS delegation_questions (
+    question_id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL REFERENCES delegation_batches(dispatch_run),
+    interrupt_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    options JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reply_run TEXT UNIQUE REFERENCES runs(id),
+    UNIQUE (batch, position)
+);
+
+CREATE TABLE IF NOT EXISTS delegated_tasks (
+    child_task TEXT PRIMARY KEY REFERENCES tasks(id),
+    batch TEXT NOT NULL REFERENCES delegation_batches(dispatch_run),
+    position INTEGER NOT NULL,
+    outcome_run TEXT REFERENCES runs(id),
+    UNIQUE (batch, position)
+);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'delegation_links'
+    ) THEN
+        EXECUTE $v$
+            CREATE VIEW delegation_links AS
+                SELECT d.child_task, b.parent_task, d.batch, d.position
+                  FROM delegated_tasks d
+                  JOIN delegation_batches b ON b.dispatch_run = d.batch
+        $v$;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'effective_task_members'
+    ) THEN
+        EXECUTE $v$
+            CREATE VIEW effective_task_members AS
+                SELECT member, task FROM task_members
+                UNION ALL
+                SELECT m.member, l.child_task
+                  FROM delegation_links l
+                  JOIN task_members m ON m.task = l.parent_task
+        $v$;
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS plugin_wheels (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    digest TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    version TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content BYTEA NOT NULL,
+    manifest JSONB,
+    published BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS plugin_workers (
+    worker_id TEXT PRIMARY KEY,
+    instance TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    last_seen DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_instances (
+    worker_id TEXT NOT NULL REFERENCES plugin_workers(worker_id),
+    instance TEXT NOT NULL,
+    PRIMARY KEY (worker_id, instance)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_installs (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    digest TEXT NOT NULL REFERENCES plugin_wheels(digest),
+    worker_id TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    target BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (digest, worker_id, instance),
+    FOREIGN KEY (worker_id, instance) REFERENCES plugin_instances(worker_id, instance)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_tools (
+    id TEXT PRIMARY KEY,
+    digest TEXT NOT NULL REFERENCES plugin_wheels(digest),
+    definition JSONB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_channels (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    provider TEXT NOT NULL,
+    name TEXT NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agents(id),
+    trigger_handle TEXT NOT NULL,
+    events JSONB NOT NULL,
+    repositories JSONB NOT NULL,
+    secret BYTEA NOT NULL,
+    secret_revision TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL CHECK (interval_seconds > 0),
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    error TEXT,
+    next_due DOUBLE PRECISION NOT NULL,
+    last_sync DOUBLE PRECISION,
+    lease TEXT,
+    lease_until DOUBLE PRECISION,
+    created DOUBLE PRECISION NOT NULL,
+    UNIQUE (ws, name)
+);
+
+CREATE INDEX IF NOT EXISTS event_channels_due ON event_channels (enabled, error, next_due);
+
+CREATE TABLE IF NOT EXISTS channel_cursors (
+    channel TEXT NOT NULL REFERENCES event_channels(id) ON DELETE CASCADE,
+    repo TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    baseline_ts DOUBLE PRECISION NOT NULL,
+    cursor_ts DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (channel, repo, feed)
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_cursors_channel ON channel_cursors (channel);
+
+CREATE TABLE IF NOT EXISTS channel_threads (
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    provider TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    item_number INTEGER NOT NULL,
+    item_kind TEXT NOT NULL,
+    task TEXT UNIQUE NOT NULL REFERENCES tasks(id),
+    created DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (ws, provider, repo, item_number)
+);
+
+CREATE TABLE IF NOT EXISTS channel_events (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    provider TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    deferred_task TEXT REFERENCES tasks(id),
+    deferred_author TEXT REFERENCES users(id),
+    deferred_prompt TEXT,
+    created DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (ws, provider, repo, event_key)
+);
+
+CREATE INDEX IF NOT EXISTS channel_events_deferred
+    ON channel_events (deferred_task, created, seq)
+    WHERE deferred_prompt IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    github BOOLEAN NOT NULL DEFAULT FALSE,
+    client_id TEXT,
+    client_secret BYTEA,
+    callback TEXT,
+    shared_secret BYTEA,
+    shared_revision TEXT,
+    deleted BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_servers_active_name
+    ON mcp_servers (ws, name)
+    WHERE NOT deleted;
+
+CREATE TABLE IF NOT EXISTS mcp_server_guidance (
+    server TEXT PRIMARY KEY REFERENCES mcp_servers(id),
+    instructions TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_oauth_settings (
+    server TEXT PRIMARY KEY REFERENCES mcp_servers(id),
+    issuer TEXT NOT NULL,
+    scope TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_tools (
+    id TEXT PRIMARY KEY,
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    schema JSONB NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    read_only BOOLEAN NOT NULL DEFAULT FALSE,
+    UNIQUE (server, name)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_credentials (
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    member TEXT NOT NULL REFERENCES users(id),
+    secret BYTEA NOT NULL,
+    revision TEXT NOT NULL,
+    PRIMARY KEY (server, member)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_accounts (
+    server TEXT NOT NULL,
+    member TEXT NOT NULL,
+    login TEXT NOT NULL,
+    PRIMARY KEY (server, member),
+    FOREIGN KEY (server, member) REFERENCES mcp_credentials(server, member) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mcp_consents (
+    state TEXT PRIMARY KEY,
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    member TEXT NOT NULL REFERENCES users(id),
+    verifier BYTEA NOT NULL,
+    token_url TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    question TEXT,
+    expires DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_view_choices (
+    member TEXT NOT NULL REFERENCES users(id),
+    thread TEXT NOT NULL,
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    PRIMARY KEY (member, thread, server)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_waits (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    question TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks(id),
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    member TEXT NOT NULL REFERENCES users(id),
+    invalidated BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_waits_task ON mcp_waits (task);
+
+CREATE TABLE IF NOT EXISTS mcp_catalog_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skill_releases (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    files JSONB NOT NULL,
+    UNIQUE (ws, name, version),
+    UNIQUE (ws, digest)
+);
+
+CREATE TABLE IF NOT EXISTS version_skills (
+    agent TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    release TEXT NOT NULL REFERENCES skill_releases(id),
+    PRIMARY KEY (agent, version, release),
+    FOREIGN KEY (agent, version) REFERENCES versions(agent, version)
+);
+
+CREATE TABLE IF NOT EXISTS task_delegate_versions (
     task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     delegate TEXT NOT NULL REFERENCES agents(id),
     version INTEGER NOT NULL,
     subagent_name TEXT,
-    PRIMARY KEY(task,delegate),
-    FOREIGN KEY(delegate,version) REFERENCES versions(agent,version)
+    PRIMARY KEY (task, delegate),
+    FOREIGN KEY (delegate, version) REFERENCES versions(agent, version)
 );
 
-CREATE TABLE IF NOT EXISTS pending_tool_writes(
+CREATE TABLE IF NOT EXISTS pending_tool_writes (
     task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     call_key TEXT NOT NULL,
     run TEXT NOT NULL REFERENCES runs(id),
     tool TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
     state TEXT NOT NULL,
-    result_json TEXT,
-    updated_at REAL NOT NULL,
+    result_json JSONB,
+    updated_at DOUBLE PRECISION NOT NULL,
     args_hash TEXT,
-    PRIMARY KEY(task,call_key)
+    PRIMARY KEY (task, call_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_tool_writes_task ON pending_tool_writes (task);

@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ from typing import Protocol
 import httpx
 
 from . import model_recovery
+from .db import is_transient_db_error
 from .store import Problem, Row, Store, uid
 from .worker_plugins import WorkerPlugins
 
@@ -89,7 +89,9 @@ class ChatModel:
                 "id": a["id"],
                 "name": a["name"],
                 "instructions": a["instructions"],
-                "tools": json.loads(a["tools"]),
+                "tools": list(a["tools"])
+                if isinstance(a["tools"], list)
+                else json.loads(str(a["tools"])),
             }
             for a in agents
         ]
@@ -249,10 +251,8 @@ class ChatModel:
 
 
 def database_busy(error: BaseException) -> bool:
-    # The low byte is the primary SQLite result code, including for BUSY_SNAPSHOT.
-    return isinstance(error, sqlite3.OperationalError) and (
-        getattr(error, "sqlite_errorcode", 0) & 0xFF
-    ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    """Classify transient PostgreSQL contention, lock timeout, deadlock, or connection errors."""
+    return is_transient_db_error(error)
 
 
 def run_failure_code(error: Exception) -> str:
@@ -279,7 +279,7 @@ class Worker:
             await asyncio.sleep(30)
             try:
                 current = await asyncio.to_thread(self.store.renew, run)
-            except sqlite3.OperationalError as exc:
+            except Exception as exc:
                 if database_busy(exc):
                     continue
                 raise
@@ -292,9 +292,9 @@ class Worker:
             if run is None:
                 return False
             await self._run_claimed(run)
-        except sqlite3.OperationalError as exc:
+        except Exception as exc:
             if database_busy(exc):
-                LOG.warning("Workspace database busy; returning to queue polling")
+                LOG.warning("Workspace database contention; returning to queue polling")
                 return False
             raise
         return True
@@ -380,7 +380,9 @@ class Worker:
                 return
             run.update(
                 instructions=agent["instructions"],
-                tools=json.loads(agent["tools"]),
+                tools=list(agent["tools"])
+                if isinstance(agent["tools"], list)
+                else json.loads(str(agent["tools"])),
             )
             model = await self.turn_model(run)
         if isinstance(model, ChatModel):

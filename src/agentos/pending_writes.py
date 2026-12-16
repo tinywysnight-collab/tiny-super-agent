@@ -1,13 +1,18 @@
 """In-flight write reservations, idempotency keys, and 3-way tool failure classification."""
 
+from __future__ import annotations
+
 import hashlib
 import json
-import sqlite3
 import time
+from typing import TYPE_CHECKING
 
+from .db import TxConn, jsonb
 from .deep_model import BusinessToolError
 from .execution_log import record
-from .store import Row, Store
+
+if TYPE_CHECKING:
+    from .store import Row, Store
 
 
 class RecoverableToolError(Exception):
@@ -39,7 +44,13 @@ def missing_required_fields(schema: object, args: Row) -> list[str]:
     ]
 
 
-def write_keys(run: Row, tool_name: str, call_id: str, model_turn: str | None, args: Row) -> tuple[str, str]:
+def write_keys(
+    run: Row,
+    tool_name: str,
+    call_id: str,
+    model_turn: str | None,
+    args: Row,
+) -> tuple[str, str]:
     del model_turn
     encoded = json.dumps(
         [run["id"], call_id, tool_name, args],
@@ -51,10 +62,10 @@ def write_keys(run: Row, tool_name: str, call_id: str, model_turn: str | None, a
     return call_key, f"superagent-{call_key[:32]}"
 
 
-def has_uncertain_writes(db: sqlite3.Connection, task_id: str) -> bool:
+def has_uncertain_writes(db: TxConn, task_id: str) -> bool:
     return (
         db.execute(
-            "SELECT 1 FROM pending_tool_writes WHERE task=? AND state IN ('pending','uncertain') LIMIT 1",
+            "SELECT 1 FROM pending_tool_writes WHERE task = %s AND state IN ('pending', 'uncertain') LIMIT 1",
             (task_id,),
         ).fetchone()
         is not None
@@ -63,23 +74,26 @@ def has_uncertain_writes(db: sqlite3.Connection, task_id: str) -> bool:
 
 def fail_orphaned_writes(store: Store, run: Row) -> bool:
     """Promote leftover pending reservations and block takeover if this run already has uncertain writes."""
-    now = time.time()
     with store.connection(True) as db:
-        if not store._holds_lease(db, run):
+        accepted, lease_until = store._lock_and_check_lease(db, run)
+        if not accepted or lease_until is None:
             raise BusinessToolError("superseded")
+        now = time.time()
         promoted = db.execute(
-            """UPDATE pending_tool_writes SET state='uncertain', updated_at=?
-               WHERE task=? AND state='pending'""",
+            """UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s
+               WHERE task = %s AND state = 'pending'""",
             (now, run["task"]),
         ).rowcount
         run_uncertain = (
             db.execute(
                 """SELECT 1 FROM pending_tool_writes
-                   WHERE task=? AND run=? AND state='uncertain' LIMIT 1""",
+                   WHERE task = %s AND run = %s AND state = 'uncertain' LIMIT 1""",
                 (run["task"], run["id"]),
             ).fetchone()
             is not None
         )
+        if time.time() >= lease_until:
+            raise BusinessToolError("superseded")
         return promoted > 0 or run_uncertain
 
 
@@ -96,7 +110,7 @@ def completed_write_signatures(store: Store, run: Row) -> tuple[set[tuple[str, s
     with store.connection() as db:
         rows = db.execute(
             """SELECT DISTINCT tool, args_hash FROM pending_tool_writes
-               WHERE task=? AND run=? AND state='completed'""",
+               WHERE task = %s AND run = %s AND state = 'completed'""",
             (run["task"], run["id"]),
         ).fetchall()
     hashed: set[tuple[str, str]] = set()
@@ -112,22 +126,30 @@ def completed_write_signatures(store: Store, run: Row) -> tuple[set[tuple[str, s
 def check_existing_write(
     store: Store, run: Row, call_key: str
 ) -> tuple[bool, object | None]:
-    now = time.time()
     with store.connection(True) as db:
-        if not store._holds_lease(db, run):
+        accepted, lease_until = store._lock_and_check_lease(db, run)
+        if not accepted or lease_until is None:
             raise BusinessToolError("superseded")
         existing = db.execute(
-            "SELECT state,result_json FROM pending_tool_writes WHERE task=? AND call_key=?",
+            """SELECT state, result_json, (result_json IS NOT NULL) AS has_result
+               FROM pending_tool_writes
+               WHERE task = %s AND call_key = %s""",
             (run["task"], call_key),
         ).fetchone()
         if existing is None:
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
             return False, None
-        if existing["state"] == "completed" and existing["result_json"] is not None:
-            return True, json.loads(existing["result_json"])
+        if existing["state"] == "completed" and existing["has_result"]:
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
+            return True, existing["result_json"]
         db.execute(
-            "UPDATE pending_tool_writes SET state='uncertain', updated_at=? WHERE task=? AND call_key=?",
-            (now, run["task"], call_key),
+            "UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s WHERE task = %s AND call_key = %s",
+            (time.time(), run["task"], call_key),
         )
+        if time.time() >= lease_until:
+            raise BusinessToolError("superseded")
         raise BusinessToolError("tool_outcome_unknown")
 
 
@@ -139,44 +161,53 @@ def reserve_write(
     idempotency_key: str,
     args_hash: str | None = None,
 ) -> tuple[bool, object | None]:
-    now = time.time()
     with store.connection(True) as db:
-        if not store._holds_lease(db, run):
+        accepted, lease_until = store._lock_and_check_lease(db, run)
+        if not accepted or lease_until is None:
             raise BusinessToolError("superseded")
         existing = db.execute(
-            "SELECT state,result_json FROM pending_tool_writes WHERE task=? AND call_key=?",
+            """SELECT state, result_json, (result_json IS NOT NULL) AS has_result
+               FROM pending_tool_writes
+               WHERE task = %s AND call_key = %s""",
             (run["task"], call_key),
         ).fetchone()
         if existing is not None:
-            if existing["state"] == "completed" and existing["result_json"] is not None:
-                return False, json.loads(existing["result_json"])
+            if existing["state"] == "completed" and existing["has_result"]:
+                if time.time() >= lease_until:
+                    raise BusinessToolError("superseded")
+                return False, existing["result_json"]
             db.execute(
-                "UPDATE pending_tool_writes SET state='uncertain', updated_at=? WHERE task=? AND call_key=?",
-                (now, run["task"], call_key),
+                "UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s WHERE task = %s AND call_key = %s",
+                (time.time(), run["task"], call_key),
             )
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
             raise BusinessToolError("tool_outcome_unknown")
         db.execute(
-            """INSERT INTO pending_tool_writes(
-                   task,call_key,run,tool,idempotency_key,state,result_json,updated_at,args_hash
-               ) VALUES (?,?,?,?,?,'pending',NULL,?,?)""",
-            (run["task"], call_key, run["id"], tool_name, idempotency_key, now, args_hash),
+            """INSERT INTO pending_tool_writes (
+                   task, call_key, run, tool, idempotency_key, state, result_json, updated_at, args_hash
+               ) VALUES (%s, %s, %s, %s, %s, 'pending', NULL, %s, %s)""",
+            (run["task"], call_key, run["id"], tool_name, idempotency_key, time.time(), args_hash),
         )
+        if time.time() >= lease_until:
+            raise BusinessToolError("superseded")
     return True, None
 
 
 def complete_write(store: Store, task_id: str, call_key: str, result: object) -> None:
     with store.connection(True) as db:
         db.execute(
-            """UPDATE pending_tool_writes SET state='completed', result_json=?, updated_at=?
-               WHERE task=? AND call_key=?""",
-            (json.dumps(result, ensure_ascii=False), time.time(), task_id, call_key),
+            """UPDATE pending_tool_writes
+               SET state = 'completed', result_json = %s, updated_at = %s
+               WHERE task = %s AND call_key = %s""",
+            (jsonb(result), time.time(), task_id, call_key),
         )
 
 
 def release_write(store: Store, task_id: str, call_key: str) -> None:
     with store.connection(True) as db:
         db.execute(
-            "DELETE FROM pending_tool_writes WHERE task=? AND call_key=? AND state='pending'",
+            "DELETE FROM pending_tool_writes WHERE task = %s AND call_key = %s AND state = 'pending'",
             (task_id, call_key),
         )
 
@@ -184,8 +215,8 @@ def release_write(store: Store, task_id: str, call_key: str) -> None:
 def mark_uncertain(store: Store, task_id: str, call_key: str) -> None:
     with store.connection(True) as db:
         db.execute(
-            """UPDATE pending_tool_writes SET state='uncertain', updated_at=?
-               WHERE task=? AND call_key=?""",
+            """UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s
+               WHERE task = %s AND call_key = %s""",
             (time.time(), task_id, call_key),
         )
 
@@ -200,18 +231,21 @@ def reconcile_cached_write_receipt(
     model_turn: str | None,
 ) -> None:
     with store.connection(True) as db:
-        if not store._holds_lease(db, run):
+        accepted, lease_until = store._lock_and_check_lease(db, run)
+        if not accepted or lease_until is None:
             raise BusinessToolError("superseded")
         completed = db.execute(
             """SELECT 1 FROM tool_calls
-               WHERE run=? AND name=? AND call_id=? AND status='completed' LIMIT 1""",
+               WHERE run = %s AND name = %s AND call_id = %s AND status = 'completed' LIMIT 1""",
             (run["id"], tool_name, call_id),
         ).fetchone()
         if completed is not None:
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
             return
         superseded = db.execute(
             """SELECT seq FROM tool_calls
-               WHERE run=? AND name=? AND call_id=? AND status='superseded'
+               WHERE run = %s AND name = %s AND call_id = %s AND status = 'superseded'
                ORDER BY seq DESC LIMIT 1""",
             (run["id"], tool_name, call_id),
         ).fetchone()
@@ -219,40 +253,55 @@ def reconcile_cached_write_receipt(
         if superseded is not None:
             db.execute(
                 """UPDATE tool_calls
-                   SET status='completed',
-                       model_turn=COALESCE(?, model_turn),
-                       server_name=COALESCE(server_name, ?),
-                       remote_name=COALESCE(remote_name, ?)
-                   WHERE seq=?""",
+                   SET status = 'completed',
+                       model_turn = COALESCE(%s, model_turn),
+                       server_name = COALESCE(server_name, %s),
+                       remote_name = COALESCE(remote_name, %s)
+                   WHERE seq = %s""",
                 (model_turn, srv_name, rem_name, superseded["seq"]),
             )
             record(
                 db,
                 run["id"],
                 "tool_result",
-                {"name": tool_name, "status": "completed", "receipt": superseded["seq"], "reused": True},
+                {
+                    "name": tool_name,
+                    "status": "completed",
+                    "receipt": superseded["seq"],
+                    "reused": True,
+                },
             )
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
             return
-        cursor = db.execute(
-            """INSERT INTO tool_calls(
-                   run,name,args,result,status,model_turn,call_id,framework,
-                   server_name,remote_name
-               ) VALUES (?,?,?,?,?,?,?,0,?,?)""",
+        inserted = db.execute(
+            """INSERT INTO tool_calls (
+                   run, name, args, result, status, model_turn, call_id, framework,
+                   server_name, remote_name
+               ) VALUES (%s, %s, %s, %s, 'completed', %s, %s, FALSE, %s, %s)
+               RETURNING seq""",
             (
                 run["id"],
                 tool_name,
-                json.dumps(args, ensure_ascii=False),
-                json.dumps(result, ensure_ascii=False),
-                "completed",
+                jsonb(args),
+                jsonb(result),
                 model_turn,
                 call_id,
                 srv_name,
                 rem_name,
             ),
-        )
+        ).fetchone()
+        assert inserted is not None
         record(
             db,
             run["id"],
             "tool_result",
-            {"name": tool_name, "status": "completed", "receipt": cursor.lastrowid, "reused": True},
+            {
+                "name": tool_name,
+                "status": "completed",
+                "receipt": inserted["seq"],
+                "reused": True,
+            },
         )
+        if time.time() >= lease_until:
+            raise BusinessToolError("superseded")

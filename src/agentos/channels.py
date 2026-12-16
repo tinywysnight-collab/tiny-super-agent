@@ -8,10 +8,9 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -24,6 +23,7 @@ import yaml  # type: ignore[import-untyped]
 from cryptography.fernet import InvalidToken
 
 from .crypto import cipher
+from .db import TxConn, run_with_db_retry
 from .execution_log import record
 from .store import Problem, Row, Store, one, uid
 
@@ -354,7 +354,7 @@ def authorized_repos_for_user(snapshot: ChannelMapSnapshot, username: str) -> se
 
 
 def _resolve_mapped_user_id(
-    db: sqlite3.Connection, ws: str, snap: ChannelMapSnapshot, github_login: str | None
+    db: TxConn, ws: str, snap: ChannelMapSnapshot, github_login: str | None
 ) -> str | None:
     if snap.status != "ok" or not github_login:
         return None
@@ -362,7 +362,8 @@ def _resolve_mapped_user_id(
     if not username:
         return None
     row = db.execute(
-        "SELECT id FROM users WHERE ws=? AND username=?", (ws, username)
+        "SELECT id FROM users WHERE ws = %s AND username = %s",
+        (ws, username),
     ).fetchone()
     return str(row["id"]) if row is not None else None
 
@@ -431,7 +432,7 @@ def _format_mention_prompt(
 
 
 def ensure_channel_thread(
-    db: sqlite3.Connection,
+    db: TxConn,
     store: Store,
     *,
     ws: str,
@@ -445,7 +446,7 @@ def ensure_channel_thread(
     number = int(item["number"])
     existing = db.execute(
         """SELECT task, item_kind FROM channel_threads
-           WHERE ws=? AND provider='github' AND repo=? AND item_number=?""",
+           WHERE ws = %s AND provider = 'github' AND repo = %s AND item_number = %s""",
         (ws, repo, number),
     ).fetchone()
     if existing is not None:
@@ -458,25 +459,33 @@ def ensure_channel_thread(
         owner_id = mapped_owner
     else:
         ws_owner = db.execute(
-            "SELECT id FROM users WHERE ws=? AND id='owner'", (ws,)
+            "SELECT id FROM users WHERE ws = %s AND id = 'owner'",
+            (ws,),
         ).fetchone()
         if ws_owner is None:
             ws_owner = db.execute(
-                "SELECT id FROM users WHERE ws=? ORDER BY rowid LIMIT 1", (ws,)
+                "SELECT id FROM users WHERE ws = %s ORDER BY seq ASC LIMIT 1",
+                (ws,),
             ).fetchone()
         assert ws_owner is not None
         owner_id = str(ws_owner["id"])
 
     av = db.execute(
-        """SELECT a.id, v.version FROM agents a JOIN versions v ON a.id=v.agent
-           WHERE a.ws=? AND a.id=? ORDER BY v.version DESC LIMIT 1""",
+        """SELECT a.id, v.version
+           FROM agents a
+           JOIN versions v ON a.id = v.agent
+           WHERE a.ws = %s AND a.id = %s
+           ORDER BY v.version DESC LIMIT 1""",
         (ws, agent_id),
     ).fetchone()
     if av is None:
         av = one(
             db,
-            """SELECT a.id, v.version FROM agents a JOIN versions v ON a.id=v.agent
-               WHERE a.ws=? ORDER BY (a.id='general') DESC, v.version DESC LIMIT 1""",
+            """SELECT a.id, v.version
+               FROM agents a
+               JOIN versions v ON a.id = v.agent
+               WHERE a.ws = %s
+               ORDER BY (a.id = 'general') DESC, v.version DESC LIMIT 1""",
             (ws,),
         )
     model_name = str(resolve(db, ws, store.cfg.default_model, str(av["id"]))["model"])
@@ -488,13 +497,13 @@ def ensure_channel_thread(
     item_created = _parse_iso_ts(item.get("created_at")) or now
 
     db.execute(
-        """INSERT INTO tasks(
-               id,thread_id,router_id,ws,owner,agent_id,version,model,title,status,question_id,created,rubric
-           ) VALUES (?,?,?,?,?,?,?,?,?,'completed',NULL,?,NULL)""",
+        """INSERT INTO tasks (
+               id, thread_id, router_id, ws, owner, agent_id, version, model,
+               title, status, question_id, created, rubric
+           ) VALUES (%s, %s, 'main', %s, %s, %s, %s, %s, %s, 'completed', NULL, %s, NULL)""",
         (
             task_id,
             thread_id,
-            "main",
             ws,
             owner_id,
             av["id"],
@@ -506,23 +515,26 @@ def ensure_channel_thread(
     )
     store._pin_task_delegates(db, task_id, ws, str(av["id"]), int(av["version"]))
     db.execute(
-        "INSERT OR IGNORE INTO task_members(member,task) VALUES (?,?)",
+        """INSERT INTO task_members (member, task)
+           VALUES (%s, %s)
+           ON CONFLICT (member, task) DO NOTHING""",
         (owner_id, task_id),
     )
     db.execute(
-        """INSERT INTO channel_threads(ws,provider,repo,item_number,item_kind,task,created)
-           VALUES (?,'github',?,?,?,?,?)""",
+        """INSERT INTO channel_threads (ws, provider, repo, item_number, item_kind, task, created)
+           VALUES (%s, 'github', %s, %s, %s, %s, %s)""",
         (ws, repo, number, item_kind, task_id, now),
     )
     ingest_run = uid()
     db.execute(
-        """INSERT INTO runs(id,task,ws,author,request_id,input,state,reasoning_effort,mode)
-           VALUES (?,?,?,?,?,?,'completed',NULL,'channel_ingest')""",
+        """INSERT INTO runs (
+               id, task, ws, author, request_id, input, state, reasoning_effort, mode, requests_logged
+           ) VALUES (%s, %s, %s, %s, %s, %s, 'completed', NULL, 'channel_ingest', TRUE)""",
         (ingest_run, task_id, ws, owner_id, f"ingest:github:{repo}:{number}", title),
     )
     db.execute(
-        """INSERT INTO messages(task,run,role,text,created,time_source)
-           VALUES (?,?,'external',?,?,'external')""",
+        """INSERT INTO messages (task, run, role, text, created, time_source)
+           VALUES (%s, %s, 'external', %s, %s, 'external')""",
         (task_id, ingest_run, _format_item_card(repo, item, item_kind), item_created),
     )
     record(
@@ -536,7 +548,7 @@ def ensure_channel_thread(
 
 
 def reconcile_revoked_channel_waits(
-    store: Store, *, db: sqlite3.Connection | None = None
+    store: Store, *, db: TxConn | None = None
 ) -> int:
     with nullcontext(db) if db is not None else store.connection(True) as conn:
         if conn.execute("SELECT 1 FROM channel_threads LIMIT 1").fetchone() is None:
@@ -544,9 +556,10 @@ def reconcile_revoked_channel_waits(
         waits = conn.execute(
             """SELECT w.question, w.task, w.server, w.member, t.ws, t.thread_id, t.question_id
                FROM mcp_waits w
-               JOIN tasks t ON t.id=w.task
-               JOIN channel_threads ct ON ct.task=t.id
-               WHERE t.status='waiting'"""
+               JOIN tasks t ON t.id = w.task
+               JOIN channel_threads ct ON ct.task = t.id
+               WHERE t.status = 'waiting'
+               ORDER BY w.task, w.seq"""
         ).fetchall()
         if not waits:
             return 0
@@ -560,35 +573,46 @@ def reconcile_revoked_channel_waits(
             member = str(w["member"])
             if store.can_access_task(ws, member, task_id, db=conn):
                 continue
+            locked = conn.execute(
+                "SELECT id, status, question_id FROM tasks WHERE id = %s FOR UPDATE SKIP LOCKED",
+                (task_id,),
+            ).fetchone()
+            if locked is None or locked["status"] != "waiting":
+                continue
             active_qs = {
                 str(q["question_id"])
                 for q in store._active_pending_questions(conn, task_id)
                 if q.get("question_id")
             }
-            if w["question_id"]:
-                active_qs.add(str(w["question_id"]))
+            if locked["question_id"]:
+                active_qs.add(str(locked["question_id"]))
             if str(w["question"]) not in active_qs:
                 continue
 
             handled_tasks.add(task_id)
             conn.execute(
-                "UPDATE mcp_waits SET invalidated=1 WHERE task=? AND member=?",
+                "UPDATE mcp_waits SET invalidated = TRUE WHERE task = %s AND member = %s",
                 (task_id, member),
             )
             conn.execute(
                 """UPDATE mcp_consents
-                   SET verifier=X'', token_url='', resource=''
-                   WHERE member=? AND (thread=? OR question=?)""",
-                (member, str(w["thread_id"]), str(w["question"])),
+                   SET verifier = %s, token_url = '', resource = ''
+                   WHERE member = %s AND (thread = %s OR question = %s)""",
+                (b"", member, str(w["thread_id"]), str(w["question"])),
             )
-            conn.execute("DELETE FROM thread_checkpoints WHERE task=?", (task_id,))
+            conn.execute("DELETE FROM thread_checkpoints WHERE task = %s", (task_id,))
             waiting_run = conn.execute(
-                "SELECT * FROM runs WHERE task=? AND state='waiting' ORDER BY seq DESC LIMIT 1",
+                "SELECT * FROM runs WHERE task = %s AND state = 'waiting' ORDER BY seq DESC LIMIT 1 FOR UPDATE",
                 (task_id,),
             ).fetchone()
             if waiting_run is not None:
                 conn.execute(
-                    "UPDATE runs SET state='failed', lease=NULL, lease_until=NULL WHERE id=?",
+                    """UPDATE runs
+                       SET state = 'failed',
+                           error_code = 'mcp_connection_required',
+                           lease = NULL,
+                           lease_until = NULL
+                       WHERE id = %s""",
                     (waiting_run["id"],),
                 )
                 store._publish_outcome(
@@ -599,7 +623,7 @@ def reconcile_revoked_channel_waits(
                 )
             else:
                 conn.execute(
-                    "UPDATE tasks SET status='failed', question_id=NULL WHERE id=?",
+                    "UPDATE tasks SET status = 'failed', question_id = NULL WHERE id = %s",
                     (task_id,),
                 )
             store.promote_next_deferred_channel_event(conn, task_id)
@@ -868,67 +892,88 @@ async def _fetch_single_item(
     return validated
 
 
+class _StaleChannelLeaseError(Exception):
+    """Internal rollback sentinel when a Channel lease expired or changed before commit."""
+
+
 class ChannelPoller:
     def __init__(self, store: Store, client: httpx.AsyncClient) -> None:
         self.store = store
         self.client = client
 
     def _housekeeping(self) -> None:
-        with self.store.connection(True) as db:
-            reconcile_revoked_channel_waits(self.store, db=db)
-            self.store.promote_next_deferred_channel_event(db)
+        def _step() -> None:
+            with self.store.connection(True) as db:
+                reconcile_revoked_channel_waits(self.store, db=db)
+                self.store.promote_next_deferred_channel_event(db)
+
+        run_with_db_retry(_step)
 
     def _claim_channel(self) -> Row | None:
-        now = poll_clock()
-        wall_now = time.time()
-        with self.store.connection(True) as db:
-            row = db.execute(
-                """SELECT * FROM event_channels
-                   WHERE enabled=1 AND error IS NULL AND next_due<=?
-                     AND (lease IS NULL OR lease_until<?)
-                   ORDER BY next_due ASC, created ASC, id ASC
-                   LIMIT 1""",
-                (now, wall_now),
-            ).fetchone()
-            if row is None:
-                return None
-            lease = uid()
-            db.execute(
-                "UPDATE event_channels SET lease=?, lease_until=? WHERE id=?",
-                (lease, wall_now + 120.0, row["id"]),
-            )
-            cursors = {
-                (str(c["repo"]), str(c["feed"])): (float(c["baseline_ts"]), float(c["cursor_ts"]))
-                for c in db.execute(
-                    "SELECT repo, feed, baseline_ts, cursor_ts FROM channel_cursors WHERE channel=?",
-                    (row["id"],),
-                ).fetchall()
-            }
-            return {
-                "id": str(row["id"]),
-                "ws": str(row["ws"]),
-                "provider": str(row["provider"]),
-                "name": str(row["name"]),
-                "agent_id": str(row["agent_id"]),
-                "trigger_handle": str(row["trigger_handle"]),
-                "events": set(json.loads(str(row["events"]))),
-                "repositories": list(json.loads(str(row["repositories"]))),
-                "secret": bytes(row["secret"]),
-                "secret_revision": str(row["secret_revision"]),
-                "interval_seconds": int(row["interval_seconds"]),
-                "lease": lease,
-                "cursors": cursors,
-                "now": now,
-            }
+        def _step() -> Row | None:
+            now = poll_clock()
+            wall_now = time.time()
+            with self.store.connection(True) as db:
+                row = db.execute(
+                    """SELECT * FROM event_channels
+                       WHERE enabled = TRUE AND error IS NULL AND next_due <= %s
+                         AND (lease IS NULL OR lease_until < %s)
+                       ORDER BY next_due ASC, created ASC, id ASC
+                       FOR UPDATE SKIP LOCKED
+                       LIMIT 1""",
+                    (now, wall_now),
+                ).fetchone()
+                if row is None:
+                    return None
+                lease = uid()
+                db.execute(
+                    "UPDATE event_channels SET lease = %s, lease_until = %s WHERE id = %s",
+                    (lease, wall_now + 120.0, row["id"]),
+                )
+                cursors = {
+                    (str(c["repo"]), str(c["feed"])): (
+                        float(c["baseline_ts"]),
+                        float(c["cursor_ts"]),
+                    )
+                    for c in db.execute(
+                        "SELECT repo, feed, baseline_ts, cursor_ts FROM channel_cursors WHERE channel = %s",
+                        (row["id"],),
+                    ).fetchall()
+                }
+                ev_val = row["events"]
+                rep_val = row["repositories"]
+                return {
+                    "id": str(row["id"]),
+                    "ws": str(row["ws"]),
+                    "provider": str(row["provider"]),
+                    "name": str(row["name"]),
+                    "agent_id": str(row["agent_id"]),
+                    "trigger_handle": str(row["trigger_handle"]),
+                    "events": set(ev_val)
+                    if isinstance(ev_val, list)
+                    else set(json.loads(str(ev_val))),
+                    "repositories": [str(x) for x in rep_val]
+                    if isinstance(rep_val, list)
+                    else list(json.loads(str(rep_val))),
+                    "secret": bytes(row["secret"]),
+                    "secret_revision": str(row["secret_revision"]),
+                    "interval_seconds": int(row["interval_seconds"]),
+                    "lease": lease,
+                    "cursors": cursors,
+                    "now": now,
+                }
+
+        return run_with_db_retry(_step)
 
     def _existing_threads(self, ws: str, repos: list[str]) -> dict[tuple[str, int], tuple[str, str]]:
         if not repos:
             return {}
-        placeholders = ",".join("?" for _ in repos)
+        placeholders = ",".join("%s" for _ in repos)
         with self.store.connection() as db:
             rows = db.execute(
-                f"""SELECT repo, item_number, task, item_kind FROM channel_threads
-                    WHERE ws=? AND provider='github' AND repo IN ({placeholders})""",
+                f"""SELECT repo, item_number, task, item_kind
+                    FROM channel_threads
+                    WHERE ws = %s AND provider = 'github' AND repo IN ({placeholders})""",
                 (ws, *repos),
             ).fetchall()
         return {
@@ -939,12 +984,13 @@ class ChannelPoller:
     def _existing_eval_keys(self, ws: str, repos: list[str]) -> set[tuple[str, str]]:
         if not repos:
             return set()
-        placeholders = ",".join("?" for _ in repos)
+        placeholders = ",".join("%s" for _ in repos)
         with self.store.connection() as db:
             rows = db.execute(
-                f"""SELECT repo, event_key FROM channel_events
-                    WHERE ws=? AND provider='github' AND repo IN ({placeholders})
-                      AND event_key LIKE 'eval:%'""",
+                f"""SELECT repo, event_key
+                    FROM channel_events
+                    WHERE ws = %s AND provider = 'github' AND repo IN ({placeholders})
+                      AND event_key LIKE 'eval:%%'""",
                 (ws, *repos),
             ).fetchall()
         return {(str(r["repo"]), str(r["event_key"])) for r in rows}
@@ -952,14 +998,15 @@ class ChannelPoller:
     def _pending_parent_retries(self, ws: str, repos: list[str]) -> list[tuple[str, str, Row]]:
         if not repos:
             return []
-        placeholders = ",".join("?" for _ in repos)
+        placeholders = ",".join("%s" for _ in repos)
         with self.store.connection() as db:
             rows = db.execute(
-                f"""SELECT repo, deferred_prompt FROM channel_events
-                    WHERE ws=? AND provider='github' AND repo IN ({placeholders})
-                      AND event_key LIKE 'retry_parent:%'
+                f"""SELECT repo, deferred_prompt
+                    FROM channel_events
+                    WHERE ws = %s AND provider = 'github' AND repo IN ({placeholders})
+                      AND event_key LIKE 'retry_parent:%%'
                       AND deferred_task IS NULL AND deferred_prompt IS NOT NULL
-                    ORDER BY created ASC, rowid ASC
+                    ORDER BY created ASC, seq ASC
                     LIMIT 20""",
                 (ws, *repos),
             ).fetchall()
@@ -978,23 +1025,67 @@ class ChannelPoller:
         return pending
 
     def _record_error(self, channel: Row, code: str) -> None:
-        with self.store.connection(True) as db:
-            db.execute(
-                """UPDATE event_channels
-                   SET error=?, lease=NULL, lease_until=NULL
-                   WHERE id=? AND lease=? AND secret_revision=? AND enabled=1""",
-                (code, channel["id"], channel["lease"], channel["secret_revision"]),
-            )
+        def _step() -> None:
+            with suppress(_StaleChannelLeaseError), self.store.connection(True) as db:
+                fence = db.execute(
+                    """SELECT secret_revision, enabled, lease, lease_until
+                       FROM event_channels
+                       WHERE id = %s
+                       FOR UPDATE""",
+                    (channel["id"],),
+                ).fetchone()
+                wall_now = time.time()
+                if (
+                    fence is None
+                    or not fence["enabled"]
+                    or fence["lease"] != channel["lease"]
+                    or fence["secret_revision"] != channel["secret_revision"]
+                    or fence["lease_until"] is None
+                    or float(fence["lease_until"]) <= wall_now
+                ):
+                    return
+                updated = db.execute(
+                    """UPDATE event_channels
+                       SET error = %s, lease = NULL, lease_until = NULL
+                       WHERE id = %s AND lease = %s AND secret_revision = %s
+                         AND enabled = TRUE""",
+                    (code, channel["id"], channel["lease"], channel["secret_revision"]),
+                ).rowcount
+                if updated != 1 or time.time() >= float(fence["lease_until"]):
+                    raise _StaleChannelLeaseError
+
+        run_with_db_retry(_step)
 
     def _backoff(self, channel: Row, delay: float) -> None:
-        next_due = poll_clock() + delay
-        with self.store.connection(True) as db:
-            db.execute(
-                """UPDATE event_channels
-                   SET next_due=?, lease=NULL, lease_until=NULL
-                   WHERE id=? AND lease=? AND enabled=1""",
-                (next_due, channel["id"], channel["lease"]),
-            )
+        def _step() -> None:
+            next_due = poll_clock() + delay
+            with suppress(_StaleChannelLeaseError), self.store.connection(True) as db:
+                fence = db.execute(
+                    """SELECT enabled, lease, lease_until
+                       FROM event_channels
+                       WHERE id = %s
+                       FOR UPDATE""",
+                    (channel["id"],),
+                ).fetchone()
+                wall_now = time.time()
+                if (
+                    fence is None
+                    or not fence["enabled"]
+                    or fence["lease"] != channel["lease"]
+                    or fence["lease_until"] is None
+                    or float(fence["lease_until"]) <= wall_now
+                ):
+                    return
+                updated = db.execute(
+                    """UPDATE event_channels
+                       SET next_due = %s, lease = NULL, lease_until = NULL
+                       WHERE id = %s AND lease = %s AND enabled = TRUE""",
+                    (next_due, channel["id"], channel["lease"]),
+                ).rowcount
+                if updated != 1 or time.time() >= float(fence["lease_until"]):
+                    raise _StaleChannelLeaseError
+
+        run_with_db_retry(_step)
 
     def _commit_poll(
         self,
@@ -1005,305 +1096,327 @@ class ChannelPoller:
         new_cursors: dict[tuple[str, str], float],
         stale_retry_keys: list[tuple[str, str]] | None = None,
     ) -> None:
-        snap = load_channel_map()
-        ws = str(channel["ws"])
-        trigger_handle = str(channel["trigger_handle"])
-        events: set[str] = channel["events"]
-        agent_id = str(channel["agent_id"])
-        now = poll_clock()
-        wall_now = time.time()
-
-        with self.store.connection(True) as db:
-            fence = db.execute(
-                "SELECT secret_revision, enabled FROM event_channels WHERE id=? AND lease=?",
-                (channel["id"], channel["lease"]),
-            ).fetchone()
-            if fence is None or not fence["enabled"]:
-                return
-
-            def dispatch_or_defer(
-                repo: str,
-                task_id: str,
-                dispatch_key: str,
-                author_id: str,
-                prompt: str,
-            ) -> None:
-                inserted = db.execute(
-                    """INSERT OR IGNORE INTO channel_events(
-                           ws,provider,repo,event_key,deferred_task,deferred_author,deferred_prompt,created
-                       ) VALUES (?,'github',?,?,NULL,NULL,NULL,?)""",
-                    (ws, repo, dispatch_key, wall_now),
-                ).rowcount
-                if not inserted:
-                    return
-                has_backlog = (
-                    db.execute(
-                        """SELECT 1 FROM channel_events
-                           WHERE deferred_task=? AND deferred_prompt IS NOT NULL LIMIT 1""",
-                        (task_id,),
-                    ).fetchone()
-                    is not None
-                )
-                if not has_backlog and self.store.task_is_idle(db, task_id):
-                    self.store.enqueue_channel_run(
-                        db,
-                        ws=ws,
-                        task_id=task_id,
-                        author_id=author_id,
-                        request_id=f"ch:github:{repo}:{dispatch_key}",
-                        prompt=prompt,
-                        source_meta={"channel_event": dispatch_key, "repo": repo},
-                    )
-                else:
-                    db.execute(
-                        """UPDATE channel_events
-                           SET deferred_task=?, deferred_author=?, deferred_prompt=?
-                           WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                        (task_id, author_id, prompt, ws, repo, dispatch_key),
-                    )
-
-            for repo, item in new_items:
-                number = int(item["number"])
-                db.execute(
-                    """INSERT OR IGNORE INTO channel_events(
-                           ws,provider,repo,event_key,created
-                       ) VALUES (?,'github',?,?,?)""",
-                    (ws, repo, f"item:{number}", wall_now),
-                )
-                task_id, item_kind = ensure_channel_thread(
-                    db,
-                    self.store,
-                    ws=ws,
-                    repo=repo,
-                    item=item,
-                    snap=snap,
-                    agent_id=agent_id,
-                )
-                body = str(item.get("body") or "")
-                eval_key = f"eval:item:{number}:{_body_digest(body)}"
-                eval_new = db.execute(
-                    """INSERT OR IGNORE INTO channel_events(
-                           ws,provider,repo,event_key,created
-                       ) VALUES (?,'github',?,?,?)""",
-                    (ws, repo, eval_key, wall_now),
-                ).rowcount
-                want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
-                if eval_new and want_event in events and matches_trigger(body, trigger_handle):
-                    author_login = str((item.get("user") or {}).get("login") or "")
-                    author_id = _resolve_mapped_user_id(db, ws, snap, author_login)
-                    if author_id is not None:
-                        prompt = _format_mention_prompt(
-                            repo,
-                            number,
-                            item_kind,
-                            author_login,
-                            body,
-                            url=str(item.get("html_url") or ""),
-                        )
-                        dispatch_or_defer(repo, task_id, f"dispatch:item:{number}", author_id, prompt)
-
-            for repo, feed_prefix, comment in comments:
-                item_num = _extract_item_number(comment)
-                if item_num is None:
-                    continue
-                comment_id = comment.get("id")
-                if comment_id is None:
-                    continue
-                body = str(comment.get("body") or "")
-                author_login = str((comment.get("user") or {}).get("login") or "")
-                author_id = _resolve_mapped_user_id(db, ws, snap, author_login)
-                has_mention = matches_trigger(body, trigger_handle)
-                eval_key = f"eval:{feed_prefix}:{comment_id}:{_body_digest(body)}"
-                retry_key = f"retry_parent:{feed_prefix}:{comment_id}"
-
-                existing_thread = db.execute(
-                    """SELECT task, item_kind FROM channel_threads
-                       WHERE ws=? AND provider='github' AND repo=? AND item_number=?""",
-                    (ws, repo, item_num),
+        def _step() -> None:
+            snap = load_channel_map()
+            ws = str(channel["ws"])
+            trigger_handle = str(channel["trigger_handle"])
+            events: set[str] = channel["events"]
+            agent_id = str(channel["agent_id"])
+            now = poll_clock()
+            with suppress(_StaleChannelLeaseError), self.store.connection(True) as db:
+                fence = db.execute(
+                    """SELECT secret_revision, enabled, lease, lease_until
+                       FROM event_channels
+                       WHERE id = %s
+                       FOR UPDATE""",
+                    (channel["id"],),
                 ).fetchone()
+                wall_now = time.time()
+                if (
+                    fence is None
+                    or not fence["enabled"]
+                    or fence["lease"] != channel["lease"]
+                    or fence["lease_until"] is None
+                    or float(fence["lease_until"]) <= wall_now
+                ):
+                    return
 
-                if existing_thread is not None:
-                    db.execute(
-                        """UPDATE channel_events SET deferred_prompt=NULL
-                           WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                        (ws, repo, retry_key),
-                    )
-                    eval_new = db.execute(
-                        """INSERT OR IGNORE INTO channel_events(
-                               ws,provider,repo,event_key,created
-                           ) VALUES (?,'github',?,?,?)""",
-                        (ws, repo, eval_key, wall_now),
+                def dispatch_or_defer(
+                    repo: str,
+                    task_id: str,
+                    dispatch_key: str,
+                    author_id: str,
+                    prompt: str,
+                ) -> None:
+                    inserted = db.execute(
+                        """INSERT INTO channel_events (
+                               ws, provider, repo, event_key,
+                               deferred_task, deferred_author, deferred_prompt, created
+                           ) VALUES (%s, 'github', %s, %s, NULL, NULL, NULL, %s)
+                           ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                        (ws, repo, dispatch_key, wall_now),
                     ).rowcount
-                    task_id = str(existing_thread["task"])
-                    item_kind = str(existing_thread["item_kind"])
-                else:
-                    already_evaluated = (
+                    if not inserted:
+                        return
+                    db.execute("SELECT id FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
+                    has_backlog = (
                         db.execute(
                             """SELECT 1 FROM channel_events
-                               WHERE ws=? AND provider='github' AND repo=? AND event_key=? LIMIT 1""",
-                            (ws, repo, eval_key),
+                               WHERE deferred_task = %s AND deferred_prompt IS NOT NULL LIMIT 1""",
+                            (task_id,),
                         ).fetchone()
                         is not None
                     )
-                    if already_evaluated:
-                        db.execute(
-                            """UPDATE channel_events SET deferred_prompt=NULL
-                               WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                            (ws, repo, retry_key),
+                    if not has_backlog and self.store.task_is_idle(db, task_id):
+                        self.store.enqueue_channel_run(
+                            db,
+                            ws=ws,
+                            task_id=task_id,
+                            author_id=author_id,
+                            request_id=f"ch:github:{repo}:{dispatch_key}",
+                            prompt=prompt,
+                            source_meta={"channel_event": dispatch_key, "repo": repo},
                         )
-                        continue
-                    if not has_mention or author_id is None:
+                    else:
                         db.execute(
-                            """INSERT OR IGNORE INTO channel_events(
-                                   ws,provider,repo,event_key,created
-                               ) VALUES (?,'github',?,?,?)""",
-                            (ws, repo, eval_key, wall_now),
+                            """UPDATE channel_events
+                               SET deferred_task = %s, deferred_author = %s, deferred_prompt = %s
+                               WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                            (task_id, author_id, prompt, ws, repo, dispatch_key),
                         )
-                        db.execute(
-                            """UPDATE channel_events SET deferred_prompt=NULL
-                               WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                            (ws, repo, retry_key),
-                        )
-                        continue
-                    if feed_prefix == "pull_comment" and "pr_mention" not in events:
-                        db.execute(
-                            """INSERT OR IGNORE INTO channel_events(
-                                   ws,provider,repo,event_key,created
-                               ) VALUES (?,'github',?,?,?)""",
-                            (ws, repo, eval_key, wall_now),
-                        )
-                        db.execute(
-                            """UPDATE channel_events SET deferred_prompt=NULL
-                               WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                            (ws, repo, retry_key),
-                        )
-                        continue
-                    parent_item = fetched_parents.get((repo, item_num))
-                    if parent_item is None:
-                        # Parent item lookup returned 404: persist an independent retry entry
-                        # without writing eval_key or stalling the main comment feed cursor.
-                        db.execute(
-                            """INSERT INTO channel_events(
-                                   ws,provider,repo,event_key,deferred_task,deferred_author,deferred_prompt,created
-                               ) VALUES (?,'github',?,?,NULL,NULL,?,?)
-                               ON CONFLICT(ws,provider,repo,event_key) DO UPDATE
-                               SET deferred_task=NULL, deferred_author=NULL,
-                                   deferred_prompt=excluded.deferred_prompt,
-                                   created=excluded.created""",
-                            (
-                                ws,
-                                repo,
-                                retry_key,
-                                json.dumps({"feed_prefix": feed_prefix, "comment": comment}),
-                                wall_now,
-                            ),
-                        )
-                        continue
+
+                for repo, item in new_items:
+                    number = int(item["number"])
                     db.execute(
-                        """UPDATE channel_events SET deferred_prompt=NULL
-                           WHERE ws=? AND provider='github' AND repo=? AND event_key=?""",
-                        (ws, repo, retry_key),
+                        """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                           VALUES (%s, 'github', %s, %s, %s)
+                           ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                        (ws, repo, f"item:{number}", wall_now),
                     )
-                    eval_new = db.execute(
-                        """INSERT OR IGNORE INTO channel_events(
-                               ws,provider,repo,event_key,created
-                           ) VALUES (?,'github',?,?,?)""",
-                        (ws, repo, eval_key, wall_now),
-                    ).rowcount
-                    item_kind = "pr" if "pull_request" in parent_item else "issue"
-                    want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
-                    if not eval_new or want_event not in events:
-                        continue
                     task_id, item_kind = ensure_channel_thread(
                         db,
                         self.store,
                         ws=ws,
                         repo=repo,
-                        item=parent_item,
+                        item=item,
                         snap=snap,
                         agent_id=agent_id,
                     )
+                    body = str(item.get("body") or "")
+                    eval_key = f"eval:item:{number}:{_body_digest(body)}"
+                    eval_new = db.execute(
+                        """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                           VALUES (%s, 'github', %s, %s, %s)
+                           ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                        (ws, repo, eval_key, wall_now),
+                    ).rowcount
+                    want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
+                    if eval_new and want_event in events and matches_trigger(body, trigger_handle):
+                        author_login = str((item.get("user") or {}).get("login") or "")
+                        author_id = _resolve_mapped_user_id(db, ws, snap, author_login)
+                        if author_id is not None:
+                            prompt = _format_mention_prompt(
+                                repo,
+                                number,
+                                item_kind,
+                                author_login,
+                                body,
+                                url=str(item.get("html_url") or ""),
+                            )
+                            dispatch_or_defer(
+                                repo, task_id, f"dispatch:item:{number}", author_id, prompt
+                            )
 
-                msg_key = f"{feed_prefix}:{comment_id}"
-                inserted_msg = db.execute(
-                    """INSERT OR IGNORE INTO channel_events(
-                           ws,provider,repo,event_key,created
-                       ) VALUES (?,'github',?,?,?)""",
-                    (ws, repo, msg_key, wall_now),
-                ).rowcount
-                if inserted_msg:
-                    anchor_run = db.execute(
-                        "SELECT id FROM runs WHERE task=? ORDER BY seq DESC LIMIT 1",
-                        (task_id,),
+                for repo, feed_prefix, comment in comments:
+                    item_num = _extract_item_number(comment)
+                    if item_num is None:
+                        continue
+                    comment_id = comment.get("id")
+                    if comment_id is None:
+                        continue
+                    body = str(comment.get("body") or "")
+                    author_login = str((comment.get("user") or {}).get("login") or "")
+                    author_id = _resolve_mapped_user_id(db, ws, snap, author_login)
+                    has_mention = matches_trigger(body, trigger_handle)
+                    eval_key = f"eval:{feed_prefix}:{comment_id}:{_body_digest(body)}"
+                    retry_key = f"retry_parent:{feed_prefix}:{comment_id}"
+
+                    existing_thread = db.execute(
+                        """SELECT task, item_kind FROM channel_threads
+                           WHERE ws = %s AND provider = 'github' AND repo = %s AND item_number = %s""",
+                        (ws, repo, item_num),
                     ).fetchone()
-                    if anchor_run is not None:
-                        comment_ts = _parse_iso_ts(comment.get("created_at")) or wall_now
+
+                    if existing_thread is not None:
                         db.execute(
-                            """INSERT INTO messages(task,run,role,text,created,time_source)
-                               VALUES (?,?,'external',?,?,'external')""",
-                            (
-                                task_id,
-                                anchor_run["id"],
-                                _format_comment_card(
+                            """UPDATE channel_events SET deferred_prompt = NULL
+                               WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                            (ws, repo, retry_key),
+                        )
+                        eval_new = db.execute(
+                            """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                               VALUES (%s, 'github', %s, %s, %s)
+                               ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                            (ws, repo, eval_key, wall_now),
+                        ).rowcount
+                        task_id = str(existing_thread["task"])
+                        item_kind = str(existing_thread["item_kind"])
+                    else:
+                        already_evaluated = (
+                            db.execute(
+                                """SELECT 1 FROM channel_events
+                                   WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s LIMIT 1""",
+                                (ws, repo, eval_key),
+                            ).fetchone()
+                            is not None
+                        )
+                        if already_evaluated:
+                            db.execute(
+                                """UPDATE channel_events SET deferred_prompt = NULL
+                                   WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                                (ws, repo, retry_key),
+                            )
+                            continue
+                        if not has_mention or author_id is None:
+                            db.execute(
+                                """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                                   VALUES (%s, 'github', %s, %s, %s)
+                                   ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                                (ws, repo, eval_key, wall_now),
+                            )
+                            db.execute(
+                                """UPDATE channel_events SET deferred_prompt = NULL
+                                   WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                                (ws, repo, retry_key),
+                            )
+                            continue
+                        if feed_prefix == "pull_comment" and "pr_mention" not in events:
+                            db.execute(
+                                """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                                   VALUES (%s, 'github', %s, %s, %s)
+                                   ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                                (ws, repo, eval_key, wall_now),
+                            )
+                            db.execute(
+                                """UPDATE channel_events SET deferred_prompt = NULL
+                                   WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                                (ws, repo, retry_key),
+                            )
+                            continue
+                        parent_item = fetched_parents.get((repo, item_num))
+                        if parent_item is None:
+                            db.execute(
+                                """INSERT INTO channel_events (
+                                       ws, provider, repo, event_key,
+                                       deferred_task, deferred_author, deferred_prompt, created
+                                   ) VALUES (%s, 'github', %s, %s, NULL, NULL, %s, %s)
+                                   ON CONFLICT (ws, provider, repo, event_key) DO UPDATE
+                                   SET deferred_task = NULL,
+                                       deferred_author = NULL,
+                                       deferred_prompt = EXCLUDED.deferred_prompt,
+                                       created = EXCLUDED.created""",
+                                (
+                                    ws,
                                     repo,
-                                    item_num,
-                                    item_kind,
-                                    comment,
-                                    inline=(feed_prefix == "pull_comment"),
+                                    retry_key,
+                                    json.dumps({"feed_prefix": feed_prefix, "comment": comment}),
+                                    wall_now,
                                 ),
-                                comment_ts,
-                            ),
+                            )
+                            continue
+                        db.execute(
+                            """UPDATE channel_events SET deferred_prompt = NULL
+                               WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                            (ws, repo, retry_key),
+                        )
+                        eval_new = db.execute(
+                            """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                               VALUES (%s, 'github', %s, %s, %s)
+                               ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                            (ws, repo, eval_key, wall_now),
+                        ).rowcount
+                        item_kind = "pr" if "pull_request" in parent_item else "issue"
+                        want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
+                        if not eval_new or want_event not in events:
+                            continue
+                        task_id, item_kind = ensure_channel_thread(
+                            db,
+                            self.store,
+                            ws=ws,
+                            repo=repo,
+                            item=parent_item,
+                            snap=snap,
+                            agent_id=agent_id,
                         )
 
-                want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
-                if eval_new and has_mention and want_event in events and author_id is not None:
-                    prompt = _format_mention_prompt(
-                        repo,
-                        item_num,
-                        item_kind,
-                        author_login,
-                        body,
-                        url=str(comment.get("html_url") or ""),
-                        path=str(comment.get("path") or "") if feed_prefix == "pull_comment" else "",
-                        line=(
-                            comment.get("line") or comment.get("original_line")
-                            if feed_prefix == "pull_comment"
-                            else None
-                        ),
-                    )
-                    dispatch_or_defer(
-                        repo,
-                        task_id,
-                        f"dispatch:{feed_prefix}:{comment_id}",
-                        author_id,
-                        prompt,
-                    )
+                    msg_key = f"{feed_prefix}:{comment_id}"
+                    inserted_msg = db.execute(
+                        """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                           VALUES (%s, 'github', %s, %s, %s)
+                           ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                        (ws, repo, msg_key, wall_now),
+                    ).rowcount
+                    if inserted_msg:
+                        anchor_run = db.execute(
+                            "SELECT id FROM runs WHERE task = %s ORDER BY seq DESC LIMIT 1",
+                            (task_id,),
+                        ).fetchone()
+                        if anchor_run is not None:
+                            comment_ts = _parse_iso_ts(comment.get("created_at")) or wall_now
+                            db.execute(
+                                """INSERT INTO messages (task, run, role, text, created, time_source)
+                                   VALUES (%s, %s, 'external', %s, %s, 'external')""",
+                                (
+                                    task_id,
+                                    anchor_run["id"],
+                                    _format_comment_card(
+                                        repo,
+                                        item_num,
+                                        item_kind,
+                                        comment,
+                                        inline=(feed_prefix == "pull_comment"),
+                                    ),
+                                    comment_ts,
+                                ),
+                            )
 
-            for repo, retry_key in stale_retry_keys or ():
-                db.execute(
-                    """DELETE FROM channel_events
-                       WHERE ws=? AND provider='github' AND repo=? AND event_key=?
-                         AND deferred_task IS NULL""",
-                    (ws, repo, retry_key),
-                )
-            for (repo, feed), cursor_ts in new_cursors.items():
-                db.execute(
-                    """UPDATE channel_cursors
-                       SET cursor_ts=MAX(cursor_ts, ?)
-                       WHERE channel=? AND repo=? AND feed=?""",
-                    (cursor_ts, channel["id"], repo, feed),
-                )
-            db.execute(
-                """UPDATE event_channels
-                   SET lease=NULL, lease_until=NULL, last_sync=?, next_due=?, error=NULL
-                   WHERE id=? AND lease=? AND enabled=1""",
-                (
-                    now,
-                    now + float(channel["interval_seconds"]),
-                    channel["id"],
-                    channel["lease"],
-                ),
-            )
+                    want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
+                    if eval_new and has_mention and want_event in events and author_id is not None:
+                        prompt = _format_mention_prompt(
+                            repo,
+                            item_num,
+                            item_kind,
+                            author_login,
+                            body,
+                            url=str(comment.get("html_url") or ""),
+                            path=str(comment.get("path") or "")
+                            if feed_prefix == "pull_comment"
+                            else "",
+                            line=(
+                                comment.get("line") or comment.get("original_line")
+                                if feed_prefix == "pull_comment"
+                                else None
+                            ),
+                        )
+                        dispatch_or_defer(
+                            repo,
+                            task_id,
+                            f"dispatch:{feed_prefix}:{comment_id}",
+                            author_id,
+                            prompt,
+                        )
+
+                for repo, retry_key in sorted(stale_retry_keys or ()):
+                    db.execute(
+                        """DELETE FROM channel_events
+                           WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s
+                             AND deferred_task IS NULL""",
+                        (ws, repo, retry_key),
+                    )
+                for (repo, feed), cursor_ts in sorted(new_cursors.items()):
+                    db.execute(
+                        """UPDATE channel_cursors
+                           SET cursor_ts = GREATEST(cursor_ts, %s)
+                           WHERE channel = %s AND repo = %s AND feed = %s""",
+                        (cursor_ts, channel["id"], repo, feed),
+                    )
+                wall_finish = time.time()
+                final_updated = db.execute(
+                    """UPDATE event_channels
+                       SET lease = NULL, lease_until = NULL, last_sync = %s, next_due = %s, error = NULL
+                       WHERE id = %s AND lease = %s AND enabled = TRUE AND lease_until > %s""",
+                    (
+                        now,
+                        now + float(channel["interval_seconds"]),
+                        channel["id"],
+                        channel["lease"],
+                        wall_finish,
+                    ),
+                ).rowcount
+                if final_updated != 1:
+                    raise _StaleChannelLeaseError
+
+        run_with_db_retry(_step)
 
     async def once(self) -> bool:
         await asyncio.to_thread(self._housekeeping)

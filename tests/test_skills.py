@@ -26,9 +26,9 @@ def package(sentence="First edition closing.", extra=None):
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(pg_dsn, monkeypatch):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
-    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
         login(api)

@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from pg_harness import temporary_test_schema
 from playwright.sync_api import expect, sync_playwright
 
 from agentos.api import create_app
@@ -12,7 +13,16 @@ from agentos.store import Settings, Store
 
 
 def run(directory: Path) -> None:
-    store = Store(Settings(database=directory / "test.db", password="test-only"))
+    del directory
+    with temporary_test_schema(prefix="acc_retry") as (_schema, pg_dsn):
+        store = Store(Settings(database=pg_dsn, password="test-only"))
+        try:
+            _run_with_store(store)
+        finally:
+            store.close()
+
+
+def _run_with_store(store: Store) -> None:
     store.initialize()
     base = "https://workspace.test"
     with TestClient(create_app(store), base_url=base) as api, sync_playwright() as pw:

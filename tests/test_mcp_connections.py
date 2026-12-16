@@ -7,10 +7,10 @@ from agentos.api import create_app
 from agentos.store import Settings, Store
 
 
-def test_admin_discovers_and_agent_selects_workspace_tools(tmp_path, monkeypatch):
+def test_admin_discovers_and_agent_selects_workspace_tools(pg_dsn, monkeypatch):
     from agentos import mcp_connections as mcp
 
-    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
@@ -66,10 +66,10 @@ def test_admin_discovers_and_agent_selects_workspace_tools(tmp_path, monkeypatch
         assert api.get("/api/mcp/servers").json()[0]["connected"] is False
 
 
-def test_save_large_tool_selection(tmp_path, monkeypatch):
+def test_save_large_tool_selection(pg_dsn, monkeypatch):
     from agentos import mcp_connections as mcp
 
-    store = Store(Settings(tmp_path / "workspace.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
@@ -119,7 +119,7 @@ def provider():
             work.result(timeout=10)
 
 
-async def test_actual_discovery_call_and_oauth_callback(provider, tmp_path, monkeypatch):
+async def test_actual_discovery_call_and_oauth_callback(provider, pg_dsn, monkeypatch):
     import html
     import re
     from urllib.parse import parse_qs, urlsplit
@@ -130,7 +130,7 @@ async def test_actual_discovery_call_and_oauth_callback(provider, tmp_path, monk
 
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "live.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
         login(api)
@@ -195,7 +195,7 @@ async def test_actual_discovery_call_and_oauth_callback(provider, tmp_path, monk
     ("decline", "mode"), [(True, "bearer"), (False, "bearer"), (False, "oauth")]
 )
 async def test_authorization_wait_resumes_once_on_replacement_worker(
-    provider, tmp_path, monkeypatch, decline, mode
+    provider, pg_dsn, monkeypatch, decline, mode
 ):
     import httpx
     from test_deep_worker import instruction, reply
@@ -203,7 +203,7 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
     from agentos import mcp_connections as mcp
     from agentos.runtime import ChatModel, Worker
 
-    store = Store(Settings(tmp_path / "jobs", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     store.add_member("teammate", "test")
     user = {"id": "owner", "ws": "workspace"}
@@ -313,7 +313,7 @@ async def test_authorization_wait_resumes_once_on_replacement_worker(
             ) == (0 if decline else 1)
 
 
-async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_path, monkeypatch):
+async def test_delegated_read_uses_the_member_who_requested_it(provider, pg_dsn, monkeypatch):
     import json
 
     import httpx
@@ -322,7 +322,7 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_pat
     from agentos import mcp_connections as mcp
     from agentos.runtime import ChatModel, Worker
 
-    store = Store(Settings(tmp_path / "delegated", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
@@ -382,7 +382,7 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, tmp_pat
                 assert pr_calls[-1]["result"][0]["text"] == "Fix checkout totals"
 
 
-async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, monkeypatch):
+async def test_selected_remote_guidance_and_merge_receipts(provider, pg_dsn, monkeypatch):
     import json
 
     import httpx
@@ -393,7 +393,7 @@ async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, m
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
-    store = Store(Settings(tmp_path / "scoped.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"ws": "workspace", "id": "owner"}
     async with httpx.AsyncClient(base_url=provider) as http:
@@ -461,7 +461,7 @@ async def test_selected_remote_guidance_and_merge_receipts(provider, tmp_path, m
         await http.post("/reset")
 
 
-async def test_session_reuse_single_guidance_and_three_way_write_safety(provider, tmp_path, monkeypatch):
+async def test_session_reuse_single_guidance_and_three_way_write_safety(provider, pg_dsn, monkeypatch):
     import json
     from datetime import timedelta
 
@@ -475,7 +475,7 @@ async def test_session_reuse_single_guidance_and_three_way_write_safety(provider
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setattr(mcp, "RPC_TIMEOUT", timedelta(milliseconds=300), raising=False)
-    store = Store(Settings(tmp_path / "safety.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"ws": "workspace", "id": "owner"}
 
@@ -572,7 +572,7 @@ async def test_session_reuse_single_guidance_and_three_way_write_safety(provider
         )
         with store.connection() as db:
             row = db.execute(
-                "SELECT state,idempotency_key FROM pending_tool_writes WHERE task=?",
+                "SELECT state,idempotency_key FROM pending_tool_writes WHERE task=%s",
                 (t2["id"],),
             ).fetchone()
             assert row is not None and row["state"] == "uncertain"
@@ -584,10 +584,10 @@ async def test_session_reuse_single_guidance_and_three_way_write_safety(provider
         with store.connection(True) as db:
             db.execute(
                 """INSERT INTO pending_tool_writes(task,call_key,run,tool,idempotency_key,state,result_json,updated_at)
-                   VALUES (?,?,?,?,?,'pending',NULL,0)""",
+                   VALUES (%s,%s,%s,%s,%s,'pending',NULL,0)""",
                 (t3["id"], "ck-1", crashed["id"], by_name["write_item_0"]["id"], "superagent-ck1"),
             )
-            db.execute("UPDATE runs SET lease_until=0 WHERE id=?", (crashed["id"],))
+            db.execute("UPDATE runs SET lease_until=0 WHERE id=%s", (crashed["id"],))
 
         model_called_on_reclaim = False
 
@@ -607,66 +607,90 @@ async def test_session_reuse_single_guidance_and_three_way_write_safety(provider
         assert d3["messages"][-1]["text"] == "tool_outcome_unknown"
         with store.connection() as db:
             st = db.execute(
-                "SELECT state FROM pending_tool_writes WHERE task=?", (t3["id"],)
+                "SELECT state FROM pending_tool_writes WHERE task=%s", (t3["id"],)
             ).fetchone()
             assert st is not None and st["state"] == "uncertain"
         await http.post("/reset")
 
 
-def test_legacy_mcp_servers_migration_and_name_reuse(tmp_path, monkeypatch):
+def test_legacy_mcp_servers_migration_and_name_reuse(tmp_path, pg_dsn, monkeypatch):
     import sqlite3
+    from contextlib import closing
 
+    from agentos.sqlite_import import import_sqlite_workspace
     from agentos.store import salted_password
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     db_path = tmp_path / "legacy.db"
-    store = Store(Settings(db_path, password="testing-secret"))
-    store.initialize()
-    # Downgrade mcp_servers & mcp_waits back to legacy 9-column / 4-column tables with inline UNIQUE(ws,name)
-    with sqlite3.connect(db_path) as raw:
-        raw.execute("PRAGMA foreign_keys=OFF")
-        raw.execute("DROP INDEX IF EXISTS mcp_servers_active_name")
-        raw.execute("DROP TABLE mcp_servers")
-        raw.execute("""CREATE TABLE mcp_servers(
-            id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
-            url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
-            client_id TEXT, client_secret BLOB, callback TEXT, UNIQUE(ws,name)
-        )""")
-        raw.execute("DROP TABLE mcp_waits")
-        raw.execute("""CREATE TABLE mcp_waits(
-            question TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
-            server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users
-        )""")
-        raw.execute(
-            "INSERT INTO mcp_servers VALUES(?,?,?,?,?,?,?,?,?)",
-            ("srv-old", "workspace", "GitHub Shared", "https://mcp.example/a", "bearer", 1, "", None, ""),
+    with closing(sqlite3.connect(db_path)) as raw, raw:
+        raw.executescript(
+            """
+            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
+            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
+            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL);
+            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
+            CREATE TABLE mcp_servers(
+                id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
+                url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
+                client_id TEXT, client_secret BLOB, callback TEXT, UNIQUE(ws,name)
+            );
+            CREATE TABLE mcp_tools(id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL, read_only INTEGER NOT NULL, UNIQUE(server, name));
+            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
+            CREATE TABLE task_members(member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(member, task));
+            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL);
+            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
+            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL);
+            CREATE TABLE mcp_waits(
+                question TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
+                server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users
+            );
+            INSERT INTO workspaces VALUES ('workspace');
+            INSERT INTO routers VALUES ('main', 'workspace', 'owner');
+            INSERT INTO agents VALUES ('general', 'workspace', 'owner', 'General Agent');
+            INSERT INTO versions VALUES ('general', 1, 'General Agent', 'Help.', '[]', 'glm-5.4');
+            INSERT INTO mcp_servers VALUES ('srv-old', 'workspace', 'GitHub Shared', 'https://mcp.example/a', 'bearer', 1, '', NULL, '');
+            INSERT INTO mcp_tools VALUES ('mcp_old_read', 'srv-old', 'read_pr', 'Read PR', '{"type":"object"}', 1, 1);
+            INSERT INTO tasks VALUES ('task-h1', 'thread-h1', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Historical check', 'completed', NULL, 1700000000.0);
+            INSERT INTO task_members VALUES ('owner', 'task-h1');
+            INSERT INTO runs VALUES (1, 'run-h1', 'task-h1', 'workspace', 'owner', 'hist-1', 'Historical check', 'completed', NULL, NULL);
+            INSERT INTO messages VALUES (1, 'task-h1', 'run-h1', 'user', 'Historical check', 1700000000.0, 'sent');
+            INSERT INTO messages VALUES (2, 'task-h1', 'run-h1', 'assistant', 'Done', 1700000001.0, 'sent');
+            INSERT INTO run_events VALUES (1, 'run-h1', 1700000000.0, 'queued', '{"agent":"General Agent","agent_id":"general","version":1}');
+            INSERT INTO run_events VALUES (2, 'run-h1', 1700000001.0, 'completed', '{}');
+            INSERT INTO tool_calls VALUES (1, 'run-h1', 'mcp_old_read', '{"number":17}', '{"ok":true}', 'completed');
+            """
         )
         raw.execute(
-            "INSERT INTO mcp_tools(id,server,name,description,schema,active,read_only) VALUES(?,?,?,?,?,1,1)",
-            ("mcp_old_read", "srv-old", "read_pr", "Read PR", '{"type":"object"}'),
+            "INSERT INTO users VALUES ('owner', 'workspace', 'owner', ?, 'en')",
+            (salted_password("testing-secret"),),
         )
         raw.execute(
-            "INSERT INTO users(id,ws,username,password) VALUES('u2','workspace','teammate',?)",
+            "INSERT INTO users VALUES ('u2', 'workspace', 'teammate', ?, 'en')",
             (salted_password("test"),),
         )
-        raw.commit()
 
-    # Record a historical tool receipt referencing mcp_old_read
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    import_sqlite_workspace(store, db_path)
+    import_sqlite_workspace(store, db_path)
+    store.initialize()
     owner = {"ws": "workspace", "id": "owner"}
-    task = store.enqueue(owner, "Historical check", "hist-1")
-    run = store.claim()
-    assert run is not None
-    store.tool_call(run, "mcp_old_read", {"number": 17}, {"ok": True}, "completed")
-    store.finish(run, "completed", "Done")
-
-    # Re-initialize twice to test migration + idempotency
-    store.initialize()
-    store.initialize()
+    task = {"id": "task-h1", "thread_id": "thread-h1"}
     with store.connection() as db:
-        assert not list(db.execute("PRAGMA foreign_key_check"))
-        cols = {c["name"] for c in db.execute("PRAGMA table_info(mcp_servers)")}
+        cols = {
+            c["column_name"]
+            for c in db.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'mcp_servers'"
+            )
+        }
         assert {"shared_secret", "shared_revision", "deleted"} <= cols
-        wait_cols = {c["name"] for c in db.execute("PRAGMA table_info(mcp_waits)")}
+        wait_cols = {
+            c["column_name"]
+            for c in db.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'mcp_waits'"
+            )
+        }
         assert "invalidated" in wait_cols
 
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
@@ -691,7 +715,7 @@ def test_legacy_mcp_servers_migration_and_name_reuse(tmp_path, monkeypatch):
 
 
 async def test_workspace_bearer_execution_rotation_and_approval_publish(
-    provider, tmp_path, monkeypatch
+    provider, pg_dsn, monkeypatch
 ):
     import json
 
@@ -704,12 +728,12 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
-    store = Store(Settings(tmp_path / "shared.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     store.add_member("teammate", "test")
     owner = {"ws": "workspace", "id": "owner", "username": "owner"}
     with store.connection() as db:
-        mate_id = db.execute("SELECT id FROM users WHERE username='teammate'").fetchone()[0]
+        mate_id = db.execute("SELECT id FROM users WHERE username='teammate'").fetchone()["id"]
     mate = {"ws": "workspace", "id": mate_id, "username": "teammate"}
 
     async with httpx.AsyncClient(base_url=provider) as http:
@@ -857,18 +881,18 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
         d3 = store.thread(mate, t3["thread_id"])
         assert d3["status"] == "failed" and d3["messages"][-1]["text"] == "mcp_shared_auth_failed"
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM mcp_waits WHERE task=?", (t3["id"],)).fetchone()[0] == 0
-            assert db.execute("SELECT shared_secret FROM mcp_servers WHERE id=?", (srv,)).fetchone()[0] is not None
+            assert db.execute("SELECT COUNT(*) AS cnt FROM mcp_waits WHERE task=%s", (t3["id"],)).fetchone()["cnt"] == 0
+            assert db.execute("SELECT shared_secret FROM mcp_servers WHERE id=%s", (srv,)).fetchone()["shared_secret"] is not None
 
         # Corrupt ciphertext -> mcp_shared_credential_invalid, zero mcp_waits
         with store.connection(True) as db:
-            db.execute("UPDATE mcp_servers SET shared_secret=? WHERE id=?", (b"corrupt", srv))
+            db.execute("UPDATE mcp_servers SET shared_secret=%s WHERE id=%s", (b"corrupt", srv))
         t4 = store.enqueue(mate, "Read corrupt", "sh-4", agent=agent["id"])
         await run_once(shared_tools["read_pr"]["id"], {"repo": "demo/billing", "number": 18})
         d4 = store.thread(mate, t4["thread_id"])
         assert d4["status"] == "failed" and d4["messages"][-1]["text"] == "mcp_shared_credential_invalid"
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM mcp_waits WHERE task=?", (t4["id"],)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) AS cnt FROM mcp_waits WHERE task=%s", (t4["id"],)).fetchone()["cnt"] == 0
 
         # Restore alice-read and test approved PR publication: shared read_diff + personal post_comment
         with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
@@ -887,13 +911,13 @@ async def test_workspace_bearer_execution_rotation_and_approval_publish(
 
 
 async def test_same_mode_url_change_rejects_stale_credential_and_discovery(
-    provider, tmp_path, monkeypatch
+    provider, pg_dsn, monkeypatch
 ):
     from agentos import mcp_connections as mcp
     from agentos.store import Problem
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "urlchange.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     store.add_member("teammate", "test")
 
@@ -1026,7 +1050,7 @@ async def test_same_mode_url_change_rejects_stale_credential_and_discovery(
         )
         assert stale.status_code == 409 and stale.json() == {"error": "mcp_server_changed"}
         with store.connection() as db:
-            assert db.execute("SELECT COUNT(*) FROM mcp_credentials WHERE server=?", (srv,)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) AS cnt FROM mcp_credentials WHERE server=%s", (srv,)).fetchone()["cnt"] == 0
 
         # Late discovery write started before URL edit -> 409 mcp_server_changed, tools stay inactive
         with pytest.raises(Problem, match="mcp_server_changed"):
@@ -1040,7 +1064,7 @@ async def test_same_mode_url_change_rejects_stale_credential_and_discovery(
 
 
 async def test_open_wait_retains_manual_skip_after_mode_switch_or_delete(
-    provider, tmp_path, monkeypatch
+    provider, pg_dsn, monkeypatch
 ):
     import httpx
     from test_deep_worker import instruction, reply
@@ -1050,12 +1074,12 @@ async def test_open_wait_retains_manual_skip_after_mode_switch_or_delete(
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "ops")
-    store = Store(Settings(tmp_path / "waitskip.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     store.add_member("ops", "test")
     store.add_member("teammate", "test")
     with store.connection() as db:
-        mate_id = db.execute("SELECT id FROM users WHERE username='teammate'").fetchone()[0]
+        mate_id = db.execute("SELECT id FROM users WHERE username='teammate'").fetchone()["id"]
     owner = {"ws": "workspace", "id": "owner"}
     mate = {"ws": "workspace", "id": mate_id, "username": "teammate"}
 
@@ -1142,7 +1166,7 @@ async def test_open_wait_retains_manual_skip_after_mode_switch_or_delete(
 
 
 async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_receipt_snapshots(
-    provider, tmp_path, monkeypatch
+    provider, pg_dsn_factory, monkeypatch
 ):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1157,7 +1181,7 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
-    store = Store(Settings(tmp_path / "adminreview.db", password="testing-secret"))
+    store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
     store.initialize()
     owner = {"ws": "workspace", "id": "owner", "username": "owner"}
 
@@ -1219,8 +1243,8 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
                     with store.connection() as db:
                         assert (
                             db.execute(
-                                "SELECT COUNT(*) FROM mcp_credentials WHERE server=?", (srv_b,)
-                            ).fetchone()[0]
+                                "SELECT COUNT(*) AS cnt FROM mcp_credentials WHERE server=%s", (srv_b,)
+                            ).fetchone()["cnt"]
                             == 0
                         )
                     # Matching url_b succeeds and stores token-for-b
@@ -1342,7 +1366,7 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
         monkeypatch.undo()
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", store_key := Fernet.generate_key().decode())
     monkeypatch.setenv("AGENTOS_GITHUB_TEST_API", provider)
-    store2 = Store(Settings(tmp_path / "adminreview2.db", password="testing-secret"))
+    store2 = Store(Settings(pg_dsn_factory(), password="testing-secret"))
     store2.initialize()
     assert store_key
     async with httpx.AsyncClient(base_url=provider) as p_http:
@@ -1402,14 +1426,12 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
 
         # Simulate a pre-upgrade database on the SAME server ("Docs") before server_name/remote_name existed!
         with store2.connection(True) as db:
-            any_run = db.execute("SELECT id FROM runs WHERE task=? LIMIT 1", (doc_t["id"],)).fetchone()[0]
+            any_run = db.execute("SELECT id FROM runs WHERE task=%s LIMIT 1", (doc_t["id"],)).fetchone()["id"]
             db.execute(
                 """INSERT INTO tool_calls(run,name,args,result,status,call_id)
-                   VALUES (?,?,?,?,?,?)""",
-                (any_run, in_flight_entry["id"], "{}", "{}", "completed", "c-pre-upgrade-docs"),
+                   VALUES (%s,%s,'{}'::jsonb,'{}'::jsonb,%s,%s)""",
+                (any_run, in_flight_entry["id"], "completed", "c-pre-upgrade-docs"),
             )
-            db.execute("ALTER TABLE tool_calls DROP COLUMN server_name")
-            db.execute("ALTER TABLE tool_calls DROP COLUMN remote_name")
         # Upgrade via Store.initialize() backfills "Docs" / "read_pr" onto pre-upgrade rows!
         store2.initialize()
         upgraded_calls = {
@@ -1452,8 +1474,8 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
         )
         with store2.connection(True) as db:
             db.execute(
-                "INSERT INTO tool_calls(run,name,args,result,status) VALUES (?,?,?,?,?)",
-                (any_run, legacy_tool["id"], "{}", "{}", "completed"),
+                "INSERT INTO tool_calls(run,name,args,result,status) VALUES (%s,%s,'{}'::jsonb,'{}'::jsonb,%s)",
+                (any_run, legacy_tool["id"], "completed"),
             )
 
         # Now change Other's URL, soft-delete it, and run Store.initialize() again
@@ -1532,7 +1554,7 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
         login(api2)
         # Expired invalidated state gets 404
         with store2.connection(True) as db:
-            db.execute("UPDATE mcp_consents SET expires=0 WHERE state=?", (params_a["state"],))
+            db.execute("UPDATE mcp_consents SET expires=0 WHERE state=%s", (params_a["state"],))
         assert api2.post("/api/mcp/callback", json=params_a).status_code == 404
         monkeypatch.setattr(mcp_oauth, "exchange", real_exchange)
 
@@ -1571,9 +1593,9 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
         with store2.connection() as db:
             assert (
                 db.execute(
-                    "SELECT COUNT(*) FROM mcp_credentials WHERE server IN (?,?)",
+                    "SELECT COUNT(*) AS cnt FROM mcp_credentials WHERE server IN (%s,%s)",
                     (oauth_cb_srv, oauth_cb_srv2),
-                ).fetchone()[0]
+                ).fetchone()["cnt"]
                 == 0
             )
         monkeypatch.setattr(mcp_oauth, "exchange", real_exchange)

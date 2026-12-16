@@ -30,9 +30,9 @@ def _skill_zip(name: str, description: str, body: str) -> bytes:
 
 
 async def test_concurrent_subagent_questions_resume_out_of_order_and_across_worker_restart(
-    tmp_path,
+    pg_dsn,
 ):
-    settings = Settings(tmp_path / "delegation.sqlite", password="test")
+    settings = Settings(pg_dsn, password="test")
     store = Store(settings)
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
@@ -153,10 +153,10 @@ async def test_concurrent_subagent_questions_resume_out_of_order_and_across_work
 
 
 async def test_specialist_version_and_skills_stay_pinned_and_isolated_during_wait(
-    tmp_path, monkeypatch
+    pg_dsn, monkeypatch
 ):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
-    store = Store(Settings(tmp_path / "pinned.sqlite", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
@@ -291,7 +291,7 @@ async def test_specialist_version_and_skills_stay_pinned_and_isolated_during_wai
 
 
 async def test_one_subagent_waits_for_mcp_oauth_while_completed_sibling_does_not_rerun(
-    tmp_path, monkeypatch
+    pg_dsn, monkeypatch
 ):
     import socket
     from concurrent.futures import ThreadPoolExecutor
@@ -301,7 +301,7 @@ async def test_one_subagent_waits_for_mcp_oauth_while_completed_sibling_does_not
 
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    store = Store(Settings(tmp_path / "oauth_sub.sqlite", password="testing-secret"))
+    store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 

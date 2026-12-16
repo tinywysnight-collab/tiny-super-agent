@@ -26,13 +26,13 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch):
+def db(pg_dsn, monkeypatch):
     monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
     monkeypatch.setenv("AGENTOS_MODEL_URL", "https://environment.example/v1")
     monkeypatch.setenv("AGENTOS_MODEL_KEY", "test-only")
     monkeypatch.setattr(store, "TOOL_NAMES", ("publish",))
     monkeypatch.setitem(runtime.TOOL_PARAMS, "publish", ("body", "Publish a note"))
-    workspace = Store(Settings(tmp_path / "test.db", password="testing-secret"))
+    workspace = Store(Settings(pg_dsn, password="testing-secret"))
     workspace.initialize()
     return workspace
 
@@ -398,7 +398,7 @@ async def test_rerun_id_collision_with_normal_submission(db):
         login(api)
         response = api.post(f"/api/tasks/{task['id']}/rerun", json={"request_id": "first"})
     with db.connection() as conn:
-        queued = conn.execute("SELECT count(*) FROM runs WHERE mode='rerun'").fetchone()[0]
+        queued = conn.execute("SELECT count(*) AS cnt FROM runs WHERE mode='rerun'").fetchone()["cnt"]
     assert (response.status_code, queued) == (409, 0)
 
 
@@ -417,7 +417,7 @@ async def test_write_rejection_at_mcp_client_boundary(db, monkeypatch, status):
     with db.connection(True) as conn:
         conn.execute(
             """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-               VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',0)"""
+               VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',FALSE)"""
         )
     mcp.replace_catalog(
         db, "fixture", [{"name": "publish", "inputSchema": {"type": "object", "properties": {}}}]
@@ -427,7 +427,7 @@ async def test_write_rejection_at_mcp_client_boundary(db, monkeypatch, status):
     await _step(db, lambda _: reply(instruction(wire, {}, "write-1")))
     result = _view(db, task)
     with db.connection() as conn:
-        ledger = [row[0] for row in conn.execute("SELECT state FROM pending_tool_writes")]
+        ledger = [row["state"] for row in conn.execute("SELECT state FROM pending_tool_writes")]
     assert result["status"] == "failed"
     if status == 503:
         assert result["messages"][-1]["text"] == "tool_outcome_unknown"
@@ -536,7 +536,7 @@ async def test_mcp_application_error_after_effect_blocks_rerun(db, monkeypatch):
     with db.connection(True) as conn:
         conn.execute(
             """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-               VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',0)"""
+               VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',FALSE)"""
         )
     mcp.replace_catalog(
         db, "fixture", [{"name": "publish", "inputSchema": {"type": "object", "properties": {}}}]
@@ -607,8 +607,9 @@ async def test_rerun_respects_removed_and_replaced_fallback_on_parent_and_subage
     # Subagent fallback binding on rerun uses the replacement connection ("third"), not old "other".
     with db.connection() as conn:
         sub_fb = conn.execute(
-            """SELECT model FROM run_model_bindings
-               WHERE stage=? ORDER BY rowid DESC LIMIT 1""",
+            """SELECT b.model FROM run_model_bindings b
+               JOIN runs r ON r.id = b.run
+               WHERE b.stage = %s ORDER BY r.seq DESC LIMIT 1""",
             (f"sub_fallback:{sub}",),
         ).fetchone()
     assert sub_fb is not None and sub_fb["model"] == "third"
@@ -692,8 +693,8 @@ async def test_deadline_survives_reclaim(db):
     with db.connection() as conn:
         assert (
             conn.execute(
-                "SELECT COUNT(*) FROM run_events WHERE kind='started' GROUP BY run"
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM run_events WHERE kind='started' GROUP BY run"
+            ).fetchone()["cnt"]
             == 2
         )
     assert (len(sent), _view(db, task)["messages"][-1]["text"]) == (1, "run_deadline")
@@ -718,7 +719,7 @@ def _setup_github_mcp(db: Store, monkeypatch, client) -> tuple[str, str]:
     with db.connection(True) as conn:
         conn.execute(
             """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-               VALUES('fixture','workspace','Fixture','http://localhost/mcp','bearer',1)"""
+               VALUES('fixture','workspace','Fixture','http://localhost/mcp','bearer',TRUE)"""
         )
     mcp.set_credential(db, "fixture", OWNER["id"], {"access_token": "stub-owner-token"})
     mcp.replace_catalog(
@@ -774,7 +775,7 @@ async def test_concurrent_reservation_cache_hit_skips_second_write(db, monkeypat
 
     await _step(db, respond, publish)
     with db.connection() as conn:
-        ledger = conn.execute("SELECT count(*) FROM pending_tool_writes").fetchone()[0]
+        ledger = conn.execute("SELECT count(*) AS cnt FROM pending_tool_writes").fetchone()["cnt"]
     assert completed.is_set()
     assert (_view(db, task)["status"], ledger, sent) == ("completed", 1, ["note"])
 
@@ -825,8 +826,8 @@ async def test_legacy_completed_write_takeover_backfills_args_hash(db):
 
     await _step(db, respond, publish)
     with db.connection(True) as conn:
-        assert conn.execute("SELECT status FROM tool_calls").fetchone()[0] == "completed"
-        conn.execute("ALTER TABLE pending_tool_writes DROP COLUMN args_hash")
+        assert conn.execute("SELECT status FROM tool_calls").fetchone()["status"] == "completed"
+        conn.execute("UPDATE pending_tool_writes SET args_hash = NULL")
     db.initialize()
     await _step(db, respond, publish)
     assert effects == ["note"]
@@ -1028,9 +1029,9 @@ async def test_reclaim_counts_unaccounted_estimate_before_receipt(db, monkeypatc
     await _step(db, respond)
     with db.connection() as conn:
         estimates = [
-            row[0]
+            int(row["est"])
             for row in conn.execute(
-                """SELECT json_extract(data,'$.estimated_input')
+                """SELECT (data->>'estimated_input')::bigint AS est
                    FROM run_events WHERE kind='model_request'"""
             )
         ]
@@ -1053,7 +1054,7 @@ async def test_auto_router_shares_model_cooldowns(db, router_first):
 
     await _step(db, respond)
     with db.connection() as c:
-        cooldowns = c.execute("SELECT COUNT(*) FROM model_cooldowns").fetchone()[0]
+        cooldowns = c.execute("SELECT COUNT(*) AS cnt FROM model_cooldowns").fetchone()["cnt"]
     task = db.enqueue(OWNER, "Pick a specialist", "auto", agent="general" if router_first else None)
     await _step(db, respond)
     assert (cooldowns, sent, _view(db, task)["messages"][-1]["text"]) == (
@@ -1147,7 +1148,8 @@ async def test_deadline_during_write_reservation_releases_row_and_skips_dispatch
         locked = threading.Event()
 
         def hold_writer():
-            with db.connection(True):
+            with db.connection(True) as conn:
+                conn.execute("LOCK TABLE pending_tool_writes IN EXCLUSIVE MODE")
                 locked.set()
                 time.sleep(1.2)
 
@@ -1204,7 +1206,7 @@ async def test_deferred_mcp_tool_called_before_unlock_recovers_while_unauthorize
     with db.connection(True) as conn:
         conn.execute(
             """INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-               VALUES('srv-lazy','workspace','Lazy','https://lazy.example/mcp','anonymous',0)"""
+               VALUES('srv-lazy','workspace','Lazy','https://lazy.example/mcp','anonymous',FALSE)"""
         )
     mcp.replace_catalog(
         db,

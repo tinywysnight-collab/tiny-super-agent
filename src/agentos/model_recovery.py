@@ -109,9 +109,10 @@ def open_cooldown(store: Store, scope: str, exc: Exception) -> str | None:
     until = time.time() + min(86400.0, max(300.0, _retry_after(exc)))
     with store.connection(True) as db:
         db.execute(
-            """INSERT INTO model_cooldowns(scope,reason,until) VALUES(?,?,?)
-               ON CONFLICT(scope) DO UPDATE SET reason=excluded.reason, until=excluded.until
-               WHERE excluded.until > model_cooldowns.until""",
+            """INSERT INTO model_cooldowns (scope, reason, until) VALUES (%s, %s, %s)
+               ON CONFLICT (scope) DO UPDATE
+               SET reason = EXCLUDED.reason, until = EXCLUDED.until
+               WHERE EXCLUDED.until > model_cooldowns.until""",
             (scope, code, until),
         )
     return code
@@ -120,7 +121,7 @@ def open_cooldown(store: Store, scope: str, exc: Exception) -> str | None:
 def blocked(store: Store, run: Row, scope: str, stage: str) -> str | None:
     with store.connection() as db:
         row = db.execute(
-            "SELECT reason,until FROM model_cooldowns WHERE scope=? AND until>?",
+            "SELECT reason, until FROM model_cooldowns WHERE scope = %s AND until > %s",
             (scope, time.time()),
         ).fetchone()
     if not row:

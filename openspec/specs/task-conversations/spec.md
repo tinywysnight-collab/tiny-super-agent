@@ -294,7 +294,7 @@ The platform MUST record model requests, actual receipts and tool evidence again
 
 ### Requirement: Recover progress after a Worker interruption
 
-The platform SHALL allow at most three claimed executions of one run. Its Workers SHALL tolerate transient SQLite busy and locked conditions at the queue and lease boundaries, and preserve the association between answers and their interrupt when a member resumes a thread after a mismatch.
+The platform SHALL allow at most three claimed executions of one run. Its Workers SHALL tolerate transient PostgreSQL lock-timeout, deadlock, serialization, and connection-pool contention conditions at the queue and lease boundaries, and preserve the association between answers and their interrupt when a member resumes a thread after a mismatch.
 
 #### Scenario: Process loss repeatedly expires a run's lease
 
@@ -304,8 +304,8 @@ The platform SHALL allow at most three claimed executions of one run. Its Worker
 
 #### Scenario: SQLite contention during queue or lease operations
 
-- **WHEN** the database reports a temporary busy or locked condition during claim, lease renewal or terminal publication
-- **THEN** the Worker survives and resumes polling after contention clears. Actual committed run state and valid lease ownership determine whether work is reclaimable
+- **WHEN** PostgreSQL reports a transient lock timeout, deadlock, serialization failure, or temporary connection interruption during claim, lease renewal, or terminal publication
+- **THEN** the Worker rolls back the failed transaction, survives, and resumes polling after contention clears, with actual committed run state and valid lease ownership determining whether work is reclaimable
 
 #### Scenario: Continue the original conversation after a checkpoint-answer mismatch
 

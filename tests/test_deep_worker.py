@@ -30,8 +30,8 @@ def instruction(name, args, identifier):
     }
 
 
-async def test_execution_exception_fails_one_run_and_worker_completes_the_next(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.sqlite", password="test"))
+async def test_execution_exception_fails_one_run_and_worker_completes_the_next(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"id": "owner", "ws": "workspace"}
     first = store.enqueue(user, "First task", "first", agent="general")["thread_id"]
@@ -67,8 +67,8 @@ async def test_execution_exception_fails_one_run_and_worker_completes_the_next(t
 
 
 @pytest.mark.parametrize("question_id", ["unrelated-question", None])
-async def test_missing_checkpoint_answer_does_not_consume_other_input(tmp_path, question_id):
-    store = Store(Settings(tmp_path / "workspace.sqlite", password="test"))
+async def test_missing_checkpoint_answer_does_not_consume_other_input(pg_dsn, question_id):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"id": "owner", "ws": "workspace"}
     thread = store.enqueue(user, "Tell me the weather", "start", agent="general")["thread_id"]
@@ -99,7 +99,12 @@ async def test_missing_checkpoint_answer_does_not_consume_other_input(tmp_path, 
         store.enqueue(user, "Shanghai", "answer", thread=thread, question=waiting["question_id"])
         with store.connection(True) as db:
             db.execute(
-                "UPDATE run_events SET data=json_set(data,'$.question_id',?) WHERE kind='waiting'",
+                "UPDATE thread_checkpoints SET question_id=%s, pending_questions=NULL",
+                (question_id,),
+            )
+            db.execute("UPDATE runs SET answered_interrupt_id=NULL WHERE state='queued'")
+            db.execute(
+                "UPDATE run_events SET data=jsonb_set(data,'{question_id}',COALESCE(to_jsonb(%s::text),'null'::jsonb)) WHERE kind='waiting'",
                 (question_id,),
             )
         assert await worker.once()
@@ -135,8 +140,8 @@ async def test_missing_checkpoint_answer_does_not_consume_other_input(tmp_path, 
     assert all(m["content"] != "Shanghai" for m in retry_input if m.get("tool_call_id") == "city")
 
 
-async def test_checkpoint_resumes_with_new_worker_and_preserves_question(tmp_path):
-    settings = Settings(tmp_path / "workspace.sqlite", password="test")
+async def test_checkpoint_resumes_with_new_worker_and_preserves_question(pg_dsn):
+    settings = Settings(pg_dsn, password="test")
     store = Store(settings)
     store.initialize()
     user = {"id": "owner", "ws": "workspace"}
@@ -165,7 +170,11 @@ async def test_checkpoint_resumes_with_new_worker_and_preserves_question(tmp_pat
         waiting = store.thread(user, task["thread_id"])
         assert waiting["status"] == "waiting"
         assert waiting["question_options"] == ["北京", "上海"]
-        assert list(tmp_path.rglob("*.checkpoints/*/*.sqlite3"))
+        with store.connection() as db:
+            assert db.execute(
+                "SELECT 1 FROM checkpoints WHERE thread_id LIKE %s LIMIT 1",
+                (f"{task['thread_id']}:%",),
+            ).fetchone()
         reopened = Store(settings)
         reopened.initialize()
         assert reopened.thread(user, task["thread_id"])["question_id"] == waiting["question_id"]
@@ -193,9 +202,9 @@ async def test_checkpoint_resumes_with_new_worker_and_preserves_question(tmp_pat
 
 @pytest.mark.parametrize("delegated,answer", [(False, "上海"), (True, "南京\n浦口区")])
 async def test_question_answer_and_queued_context_survive_retry(
-    tmp_path, monkeypatch, delegated, answer
+    pg_dsn, monkeypatch, delegated, answer
 ):
-    settings = Settings(tmp_path / "workspace.sqlite", password="test")
+    settings = Settings(pg_dsn, password="test")
     store = Store(settings)
     store.initialize()
     user = {"id": "owner", "ws": "workspace"}
@@ -282,8 +291,8 @@ async def test_question_answer_and_queued_context_survive_retry(
     assert [m["text"] for m in restarted.thread(user, thread)["messages"]].count(answer) == 1
 
 
-async def test_second_pending_question_retains_supplement_until_model_runs(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.sqlite", password="test"))
+async def test_second_pending_question_retains_supplement_until_model_runs(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     thread = store.enqueue(owner, "Plan a visit", "start", agent="general")["thread_id"]
@@ -329,8 +338,8 @@ async def test_second_pending_question_retains_supplement_until_model_runs(tmp_p
     ]
 
 
-async def test_legacy_readme_initialized_once_without_reading_again(tmp_path):
-    store = Store(Settings(tmp_path / "old.sqlite", password="test"))
+async def test_legacy_readme_initialized_once_without_reading_again(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"id": "owner", "ws": "workspace"}
     reader = store.save_agent(

@@ -15,9 +15,9 @@ pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
 @pytest.fixture
-def store(tmp_path: Path):
+def store(pg_dsn: str):
     cfg = Settings(
-        database=tmp_path / "app.db",
+        database=pg_dsn,
         username="owner",
         password="testing-secret",
         default_model="test-model",
@@ -41,9 +41,9 @@ def login(client, locale=None):
 
 def test_bootstrap_auth_and_access(store, client):
     store.initialize()
-    with closing(sqlite3.connect(store.cfg.database)) as db, db:
+    with store.connection() as db:
         for table in ["workspaces", "users", "agents"]:
-            assert db.execute(f"select count(*) from {table}").fetchone()[0] == 1
+            assert db.execute(f"select count(*) as cnt from {table}").fetchone()["cnt"] == 1
     assert client.get("/api/tasks").status_code == 401
     assert (
         client.post("/api/login", json={"username": "owner", "password": "wrong"}).status_code
@@ -68,7 +68,7 @@ def test_bootstrap_auth_and_access(store, client):
     client.cookies.set("agentos_session", cookie)
     assert client.get("/api/me").status_code == 401
     assert login(client).json()["locale"] == "en"
-    with closing(sqlite3.connect(store.cfg.database)) as db, db:
+    with store.connection(True) as db:
         db.execute("update sessions set expires=0")
     assert client.get("/api/me").status_code == 401
 
@@ -241,7 +241,7 @@ def test_leases_and_usage(store, client):
     task = submit(client, "general", "weather", "x")
     old = store.claim()
     assert old and store.claim() is None
-    with closing(sqlite3.connect(store.cfg.database)) as db, db:
+    with store.connection(True) as db:
         db.execute("update runs set lease_until=0")
     new = store.claim()
     assert new and old["lease"] != new["lease"]
@@ -471,7 +471,7 @@ def test_legacy_receipt_pricing_after_migration(store, client):
     run = store.claim()
     store.model_call(run, "legacy", "glm-5.4", 1000, 100)
     with store.connection(write=True) as db:
-        db.execute("ALTER TABLE model_calls DROP COLUMN cached_input")
+        db.execute("UPDATE model_calls SET cached_input = NULL WHERE run = %s", (run["id"],))
     store.initialize()
     usage = client.get("/api/threads/" + task["thread_id"]).json()["usage"]
     assert usage["estimated_usd"] is None
@@ -613,44 +613,89 @@ def test_historical_execution_log(store, client):
     store.model_call(run, "old-response", "glm-5.4", 12, 3)
     store.finish(run, "failed", "invalid_tool")
     with store.connection(True) as db:
-        db.execute("DELETE FROM run_events WHERE run=?", (run["id"],))
+        db.execute("DELETE FROM run_events WHERE run=%s", (run["id"],))
     trace = client.get("/api/threads/" + task["thread_id"]).json()["execution_log"][0]
     assert trace["legacy"] and not trace["events"]
     assert trace["error"] == "invalid_tool"
     assert trace["model_receipts"][0]["id"] == "old-response"
 
 
-def test_upgrade_agent_names_from_latest_version_once(store, client):
-    login(client)
-    agent = make_agent(client, "First")
-    task = submit(client, agent["id"], "@First hello", "old")
-    body = {key: agent[key] for key in ("name", "instructions", "tools", "model")}
-    for name in ("Second", "Third"):
-        client.put("/api/agents/" + agent["id"], json=body | {"name": name, "instructions": name})
-    # Recreate the pre-upgrade table layout with the old version and task rows in place.
-    with store.connection(True) as db:
-        if "display_name" in {c["name"] for c in db.execute("PRAGMA table_info(agents)")}:
-            db.execute("ALTER TABLE agents DROP COLUMN display_name")
-    store.initialize()
+def test_upgrade_agent_names_from_latest_version_once(tmp_path: Path, pg_dsn_factory):
+    from agentos.sqlite_import import import_sqlite_workspace
+    from agentos.store import salted_password
+
+    old_db = tmp_path / "pre_display_name.db"
+    agent_id = "agent-custom"
+    task_id = "task-old"
+    thread_id = "thread-old"
+    with closing(sqlite3.connect(old_db)) as raw, raw:
+        raw.executescript(
+            """
+            PRAGMA user_version=3;
+            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
+            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
+            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
+            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
+            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
+            CREATE TABLE task_members(member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(member, task));
+            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL);
+            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
+            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+            INSERT INTO workspaces VALUES ('workspace');
+            INSERT INTO routers VALUES ('main', 'workspace', 'owner');
+            INSERT INTO agents VALUES ('general', 'workspace', 'owner');
+            INSERT INTO agents VALUES ('agent-custom', 'workspace', 'owner');
+            INSERT INTO versions VALUES ('general', 1, 'General Agent', 'Help the user with their request.', '["weather"]', 'test-model');
+            INSERT INTO versions VALUES ('agent-custom', 1, 'First', 'Read the README', '["github_readme"]', '');
+            INSERT INTO versions VALUES ('agent-custom', 2, 'Second', 'Second', '["github_readme"]', '');
+            INSERT INTO versions VALUES ('agent-custom', 3, 'Third', 'Third', '["github_readme"]', '');
+            INSERT INTO tasks VALUES ('task-old', 'thread-old', 'main', 'workspace', 'owner', 'agent-custom', 1, 'test-model', '@First hello', 'queued', NULL, 1700000000.0);
+            INSERT INTO task_members VALUES ('owner', 'task-old');
+            INSERT INTO runs VALUES (1, 'run-old', 'task-old', 'workspace', 'owner', 'old', '@First hello', 'queued', NULL, NULL);
+            INSERT INTO messages VALUES (1, 'task-old', 'run-old', 'user', '@First hello', 1700000000.0, 'sent');
+            INSERT INTO run_events VALUES (1, 'run-old', 1700000000.0, 'queued', '{"agent":"First","agent_id":"agent-custom","version":1}');
+            """
+        )
+        raw.execute(
+            "INSERT INTO users VALUES ('owner', 'workspace', 'owner', ?, 'en')",
+            (salted_password("testing-secret"),),
+        )
+
+    store = Store(
+        Settings(
+            database=pg_dsn_factory(),
+            username="owner",
+            password="testing-secret",
+            default_model="test-model",
+        )
+    )
+    import_sqlite_workspace(store, old_db)
     with store.connection(True) as db:
         assert (
-            db.execute("SELECT display_name FROM agents WHERE id=?", (agent["id"],)).fetchone()[0]
+            db.execute("SELECT display_name FROM agents WHERE id=%s", (agent_id,)).fetchone()[
+                "display_name"
+            ]
             == "Third"
         )
-        db.execute("UPDATE agents SET display_name='Renamed' WHERE id=?", (agent["id"],))
+        db.execute("UPDATE agents SET display_name='Renamed' WHERE id=%s", (agent_id,))
     store.initialize()
-    agents = client.get("/api/agents").json()
-    assert [(a["name"], a["version"]) for a in agents] == [("General Agent", 1), ("Renamed", 3)]
-    detail = client.get("/api/threads/" + task["thread_id"]).json()
-    assert (detail["id"], detail["agent_id"], detail["version"]) == (task["id"], agent["id"], 1)
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as client:
+        login(client)
+        agents = client.get("/api/agents").json()
+        assert [(a["name"], a["version"]) for a in agents] == [
+            ("General Agent", 1),
+            ("Renamed", 3),
+        ]
+        detail = client.get("/api/threads/" + thread_id).json()
+        assert (detail["id"], detail["agent_id"], detail["version"]) == (task_id, agent_id, 1)
     with store.connection() as db:
         assert [
-            r[0]
+            r["name"]
             for r in db.execute(
-                "SELECT name FROM versions WHERE agent=? ORDER BY version", (agent["id"],)
+                "SELECT name FROM versions WHERE agent=%s ORDER BY version", (agent_id,)
             )
         ] == ["First", "Second", "Third"]
-        assert not list(db.execute("PRAGMA foreign_key_check"))
 
 
 def test_rename_by_id_is_scoped_and_idempotent(store, client):
@@ -673,7 +718,7 @@ def test_rename_by_id_is_scoped_and_idempotent(store, client):
     assert all(row[k] == agent[k] for k in ("id", "version", "instructions", "model", "tools"))
     with store.connection() as db:
         assert (
-            db.execute("SELECT count(*) FROM versions WHERE agent=?", (agent["id"],)).fetchone()[0]
+            db.execute("SELECT count(*) AS cnt FROM versions WHERE agent=%s", (agent["id"],)).fetchone()["cnt"]
             == 1
         )
 

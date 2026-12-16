@@ -1,10 +1,10 @@
 """Authenticated workspace endpoints for inbound event Channels."""
 
 import json
-import sqlite3
 from collections.abc import Callable
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
@@ -17,6 +17,7 @@ from .channels import (
     poll_clock,
 )
 from .crypto import cipher
+from .db import TxConn, jsonb
 from .store import Problem, Row, Store, uid
 
 ChannelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -80,8 +81,14 @@ def _dedupe_events(events: list[ChannelEventType]) -> list[str]:
     return result
 
 
-def _format_channel(row: sqlite3.Row | Row, repos: list[str] | None = None) -> Row:
-    raw_repos = repos if repos is not None else json.loads(str(row["repositories"]))
+def _as_str_list(val: object) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val]
+    return [str(x) for x in json.loads(str(val))]
+
+
+def _format_channel(row: Row, repos: list[str] | None = None) -> Row:
+    raw_repos = repos if repos is not None else _as_str_list(row["repositories"])
     return {
         "id": str(row["id"]),
         "provider": str(row["provider"]),
@@ -89,7 +96,7 @@ def _format_channel(row: sqlite3.Row | Row, repos: list[str] | None = None) -> R
         "agent_id": str(row["agent_id"]),
         "agent_name": str(row["agent_name"]),
         "trigger_handle": str(row["trigger_handle"]),
-        "events": json.loads(str(row["events"])),
+        "events": _as_str_list(row["events"]),
         "repositories": list(raw_repos),
         "interval_seconds": int(row["interval_seconds"]),
         "enabled": bool(row["enabled"]),
@@ -101,17 +108,18 @@ def _format_channel(row: sqlite3.Row | Row, repos: list[str] | None = None) -> R
 
 
 def _assert_repos_unique(
-    db: sqlite3.Connection, ws: str, repos: list[str], exclude_id: str | None = None
+    db: TxConn, ws: str, repos: list[str], exclude_id: str | None = None
 ) -> None:
+    db.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (ws,))
     wanted = set(repos)
     rows = db.execute(
-        "SELECT id, repositories FROM event_channels WHERE ws=?",
+        "SELECT id, repositories FROM event_channels WHERE ws = %s",
         (ws,),
     ).fetchall()
     for row in rows:
         if exclude_id is not None and row["id"] == exclude_id:
             continue
-        existing = set(json.loads(str(row["repositories"])))
+        existing = set(_as_str_list(row["repositories"]))
         if wanted & existing:
             raise Problem(409, "channel_repo_in_use")
 
@@ -126,17 +134,21 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
     def list_channels(user: Annotated[Row, Depends(auth)]) -> Row:
         snap = load_channel_map()
         is_admin = bool(user["admin"])
-        allowed_repos = set() if is_admin else authorized_repos_for_user(snap, str(user["username"]))
+        allowed_repos = (
+            set() if is_admin else authorized_repos_for_user(snap, str(user["username"]))
+        )
         with store.connection() as db:
             rows = db.execute(
                 """SELECT c.*, a.display_name AS agent_name
-                   FROM event_channels c JOIN agents a ON a.id=c.agent_id
-                   WHERE c.ws=? ORDER BY c.created ASC, c.id ASC""",
+                   FROM event_channels c
+                   JOIN agents a ON a.id = c.agent_id
+                   WHERE c.ws = %s
+                   ORDER BY c.created ASC, c.id ASC""",
                 (user["ws"],),
             ).fetchall()
         channels: list[Row] = []
         for row in rows:
-            repos = json.loads(str(row["repositories"]))
+            repos = _as_str_list(row["repositories"])
             if not is_admin:
                 repos = [r for r in repos if r in allowed_repos]
                 if not repos:
@@ -167,19 +179,19 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
         now = poll_clock()
         try:
             with store.connection(True) as db:
+                _assert_repos_unique(db, str(user["ws"]), repos)
                 agent = db.execute(
-                    "SELECT id, display_name FROM agents WHERE ws=? AND id=?",
+                    "SELECT id, display_name FROM agents WHERE ws = %s AND id = %s",
                     (user["ws"], body.agent_id),
                 ).fetchone()
                 if agent is None:
                     raise Problem(422, "invalid_agent")
-                _assert_repos_unique(db, user["ws"], repos)
                 db.execute(
-                    """INSERT INTO event_channels(
-                           id,ws,provider,name,agent_id,trigger_handle,events,repositories,
-                           secret,secret_revision,interval_seconds,enabled,error,next_due,
-                           last_sync,lease,lease_until,created
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,NULL,NULL,?)""",
+                    """INSERT INTO event_channels (
+                           id, ws, provider, name, agent_id, trigger_handle, events, repositories,
+                           secret, secret_revision, interval_seconds, enabled, error, next_due,
+                           last_sync, lease, lease_until, created
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, NULL, NULL, NULL, %s)""",
                     (
                         channel_id,
                         user["ws"],
@@ -187,28 +199,33 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
                         body.name,
                         body.agent_id,
                         trigger,
-                        json.dumps(events),
-                        json.dumps(repos),
+                        jsonb(events),
+                        jsonb(repos),
                         encrypted,
                         secret_rev,
                         body.interval_seconds,
-                        1 if body.enabled else 0,
+                        bool(body.enabled),
                         now,
                         now,
                     ),
                 )
                 db.executemany(
-                    """INSERT INTO channel_cursors(channel,repo,feed,baseline_ts,cursor_ts)
-                       VALUES (?,?,?,?,?)""",
-                    [(channel_id, repo, feed, now, now) for repo in repos for feed in CHANNEL_FEEDS],
+                    """INSERT INTO channel_cursors (channel, repo, feed, baseline_ts, cursor_ts)
+                       VALUES (%s, %s, %s, %s, %s)""",
+                    [
+                        (channel_id, repo, feed, now, now)
+                        for repo in sorted(repos)
+                        for feed in sorted(CHANNEL_FEEDS)
+                    ],
                 )
                 created_row = db.execute(
                     """SELECT c.*, a.display_name AS agent_name
-                       FROM event_channels c JOIN agents a ON a.id=c.agent_id
-                       WHERE c.id=?""",
+                       FROM event_channels c
+                       JOIN agents a ON a.id = c.agent_id
+                       WHERE c.id = %s""",
                     (channel_id,),
                 ).fetchone()
-        except sqlite3.IntegrityError as exc:
+        except psycopg.IntegrityError as exc:
             raise Problem(409, "channel_name_in_use") from exc
         assert created_row is not None
         return _format_channel(created_row)
@@ -228,27 +245,29 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
         now = poll_clock()
         try:
             with store.connection(True) as db:
+                _assert_repos_unique(db, str(user["ws"]), repos, exclude_id=channel_id)
                 current = db.execute(
-                    "SELECT * FROM event_channels WHERE ws=? AND id=?",
+                    "SELECT * FROM event_channels WHERE ws = %s AND id = %s FOR UPDATE",
                     (user["ws"], channel_id),
                 ).fetchone()
                 if current is None:
                     raise Problem(404, "not_found")
                 agent = db.execute(
-                    "SELECT id FROM agents WHERE ws=? AND id=?",
+                    "SELECT id FROM agents WHERE ws = %s AND id = %s",
                     (user["ws"], body.agent_id),
                 ).fetchone()
                 if agent is None:
                     raise Problem(422, "invalid_agent")
-                _assert_repos_unique(db, user["ws"], repos, exclude_id=channel_id)
-                old_repos = set(json.loads(str(current["repositories"])))
+                old_repos = set(_as_str_list(current["repositories"]))
                 new_repo_set = set(repos)
-                added_repos = [r for r in repos if r not in old_repos]
-                removed_repos = old_repos - new_repo_set
+                added_repos = sorted(r for r in repos if r not in old_repos)
+                removed_repos = sorted(old_repos - new_repo_set)
 
-                secret = rotated_secret if rotated_secret is not None else current["secret"]
-                secret_rev = rotated_rev if rotated_rev is not None else current["secret_revision"]
-                new_enabled = 1 if body.enabled else 0
+                secret = rotated_secret if rotated_secret is not None else bytes(current["secret"])
+                secret_rev = (
+                    rotated_rev if rotated_rev is not None else str(current["secret_revision"])
+                )
+                new_enabled = bool(body.enabled)
                 if rotated_secret is not None or new_enabled:
                     new_error = None
                 else:
@@ -262,17 +281,18 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
 
                 db.execute(
                     """UPDATE event_channels
-                       SET provider=?, name=?, agent_id=?, trigger_handle=?, events=?,
-                           repositories=?, secret=?, secret_revision=?, interval_seconds=?,
-                           enabled=?, error=?, next_due=?, lease=NULL, lease_until=NULL
-                       WHERE ws=? AND id=?""",
+                       SET provider = %s, name = %s, agent_id = %s, trigger_handle = %s,
+                           events = %s, repositories = %s, secret = %s, secret_revision = %s,
+                           interval_seconds = %s, enabled = %s, error = %s, next_due = %s,
+                           lease = NULL, lease_until = NULL
+                       WHERE ws = %s AND id = %s""",
                     (
                         body.provider,
                         body.name,
                         body.agent_id,
                         trigger,
-                        json.dumps(events),
-                        json.dumps(repos),
+                        jsonb(events),
+                        jsonb(repos),
                         secret,
                         secret_rev,
                         body.interval_seconds,
@@ -285,32 +305,33 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
                 )
                 for repo in removed_repos:
                     db.execute(
-                        "DELETE FROM channel_cursors WHERE channel=? AND repo=?",
+                        "DELETE FROM channel_cursors WHERE channel = %s AND repo = %s",
                         (channel_id, repo),
                     )
                     db.execute(
                         """DELETE FROM channel_events
-                           WHERE ws=? AND provider='github' AND repo=?
-                             AND event_key LIKE 'retry_parent:%' AND deferred_task IS NULL""",
+                           WHERE ws = %s AND provider = 'github' AND repo = %s
+                             AND event_key LIKE 'retry_parent:%%' AND deferred_task IS NULL""",
                         (user["ws"], repo),
                     )
                 if added_repos:
                     db.executemany(
-                        """INSERT INTO channel_cursors(channel,repo,feed,baseline_ts,cursor_ts)
-                           VALUES (?,?,?,?,?)""",
+                        """INSERT INTO channel_cursors (channel, repo, feed, baseline_ts, cursor_ts)
+                           VALUES (%s, %s, %s, %s, %s)""",
                         [
                             (channel_id, repo, feed, now, now)
                             for repo in added_repos
-                            for feed in CHANNEL_FEEDS
+                            for feed in sorted(CHANNEL_FEEDS)
                         ],
                     )
                 updated_row = db.execute(
                     """SELECT c.*, a.display_name AS agent_name
-                       FROM event_channels c JOIN agents a ON a.id=c.agent_id
-                       WHERE c.id=?""",
+                       FROM event_channels c
+                       JOIN agents a ON a.id = c.agent_id
+                       WHERE c.id = %s""",
                     (channel_id,),
                 ).fetchone()
-        except sqlite3.IntegrityError as exc:
+        except psycopg.IntegrityError as exc:
             raise Problem(409, "channel_name_in_use") from exc
         assert updated_row is not None
         return _format_channel(updated_row)
@@ -318,25 +339,26 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
     @app.delete("/api/channels/{channel_id}")
     def delete_channel(channel_id: str, user: Annotated[Row, Depends(admin)]) -> Row:
         with store.connection(True) as db:
+            db.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (user["ws"],))
             current = db.execute(
-                "SELECT repositories FROM event_channels WHERE ws=? AND id=?",
+                "SELECT repositories FROM event_channels WHERE ws = %s AND id = %s FOR UPDATE",
                 (user["ws"], channel_id),
             ).fetchone()
             if current is None:
                 raise Problem(404, "not_found")
             db.execute(
-                "UPDATE event_channels SET lease=NULL, lease_until=NULL WHERE ws=? AND id=?",
+                "UPDATE event_channels SET lease = NULL, lease_until = NULL WHERE ws = %s AND id = %s",
                 (user["ws"], channel_id),
             )
             db.execute(
-                "DELETE FROM event_channels WHERE ws=? AND id=?",
+                "DELETE FROM event_channels WHERE ws = %s AND id = %s",
                 (user["ws"], channel_id),
             )
-            for repo in json.loads(str(current["repositories"])):
+            for repo in sorted(_as_str_list(current["repositories"])):
                 db.execute(
                     """DELETE FROM channel_events
-                       WHERE ws=? AND provider='github' AND repo=?
-                         AND event_key LIKE 'retry_parent:%' AND deferred_task IS NULL""",
-                    (user["ws"], str(repo)),
+                       WHERE ws = %s AND provider = 'github' AND repo = %s
+                         AND event_key LIKE 'retry_parent:%%' AND deferred_task IS NULL""",
+                    (user["ws"], repo),
                 )
         return {"ok": True}

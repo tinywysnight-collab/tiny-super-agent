@@ -143,14 +143,14 @@ async def test_lost_report_response_reconciles_same_attempt(tmp_path, monkeypatc
     assert ("demo" in registry.definitions) == accepted
 
 
-async def test_rejected_competing_wheel_does_not_block_original_retry(tmp_path, monkeypatch):
+async def test_rejected_competing_wheel_does_not_block_original_retry(tmp_path, pg_dsn, monkeypatch):
     from agentos.api import create_app
     from agentos.rollouts import Rollouts
     from agentos.store import Settings, Store
 
     monkeypatch.setenv("PIP_NO_INDEX", "1")
     monkeypatch.setenv("AGENTOS_WORKER_TOKENS", json.dumps({"a": "one", "b": "two"}))
-    store = Store(Settings(tmp_path / "workspace.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     fleet = Rollouts(store)
     api = httpx.ASGITransport(app=create_app(store))
@@ -200,14 +200,14 @@ async def test_rejected_competing_wheel_does_not_block_original_retry(tmp_path, 
         assert (await a.plugins.call("convert_timezone", ARGS))["local_time"] == "2026-01-11 20:00"
 
 
-async def test_invalid_async_signature_is_not_published(tmp_path, monkeypatch):
+async def test_invalid_async_signature_is_not_published(tmp_path, pg_dsn, monkeypatch):
     from agentos.api import create_app
     from agentos.rollouts import Rollouts
     from agentos.store import Settings, Store
 
     monkeypatch.setenv("PIP_NO_INDEX", "1")
     monkeypatch.setenv("AGENTOS_WORKER_TOKENS", '{"a":"one"}')
-    store = Store(Settings(tmp_path / "workspace.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     fleet = Rollouts(store)
     data = wheel(extra='\nasync def wrong(): return "wrong"\ntool["call"] = wrong\n')
@@ -223,13 +223,13 @@ async def test_invalid_async_signature_is_not_published(tmp_path, monkeypatch):
     assert not fleet.catalog() and not worker.plugins.definitions
 
 
-async def test_agent_version_controls_real_plugin_receipts(tmp_path, monkeypatch):
+async def test_agent_version_controls_real_plugin_receipts(tmp_path, pg_dsn, monkeypatch):
     from agentos.rollouts import Rollouts
     from agentos.runtime import Worker
     from agentos.store import Settings, Store
 
     monkeypatch.setenv("PIP_NO_INDEX", "1")
-    store = Store(Settings(tmp_path / "workspace.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     config = {

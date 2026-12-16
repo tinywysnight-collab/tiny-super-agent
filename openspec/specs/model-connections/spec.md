@@ -27,7 +27,7 @@ The platform SHALL let workspace administrators configure named connections (bas
 
 ### Requirement: Encrypt stored model API keys using Fernet
 
-The server MUST encrypt every API key entered or replaced in the model connection editor with Fernet (AES-128-CBC and HMAC-SHA256) before persistence. SQLite MUST store only the Fernet token for that credential. The deployment MUST supply the same master key to the API and Workers outside SQLite. The editor SHALL show a configured status when reopened. Responses, logs, conversation history and usage receipts MUST exclude both secret values.
+The server MUST encrypt every API key entered or replaced in the model connection editor with Fernet (AES-128-CBC and HMAC-SHA256) before persistence. PostgreSQL MUST store only the Fernet token (`BYTEA`) for that credential. The deployment MUST supply the same master key to the API and Workers outside PostgreSQL. The editor SHALL show a configured status when reopened. Responses, logs, conversation history and usage receipts MUST exclude both secret values.
 
 #### Scenario: Use an encrypted credential from a replacement Worker
 
@@ -59,7 +59,7 @@ Administrators SHALL be able to configure an optional positive integer `context_
 
 ### Requirement: Share quota-exhaustion cooldowns across Workers and switch to fallback
 
-The Worker SHALL distinguish account or quota exhaustion (`402` or quota-exhausted `429`) from transient rate-limit, timeout, and `5xx` errors. Confirmed quota exhaustion SHALL record a shared connection cooldown in SQLite so all Workers skip futile calls to that revision during the cooldown, and runs with a configured healthy `fallback_model_connection` SHALL automatically fail over after primary cooldown or exhausted transient retries.
+The Worker SHALL distinguish account or quota exhaustion (`402` or quota-exhausted `429`) from transient rate-limit, timeout, and `5xx` errors. Confirmed quota exhaustion SHALL record a shared connection cooldown in PostgreSQL so all Workers skip futile calls to that revision during the cooldown, and runs with a configured healthy `fallback_model_connection` SHALL automatically fail over after primary cooldown or exhausted transient retries.
 
 #### Scenario: Sibling Workers skip a quota-exhausted connection and use fallback
 

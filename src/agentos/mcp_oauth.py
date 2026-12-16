@@ -77,19 +77,21 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         with store.connection(True) as db:
             assert_server_unchanged(db, srv["id"], snapshot)
             now = time.time()
-            db.execute("DELETE FROM mcp_consents WHERE expires<=?", (now,))
+            db.execute("DELETE FROM mcp_consents WHERE expires <= %s", (now,))
             if question:
                 one(
                     db,
-                    """SELECT w.question FROM mcp_waits w JOIN tasks t ON t.id=w.task
-                    WHERE w.member=? AND w.server=? AND t.thread_id=? AND t.status='waiting'
-                    AND w.question=? AND NOT w.invalidated""",
+                    """SELECT w.question
+                       FROM mcp_waits w
+                       JOIN tasks t ON t.id = w.task
+                       WHERE w.member = %s AND w.server = %s AND t.thread_id = %s
+                         AND t.status = 'waiting' AND w.question = %s AND NOT w.invalidated""",
                     (user["id"], srv["id"], thread, question),
                 )
             db.execute(
-                """INSERT INTO mcp_consents(
-                       state,server,member,verifier,token_url,resource,thread,question,expires
-                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO mcp_consents (
+                       state, server, member, verifier, token_url, resource, thread, question, expires
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     state,
                     srv["id"],
@@ -121,7 +123,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
 async def exchange(srv: Row, url: str, data: dict[str, str]) -> Row:
     data = data | {"client_id": srv["client_id"]}
     if srv["client_secret"]:
-        data["client_secret"] = _cipher().decrypt(srv["client_secret"]).decode()
+        data["client_secret"] = _cipher().decrypt(bytes(srv["client_secret"])).decode()
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.post(url, data=data, headers={"Accept": "application/json"})
     if response.status_code >= 500 or response.status_code == 429:
@@ -141,14 +143,15 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
         with store.connection() as db:
             attempt_row = one(
                 db,
-                "SELECT * FROM mcp_consents WHERE state=? AND member=? AND expires>?",
+                "SELECT * FROM mcp_consents WHERE state = %s AND member = %s AND expires > %s",
                 (state, user["id"], time.time()),
             )
             srv_row = one(
                 db,
-                """SELECT s.*,o.issuer,o.scope FROM mcp_servers s
-                   LEFT JOIN mcp_oauth_settings o ON s.id=o.server
-                   WHERE s.ws=? AND s.id=?""",
+                """SELECT s.*, o.issuer, o.scope
+                   FROM mcp_servers s
+                   LEFT JOIN mcp_oauth_settings o ON s.id = o.server
+                   WHERE s.ws = %s AND s.id = %s""",
                 (user["ws"], attempt_row["server"]),
             )
             return attempt_row, srv_row
@@ -168,7 +171,7 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
         {
             "grant_type": "authorization_code",
             "code": code,
-            "code_verifier": _cipher().decrypt(attempt["verifier"]).decode(),
+            "code_verifier": _cipher().decrypt(bytes(attempt["verifier"])).decode(),
             "redirect_uri": srv["callback"],
             "resource": attempt["resource"],
         },
@@ -193,23 +196,29 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
         with store.connection(True) as db:
             assert_server_unchanged(db, srv["id"], snapshot)
             if not db.execute(
-                "DELETE FROM mcp_consents WHERE state=? AND member=? AND expires>?",
+                "DELETE FROM mcp_consents WHERE state = %s AND member = %s AND expires > %s",
                 (state, user["id"], time.time()),
             ).rowcount:
                 raise Problem(409, "stale_question")
             db.execute(
-                """INSERT INTO mcp_credentials VALUES (?,?,?,?) ON CONFLICT(server,member)
-                   DO UPDATE SET secret=excluded.secret,revision=excluded.revision""",
+                """INSERT INTO mcp_credentials (server, member, secret, revision)
+                   VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (server, member) DO UPDATE
+                   SET secret = EXCLUDED.secret, revision = EXCLUDED.revision""",
                 (srv["id"], user["id"], _cipher().encrypt(json.dumps(grant).encode()), uid()),
             )
             db.execute(
-                "DELETE FROM mcp_accounts WHERE server=? AND member=?", (srv["id"], user["id"])
+                "DELETE FROM mcp_accounts WHERE server = %s AND member = %s",
+                (srv["id"], user["id"]),
             )
             if isinstance(login, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", login):
-                db.execute("INSERT INTO mcp_accounts VALUES(?,?,?)", (srv["id"], user["id"], login))
+                db.execute(
+                    "INSERT INTO mcp_accounts (server, member, login) VALUES (%s, %s, %s)",
+                    (srv["id"], user["id"], login),
+                )
             if attempt["question"]:
                 wait = db.execute(
-                    "SELECT invalidated FROM mcp_waits WHERE question=? AND server=? AND member=?",
+                    "SELECT invalidated FROM mcp_waits WHERE question = %s AND server = %s AND member = %s",
                     (attempt["question"], srv["id"], user["id"]),
                 ).fetchone()
                 if wait is None or wait["invalidated"]:
@@ -255,8 +264,8 @@ async def refresh(
         with store.connection(True) as db:
             assert_server_unchanged(db, srv["id"], snapshot)
             if not db.execute(
-                """UPDATE mcp_credentials SET secret=?,revision=?
-                 WHERE server=? AND member=? AND revision=?""",
+                """UPDATE mcp_credentials SET secret = %s, revision = %s
+                   WHERE server = %s AND member = %s AND revision = %s""",
                 (
                     _cipher().encrypt(json.dumps(updated).encode()),
                     uid(),

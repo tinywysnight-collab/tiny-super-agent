@@ -7,8 +7,8 @@ from agentos.store import Settings, Store
 
 
 @pytest.fixture
-def workspace(tmp_path):
-    store = Store(Settings(tmp_path / "workspace.db", password="test"))
+def workspace(pg_dsn):
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as client:
         yield store, client
@@ -39,7 +39,7 @@ def test_committed_updates_reach_both_windows_and_reconnect(workspace):
         run = worker_store.claim()
         worker_store.finish(run, "waiting", "Which city?")
         with worker_store.connection() as db:
-            revision = db.execute("SELECT MAX(seq) FROM run_events").fetchone()[0]
+            revision = db.execute("SELECT MAX(seq) AS max_seq FROM run_events").fetchone()["max_seq"]
         for window in (first, second):
             update = window.receive_json()
             if update["revision"] < revision:  # the claim may arrive ahead of the question

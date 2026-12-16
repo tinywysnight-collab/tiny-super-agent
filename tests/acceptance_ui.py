@@ -18,8 +18,8 @@ from agentos.store import Settings, Store
 
 
 @pytest.fixture
-def store(tmp_path):
-    store = Store(Settings(database=tmp_path / "workspace.db", password="test-only"))
+def store(pg_dsn):
+    store = Store(Settings(database=pg_dsn, password="test-only"))
     store.initialize()
     return store
 
@@ -148,7 +148,7 @@ def test_connections_layout_on_phone_and_member_access(page, store):
     store.add_member("teammate", "test-only")
     with store.connection(True) as db:
         db.execute("""INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-                      VALUES ('gh','workspace','GitHub','https://example.test/mcp','oauth',1)""")
+                      VALUES ('gh','workspace','GitHub','https://example.test/mcp','oauth',TRUE)""")
     page.set_viewport_size({"width": 390, "height": 844})
     login(page, "connections")
     page.locator("#mobile-menu").click()
@@ -940,7 +940,7 @@ def test_agent_rename_across_windows_preserves_selection_and_history(browser, ba
     task = enqueue(store, "@General Agent earlier")
     # A legacy event has only the ID, with no reliable name snapshot.
     with store.connection(True) as db:
-        db.execute("""UPDATE run_events SET data=json_remove(data,'$.agent') WHERE kind='queued'""")
+        db.execute("""UPDATE run_events SET data=data - 'agent' WHERE kind='queued'""")
     login(page, "router")
     page.locator("#mention").click()
     page.locator('[data-mention="general"]').click()
@@ -1308,7 +1308,7 @@ def test_brand_status_labels(page, store, language):
         task = enqueue(store, "Sample " + status)
         threads[status] = task["thread_id"]
         with store.connection(True) as db:
-            db.execute("UPDATE tasks SET status=? WHERE id=?", (status, task["id"]))
+            db.execute("UPDATE tasks SET status=%s WHERE id=%s", (status, task["id"]))
     login(page, "router")
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option(language)
@@ -1698,7 +1698,7 @@ def test_pr_thread_reload_renders_external_github_card(page, store):
     run = store.claim()
     with store.connection(True) as db:
         db.execute(
-            "INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+            "INSERT INTO messages(task,run,role,text) VALUES (%s,%s,'external',%s)",
             (run["task"], run["id"], "GitHub Pull Request: demo/billing#17 — Fix totals\nURL: https://github.com/demo/billing/pull/17"),
         )
     store.finish(run, "completed", "Summary ready")
@@ -1724,7 +1724,7 @@ def test_thread_reply_preview_and_sender(page, store, width):
     owner = {"id": "owner", "ws": "workspace"}
     run = store.claim()
     with store.connection(True) as db:
-        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+        db.execute("INSERT INTO messages(task,run,role,text) VALUES (%s,%s,'external',%s)",
                    (run["task"], run["id"], "GitHub Pull Request: demo/billing#17 — docs: update the guide\nURL: https://github.com/demo/billing/pull/17"))
     store.finish(run, "completed", "First line\nSecond line\nThird line\nFourth line\nLast line")
     login(page, "thread/" + task["thread_id"])
@@ -2003,7 +2003,7 @@ def test_http_urls_in_conversations_are_clickable_without_altering_text(page, st
     task = enqueue(store, prompt)
     run = store.claim()
     with store.connection(True) as db:
-        db.execute("INSERT INTO messages(task,run,role,text) VALUES (?,?,'external',?)",
+        db.execute("INSERT INTO messages(task,run,role,text) VALUES (%s,%s,'external',%s)",
                    (run["task"], run["id"], f"Source {ref}\nhttps://github.com/demo/project/pull/2"))
     store.finish(run, "completed", f"<b>Result</b>: {ref}。 javascript:noop()")
     login(page, "thread/" + task["thread_id"])
@@ -2173,7 +2173,7 @@ def test_grouped_nav_readonly_member_views_and_personal_settings(page, store, mo
     expect(page.locator('[data-nav-group="personal"] .nav-group-label')).to_have_text("个人")
     # While teammate's Personal Settings form is still open against personal-a.example, admin edits URL -> personal-b.example
     with store.connection(True) as db:
-        db.execute("UPDATE mcp_servers SET url='https://personal-b.example/mcp' WHERE id=?", (pers_id,))
+        db.execute("UPDATE mcp_servers SET url='https://personal-b.example/mcp' WHERE id=%s", (pers_id,))
     page.locator(".mcp-credential [name=token]").fill("stale-token-for-a")
     page.locator(".mcp-credential button").click()
     expect(page.locator("#notice")).to_be_visible()
@@ -2181,7 +2181,7 @@ def test_grouped_nav_readonly_member_views_and_personal_settings(page, store, mo
     # Form auto-reloaded the updated server URL in place after 409
     expect(page.locator(".mcp-credential")).to_have_attribute("data-server-url", "https://personal-b.example/mcp")
     with store.connection() as db:
-        assert db.execute("SELECT COUNT(*) FROM mcp_credentials WHERE server=?", (pers_id,)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) AS cnt FROM mcp_credentials WHERE server=%s", (pers_id,)).fetchone()["cnt"] == 0
 
 
 
@@ -2267,7 +2267,7 @@ repositories:
             snap=load_channel_map(),
             agent_id="general",
         )
-        thread_id = db.execute("SELECT thread_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+        thread_id = db.execute("SELECT thread_id FROM tasks WHERE id=%s", (task_id,)).fetchone()["thread_id"]
 
     # Switch to ordinary member gb2: sees ONLY demo/billing on #channels, read-only, no admin controls
     page.context.clear_cookies()

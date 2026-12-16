@@ -8,16 +8,17 @@ The workspace administrator can open **Model connections**, add an OpenAI-compat
 
 Workspace administrators can edit three optional USD rates per million tokens under Model connections. New turns use the saved rates for their cost estimates. Blank rates are unknown, and zero represents a free token category. Usage shows reported cache-hit and cache-miss input tokens. Separate cache-write charges are outside the estimate.
 
-Provide the same stable `AGENTOS_CREDENTIAL_KEY` to the API and Workers outside the database. The API encrypts web-entered keys with Fernet before writing to SQLite. An empty replacement field preserves the configured key when editing the same endpoint. Enter the provider key again when changing the URL. Deployment-managed credentials continue to serve legacy model names and the initial workspace default.
+Provide the same stable `AGENTOS_CREDENTIAL_KEY` to the API and Workers outside the database. The API encrypts web-entered keys with Fernet before writing `BYTEA` tokens to PostgreSQL. An empty replacement field preserves the configured key when editing the same endpoint. Enter the provider key again when changing the URL. Deployment-managed credentials continue to serve legacy model names and the initial workspace default.
 
 Each accepted message binds the current Agent model for that turn. A later reply in the same thread can use another provider and receives the thread context. The thread keeps its bound instructions, skills, tool permissions and approval identity. The execution log displays the connection and the model for each request and receipt.
 
 ## Run locally
 
-Install Python 3.12+ and uv. From the project root:
+Install Python 3.12+, PostgreSQL 16+, and uv. Provision the three isolated databases (`createdb agentos_test`, `createdb agentos_dev`, and `createdb agentos_uat` — see [docs/DATABASE.md](docs/DATABASE.md) for the full database architecture, partitioning, concurrency fencing, and deadlock-prevention specification). From the project root:
 
 ```sh
 uv sync --locked
+export AGENTOS_DB="postgresql:///agentos_dev"
 export AGENTOS_USER=owner
 read -rs 'AGENTOS_PASSWORD?Choose the initial workspace password: '  # zsh
 export AGENTOS_PASSWORD
@@ -25,9 +26,9 @@ uv run agentos init
 uv run agentos serve --port 5184
 ```
 
-Open [the workspace](http://127.0.0.1:5184/). Initializing again preserves the account, agent versions, and history. The initial password is only used when the database is empty. The database defaults to `.agentos/workspace.sqlite3`. Set `AGENTOS_DB` in both processes for a different database. On a reverse proxy, use HTTPS with `AGENTOS_HTTPS=1` and preserve the request host and scheme.
+Open [the workspace](http://127.0.0.1:5184/). Initializing again preserves the account, agent versions, and history. The initial password is only used when the database is empty. `AGENTOS_DB` must be a PostgreSQL connection DSN (`postgresql://...` or `postgres://...`, defaulting to `postgresql:///agentos_dev`; legacy `.sqlite3` file paths fail fast at startup). By default, AgentOS provisions and operates inside dedicated PostgreSQL schema `agentos` (configurable via `AGENTOS_DB_SCHEMA` or DSN `-csearch_path=<schema>`, while hard-rejecting PostgreSQL's `public` schema). Set the same `AGENTOS_DB` (and `AGENTOS_DB_SCHEMA` if customized) across the API and all Worker processes. On a reverse proxy, use HTTPS with `AGENTOS_HTTPS=1` and preserve the request host and scheme.
 
-In a second terminal from the same directory, start the single-slot Worker:
+In a second terminal from the same directory, start one or more stateless Workers (multiple Workers claim distinct runs and Channels concurrently via PostgreSQL `FOR UPDATE SKIP LOCKED`):
 
 ```sh
 uv run agentos worker
@@ -71,15 +72,15 @@ In **Skills**, the plugin administrator can drop a ZIP, choose **Preview skill**
 
 ### Worker checkpoints, verification, rerun, and upgrades
 
-The Worker runs configured Agents on the native Deep Agents 0.7.46 and LangGraph 1.2.25 harness with SQLite checkpoint persistence (`3.1.3`). Install the locked dependency set with `uv sync --locked`. Each thread owns a virtual filesystem, `write_todos` planning, context-window-aware `SummarizationMiddleware`, and an atomic run-level budget (`RunBudget`) with tail budget and context-window reminders. Workspace Agents selected under **Subagents** run concurrently in process via `task` with pinned `task_delegate_versions`, isolated skill/MCP permissions, and sequential multi-interrupt recovery across `ask_user` and MCP OAuth pauses. Including a standalone `/verify <criteria>` line in a task prompt activates stock `RubricMiddleware` (`max_iterations=2`) with read-only virtual filesystem access to `/final_answer.md`, `/tool_receipts/`, and saved thread files. If a run fails after producing a candidate report or checkpoint (and no external write had an uncertain outcome), the thread preserves the report labeled **Unverified** and offers **Rerun from checkpoint** (`POST /api/tasks/{task}/rerun`) to resume in place without repeating completed tool calls.
+The Worker runs configured Agents on the native Deep Agents 0.7.46 and LangGraph 1.2.25 harness with shared PostgreSQL `AsyncPostgresSaver` checkpoint persistence (`langgraph-checkpoint-postgres`). Install the locked dependency set with `uv sync --locked`. Each thread owns a virtual filesystem, `write_todos` planning, context-window-aware `SummarizationMiddleware`, and an atomic run-level budget (`RunBudget`) with tail budget and context-window reminders. Workspace Agents selected under **Subagents** run concurrently in process via `task` with pinned `task_delegate_versions`, isolated skill/MCP permissions, and sequential multi-interrupt recovery across `ask_user` and MCP OAuth pauses. Including a standalone `/verify <criteria>` line in a task prompt activates stock `RubricMiddleware` (`max_iterations=2`) with read-only virtual filesystem access to `/final_answer.md`, `/tool_receipts/`, and saved thread files. If a run fails after producing a candidate report or checkpoint (and no external write had an uncertain outcome), the thread preserves the report labeled **Unverified** and offers **Rerun from checkpoint** (`POST /api/tasks/{task}/rerun`) to resume in place without repeating completed tool calls.
 
-Set the same `AGENTOS_DB` for the API and every Worker. Workers also need read/write access to the sibling directory `<database filename>.checkpoints/`. With the default database, each execution attempt writes `.agentos/workspace.sqlite3.checkpoints/<thread_id>/<lease>.sqlite3`. The workspace database records the accepted checkpoint and pending interrupt when a run finishes or asks a question. A replacement Worker can therefore resume a waiting thread using the answer and the original Agent version.
+Set the same `AGENTOS_DB` PostgreSQL DSN for the API and every Worker. Each execution lease clones and writes its checkpoint branch (`thread_id:<lease>`) directly in PostgreSQL (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`), so stateless Workers across separate directories or hosts resume interrupted threads and failed-node reruns without shared local files.
 
-For an upgrade pilot, stop the old processes and retain the original release, workspace database, sibling checkpoint directory if present, and Worker plugin environments. Start the new API and Workers against a separate copy of the workspace or a newly initialized database. An existing thread without a checkpoint starts from its stored messages and valid tool receipts. To roll back, stop the pilot and restart the retained release against its original database and plugin directories. Keep the pilot data separately if you need its conversations.
+To migrate an existing legacy SQLite workspace (`.sqlite3` plus its sibling `.sqlite3.checkpoints/` directory) into an empty PostgreSQL database (`agentos_dev` or `agentos_uat`), stop all legacy SQLite API and Worker processes first, export the source workspace's original `AGENTOS_CREDENTIAL_KEY`, and run `uv run agentos import-sqlite /path/to/workspace.sqlite3` (without running `agentos init` beforehand). See [docs/DATABASE.md](docs/DATABASE.md) for pre-flight encryption, checkpoint, conflict-detection, and transactional sequence-synchronization details.
 
 ## Distribute a Python tool to Workers
 
-The first release supports Workers running as ordinary service accounts on a VM or local machine. Set up a managed Worker pool before the first upload. All processes still use the same SQLite workspace database. Wheel delivery uses the API over HTTP and each Worker needs its own writable plugin directory. Use HTTPS when the service connection leaves the host.
+The first release supports Workers running as ordinary service accounts on a VM or local machine. Set up a managed Worker pool before the first upload. All processes share the same PostgreSQL workspace database (`AGENTOS_DB`). Wheel delivery uses the API over HTTP and each Worker needs its own writable plugin directory. Use HTTPS when the service connection leaves the host.
 
 1. Choose one existing workspace username as the plugin administrator. On the **API process**, set the following deployment variables and start `uv run agentos serve --port 5184`. Replace the example token placeholders with distinct secrets. Keep the token map in the API's environment. Leaving `AGENTOS_PLUGIN_ADMIN` empty disables management.
 
@@ -127,7 +128,7 @@ If you deploy behind a reverse proxy, forward WebSocket upgrades on `/api/events
 
 ## Verification
 
-Use the [manual end-to-end test cases](testcases/README.md) to exercise a change in an isolated workspace. Each guide includes setup, concrete inputs, expected results and the evidence to record.
+Use the [manual end-to-end test cases](testcases/README.md) to exercise a change in an isolated workspace. Automated tests run inside disposable per-test schemas in `agentos_test` (`AGENTOS_TEST_DB_URL`, defaulting to `postgresql:///agentos_test`). Each guide includes setup, concrete inputs, expected results and the evidence to record.
 
 ```sh
 uv run pytest tests/ --cov=src/agentos --cov-report=term-missing

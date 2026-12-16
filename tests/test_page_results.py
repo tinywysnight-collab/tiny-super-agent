@@ -40,7 +40,7 @@ async def test_structured_content_round_trips(value, definition):
     assert json.loads(await present(value, definition)) == value
 
 
-async def test_worker_pages_saved_diff_and_exposes_only_evidence_metadata(tmp_path, monkeypatch):
+async def test_worker_pages_saved_diff_and_exposes_only_evidence_metadata(pg_dsn, monkeypatch):
     import httpx
     from test_deep_worker import instruction, reply
 
@@ -48,12 +48,12 @@ async def test_worker_pages_saved_diff_and_exposes_only_evidence_metadata(tmp_pa
     from agentos.runtime import ChatModel, Worker
     from agentos.store import Settings, Store
 
-    store = Store(Settings(tmp_path / "review.db", password="test"))
+    store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
     with store.connection(True) as db:
         db.execute("""INSERT INTO mcp_servers(id,ws,name,url,auth,github)
-                      VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',0)""")
+                      VALUES('fixture','workspace','Fixture','http://localhost/mcp','anonymous',FALSE)""")
     mcp.replace_catalog(store, "fixture", [{"name": "read_diff", "inputSchema": SCHEMA["parameters"]}])
     tool = mcp.catalog(store, "workspace")[0]["id"]
     agent = store.save_agent(owner, {"name": "Reviewer", "model": "", "instructions": "", "tools": [tool]})
