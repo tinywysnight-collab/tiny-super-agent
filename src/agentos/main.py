@@ -29,7 +29,8 @@ async def work(store: Store) -> None:
         plugins = None
         if worker_id or token:
             plugins = WorkerPlugins(
-                Path(os.getenv("AGENTOS_PLUGIN_DIR", f".agentos/plugins/{worker_id}"))
+                Path(os.getenv("AGENTOS_PLUGIN_DIR", f".agentos/plugins/{worker_id}")),
+                legacy_search_digest=store.legacy_search_digest,
             )
             service = WorkerService(
                 http,

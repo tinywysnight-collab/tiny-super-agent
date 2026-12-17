@@ -176,7 +176,7 @@ def create_app(store: Store) -> FastAPI:
             default = model_connections.resolve(db, user["ws"], store.cfg.default_model)
         return {
             "model_connections": choices,
-            "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
+            "tools": [*TOOL_NAMES, store.web_search_id, *(tool["id"] for tool in definitions)],
             "definitions": definitions,
             "default_model": default["model"],
         }

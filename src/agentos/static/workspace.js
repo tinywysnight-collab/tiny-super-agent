@@ -1,4 +1,4 @@
-import { copy } from "./strings.js?v=d54ee5c96e7f";
+import { copy } from "./strings.js?v=40012d62f570";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
@@ -1282,10 +1282,13 @@ async function refreshPlugins() {
   }
 }
 function toolLabel(id) {
+  if (id === "builtin:web_search") return t("web_search");
   return catalog.definitions?.find((tool) => tool.id === id)?.label || t(id);
 }
 function toolCheckbox(id, checked) {
-  const description = catalog.definitions?.find(tool => tool.id === id)?.description || "";
+  const definition = catalog.definitions?.find(tool => tool.id === id);
+  const description = definition?.description ||
+    (id === "web_search" || id === "builtin:web_search" ? t("webSearchDesc") : "");
   return '<label class="check" title="' + esc(description) + '"><input type="checkbox" name="tools" value="' + esc(id) +
     '"' + (checked ? " checked" : "") + ">" + esc(toolLabel(id)) + "</label>";
 }

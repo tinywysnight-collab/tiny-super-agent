@@ -934,6 +934,25 @@ def test_navigation_retires_previous_composer_before_router_loads(page, store):
     assert [m["text"] for m in detail["messages"]] == ["Already open"]
 
 
+def test_builtin_search_localized_selection(page, store):
+    login(page, "edit/general")
+    field = page.locator('#tool-choices input[value="web_search"]')
+    expect(field).to_have_count(1)
+    expect(field).not_to_be_checked()
+    expect(page.get_by_role("checkbox", name="Web search", exact=True)).to_be_visible()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("public sources"))
+    field.check()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("checkbox", name="网络搜索", exact=True)).to_be_checked()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("公开网页"))
+    page.locator("#save-agent").click()
+    expect(page.locator("h1")).to_have_text("General Agent")
+    assert store.agents({"id": "owner", "ws": "workspace"})[0]["tools"] == ["web_search"]
+    page.reload()
+    expect(page.locator("body")).to_contain_text("网络搜索")
+
+
 def test_agent_rename_across_windows_preserves_selection_and_history(browser, base, store):
     page = browser.new_context(base_url=base).new_page()
     user = {"ws": "workspace", "id": "owner"}

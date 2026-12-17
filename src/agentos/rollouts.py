@@ -209,7 +209,7 @@ def _detail(db: TxConn, digest: str, now: float) -> Row:
 
 
 def _record_tools(db: TxConn, digest: str, tools: list[Row]) -> str | None:
-    from .store import RETIRED_TOOL_NAMES, one
+    from .store import RESERVED_TOOL_NAMES, WEB_SEARCH, one
 
     if not tools:
         return "Wheel has no tool entry points"
@@ -224,7 +224,10 @@ def _record_tools(db: TxConn, digest: str, tools: list[Row]) -> str | None:
         if not isinstance(params, dict) or params.get("type") != "object":
             return "Invalid tool parameter schema"
         tool_id = str(tool["id"])
-        if tool_id in definitions or tool_id in (*RETIRED_TOOL_NAMES, "ask_user"):
+        legacy = tool_id == WEB_SEARCH and db.execute(
+            "SELECT 1 FROM plugin_tools WHERE id = %s AND digest = %s", (tool_id, digest)
+        ).fetchone() is not None
+        if tool_id in definitions or (tool_id in RESERVED_TOOL_NAMES and not legacy):
             return f"Tool ID conflict: {tool_id}"
         definitions[tool_id] = {k: tool[k] for k in ("id", "label", "description", "parameters")}
     existing = one(

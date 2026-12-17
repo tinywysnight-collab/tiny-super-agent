@@ -447,3 +447,39 @@ All 254 backend tests passed with 89% coverage, along with 13 independent checks
   - Wrote [`verification.md`](openspec/changes/archive/2026-12-15-migrate-to-postgresql/verification.md), published the byte-identical manual casebook to [`testcases/migrate-to-postgresql.md`](testcases/migrate-to-postgresql.md), and updated [`testcases/README.md`](testcases/README.md) (including updating the manual QA setup instructions to use an isolated disposable schema in PostgreSQL `agentos_test`).
   - Synced all delta requirements into main specs ([`openspec/specs/postgresql-storage/spec.md`](openspec/specs/postgresql-storage/spec.md), [`openspec/specs/task-conversations/spec.md`](openspec/specs/task-conversations/spec.md), and [`openspec/specs/model-connections/spec.md`](openspec/specs/model-connections/spec.md)), archived the change to [`openspec/changes/archive/2026-12-15-migrate-to-postgresql/`](openspec/changes/archive/2026-12-15-migrate-to-postgresql/), and verified `openspec validate --all --strict` (`12/12` main specs passed, `0` active changes remaining).
   - Completed the post-archive two-pass idempotent `agentos import-sqlite` cutover of `.agentos/slim/workspace.sqlite3` into `postgresql:///agentos_uat` inside dedicated schema `agentos` (`60` tables/partitions, `7` verified secrets, `3` users, `4` agents, `2` tasks, `3` runs, `80` tool calls, `28` model calls, `272` events, `148` checkpoints; `public` schema: `0` tables, `0` views, `0` sequences; zero Workers started against `agentos_uat`).
+
+### 2026-12-17 — Built-in web search
+
+The user requested a general web search tool for official documentation, weather and time, with optional proxy support. They chose a built-in catalog entry and keyless sources independent of GLM. I confirmed that Codex also has a search tool and implemented [add-web-search](openspec/changes/add-web-search/proposal.md) in a separate worktree. The [Worker](src/agentos/web_search.py) uses Exa, Open-Meteo and the system clock. The administrator must grant search on an Agent version. No existing grants, credentials or service proxy settings changed.
+
+Initial direct tests exposed a bot challenge on an HTML search page and a language mismatch for a Chinese city name. I selected Exa and added localized geocoding. Further [tests](tests/test_web_search.py) caught a repeated local hour, malformed upstream content and a needless proxy dependency for offline clocks. The fixes passed 281 backend tests, three focused browser tests, lint, typing, build and OpenSpec validation. Real keyless results reached isolated Worker receipts using a controlled chat model. See [verification](openspec/changes/add-web-search/verification.md) for unrun live-model checks, deployment considerations and service limits. The development services remain unchanged and the change is open for review.
+
+### 2026-12-17 — Run the web search build locally
+
+The user asked to run the API, Worker and MCP after [web search](openspec/changes/add-web-search/proposal.md) was implemented. The previous Worker was idle with six completed runs. I backed up the local development schema and checked the archive index, gracefully stopped the two observability processes, then started the API on loopback port 5184 and its managed Worker from this worktree. The unchanged GitHub MCP server remained healthy on loopback port 8765. Both the workspace and MCP health check returned 200. The API served the search branch's localized assets, denied anonymous catalog access and the Worker registered as active with advancing heartbeats after the launcher exited.
+
+The development database remains PostgreSQL `agentos_dev`, schema `agentos`. Run, model request and stored trace counts were unchanged at the follow-up check. This branch does not include the observability UI. No proxy, agent grants or UAT settings were changed. An administrator can enable Web search in the Agent editor for new conversations. No live conversation was submitted.
+
+### 2026-12-17 — Locate the local administrator login
+
+The user asked where to find the local administrator password. I confirmed the private login file contains the expected username and a populated password field and pointed the user to it. No credential was displayed, changed or tested against the service.
+
+### 2026-12-17 — Missing Observability menu
+
+The user asked why Observability was missing. I verified that the API on port 5184 and its Worker run the web search checkout. The served [workspace menu](src/agentos/static/workspace.js) omits Observability and its JavaScript asset returns HTTP 404. The feature remains in the separate `feat/add-observability` checkout. This explains the missing entry regardless of account permissions. No service, branch or permission was changed.
+
+### 2026-12-17 — Single review of the built-in search implementation
+
+The user asked for a code review of web search. I checked the working tree against the [planned behavior](openspec/changes/add-web-search/specs/web-search/spec.md) and recorded [four reproducible findings](add-web-search.md). I recommend holding the merge until official-source attribution and SQLite import preflight are corrected. Streaming completion and offline time zone handling also need follow-up. The 62 targeted tests passed. The additional checks used controlled responses and disposable schemas in PostgreSQL `agentos_test`. No implementation changes, service restarts or recurring review were performed.
+
+### 2026-12-17 — Fix the four web search findings and restart the local services
+
+The user requested fixes for the [four review findings](add-web-search.md), regression first and then an API and Worker restart. The user clarified that SQLite is no longer used. This supersedes the import preflight recommendation. We addressed the collision during PostgreSQL startup, preserved published and pending plugin ownership and kept existing grants separate from built-in search. The importer was left alone. [Web search](src/agentos/web_search.py) now uses structured source records, consumes complete matching stream replies promptly and resolves installed time zone keys locally.
+
+The [regressions](tests/test_web_search.py) reproduced each issue before correction. The full suite passed 292 tests at 89% total coverage. Three focused UI tests, strict type checks, lint and package build passed. Public documentation, weather and clock lookups succeeded with a controlled chat model. The [verification report](openspec/changes/add-web-search/verification.md) identifies unexecuted live model and browser steps.
+
+After confirming an idle queue, we restarted the API and managed Worker on the same PostgreSQL database and schema. The workspace returned 200 on port 5184 and Worker heartbeats advanced. GitHub MCP stayed healthy on port 8765 without a restart. No deployment proxy or Agent permissions changed.
+
+### 2026-12-17 — Verify web search before archiving and merging
+
+The user asked for verification, archive on success and a merge into `feat/add-observability`. We checked seven tasks and ten scenarios in the [verification report](openspec/changes/add-web-search/verification.md). The expanded browser suite found an outdated asset version in the initial document. We refreshed both the translation and workspace script URLs and reran the checks. All 292 automated tests and 73 browser cases passed. A disposable browser workspace also confirmed offline time zone handling and recovery after removing a broken search proxy. Model responses were controlled. Live model selection and final citation wording remain unverified. The [manual cases](testcases/add-web-search.md) match the original.

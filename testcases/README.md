@@ -4,7 +4,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No published casebooks are awaiting archive.
+- [Built-in web search](add-web-search.md) covers version grants, source filtering, weather, local time, optional proxy routing, failure recovery, streaming responses, PostgreSQL plugin upgrades and offline time zones (WS-01 through WS-08).
 
 ## Archived changes
 

@@ -78,6 +78,24 @@ Set the same `AGENTOS_DB` PostgreSQL DSN for the API and every Worker. Each exec
 
 To migrate an existing legacy SQLite workspace (`.sqlite3` plus its sibling `.sqlite3.checkpoints/` directory) into an empty PostgreSQL database (`agentos_dev` or `agentos_uat`), stop all legacy SQLite API and Worker processes first, export the source workspace's original `AGENTOS_CREDENTIAL_KEY`, and run `uv run agentos import-sqlite /path/to/workspace.sqlite3` (without running `agentos init` beforehand). See [docs/DATABASE.md](docs/DATABASE.md) for pre-flight encryption, checkpoint, conflict-detection, and transactional sequence-synchronization details.
 
+## Built-in web search
+
+As workspace administrator, go to **Agents**, edit an Agent, check **Web search** and save. Start a **new** conversation with that Agent. Existing threads retain their original tool permissions. No plugin, MCP connection, search key or proxy setup is required. The model must support tool calls.
+
+| Example request | Tool arguments |
+| --- | --- |
+| Find the official Python zoneinfo documentation and cite it. | `{"query":"zoneinfo","domain":"docs.python.org"}` |
+| What is the current weather in Shanghai? | `{"kind":"weather","query":"Shanghai"}` |
+| What time is it now in Singapore? | `{"kind":"time","query":"Asia/Singapore"}` |
+
+The Worker sends public queries to [Exa's keyless search endpoint](https://exa.ai/mcp). The service has free usage limits. Searches return up to five source URLs with bounded excerpts. Only structured search records supply citation URLs. Text from a page cannot create extra source records. A domain filter includes subdomains. Search snippets can be incomplete or untrusted. Never send confidential text. Agents should cite relevant sources and report gaps.
+
+City names go to [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) using GeoNames data. Check the matched location for ambiguous names. Coordinates go to [Open-Meteo](https://open-meteo.com/en/docs) for current modeled conditions, Celsius temperature, WMO weather code and local timestamp. Attribute Open-Meteo when using the data. Its [free service terms](https://open-meteo.com/en/terms) restrict use to non-commercial purposes. Clock queries use the Worker clock and IANA zone data. Exact installed zone keys, including GMT, CET and EST, take precedence over place names and work offline. Other city queries use geocoding.
+
+Traffic is direct by default, including when the host defines HTTP proxy environment variables. For an optional search-only HTTP or HTTPS proxy, set `AGENTOS_WEB_SEARCH_PROXY` on each Worker and restart those Workers. Leave it unset for direct access. A failing proxy does not fall back to direct traffic. Check the thread receipt for a timeout, rate limit, unavailable source or unknown place. Search requests have a 15-second deadline and each response is limited to 512 KiB.
+
+Upgrade the API and Workers together before granting search. The platform reserves `web_search` for new installations. If a PostgreSQL workspace already has a plugin registered under that ID, the existing wheel retains the name and its old grants. Only its registered digest can reload it. The built-in tool uses `builtin:web_search` in that workspace and needs a separate grant. An unpublished plugin stays hidden until its normal rollout completes.
+
 ## Distribute a Python tool to Workers
 
 The first release supports Workers running as ordinary service accounts on a VM or local machine. Set up a managed Worker pool before the first upload. All processes share the same PostgreSQL workspace database (`AGENTOS_DB`). Wheel delivery uses the API over HTTP and each Worker needs its own writable plugin directory. Use HTTPS when the service connection leaves the host.

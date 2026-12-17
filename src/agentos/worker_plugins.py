@@ -17,7 +17,7 @@ else:
 
 import httpx
 
-from .store import RETIRED_TOOL_NAMES, Row, uid
+from .store import RESERVED_TOOL_NAMES, WEB_SEARCH, Row, uid
 
 LOG = logging.getLogger(__name__)
 HOST = Path(__file__).with_name("plugin_host.py")
@@ -86,8 +86,9 @@ def install_and_inspect(root: Path, filename: str, data: bytes, package: str) ->
 
 
 class WorkerPlugins:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, legacy_search_digest: str | None = None):
         self.root = root.resolve()
+        self.legacy_search_digest = legacy_search_digest
         self.definitions: dict[str, Row] = {}
         self.locations: dict[str, tuple[str, str]] = {}
 
@@ -102,7 +103,8 @@ class WorkerPlugins:
         )
         for definition in definitions:
             name = definition["id"]
-            if name in (*RETIRED_TOOL_NAMES, "ask_user") or (
+            legacy = name == WEB_SEARCH and digest == self.legacy_search_digest
+            if (name in RESERVED_TOOL_NAMES and not legacy) or (
                 name in self.locations and self.locations[name][0] != digest
             ):
                 raise ValueError(f"Tool ID already registered: {name}")
