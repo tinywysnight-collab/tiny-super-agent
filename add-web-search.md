@@ -13,11 +13,11 @@
 | WS-R3 | The first complete matching response ends the stream read. Keepalives count toward the byte limit. | [Chunked stream and size limit](tests/test_web_search.py#L458) |
 | WS-R4 | Installed time zone names resolve locally before any search client is opened. Cities still use geocoding. | [Offline zone keys](tests/test_web_search.py#L504) |
 
-The [verification report](openspec/changes/add-web-search/verification.md) records the regression results, live public lookups and remaining live model checks.
+The [verification report](openspec/changes/archive/2026-12-17-add-web-search/verification.md) records the regression results, live public lookups and remaining live model checks.
 
 ## Original review before fixes
 
-This is a single review of the [implementation](src/agentos/web_search.py) against the [change](openspec/changes/add-web-search/proposal.md). All four findings were reproduced locally. The service responses below were controlled fixtures.
+This is a single review of the [implementation](src/agentos/web_search.py) against the [change](openspec/changes/archive/2026-12-17-add-web-search/proposal.md). All four findings were reproduced locally. The service responses below were controlled fixtures.
 
 ## P1 · WS-R1 · Web content can become a false official citation
 

@@ -25,7 +25,7 @@ An additional Chrome check used a fresh API, Worker and disposable PostgreSQL sc
 
 ## Verification after the review fixes
 
-All seven tasks passed their implementation checks. The [review](../../../add-web-search.md) records the original findings and the PostgreSQL scope clarification. The [casebook](testcases.md) includes WS-01 through WS-08.
+All seven tasks passed their implementation checks. The [review](../../../../add-web-search.md) records the original findings and the PostgreSQL scope clarification. The [casebook](testcases.md) includes WS-01 through WS-08.
 
 - **WS-01 through WS-05**. The focused browser tests passed. An isolated member received 403 when editing permissions. The previous thread had zero search receipts. A newly enabled Agent produced four successful receipts with a controlled model and live public services. Direct and proxied lookups covered documentation, Shanghai weather and Singapore time. The local test proxy observed only the three expected hosts. A failed proxy produced a safe error and direct access recovered.
 - **WS-06**. A simulated page included a convincing source example in its excerpt. Neither the next model message nor the persisted receipt contained an eligible source. Split event streams completed without reading past the matching reply. Keepalives counted toward the byte limit. A live domain query returned Python documentation and a query restricted to an unmatched domain returned zero sources.
