@@ -14,9 +14,9 @@ from typing import Protocol
 
 import httpx
 
-from . import model_recovery
+from . import model_recovery, web_search
 from .db import is_transient_db_error
-from .store import Problem, Row, Store, uid
+from .store import BUILTIN_SEARCH_ALIAS, WEB_SEARCH, Problem, Row, Store, uid
 from .telemetry import emit_otlp_log, new_span_id, root_run_span_id
 from .worker_plugins import WorkerPlugins
 
@@ -32,8 +32,13 @@ TOOL_PARAMS = {
 class Adapter:
     def __init__(self, http: httpx.AsyncClient, plugins: WorkerPlugins | None = None):
         self.plugins = plugins
+        self.search_id = (
+            BUILTIN_SEARCH_ALIAS if plugins and plugins.legacy_search_digest else WEB_SEARCH
+        )
 
     async def call(self, name: str, args: Row) -> object:
+        if name == self.search_id:
+            return await web_search.search(args)
         if self.plugins and name in self.plugins.definitions:
             return await self.plugins.call(name, args)
         raise ValueError("invalid_tool")
@@ -159,7 +164,10 @@ class ChatModel:
                     "required": [arg],
                 }
             else:
-                spec = self.plugins[name]
+                if name in (WEB_SEARCH, BUILTIN_SEARCH_ALIAS) and name not in self.plugins:
+                    spec = web_search.DEFINITION
+                else:
+                    spec = self.plugins[name]
                 description, parameters = spec["description"], spec["parameters"]
             schemas[name] = parameters
             functions.append(
@@ -631,11 +639,11 @@ class Worker:
                     if self.tool is None:
                         raise ValueError("invalid_tool")
                     result = await self.tool(name, args)
-                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
                     code = (
                         f"tool_http_{exc.response.status_code}"
                         if isinstance(exc, httpx.HTTPStatusError)
-                        else "tool_failed"
+                        else exc.code if isinstance(exc, Problem) else "tool_failed"
                     )
                     await asyncio.to_thread(
                         self.store.tool_call,

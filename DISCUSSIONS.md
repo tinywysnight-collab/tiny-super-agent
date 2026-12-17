@@ -587,3 +587,47 @@ The user asked why two models were called after startup. A read-only check of ru
 ### 2026-12-17 — Router and agent roles
 
 The user asked whether the Router counts as an agent. I checked the [routing prompt](src/agentos/runtime.py#L89), [execution flow](src/agentos/runtime.py#L561) and [schema](src/agentos/schema.sql#L20). The Router acts as a dispatcher. It selects an agent ID in a single model step, and the selected version runs the task in the same run. The two roles have separate records and only the executing agent enters the tool loop. No implementation change was requested.
+
+### 2026-12-17 — Built-in web search
+
+The user requested a general web search tool for official documentation, weather and time, with optional proxy support. They chose a built-in catalog entry and keyless sources independent of GLM. I confirmed that Codex also has a search tool and implemented [add-web-search](openspec/changes/archive/2026-12-17-add-web-search/proposal.md) in a separate worktree. The [Worker](src/agentos/web_search.py) uses Exa, Open-Meteo and the system clock. The administrator must grant search on an Agent version. No existing grants, credentials or service proxy settings changed.
+
+Initial direct tests exposed a bot challenge on an HTML search page and a language mismatch for a Chinese city name. I selected Exa and added localized geocoding. Further [tests](tests/test_web_search.py) caught a repeated local hour, malformed upstream content and a needless proxy dependency for offline clocks. The fixes passed 281 backend tests, three focused browser tests, lint, typing, build and OpenSpec validation. Real keyless results reached isolated Worker receipts using a controlled chat model. See [verification](openspec/changes/archive/2026-12-17-add-web-search/verification.md) for unrun live-model checks, deployment considerations and service limits. The development services remain unchanged and the change is open for review.
+
+### 2026-12-17 — Run the web search build locally
+
+The user asked to run the API, Worker and MCP after [web search](openspec/changes/archive/2026-12-17-add-web-search/proposal.md) was implemented. The previous Worker was idle with six completed runs. I backed up the local development schema and checked the archive index, gracefully stopped the two observability processes, then started the API on loopback port 5184 and its managed Worker from this worktree. The unchanged GitHub MCP server remained healthy on loopback port 8765. Both the workspace and MCP health check returned 200. The API served the search branch's localized assets, denied anonymous catalog access and the Worker registered as active with advancing heartbeats after the launcher exited.
+
+The development database remains PostgreSQL `agentos_dev`, schema `agentos`. Run, model request and stored trace counts were unchanged at the follow-up check. This branch does not include the observability UI. No proxy, agent grants or UAT settings were changed. An administrator can enable Web search in the Agent editor for new conversations. No live conversation was submitted.
+
+### 2026-12-17 — Locate the local administrator login
+
+The user asked where to find the local administrator password. I confirmed the private login file contains the expected username and a populated password field and pointed the user to it. No credential was displayed, changed or tested against the service.
+
+### 2026-12-17 — Missing Observability menu
+
+The user asked why Observability was missing. I verified that the API on port 5184 and its Worker run the web search checkout. The served [workspace menu](src/agentos/static/workspace.js) omits Observability and its JavaScript asset returns HTTP 404. The feature remains in the separate `feat/add-observability` checkout. This explains the missing entry regardless of account permissions. No service, branch or permission was changed.
+
+### 2026-12-17 — Single review of the built-in search implementation
+
+The user asked for a code review of web search. I checked the working tree against the [planned behavior](openspec/changes/archive/2026-12-17-add-web-search/specs/web-search/spec.md) and recorded [four reproducible findings](add-web-search.md). I recommend holding the merge until official-source attribution and SQLite import preflight are corrected. Streaming completion and offline time zone handling also need follow-up. The 62 targeted tests passed. The additional checks used controlled responses and disposable schemas in PostgreSQL `agentos_test`. No implementation changes, service restarts or recurring review were performed.
+
+### 2026-12-17 — Fix the four web search findings and restart the local services
+
+The user requested fixes for the [four review findings](add-web-search.md), regression first and then an API and Worker restart. The user clarified that SQLite is no longer used. This supersedes the import preflight recommendation. We addressed the collision during PostgreSQL startup, preserved published and pending plugin ownership and kept existing grants separate from built-in search. The importer was left alone. [Web search](src/agentos/web_search.py) now uses structured source records, consumes complete matching stream replies promptly and resolves installed time zone keys locally.
+
+The [regressions](tests/test_web_search.py) reproduced each issue before correction. The full suite passed 292 tests at 89% total coverage. Three focused UI tests, strict type checks, lint and package build passed. Public documentation, weather and clock lookups succeeded with a controlled chat model. The [verification report](openspec/changes/archive/2026-12-17-add-web-search/verification.md) identifies unexecuted live model and browser steps.
+
+After confirming an idle queue, we restarted the API and managed Worker on the same PostgreSQL database and schema. The workspace returned 200 on port 5184 and Worker heartbeats advanced. GitHub MCP stayed healthy on port 8765 without a restart. No deployment proxy or Agent permissions changed.
+
+### 2026-12-17 — Verify web search before archiving and merging
+
+The user asked for verification, archive on success and a merge into `feat/add-observability`. We checked seven tasks and ten scenarios in the [verification report](openspec/changes/archive/2026-12-17-add-web-search/verification.md). The expanded browser suite found an outdated asset version in the initial document. We refreshed both the translation and workspace script URLs and reran the checks. All 292 automated tests and 73 browser cases passed. A disposable browser workspace also confirmed offline time zone handling and recovery after removing a broken search proxy. Model responses were controlled. Live model selection and final citation wording remain unverified. The [manual cases](testcases/add-web-search.md) match the original.
+
+The [verified search change](openspec/changes/archive/2026-12-17-add-web-search/verification.md) was archived on 2026-12-17. We added the [web search requirements](openspec/specs/web-search/spec.md) and updated the [Agent catalog requirement](openspec/specs/agent-configuration/spec.md), preserving every existing scenario. The next step is local integration into the observability branch.
+
+### 2026-12-17 — Merge the archived web search change into observability
+
+The user requested the local merge into `feat/add-observability` after verification and archive. Both branches originally pointed at `28a8084` with separate working changes. We preserved the existing observability work in `7585a93`, then merged search implementation `ad1a8cc` and [archive](openspec/changes/archive/2026-12-17-add-web-search/verification.md) `b114d71`. The combined Store retains the observability key and search identity. Worker tracing and search dispatch are both enabled. We kept both sets of documentation and recomputed the script URLs from the merged files. The [observability change](openspec/changes/add-observability/proposal.md) remains active.
+
+On the merged tree all 300 automated tests passed with 89% coverage, as did all 74 browser cases, MCP and skill acceptance, delegation and restart recovery, Ruff, strict mypy, build and all 14 OpenSpec checks. In a disposable PostgreSQL workspace a member could not change grants. The old thread had zero search receipts and spans. In the new thread four successful public lookups produced four matching `execute_tool` spans. The separate browser check recorded four successful offline time zones and one error for a blocked city lookup. A fresh test Worker without that proxy returned Shanghai time and a successful span. These checks used controlled model responses and real public sources. No live model request, remote push or development service switchover was performed for this merge.

@@ -90,6 +90,24 @@ Configure trace retention, Prometheus/OpenMetrics scraping (ready for external P
 - `AGENTOS_METRICS_TOKEN`: enables constant-time Bearer token scraping on `GET /metrics` (workspace administrators can also inspect `/metrics` via session cookie). `GET /metrics` defaults to Prometheus `0.0.4` (`text/plain; version=0.0.4; charset=utf-8`) and negotiates OpenMetrics `1.0.0` (`application/openmetrics-text; version=1.0.0; charset=utf-8` with `# EOF`) when `Accept: application/openmetrics-text` is supplied.
 - `AGENTOS_OTEL_LOG_DIR`: when set, API and Worker processes emit dual size-rotated standard OTLP JSON files (`traces.jsonl` with `{"resourceSpans": [...]}` and `logs.jsonl` with `{"resourceLogs": [...]}`, bounded by `AGENTOS_OTEL_LOG_MAX_BYTES`, default `52428800`, and `AGENTOS_OTEL_LOG_BACKUPS`, default `5`) ready for zero-code Fluent Bit / OpenTelemetry Collector shipping to OpenSearch or ClickHouse. All persisted spans, live WebSocket chunks, and OTLP JSONL lines pass through stateful secret redaction (`src/agentos/redaction.py`).
 
+## Built-in web search
+
+As workspace administrator, go to **Agents**, edit an Agent, check **Web search** and save. Start a **new** conversation with that Agent. Existing threads retain their original tool permissions. No plugin, MCP connection, search key or proxy setup is required. The model must support tool calls.
+
+| Example request | Tool arguments |
+| --- | --- |
+| Find the official Python zoneinfo documentation and cite it. | `{"query":"zoneinfo","domain":"docs.python.org"}` |
+| What is the current weather in Shanghai? | `{"kind":"weather","query":"Shanghai"}` |
+| What time is it now in Singapore? | `{"kind":"time","query":"Asia/Singapore"}` |
+
+The Worker sends public queries to [Exa's keyless search endpoint](https://exa.ai/mcp). The service has free usage limits. Searches return up to five source URLs with bounded excerpts. Only structured search records supply citation URLs. Text from a page cannot create extra source records. A domain filter includes subdomains. Search snippets can be incomplete or untrusted. Never send confidential text. Agents should cite relevant sources and report gaps.
+
+City names go to [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) using GeoNames data. Check the matched location for ambiguous names. Coordinates go to [Open-Meteo](https://open-meteo.com/en/docs) for current modeled conditions, Celsius temperature, WMO weather code and local timestamp. Attribute Open-Meteo when using the data. Its [free service terms](https://open-meteo.com/en/terms) restrict use to non-commercial purposes. Clock queries use the Worker clock and IANA zone data. Exact installed zone keys, including GMT, CET and EST, take precedence over place names and work offline. Other city queries use geocoding.
+
+Traffic is direct by default, including when the host defines HTTP proxy environment variables. For an optional search-only HTTP or HTTPS proxy, set `AGENTOS_WEB_SEARCH_PROXY` on each Worker and restart those Workers. Leave it unset for direct access. A failing proxy does not fall back to direct traffic. Check the thread receipt for a timeout, rate limit, unavailable source or unknown place. Search requests have a 15-second deadline and each response is limited to 512 KiB.
+
+Upgrade the API and Workers together before granting search. The platform reserves `web_search` for new installations. If a PostgreSQL workspace already has a plugin registered under that ID, the existing wheel retains the name and its old grants. Only its registered digest can reload it. The built-in tool uses `builtin:web_search` in that workspace and needs a separate grant. An unpublished plugin stays hidden until its normal rollout completes.
+
 ## Distribute a Python tool to Workers
 
 The first release supports Workers running as ordinary service accounts on a VM or local machine. Set up a managed Worker pool before the first upload. All processes share the same PostgreSQL workspace database (`AGENTOS_DB`). Wheel delivery uses the API over HTTP and each Worker needs its own writable plugin directory. Use HTTPS when the service connection leaves the host.

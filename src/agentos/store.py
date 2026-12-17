@@ -46,6 +46,11 @@ from .telemetry import (
 Row = dict[str, Any]
 TOOL_NAMES: tuple[str, ...] = ()
 RETIRED_TOOL_NAMES = ("weather", "github_readme")
+WEB_SEARCH = "web_search"
+# A colon cannot occur in a wheel entry point ID. Use this namespace only if
+# a pre-existing PostgreSQL plugin owns the original ID.
+BUILTIN_SEARCH_ALIAS = "builtin:web_search"
+RESERVED_TOOL_NAMES = (*RETIRED_TOOL_NAMES, "ask_user", WEB_SEARCH, BUILTIN_SEARCH_ALIAS)
 DEFAULT_MAX_INPUT_TOKENS = 2_000_000
 DEFAULT_MAX_MODEL_CALLS = 80
 DEFAULT_MAX_RUN_SECONDS = 1800
@@ -270,6 +275,11 @@ class Store:
         self.cfg = cfg
         self.db = Database(cfg.database, schema=cfg.schema)
         self._obs_fernet_key: bytes | None = None
+        self.legacy_search_digest: str | None = None
+
+    @property
+    def web_search_id(self) -> str:
+        return BUILTIN_SEARCH_ALIAS if self.legacy_search_digest is not None else WEB_SEARCH
 
     def observability_fernet_key(self, db: TxConn | None = None) -> bytes | None:
         if self._obs_fernet_key is not None:
@@ -409,6 +419,8 @@ class Store:
     def _seed_workspace_locked(self) -> None:
         with self.connection(write=True) as db:
             db.execute("SET LOCAL lock_timeout = '30s'")
+            legacy = db.execute("SELECT digest FROM plugin_tools WHERE id = %s", (WEB_SEARCH,)).fetchone()
+            self.legacy_search_digest = str(legacy["digest"]) if legacy else None
             db.execute(
                 """UPDATE tool_calls
                    SET server_name = COALESCE(
@@ -1379,7 +1391,7 @@ class Store:
                 "delegate_ids": delegates,
                 "skill_ids": skills,
             }
-            available = set(TOOL_NAMES)
+            available = {*TOOL_NAMES, self.web_search_id}
             if user["ws"] == "workspace":
                 available.update(
                     str(row["id"])

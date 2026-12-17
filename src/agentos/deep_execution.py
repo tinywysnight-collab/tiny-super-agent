@@ -16,7 +16,7 @@ from langgraph.types import Command, interrupt
 from pydantic import SecretStr
 
 from . import mcp_connections as mcp
-from . import skills
+from . import skills, web_search
 from .deep_graph import (
     BusinessCall,
     ConversationMiddleware,
@@ -310,6 +310,8 @@ async def execute_graph(
     remote = {entry["id"]: entry for entry in catalog if entry["id"] in all_selected_tools}
     enabled = [name for name in run["tools"] if name not in remote or remote[name]["active"]]
     plugins = chat.plugins | remote
+    if store.web_search_id in all_selected_tools:
+        plugins[store.web_search_id] = web_search.DEFINITION | {"id": store.web_search_id}
 
     def make_business_call(allowed_tools: set[str]) -> BusinessCall:
         scoped_run = run | {"tools": list(allowed_tools)}
