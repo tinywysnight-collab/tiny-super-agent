@@ -1,51 +1,242 @@
-"""Notify connected workspace windows when their persisted conversations change."""
+"""Notify connected workspace windows of persisted conversation updates and live encrypted trace frames."""
+
+from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from typing import Any
 
+import psycopg
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from psycopg import sql
+from psycopg.rows import dict_row
 
+from .db import validate_identifier
 from .rollouts import Rollouts
 from .store import Problem, Store
+from .telemetry import decrypt_live_frame, live_notify_channel
 
+LOG = logging.getLogger(__name__)
 Revision = tuple[int, int]
+MAX_LIVE_QUEUE_SIZE = 2048
+
+
+@dataclass(eq=False)
+class ClientSubscription:
+    token_digest: str
+    ws: str
+    want_live_trace: bool = False
+    live_thread_id: str | None = None
+    closed: bool = False
+    updates: asyncio.Queue[Revision | None] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=1)
+    )
+    live_queue: asyncio.Queue[tuple[dict[str, str], dict[str, Any]]] = field(
+        default_factory=asyncio.Queue
+    )
+
+
+def _filter_live_queue(
+    queue: asyncio.Queue[tuple[dict[str, str], dict[str, Any]]],
+    keep_pred: Any,
+) -> None:
+    retained: list[tuple[dict[str, str], dict[str, Any]]] = []
+    while not queue.empty():
+        try:
+            item = queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        if keep_pred(item[0], item[1]):
+            retained.append(item)
+    for item in retained:
+        queue.put_nowait(item)
+
+
+def _clear_live_queue(queue: asyncio.Queue[tuple[dict[str, str], dict[str, Any]]]) -> None:
+    while not queue.empty():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
 
 
 class WorkspaceEvents:
     def __init__(self, store: Store):
         self.store = store
         self.rollouts = Rollouts(store)
-        self.listeners: dict[asyncio.Queue[Revision | None], tuple[str, str]] = {}
+        self.clients: set[ClientSubscription] = set()
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
+        del app
+        listen_ready = asyncio.Event()
         async with asyncio.TaskGroup() as group:
             sampler = group.create_task(self.poll_commits())
+            listener = group.create_task(self.listen_live_traces(listen_ready))
             try:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(listen_ready.wait(), timeout=2.0)
                 yield
             finally:
                 sampler.cancel()
+                listener.cancel()
 
     async def poll_commits(self) -> None:
         while True:
             await asyncio.sleep(0.4)
-            if not self.listeners:
+            if not self.clients:
                 continue
-            listeners = self.listeners.copy()
-            sessions = tuple({token for token, _ in listeners.values()})
+            snapshot = list(self.clients)
+            sessions = tuple({sub.token_digest for sub in snapshot})
             revisions = await asyncio.to_thread(self.store.session_revisions, sessions)
             catalog = await asyncio.to_thread(self.rollouts.revision)
-            for updates, (session, workspace) in listeners.items():
-                # A slow socket only needs the newest revision to fetch current history.
-                if not updates.empty():
-                    updates.get_nowait()
-                task_revision = revisions.get(session)
-                updates.put_nowait(
+            for sub in snapshot:
+                if not sub.updates.empty():
+                    with suppress(asyncio.QueueEmpty):
+                        sub.updates.get_nowait()
+                task_revision = revisions.get(sub.token_digest)
+                sub.updates.put_nowait(
                     None
                     if task_revision is None
-                    else (task_revision, catalog if workspace == "workspace" else 0)
+                    else (task_revision, catalog if sub.ws == "workspace" else 0)
                 )
+
+    async def listen_live_traces(
+        self,
+        listen_ready: asyncio.Event | None = None,
+    ) -> None:
+        """Maintain a dedicated autocommit LISTEN connection for schema-encrypted live trace frames."""
+        channel = validate_identifier(live_notify_channel(self.store.db.schema))
+        while True:
+            try:
+                conn = await psycopg.AsyncConnection.connect(
+                    self.store.db.dsn,
+                    autocommit=True,
+                    row_factory=dict_row,
+                )
+                async with conn:
+                    await conn.execute("SET TIME ZONE 'UTC'", prepare=False)
+                    await conn.execute(
+                        sql.SQL("LISTEN {ch}").format(ch=sql.Identifier(channel))
+                    )
+                    if listen_ready is not None:
+                        listen_ready.set()
+                    async for notify in conn.notifies():
+                        await self.handle_raw_notification(notify.payload)
+            except asyncio.CancelledError:
+                raise
+            except (psycopg.Error, OSError) as exc:
+                if listen_ready is not None:
+                    listen_ready.set()
+                LOG.debug("Live trace LISTEN connection restarting: %s", exc)
+                await asyncio.sleep(0.5)
+
+    async def handle_raw_notification(self, raw_payload: str) -> None:
+        """Authenticate and decrypt a schema-scoped `pg_notify` payload and enqueue onto workspace subscribers."""
+        fernet_key = await asyncio.to_thread(self.store.observability_fernet_key)
+        if fernet_key is None:
+            return
+        frame = decrypt_live_frame(fernet_key, self.store.db.schema, raw_payload)
+        if frame is None:
+            return
+        ws = str(frame.get("ws") or "")
+        task_id = str(frame.get("task") or "")
+        thread_id = str(frame.get("thread_id") or "")
+        run_id = str(frame.get("run") or "")
+        lease = str(frame.get("lease") or "")
+        if not (ws and task_id and run_id and lease):
+            return
+
+        meta = {
+            "ws": ws,
+            "task": task_id,
+            "thread_id": thread_id,
+            "run": run_id,
+            "lease": lease,
+        }
+        public_frame = {
+            k: v for k, v in frame.items() if k not in ("schema", "lease")
+        }
+
+        active_clients = [
+            c
+            for c in self.clients
+            if c.want_live_trace
+            and c.ws == ws
+            and (
+                c.live_thread_id is None
+                or (thread_id != "" and c.live_thread_id == thread_id)
+            )
+        ]
+        if frame.get("kind") == "attempt_reset":
+            # Immediately purge any already-queued frames from older attempts on this Run!
+            for sub in active_clients:
+                _filter_live_queue(
+                    sub.live_queue,
+                    lambda m, _f, r=run_id, l_new=lease: not (
+                        m["run"] == r and m["lease"] != l_new
+                    ),
+                )
+
+        for sub in active_clients:
+            if sub.live_queue.qsize() >= MAX_LIVE_QUEUE_SIZE:
+                with suppress(asyncio.QueueEmpty):
+                    sub.live_queue.get_nowait()
+            sub.live_queue.put_nowait((meta, public_frame))
+
+    def _verify_and_classify_live_frame(
+        self,
+        sub: ClientSubscription,
+        meta: dict[str, str],
+        public_frame: dict[str, Any],
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Re-verify subscription scope, live session, task access, and Run lease."""
+        if not sub.want_live_trace:
+            return "purged", None
+        frame_tid = meta.get("thread_id") or ""
+        if sub.live_thread_id is not None and frame_tid and sub.live_thread_id != frame_tid:
+            return "purged", None
+        verdict = self.store.session_can_deliver_live_frame(
+            sub.token_digest,
+            sub.ws,
+            meta["task"],
+            meta["run"],
+            meta["lease"],
+        )
+        if verdict == "ok":
+            return "deliver", public_frame
+        if verdict == "session_invalid":
+            _clear_live_queue(sub.live_queue)
+            return "close_1008", None
+        if verdict == "task_denied":
+            denied_task = meta["task"]
+            _filter_live_queue(
+                sub.live_queue,
+                lambda m, _f, dt=denied_task: m["task"] != dt,
+            )
+            return "purged", None
+        stale_run, stale_lease = meta["run"], meta["lease"]
+        _filter_live_queue(
+            sub.live_queue,
+            lambda m, _f, sr=stale_run, sl=stale_lease: not (
+                m["run"] == sr and m["lease"] == sl
+            ),
+        )
+        return "purged", None
+
+    async def dequeue_authorized_live_frame(
+        self,
+        sub: ClientSubscription,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Dequeue one live frame and re-verify live session, task access, and Run lease."""
+        meta, public_frame = await sub.live_queue.get()
+        return await asyncio.to_thread(
+            self._verify_and_classify_live_frame, sub, meta, public_frame
+        )
 
     async def subscribe(self, socket: WebSocket) -> None:
         scheme = "https" if socket.url.scheme == "wss" else "http"
@@ -62,42 +253,154 @@ class WorkspaceEvents:
             await socket.close(code=1008)
             return
 
+        want_live = socket.query_params.get("live_trace") == "1"
+        init_tid = (socket.query_params.get("thread_id") or "").strip() or None
         await socket.accept()
-        updates: asyncio.Queue[Revision | None] = asyncio.Queue(maxsize=1)
-        self.listeners[updates] = self.store.digest(token), user["ws"]
+        sub = ClientSubscription(
+            token_digest=self.store.digest(token),
+            ws=str(user["ws"]),
+            want_live_trace=want_live,
+            live_thread_id=init_tid if want_live else None,
+        )
+        self.clients.add(sub)
+        send_lock = asyncio.Lock()
+        live_enabled = asyncio.Event()
+        if want_live:
+            live_enabled.set()
         try:
             async with asyncio.TaskGroup() as group:
-                sender = group.create_task(self.send_revisions(socket, updates))
-                receiver = group.create_task(socket.receive())
-                done, pending = await asyncio.wait(
-                    (sender, receiver), return_when=asyncio.FIRST_COMPLETED
+                rev_sender = group.create_task(
+                    self.send_revisions(socket, sub, send_lock)
                 )
-                for task in pending:
-                    task.cancel()
+                receiver = group.create_task(
+                    self.receive_commands(socket, sub, live_enabled)
+                )
+                live_sender = group.create_task(
+                    self.send_live_traces(socket, sub, send_lock, live_enabled)
+                )
+                done, pending = await asyncio.wait(
+                    [rev_sender, receiver, live_sender],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for pending_task in pending:
+                    pending_task.cancel()
                 if (
                     receiver in done
-                    and sender not in done
-                    and receiver.result()["type"] == "websocket.receive"
+                    and not receiver.cancelled()
+                    and rev_sender not in done
+                    and receiver.result() == "invalid_client_message"
                 ):
-                    await socket.close(code=1008)
+                    async with send_lock:
+                        if not sub.closed:
+                            sub.closed = True
+                            await socket.close(code=1008)
         finally:
-            del self.listeners[updates]
+            self.clients.discard(sub)
 
     @staticmethod
-    async def send_revisions(socket: WebSocket, updates: asyncio.Queue[Revision | None]) -> None:
+    async def receive_commands(
+        socket: WebSocket,
+        sub: ClientSubscription,
+        live_enabled: asyncio.Event,
+    ) -> str:
+        try:
+            while True:
+                msg = await socket.receive()
+                msg_type = msg.get("type")
+                if msg_type == "websocket.disconnect":
+                    return "disconnect"
+                if msg_type == "websocket.receive":
+                    raw_text = msg.get("text")
+                    if isinstance(raw_text, str):
+                        with suppress(ValueError, TypeError):
+                            parsed = json.loads(raw_text)
+                            if isinstance(parsed, dict):
+                                if parsed.get("unsubscribe") == "live_trace":
+                                    sub.want_live_trace = False
+                                    sub.live_thread_id = None
+                                    _clear_live_queue(sub.live_queue)
+                                    continue
+                                if parsed.get("subscribe") == "live_trace":
+                                    if "thread_id" in parsed:
+                                        tid = str(parsed.get("thread_id") or "").strip()
+                                        if tid:
+                                            sub.live_thread_id = tid
+                                            sub.want_live_trace = True
+                                            _filter_live_queue(
+                                                sub.live_queue,
+                                                lambda m, _f, t=tid: (
+                                                    not m.get("thread_id")
+                                                    or m.get("thread_id") == t
+                                                ),
+                                            )
+                                            live_enabled.set()
+                                        else:
+                                            sub.want_live_trace = False
+                                            sub.live_thread_id = None
+                                            _clear_live_queue(sub.live_queue)
+                                    else:
+                                        sub.live_thread_id = None
+                                        sub.want_live_trace = True
+                                        live_enabled.set()
+                                    continue
+                    return "invalid_client_message"
+        except WebSocketDisconnect:
+            return "disconnect"
+
+    @staticmethod
+    async def send_revisions(
+        socket: WebSocket,
+        sub: ClientSubscription,
+        send_lock: asyncio.Lock,
+    ) -> None:
         previous = (-1, -1)
         try:
             while True:
-                revision = await updates.get()
+                revision = await sub.updates.get()
                 if revision is None:
-                    await socket.close(code=1008)
+                    async with send_lock:
+                        if not sub.closed:
+                            sub.closed = True
+                            await socket.close(code=1008)
                     return
                 if revision != previous:
                     task, catalog = revision
                     message = {"revision": task}
                     if catalog:
                         message["catalog_revision"] = catalog
-                    await socket.send_json(message)
+                    async with send_lock:
+                        if sub.closed:
+                            return
+                        await socket.send_json(message)
                     previous = revision
+        except WebSocketDisconnect:
+            return
+
+    async def send_live_traces(
+        self,
+        socket: WebSocket,
+        sub: ClientSubscription,
+        send_lock: asyncio.Lock,
+        live_enabled: asyncio.Event,
+    ) -> None:
+        try:
+            await live_enabled.wait()
+            while True:
+                meta, public_frame = await sub.live_queue.get()
+                async with send_lock:
+                    if sub.closed:
+                        return
+                    action, frame = await asyncio.to_thread(
+                        self._verify_and_classify_live_frame,
+                        sub,
+                        meta,
+                        public_frame,
+                    )
+                    if action == "close_1008":
+                        sub.closed = True
+                        await socket.close(code=1008)
+                        return
+                    if action == "deliver" and frame is not None:
+                        await socket.send_json({"live_trace": frame})
         except WebSocketDisconnect:
             return

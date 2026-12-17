@@ -49,6 +49,7 @@ from .runtime import (
 )
 from .skill_backend import SkillBackend
 from .store import Problem, Row, Store, uid
+from .telemetry import RunTelemetry, bind_span_context
 
 _FATAL_SHARED_MCP_CODES = {
     "invalid_tool",
@@ -520,6 +521,7 @@ async def execute_graph(
 
     branch_tid = f"{run['thread_id']}:{run['lease']}"
     config: RunnableConfig = {"configurable": {"thread_id": branch_tid}}
+    telemetry = RunTelemetry.from_run(store, run)
     model = MeteredChatModel(
         http=chat.http,
         base_url=chat.base,
@@ -528,6 +530,7 @@ async def execute_graph(
         store=store,
         run=run,
         budget=budget,
+        telemetry=telemetry,
     )
     grader_model: MeteredChatModel | None = None
     rubric_evaluations: list[Row] = []
@@ -540,6 +543,7 @@ async def execute_graph(
             store=store,
             run=run,
             budget=budget,
+            telemetry=telemetry,
             stage="grader",
             fallback_stage="fallback",
         )
@@ -592,6 +596,7 @@ async def execute_graph(
             store=store,
             run=sub_run,
             budget=budget,
+            telemetry=telemetry,
             stage=f"sub:{cid}",
             fallback_stage=f"sub_fallback:{cid}",
         )
@@ -649,6 +654,7 @@ async def execute_graph(
                 tool_receipts_loader=lambda: store.task_business_receipts(run["task"]),
                 on_rubric_evaluation=on_rubric_eval if grader_model is not None else None,
                 completed_calls=prior_completed_calls,
+                telemetry=telemetry,
             )
             prior_state = await graph.aget_state(config)
             prior_snap = await saver.aget_tuple(config)
@@ -664,7 +670,8 @@ async def execute_graph(
                 prior_count = len(inputs.get("messages", ()))
 
             try:
-                result = await graph.ainvoke(inputs, config, durability="sync")
+                with bind_span_context(telemetry.root_context()):
+                    result = await graph.ainvoke(inputs, config, durability="sync")
             except Exception as inner_exc:
                 if not (isinstance(inner_exc, BusinessToolError) and str(inner_exc) == "superseded"):
                     snap = await saver.aget_tuple(config)

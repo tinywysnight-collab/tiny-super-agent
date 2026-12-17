@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import signal
+from contextlib import suppress
 from getpass import getpass
 from pathlib import Path
 
@@ -11,17 +12,16 @@ import uvicorn
 
 from .api import create_app
 from .channels import ChannelPoller
-from .runtime import Adapter, ChatModel, Worker
+from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
 from .sqlite_import import import_sqlite_workspace
 from .store import Settings, Store
 from .worker_plugins import WorkerPlugins, WorkerService
 
 
 async def work(store: Store) -> None:
+    draining = asyncio.Event()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
     async with httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12)) as http:
         worker_id = os.getenv("AGENTOS_WORKER_ID", "")
         token = os.getenv("AGENTOS_WORKER_TOKEN", "")
@@ -38,6 +38,26 @@ async def work(store: Store) -> None:
                 worker_id,
                 token,
             )
+        hb_daemon = WorkerHeartbeatDaemon(
+            store,
+            worker_id=service.worker_id if service else "",
+            instance=service.instance if service else "",
+            managed=service is not None,
+        )
+        drain_tasks: set[asyncio.Task[None]] = set()
+
+        def _request_drain() -> None:
+            if not draining.is_set():
+                draining.set()
+                t = loop.create_task(asyncio.to_thread(hb_daemon.begin_drain))
+                drain_tasks.add(t)
+                t.add_done_callback(drain_tasks.discard)
+            else:
+                stop.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(_request_drain))
+
         adapter = Adapter(http, plugins)
         worker = Worker(
             store,
@@ -46,16 +66,23 @@ async def work(store: Store) -> None:
         )
         identity = (service.worker_id, service.instance) if service else None
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(ChannelPoller(store, http).serve(stop))
+            tasks.create_task(hb_daemon.serve(stop))
+            tasks.create_task(ChannelPoller(store, http).serve(draining))
             if service:
                 tasks.create_task(service.serve(stop))
-            while not stop.is_set():
-                if (not service or service.eligible) and await worker.once(identity):
+            while not draining.is_set():
+                if (not service or service.eligible) and await worker.once(
+                    identity, heartbeat=hb_daemon
+                ):
                     continue
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=0.25)
+                    await asyncio.wait_for(draining.wait(), timeout=0.25)
                 except TimeoutError:
                     pass
+            if drain_tasks:
+                with suppress(Exception):
+                    await asyncio.gather(*list(drain_tasks))
+            stop.set()
 
 
 def main() -> None:

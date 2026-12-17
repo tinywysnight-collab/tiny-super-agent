@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from itertools import groupby
@@ -17,10 +17,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from cryptography.fernet import Fernet
+
 from .db import (
+    PARTITIONED_TABLES,
     Database,
     TxConn,
-    ensure_run_events_partitions_on_conn,
+    ensure_table_partitions_on_conn,
     jsonb,
     resolve_scoped_dsn,
     rolling_partition_timestamps,
@@ -28,6 +31,17 @@ from .db import (
 )
 from .execution_log import execution_log, record
 from .metering import Usage, measure
+from .redaction import redact_text, redact_value
+from .telemetry import (
+    emit_otlp_log,
+    emit_otlp_span,
+    encrypt_live_frame,
+    live_notify_channel,
+    root_run_span_id,
+    run_trace_id,
+    truncate_redacted_json,
+    truncate_redacted_text,
+)
 
 Row = dict[str, Any]
 TOOL_NAMES: tuple[str, ...] = ()
@@ -255,6 +269,43 @@ class Store:
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
         self.db = Database(cfg.database, schema=cfg.schema)
+        self._obs_fernet_key: bytes | None = None
+
+    def observability_fernet_key(self, db: TxConn | None = None) -> bytes | None:
+        if self._obs_fernet_key is not None:
+            return self._obs_fernet_key
+        with nullcontext(db) if db is not None else self.connection() as conn:
+            if not _table_exists_in_current_schema(conn, "observability_secrets"):
+                return None
+            row = conn.execute(
+                "SELECT fernet_key FROM observability_secrets WHERE id = 1"
+            ).fetchone()
+            if row is None or not row["fernet_key"]:
+                return None
+            self._obs_fernet_key = bytes(row["fernet_key"])
+            return self._obs_fernet_key
+
+    def notify_live_trace(
+        self,
+        frame: Mapping[str, Any],
+        *,
+        db: TxConn | None = None,
+    ) -> None:
+        """Broadcast an authenticated schema-encrypted live trace notification via `pg_notify`."""
+        key = self.observability_fernet_key(db=db)
+        if key is None:
+            return
+        channel = live_notify_channel(self.db.schema)
+        envelope = {"schema": self.db.schema, **dict(frame)}
+        token = encrypt_live_frame(key, envelope)
+        if len(token) > 7600:
+            return
+        if db is not None:
+            db.execute("SELECT pg_notify(%s, %s)", (channel, token))
+            return
+        with suppress(Exception), self.db.pool.connection() as raw_conn:
+            raw_conn.execute("SELECT pg_notify(%s, %s)", (channel, token))
+            raw_conn.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -266,23 +317,82 @@ class Store:
 
     def _initialize_schema_locked(self, lock_conn: Any) -> None:
         ddl = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        required_tables = (
+            "pending_tool_writes",
+            "observability_secrets",
+            "worker_heartbeats",
+            "trace_spans",
+            "trace_payloads",
+        )
+        required_columns = (
+            ("runs", "trace_id"),
+            ("runs", "committed_lease"),
+            ("runs", "queued_at"),
+            ("model_cooldowns", "ws"),
+            ("model_cooldowns", "revision"),
+            ("model_cooldowns", "connection_id"),
+            ("model_cooldowns", "connection_name"),
+            ("model_cooldowns", "model"),
+        )
         with self.connection(write=True) as db:
             db.execute("SET LOCAL lock_timeout = '30s'")
-            already = db.execute(
-                """SELECT 1
-                   FROM pg_class c
-                   JOIN pg_namespace n ON n.oid = c.relnamespace
-                   WHERE n.nspname = current_schema()
-                     AND c.relname = 'pending_tool_writes'"""
-            ).fetchone()
-            if already is None:
+            present_tables = {
+                str(r["relname"])
+                for r in db.execute(
+                    """SELECT c.relname
+                       FROM pg_class c
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = current_schema()
+                         AND c.relname = ANY(%s)""",
+                    (list(required_tables),),
+                ).fetchall()
+            }
+            present_cols = {
+                (str(r["table_name"]), str(r["column_name"]))
+                for r in db.execute(
+                    """SELECT table_name, column_name
+                       FROM information_schema.columns
+                       WHERE table_schema = current_schema()
+                         AND table_name IN ('runs', 'model_cooldowns')"""
+                ).fetchall()
+            }
+            if not set(required_tables).issubset(present_tables) or not set(
+                required_columns
+            ).issubset(present_cols):
                 db.execute(ddl)
-            ensure_run_events_partitions_on_conn(
-                db,
-                rolling_partition_timestamps(),
-                cache=self.db.provisioned_months,
-                already_locked=True,
-            )
+                db.execute(
+                    """UPDATE runs
+                       SET trace_id = substr(encode(sha256(('agentos-trace:' || id)::bytea), 'hex'), 1, 32)
+                       WHERE trace_id IS NULL"""
+                )
+                db.execute(
+                    """UPDATE runs
+                       SET queued_at = COALESCE(
+                           (SELECT MIN(e.created) FROM run_events e WHERE e.run = runs.id AND e.kind = 'queued'),
+                           first_started_at,
+                           (SELECT t.created FROM tasks t WHERE t.id = runs.task)
+                       )
+                       WHERE queued_at IS NULL"""
+                )
+            has_obs_key = db.execute(
+                "SELECT 1 FROM observability_secrets WHERE id = 1"
+            ).fetchone()
+            if has_obs_key is None:
+                db.execute(
+                    """INSERT INTO observability_secrets (id, fernet_key)
+                       VALUES (1, %s)
+                       ON CONFLICT (id) DO NOTHING""",
+                    (Fernet.generate_key(),),
+                )
+            rolling_ts = rolling_partition_timestamps()
+            for tbl in PARTITIONED_TABLES:
+                ensure_table_partitions_on_conn(
+                    db,
+                    tbl,
+                    rolling_ts,
+                    cache=self.db.provisioned_table_months[tbl],
+                    already_locked=True,
+                )
         self.db.setup_checkpointer_schema(conn=lock_conn)
 
     def initialize_schema(self) -> None:
@@ -495,6 +605,225 @@ class Store:
             return self._can_access_task_row(
                 conn, dict(user), str(task["id"]), str(task["ws"]), str(task["owner"])
             )
+
+    def session_can_deliver_live_frame(
+        self,
+        token_digest: str,
+        ws: str,
+        task_id: str,
+        run_id: str,
+        lease: str,
+    ) -> str:
+        """Re-verify live session, current task access, and active/winning Run lease at WebSocket send time."""
+        from .channels import is_workspace_admin
+
+        now = time.time()
+        with self.connection() as db:
+            sess = db.execute(
+                """SELECT u.id, u.ws, u.username
+                   FROM sessions s
+                   JOIN users u ON u.id = s."user"
+                   WHERE s.token = %s AND s.expires > %s""",
+                (token_digest, now),
+            ).fetchone()
+            if sess is None or str(sess["ws"]) != ws:
+                return "session_invalid"
+            task_row = db.execute(
+                "SELECT id, ws, owner FROM tasks WHERE id = %s AND ws = %s",
+                (task_id, ws),
+            ).fetchone()
+            if task_row is None:
+                return "task_denied"
+            user_obj: Row = dict(sess)
+            user_obj["admin"] = is_workspace_admin(user_obj)
+            if not self._can_access_task_row(
+                db,
+                user_obj,
+                str(task_row["id"]),
+                str(task_row["ws"]),
+                str(task_row["owner"]),
+            ):
+                return "task_denied"
+            run_row = db.execute(
+                "SELECT state, lease, lease_until, committed_lease FROM runs WHERE id = %s AND task = %s",
+                (run_id, task_id),
+            ).fetchone()
+            if run_row is None:
+                return "lease_superseded"
+            active_ok = (
+                run_row["state"] == "running"
+                and bool(lease)
+                and run_row["lease"] == lease
+                and run_row["lease_until"] is not None
+                and float(run_row["lease_until"]) > now
+            )
+            committed_ok = (
+                bool(lease)
+                and run_row["committed_lease"] is not None
+                and str(run_row["committed_lease"]) == lease
+            )
+            if active_ok or committed_ok:
+                return "ok"
+            return "lease_superseded"
+
+    def thread_traces(self, user: Row, thread_id: str) -> Row:
+        """Return hierarchical OTel GenAI trace trees for all Runs in an authorized thread."""
+        with self.connection() as db:
+            task = one(
+                db,
+                "SELECT id, thread_id, ws, owner, status FROM tasks WHERE thread_id = %s AND ws = %s",
+                (thread_id, user["ws"]),
+            )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+            run_rows = db.execute(
+                """SELECT id, seq, mode, state, attempts, lease, committed_lease,
+                          trace_id, queued_at, first_started_at, error_code
+                   FROM runs
+                   WHERE task = %s AND mode != 'channel_ingest'
+                   ORDER BY seq ASC""",
+                (task["id"],),
+            ).fetchall()
+            span_rows = (
+                db.execute(
+                    """SELECT s.span_id, s.trace_id, s.parent_span_id, s.run, s.attempt, s.lease,
+                              s.operation, s.stage, s.name, s.status, s.error_code,
+                              s.started_at, s.ended_at, s.duration_ms, s.has_payload, s.attributes,
+                              (p.span_id IS NOT NULL) AS payload_present,
+                              p.prior_message_count, p.input_delta, p.reasoning_content,
+                              p.content, p.tool_args, p.tool_result, p.truncated
+                       FROM trace_spans s
+                       LEFT JOIN trace_payloads p ON p.created = s.created AND p.span_id = s.span_id
+                       WHERE s.task = %s
+                       ORDER BY s.started_at ASC, s.created ASC, s.span_id ASC""",
+                    (task["id"],),
+                ).fetchall()
+                if _table_exists_in_current_schema(db, "trace_spans")
+                else []
+            )
+
+        spans_by_run_lease: dict[tuple[str, str], list[Row]] = {}
+        leases_by_run: dict[str, list[tuple[int, str]]] = {}
+        seen_run_leases: set[tuple[str, str]] = set()
+        for sr in span_rows:
+            r_id = str(sr["run"])
+            l_id = str(sr["lease"])
+            att = int(sr["attempt"])
+            key = (r_id, l_id)
+            if key not in seen_run_leases:
+                seen_run_leases.add(key)
+                leases_by_run.setdefault(r_id, []).append((att, l_id))
+            has_pl = bool(sr["has_payload"])
+            pl_present = bool(sr["payload_present"])
+            pl_pruned = has_pl and not pl_present
+            pl_obj: Row | None = None
+            if has_pl and pl_present:
+                pl_obj = redact_value(
+                    {
+                        "prior_message_count": int(sr["prior_message_count"] or 0),
+                        "input_delta": sr["input_delta"],
+                        "reasoning_content": sr["reasoning_content"],
+                        "content": sr["content"],
+                        "tool_args": sr["tool_args"],
+                        "tool_result": sr["tool_result"],
+                        "truncated": bool(sr["truncated"]),
+                    }
+                )
+            attrs_obj = redact_value(
+                dict(sr["attributes"]) if isinstance(sr["attributes"], dict) else {}
+            )
+            spans_by_run_lease.setdefault(key, []).append(
+                {
+                    "span_id": str(sr["span_id"]),
+                    "trace_id": str(sr["trace_id"]),
+                    "parent_span_id": str(sr["parent_span_id"])
+                    if sr["parent_span_id"] is not None
+                    else None,
+                    "operation": str(sr["operation"]),
+                    "stage": str(sr["stage"]),
+                    "name": redact_text(str(sr["name"])),
+                    "status": str(sr["status"]),
+                    "error_code": redact_text(str(sr["error_code"]))
+                    if sr["error_code"] is not None
+                    else None,
+                    "attempt": att,
+                    "started_at": float(sr["started_at"]),
+                    "ended_at": float(sr["ended_at"]) if sr["ended_at"] is not None else None,
+                    "duration_ms": int(sr["duration_ms"])
+                    if sr["duration_ms"] is not None
+                    else None,
+                    "attributes": attrs_obj,
+                    "has_payload": has_pl,
+                    "payload_pruned": pl_pruned,
+                    "payload": pl_obj,
+                }
+            )
+
+        runs_out: list[Row] = []
+        for rr in run_rows:
+            r_id = str(rr["id"])
+            tid = str(rr["trace_id"] or run_trace_id(r_id))
+            run_leases = sorted(leases_by_run.get(r_id, []), key=lambda item: item[0])
+            canonical_lease: str | None = None
+            if rr["committed_lease"]:
+                canonical_lease = str(rr["committed_lease"])
+            elif rr["lease"]:
+                canonical_lease = str(rr["lease"])
+            elif run_leases:
+                canonical_lease = run_leases[-1][1]
+
+            cur_spans = (
+                spans_by_run_lease.get((r_id, canonical_lease), [])
+                if canonical_lease is not None
+                else []
+            )
+            cur_attempt_num = (
+                cur_spans[0]["attempt"]
+                if cur_spans
+                else max(1, int(rr["attempts"] or 1))
+            )
+            root_sp = next((s for s in cur_spans if s["parent_span_id"] is None), None)
+            superseded_out: list[Row] = []
+            for att_num, l_id in run_leases:
+                if l_id == canonical_lease:
+                    continue
+                superseded_out.append(
+                    {
+                        "attempt": att_num,
+                        "spans": spans_by_run_lease.get((r_id, l_id), []),
+                    }
+                )
+            runs_out.append(
+                {
+                    "run_id": r_id,
+                    "seq": int(rr["seq"]),
+                    "mode": str(rr["mode"]),
+                    "state": str(rr["state"]),
+                    "trace_id": tid,
+                    "attempts": int(rr["attempts"] or 0),
+                    "queued_at": float(rr["queued_at"]) if rr["queued_at"] is not None else None,
+                    "first_started_at": float(rr["first_started_at"])
+                    if rr["first_started_at"] is not None
+                    else None,
+                    "error_code": str(rr["error_code"])
+                    if rr["error_code"] is not None
+                    else None,
+                    "current_attempt": {
+                        "attempt": cur_attempt_num,
+                        "root_span_id": root_sp["span_id"] if root_sp is not None else None,
+                        "spans": cur_spans,
+                    },
+                    "superseded_attempts": superseded_out,
+                }
+            )
+        return {
+            "thread_id": str(task["thread_id"]),
+            "task_id": str(task["id"]),
+            "status": str(task["status"]),
+            "runs": runs_out,
+        }
 
     @staticmethod
     def _pin_task_delegates(
@@ -1390,11 +1719,13 @@ class Store:
                 run_rubric = rubric
                 has_run_rubric = True
 
+            queued_now = time.time()
             db.execute(
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort, mode,
-                       question_id, answered_interrupt_id, rubric, has_rubric, requests_logged
-                   ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, 'normal', %s, %s, %s, %s, TRUE)""",
+                       question_id, answered_interrupt_id, rubric, has_rubric, requests_logged,
+                       trace_id, queued_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, 'normal', %s, %s, %s, %s, TRUE, %s, %s)""",
                 (
                     run,
                     task["id"],
@@ -1407,6 +1738,8 @@ class Store:
                     answered_interrupt_id,
                     run_rubric,
                     has_run_rubric,
+                    run_trace_id(run),
+                    queued_now,
                 ),
             )
             db.execute(
@@ -1489,11 +1822,13 @@ class Store:
             (task_id,),
         )
         run_id = uid()
+        queued_now = time.time()
         db.execute(
             """INSERT INTO runs (
-                   id, task, ws, author, request_id, input, state, reasoning_effort, mode, requests_logged
-               ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', NULL, 'channel', TRUE)""",
-            (run_id, task_id, ws, author_id, request_id, prompt),
+                   id, task, ws, author, request_id, input, state, reasoning_effort, mode,
+                   requests_logged, trace_id, queued_at
+               ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', NULL, 'channel', TRUE, %s, %s)""",
+            (run_id, task_id, ws, author_id, request_id, prompt, run_trace_id(run_id), queued_now),
         )
         db.execute(
             "INSERT INTO messages (task, run, role, text) VALUES (%s, %s, 'user', %s)",
@@ -1652,13 +1987,28 @@ class Store:
                 if prior_busy is not None:
                     return ("retry", None)
                 if row["state"] == "running" and int(row["attempts"] or 0) >= 3:
+                    exhausted_lease = str(row["lease"]) if row.get("lease") else None
                     db.execute(
                         """UPDATE runs
                            SET state = 'failed', error_code = 'run_attempts_exhausted',
+                               committed_lease = COALESCE(%s, committed_lease),
                                lease = NULL, lease_until = NULL
                            WHERE id = %s""",
-                        (row["id"],),
+                        (exhausted_lease, row["id"]),
                     )
+                    if _table_exists_in_current_schema(db, "trace_spans"):
+                        db.execute(
+                            """UPDATE trace_spans
+                               SET status = 'error',
+                                   error_code = COALESCE(error_code, 'run_attempts_exhausted'),
+                                   ended_at = COALESCE(ended_at, %s),
+                                   duration_ms = COALESCE(
+                                       duration_ms,
+                                       GREATEST(0, ROUND((%s - started_at) * 1000)::integer)
+                                   )
+                               WHERE run = %s AND status = 'running'""",
+                            (now, now, row["id"]),
+                        )
                     self._clear_consumed_mcp_interrupt(db, str(row["task"]), str(row["id"]))
                     self._publish_outcome(db, dict(row), "failed", "run_attempts_exhausted")
                     self.promote_next_deferred_channel_event(db, str(row["task"]))
@@ -1680,18 +2030,96 @@ class Store:
         )
         record(db, row["id"], "started", {"reclaimed": row["state"] == "running"})
         lease = uid()
+        trace_id = str(row.get("trace_id") or run_trace_id(str(row["id"])))
         updated = db.execute(
             """UPDATE runs
                SET state = 'running',
                    lease = %s,
                    lease_until = %s,
                    attempts = COALESCE(attempts, 0) + 1,
-                   first_started_at = COALESCE(first_started_at, %s)
+                   first_started_at = COALESCE(first_started_at, %s),
+                   trace_id = COALESCE(trace_id, %s)
                WHERE id = %s
                RETURNING attempts, first_started_at""",
-            (lease, now + 120, now, row["id"]),
+            (lease, now + 120, now, trace_id, row["id"]),
         ).fetchone()
         assert updated is not None
+        attempt_num = int(updated["attempts"])
+        r_span_id = root_run_span_id(str(row["id"]), lease)
+        if _table_exists_in_current_schema(db, "trace_spans"):
+            if prev_expired_lease or attempt_num > 1:
+                db.execute(
+                    """UPDATE trace_spans
+                       SET status = 'superseded',
+                           ended_at = COALESCE(ended_at, %s),
+                           duration_ms = COALESCE(
+                               duration_ms,
+                               GREATEST(0, ROUND((%s - started_at) * 1000)::integer)
+                           )
+                       WHERE run = %s AND lease != %s AND status != 'superseded'""",
+                    (now, now, row["id"], lease),
+                )
+            span_cache = (
+                db.database.provisioned_table_months["trace_spans"]
+                if db.database is not None
+                else None
+            )
+            ensure_table_partitions_on_conn(db, "trace_spans", (now,), cache=span_cache)
+            db.execute(
+                """INSERT INTO trace_spans (
+                       created, span_id, trace_id, parent_span_id, task, run, ws,
+                       attempt, lease, operation, stage, name, status, started_at,
+                       has_payload, attributes
+                   ) VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, 'invoke_agent', 'run', %s, 'running', %s, FALSE, %s)
+                   ON CONFLICT (created, span_id) DO NOTHING""",
+                (
+                    now,
+                    r_span_id,
+                    trace_id,
+                    row["task"],
+                    row["id"],
+                    row["ws"],
+                    attempt_num,
+                    lease,
+                    f"invoke_agent {row.get('agent_id') or 'router'}",
+                    now,
+                    jsonb(
+                        {
+                            "gen_ai.operation.name": "invoke_agent",
+                            "gen_ai.agent.id": row.get("agent_id"),
+                            "gen_ai.request.model": row.get("model"),
+                            "agentos.run.mode": row.get("mode") or "normal",
+                            "agentos.run.attempt": attempt_num,
+                        }
+                    ),
+                ),
+            )
+            if (prev_expired_lease or attempt_num > 1) and _table_exists_in_current_schema(
+                db, "observability_secrets"
+            ):
+                sec_row = db.execute(
+                    "SELECT fernet_key FROM observability_secrets WHERE id = 1"
+                ).fetchone()
+                if sec_row is not None and sec_row["fernet_key"] and db.database is not None:
+                    chan = live_notify_channel(db.database.schema)
+                    tok = encrypt_live_frame(
+                        bytes(sec_row["fernet_key"]),
+                        {
+                            "schema": db.database.schema,
+                            "kind": "attempt_reset",
+                            "ws": str(row["ws"]),
+                            "task": str(row["task"]),
+                            "thread_id": str(row.get("thread_id") or ""),
+                            "run": str(row["id"]),
+                            "trace_id": trace_id,
+                            "attempt": attempt_num,
+                            "lease": lease,
+                            "root_span_id": r_span_id,
+                            "ts": now,
+                        },
+                    )
+                    if len(tok) <= 7600:
+                        db.execute("SELECT pg_notify(%s, %s)", (chan, tok))
         if prev_expired_lease and prev_expired_lease != lease and row.get("thread_id"):
             Store._prune_lease_branch_if_unreferenced(
                 db, str(row["task"]), str(row["thread_id"]), prev_expired_lease
@@ -1800,6 +2228,8 @@ class Store:
                 "route_prompt": pending_route["input"] if pending_route else None,
                 "declined_mcp_server": str(decline["server"]) if decline else None,
                 "lease": lease,
+                "trace_id": trace_id,
+                "root_span_id": r_span_id,
                 "tools": list(tools_raw)
                 if isinstance(tools_raw, list)
                 else json.loads(str(tools_raw)),
@@ -2023,20 +2453,24 @@ class Store:
         failed_checkpoint_ref: Row | None = None,
         rubric_summary: Row | None = None,
     ) -> None:
-        def _finish_step() -> str | None:
+        def _finish_step() -> tuple[str | None, dict[str, Any] | None]:
             with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
                 accepted, orig_lease_until = self._lock_and_check_lease(db, run)
                 if not accepted or orig_lease_until is None:
-                    return None
+                    return None, None
                 old_cp = db.execute(
                     "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s",
                     (run["task"],),
                 ).fetchone()
+                winning_lease = str(run["lease"])
+                trace_id_val = str(run.get("trace_id") or run_trace_id(str(run["id"])))
                 changed = db.execute(
                     """UPDATE runs
                        SET state = %s,
                            error_code = %s,
                            failed_checkpoint_ref = %s,
+                           committed_lease = %s,
+                           trace_id = COALESCE(trace_id, %s),
                            lease = NULL,
                            lease_until = NULL
                        WHERE id = %s AND lease = %s AND state = 'running'""",
@@ -2046,12 +2480,105 @@ class Store:
                         jsonb(failed_checkpoint_ref)
                         if (state == "failed" and failed_checkpoint_ref is not None)
                         else None,
+                        winning_lease,
+                        trace_id_val,
                         run["id"],
                         run["lease"],
                     ),
                 ).rowcount
                 if not changed:
-                    return None
+                    return None, None
+
+                finish_now = time.time()
+                r_span_id = str(run.get("root_span_id") or root_run_span_id(str(run["id"]), winning_lease))
+                root_status = (
+                    "ok"
+                    if state in ("completed", "awaiting_children")
+                    else ("interrupted" if state == "waiting" else "error")
+                )
+                root_err = redact_text(text)[:240] if state == "failed" else None
+                root_otlp: dict[str, Any] | None = None
+                if _table_exists_in_current_schema(db, "trace_spans"):
+                    root_row = db.execute(
+                        """UPDATE trace_spans
+                           SET status = %s,
+                               error_code = %s,
+                               ended_at = %s,
+                               duration_ms = GREATEST(0, ROUND((%s - started_at) * 1000)::integer),
+                               attributes = attributes || %s
+                           WHERE run = %s AND span_id = %s
+                           RETURNING started_at, name, attributes""",
+                        (
+                            root_status,
+                            root_err,
+                            finish_now,
+                            finish_now,
+                            jsonb({"agentos.run.terminal_state": state}),
+                            run["id"],
+                            r_span_id,
+                        ),
+                    ).fetchone()
+                    if root_row is not None:
+                        root_otlp = {
+                            "trace_id": trace_id_val,
+                            "span_id": r_span_id,
+                            "name": str(root_row["name"]),
+                            "started_at": float(root_row["started_at"]),
+                            "ended_at": finish_now,
+                            "status": root_status,
+                            "error_code": root_err,
+                            "attributes": dict(root_row["attributes"])
+                            if isinstance(root_row["attributes"], dict)
+                            else {},
+                        }
+                    else:
+                        ensure_table_partitions_on_conn(
+                            db,
+                            "trace_spans",
+                            (finish_now,),
+                            cache=self.db.provisioned_table_months["trace_spans"],
+                        )
+                        attempt_val = max(1, int(run.get("attempts") or 1))
+                        root_name = f"invoke_agent {run.get('agent_id') or 'agent'}"
+                        root_attrs = {
+                            "gen_ai.operation.name": "invoke_agent",
+                            "gen_ai.agent.id": run.get("agent_id"),
+                            "agentos.run.terminal_state": state,
+                        }
+                        db.execute(
+                            """INSERT INTO trace_spans (
+                                   created, span_id, trace_id, parent_span_id, task, run, ws,
+                                   attempt, lease, operation, stage, name, status, error_code,
+                                   started_at, ended_at, duration_ms, has_payload, attributes
+                               ) VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, 'invoke_agent', 'run', %s, %s, %s, %s, %s, 0, FALSE, %s)
+                               ON CONFLICT (created, span_id) DO NOTHING""",
+                            (
+                                finish_now,
+                                r_span_id,
+                                trace_id_val,
+                                run["task"],
+                                run["id"],
+                                run.get("ws") or "workspace",
+                                attempt_val,
+                                winning_lease,
+                                root_name,
+                                root_status,
+                                root_err,
+                                finish_now,
+                                finish_now,
+                                jsonb(root_attrs),
+                            ),
+                        )
+                        root_otlp = {
+                            "trace_id": trace_id_val,
+                            "span_id": r_span_id,
+                            "name": root_name,
+                            "started_at": finish_now,
+                            "ended_at": finish_now,
+                            "status": root_status,
+                            "error_code": root_err,
+                            "attributes": root_attrs,
+                        }
 
                 waiting_qid: str | None = None
                 waiting_opts: list[str] | None = None
@@ -2185,14 +2712,53 @@ class Store:
                         failed_lease = str(run["lease"])
                         if not self._lease_is_referenced(db, str(run["task"]), failed_lease):
                             obsolete_tid = f"{thread_id_val}:{failed_lease}"
+                if root_otlp is not None:
+                    root_otlp["thread_id"] = str(thread_id_val or "")
                 if time.time() >= orig_lease_until:
                     raise _ExpiredRunLeaseError
-                return obsolete_tid
-            return None
+                return obsolete_tid, root_otlp
+            return None, None
 
-        obsolete_branch = run_with_db_retry(_finish_step)
+        obsolete_branch, finalized_root = run_with_db_retry(_finish_step)
         if obsolete_branch:
             self.prune_checkpoint_branch(obsolete_branch)
+        if finalized_root is not None:
+            emit_otlp_span(
+                trace_id=str(finalized_root["trace_id"]),
+                span_id=str(finalized_root["span_id"]),
+                parent_span_id=None,
+                name=str(finalized_root["name"]),
+                started_at=float(finalized_root["started_at"]),
+                ended_at=float(finalized_root["ended_at"]),
+                status=str(finalized_root["status"]),
+                error_code=finalized_root["error_code"],
+                attributes=finalized_root["attributes"],
+            )
+            emit_otlp_log(
+                event_name=f"agentos.run.{state}",
+                severity="ERROR" if state == "failed" else "INFO",
+                body={"run": str(run["id"]), "state": state, "error": finalized_root["error_code"]},
+                attributes={"gen_ai.operation.name": "invoke_agent", "agentos.task": str(run["task"])},
+                trace_id=str(finalized_root["trace_id"]),
+                span_id=str(finalized_root["span_id"]),
+                timestamp=float(finalized_root["ended_at"]),
+            )
+            self.notify_live_trace(
+                {
+                    "kind": "run_end",
+                    "ws": str(run.get("ws") or "workspace"),
+                    "task": str(run["task"]),
+                    "thread_id": str(finalized_root.get("thread_id") or run.get("thread_id") or ""),
+                    "run": str(run["id"]),
+                    "trace_id": str(finalized_root["trace_id"]),
+                    "attempt": max(1, int(run.get("attempts") or 1)),
+                    "lease": str(run.get("lease") or ""),
+                    "span_id": str(finalized_root["span_id"]),
+                    "status": str(finalized_root["status"]),
+                    "state": state,
+                    "ts": float(finalized_root["ended_at"]),
+                }
+            )
 
     @staticmethod
     def _lease_is_referenced(db: TxConn, task_id: str, lease_id: str) -> bool:
@@ -2485,8 +3051,9 @@ class Store:
             db.execute(
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort,
-                       mode, rubric, has_rubric, resumed_from_run, requests_logged
-                   ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, 'rerun', %s, %s, %s, TRUE)""",
+                       mode, rubric, has_rubric, resumed_from_run, requests_logged,
+                       trace_id, queued_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, 'rerun', %s, %s, %s, TRUE, %s, %s)""",
                 (
                     new_run,
                     task_id,
@@ -2498,6 +3065,8 @@ class Store:
                     latest_rubric,
                     latest_has_rubric,
                     latest["id"],
+                    run_trace_id(new_run),
+                    now,
                 ),
             )
             pending_route = db.execute(
@@ -2550,6 +3119,206 @@ class Store:
                 (task_id,),
             )
             return one(db, "SELECT * FROM tasks WHERE id = %s", (task_id,))
+
+    def record_trace_span(
+        self,
+        run: Row,
+        *,
+        span_id: str,
+        parent_span_id: str | None,
+        operation: str,
+        stage: str,
+        name: str,
+        status: str,
+        started_at: float,
+        ended_at: float | None = None,
+        duration_ms: int | None = None,
+        error_code: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Persist a redacted GenAI trace span (and optional short-TTL payload) fenced by active lease."""
+        run_id = str(run["id"])
+        task_id = str(run["task"])
+        ws_id = str(run.get("ws") or "workspace")
+        attempt_num = max(1, int(run.get("attempts") or 1))
+        lease_id = str(run.get("lease") or "unleased")
+        trace_id = str(run.get("trace_id") or run_trace_id(run_id))
+
+        clean_name = redact_text(name)[:240]
+        clean_err = redact_text(error_code)[:240] if error_code else None
+        clean_attrs = redact_value(dict(attributes or {}))
+        assert isinstance(clean_attrs, dict)
+
+        has_payload = payload is not None and any(
+            payload.get(k) is not None
+            for k in ("input_delta", "reasoning_content", "content", "tool_args", "tool_result")
+        )
+        prior_msg_cnt = 0
+        in_delta_val: Any = None
+        reasoning_val: str | None = None
+        content_val: str | None = None
+        t_args_val: Any = None
+        t_res_val: Any = None
+        truncated_flag = False
+        if has_payload and payload is not None:
+            prior_msg_cnt = max(0, int(payload.get("prior_message_count") or 0))
+            truncated_flag = bool(payload.get("truncated", False))
+            if payload.get("input_delta") is not None:
+                in_delta_val, t1 = truncate_redacted_json(payload["input_delta"])
+                truncated_flag = truncated_flag or t1
+            if payload.get("reasoning_content") is not None:
+                reasoning_val, t2 = truncate_redacted_text(str(payload["reasoning_content"]))
+                truncated_flag = truncated_flag or t2
+            if payload.get("content") is not None:
+                content_val, t3 = truncate_redacted_text(str(payload["content"]))
+                truncated_flag = truncated_flag or t3
+            if payload.get("tool_args") is not None:
+                t_args_val, t4 = truncate_redacted_json(payload["tool_args"])
+                truncated_flag = truncated_flag or t4
+            if payload.get("tool_result") is not None:
+                t_res_val, t5 = truncate_redacted_json(payload["tool_result"])
+                truncated_flag = truncated_flag or t5
+
+        end_ts = ended_at if ended_at is not None else time.time()
+        dur_ms = (
+            duration_ms
+            if duration_ms is not None
+            else max(0, round((end_ts - started_at) * 1000))
+        )
+
+        def _write_span() -> str:
+            with self.connection(True) as db:
+                if not _table_exists_in_current_schema(db, "trace_spans"):
+                    return "superseded"
+                accepted, lease_until = self._lock_and_check_lease(db, run)
+                eff_status = (
+                    status
+                    if (accepted and lease_until is not None and time.time() < lease_until)
+                    else "superseded"
+                )
+                ensure_table_partitions_on_conn(
+                    db,
+                    "trace_spans",
+                    (started_at,),
+                    cache=self.db.provisioned_table_months["trace_spans"],
+                )
+                db.execute(
+                    """INSERT INTO trace_spans (
+                           created, span_id, trace_id, parent_span_id, task, run, ws,
+                           attempt, lease, operation, stage, name, status, error_code,
+                           started_at, ended_at, duration_ms, has_payload, attributes
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (created, span_id) DO UPDATE SET
+                           status = EXCLUDED.status,
+                           error_code = EXCLUDED.error_code,
+                           ended_at = EXCLUDED.ended_at,
+                           duration_ms = EXCLUDED.duration_ms,
+                           has_payload = EXCLUDED.has_payload,
+                           attributes = EXCLUDED.attributes""",
+                    (
+                        started_at,
+                        span_id,
+                        trace_id,
+                        parent_span_id,
+                        task_id,
+                        run_id,
+                        ws_id,
+                        attempt_num,
+                        lease_id,
+                        operation,
+                        stage,
+                        clean_name,
+                        eff_status,
+                        clean_err,
+                        started_at,
+                        end_ts,
+                        dur_ms,
+                        has_payload,
+                        jsonb(clean_attrs),
+                    ),
+                )
+                if has_payload:
+                    ensure_table_partitions_on_conn(
+                        db,
+                        "trace_payloads",
+                        (started_at,),
+                        cache=self.db.provisioned_table_months["trace_payloads"],
+                    )
+                    db.execute(
+                        """INSERT INTO trace_payloads (
+                               created, span_id, run, attempt, lease, prior_message_count,
+                               input_delta, reasoning_content, content, tool_args, tool_result, truncated
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                           ON CONFLICT (created, span_id) DO UPDATE SET
+                               input_delta = EXCLUDED.input_delta,
+                               reasoning_content = EXCLUDED.reasoning_content,
+                               content = EXCLUDED.content,
+                               tool_args = EXCLUDED.tool_args,
+                               tool_result = EXCLUDED.tool_result,
+                               truncated = EXCLUDED.truncated""",
+                        (
+                            started_at,
+                            span_id,
+                            run_id,
+                            attempt_num,
+                            lease_id,
+                            prior_msg_cnt,
+                            jsonb(in_delta_val) if in_delta_val is not None else None,
+                            reasoning_val,
+                            content_val,
+                            jsonb(t_args_val) if t_args_val is not None else None,
+                            jsonb(t_res_val) if t_res_val is not None else None,
+                            truncated_flag,
+                        ),
+                    )
+                if eff_status != "superseded" and (
+                    lease_until is None or time.time() >= lease_until
+                ):
+                    eff_status = "superseded"
+                    db.execute(
+                        "UPDATE trace_spans SET status = 'superseded' WHERE created = %s AND span_id = %s",
+                        (started_at, span_id),
+                    )
+                return eff_status
+
+        committed_status = run_with_db_retry(_write_span)
+        emit_otlp_span(
+            trace_id=trace_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            name=clean_name,
+            started_at=started_at,
+            ended_at=end_ts,
+            status=committed_status,
+            error_code=clean_err,
+            attributes={
+                "gen_ai.operation.name": operation,
+                "agentos.stage": stage,
+                "agentos.attempt": attempt_num,
+                **clean_attrs,
+            },
+        )
+        if committed_status != "superseded" and has_payload:
+            log_body: dict[str, Any] = {"operation": operation, "stage": stage, "status": committed_status}
+            if reasoning_val:
+                log_body["reasoning_content"] = reasoning_val
+            if content_val:
+                log_body["content"] = content_val
+            if t_args_val is not None:
+                log_body["tool_args"] = t_args_val
+            if t_res_val is not None:
+                log_body["tool_result"] = t_res_val
+            emit_otlp_log(
+                event_name=f"gen_ai.{operation}",
+                severity="ERROR" if committed_status == "error" else "INFO",
+                body=log_body,
+                attributes={"agentos.run": run_id, "agentos.task": task_id},
+                trace_id=trace_id,
+                span_id=span_id,
+                timestamp=end_ts,
+            )
+        return committed_status != "superseded"
 
     def trace(self, run: Row, kind: str, data: Row) -> None:
         with self.connection(True) as db:
@@ -3245,3 +4014,102 @@ class Store:
                 if children
                 else own_usage,
             }
+
+    def upsert_worker_heartbeat(
+        self,
+        *,
+        worker_id: str,
+        instance: str,
+        hostname: str,
+        pid: int,
+        managed: bool,
+        state: str,
+        active_run: str | None,
+        started_at: float,
+        now: float | None = None,
+    ) -> None:
+        ts = now if now is not None else time.time()
+        norm_state = state if state in ("idle", "busy", "draining") else "idle"
+
+        def _upsert() -> None:
+            with self.connection(True) as db:
+                if not _table_exists_in_current_schema(db, "worker_heartbeats"):
+                    return
+                db.execute(
+                    """INSERT INTO worker_heartbeats (
+                           worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (worker_id, instance) DO UPDATE SET
+                           hostname = EXCLUDED.hostname,
+                           pid = EXCLUDED.pid,
+                           managed = EXCLUDED.managed,
+                           state = EXCLUDED.state,
+                           active_run = EXCLUDED.active_run,
+                           last_seen = EXCLUDED.last_seen""",
+                    (
+                        worker_id[:180],
+                        instance[:180],
+                        hostname[:240],
+                        int(pid),
+                        bool(managed),
+                        norm_state,
+                        active_run,
+                        float(started_at),
+                        float(ts),
+                    ),
+                )
+
+        run_with_db_retry(_upsert)
+
+    def delete_worker_heartbeat(self, *, worker_id: str, instance: str) -> None:
+        def _delete() -> None:
+            with self.connection(True) as db:
+                if not _table_exists_in_current_schema(db, "worker_heartbeats"):
+                    return
+                db.execute(
+                    "DELETE FROM worker_heartbeats WHERE worker_id = %s AND instance = %s",
+                    (worker_id, instance),
+                )
+
+        run_with_db_retry(_delete)
+
+    def run_observability_housekeeping(self, *, now: float | None = None) -> dict[str, Any]:
+        """Prune >24h dead worker_heartbeats rows and detach expired monthly trace/event partitions."""
+        ts = now if now is not None else time.time()
+
+        def _prune_heartbeats() -> int:
+            with self.connection(True) as db:
+                if not _table_exists_in_current_schema(db, "worker_heartbeats"):
+                    return 0
+                cur = db.execute(
+                    "DELETE FROM worker_heartbeats WHERE last_seen < %s",
+                    (ts - 86400.0,),
+                )
+                return int(cur.rowcount or 0)
+
+        deleted_hb = run_with_db_retry(_prune_heartbeats)
+        trace_pruned = self.db.prune_trace_partitions(now=ts)
+        ev_pruned = self.db.prune_run_events_partitions(now=ts)
+        if (
+            deleted_hb > 0
+            or trace_pruned["trace_spans"]
+            or trace_pruned["trace_payloads"]
+            or ev_pruned
+        ):
+            emit_otlp_log(
+                event_name="agentos.housekeeping.completed",
+                severity="INFO",
+                body="Observability housekeeping pruned expired state",
+                attributes={
+                    "pruned_heartbeats": deleted_hb,
+                    "pruned_trace_spans": len(trace_pruned["trace_spans"]),
+                    "pruned_trace_payloads": len(trace_pruned["trace_payloads"]),
+                    "pruned_run_events": len(ev_pruned),
+                },
+                timestamp=ts,
+            )
+        return {
+            "pruned_heartbeats": deleted_hb,
+            **trace_pruned,
+            "run_events": ev_pruned,
+        }

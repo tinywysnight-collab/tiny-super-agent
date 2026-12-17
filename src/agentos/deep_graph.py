@@ -43,11 +43,19 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
-from .deep_model import BusinessToolError, RunBudget, wire_tokens
+from .deep_model import BusinessToolError, FatalRunError, RunBudget, wire_tokens
 from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import RecoverableToolError
 from .skill_backend import OperationIndex, operation_slug
 from .store import Row
+from .telemetry import (
+    RunTelemetry,
+    SpanContext,
+    bind_span_context,
+    current_span_context,
+    extract_virtual_fs_attributes,
+    new_span_id,
+)
 
 LAZY_MCP_THRESHOLD = 8
 TOOL_RESULT_EVICT_TOKENS = 4000
@@ -263,6 +271,267 @@ class BudgetNoticeMiddleware(AgentMiddleware[Any, Any, Any]):
         else:
             return await handler(request)
         return await handler(request.override(messages=[*request.messages[:-1], updated]))
+
+
+class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Record hierarchical `execute_tool` and `SubAgent` `invoke_agent` spans with `ContextVar` isolation."""
+
+    def __init__(
+        self,
+        telemetry: RunTelemetry,
+        *,
+        stage: str,
+        wire_to_logical: dict[str, tuple[str, str | None]],
+        subagent_map: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        self.telemetry = telemetry
+        self.stage = stage
+        self.wire_to_logical = wire_to_logical
+        self.subagent_map = subagent_map or {}
+
+    def _resolve_parent_span_id(self, request: ToolCallRequest) -> str:
+        call_id = str(request.tool_call.get("id") or "")
+        messages = request.state.get("messages", ()) if isinstance(request.state, dict) else ()
+        owning_msg: AIMessage | None = None
+        if call_id:
+            owning_msg = next(
+                (
+                    m
+                    for m in reversed(messages)
+                    if isinstance(m, AIMessage)
+                    and any(c.get("id") == call_id for c in m.tool_calls)
+                ),
+                None,
+            )
+        if owning_msg is None:
+            owning_msg = next(
+                (m for m in reversed(messages) if isinstance(m, AIMessage)),
+                None,
+            )
+        msg_id = owning_msg.id if owning_msg is not None else None
+        from_turn = self.telemetry.turn_span_for_message(msg_id)
+        if from_turn is not None:
+            return from_turn
+        ctx = current_span_context()
+        if ctx is not None:
+            return ctx.span_id
+        return self.telemetry.root_span_id
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        raw_name = str(request.tool_call.get("name") or "tool")
+        call_id = str(request.tool_call.get("id") or "")
+        raw_args = request.tool_call.get("args")
+        args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+        parent_span_id = self._resolve_parent_span_id(request)
+        logical_name, mcp_server_name = self.wire_to_logical.get(raw_name, (raw_name, None))
+        tool_span_id = new_span_id()
+        started_at = time.time()
+
+        self.telemetry.schedule_live(
+            "tool_start",
+            span_id=tool_span_id,
+            parent_span_id=parent_span_id,
+            stage=self.stage,
+            tool=logical_name,
+            call_id=call_id,
+        )
+
+        if raw_name == "task":
+            sub_type = str(args.get("subagent_type") or "general-purpose")
+            sub_agent_id, sub_display = self.subagent_map.get(sub_type, (sub_type, sub_type))
+            sub_stage = f"sub:{sub_agent_id}"
+            sub_span_id = new_span_id()
+            sub_ctx = SpanContext(
+                trace_id=self.telemetry.trace_id,
+                span_id=sub_span_id,
+                run_id=str(self.telemetry.run["id"]),
+                task_id=str(self.telemetry.run["task"]),
+                ws=str(self.telemetry.run.get("ws") or "workspace"),
+                attempt=self.telemetry.attempt,
+                lease=self.telemetry.lease,
+                stage_scope=sub_stage,
+            )
+            status = "ok"
+            err_code: str | None = None
+            sub_result_text: str | None = None
+            try:
+                with bind_span_context(sub_ctx):
+                    result = await handler(request)
+                if isinstance(result, ToolMessage):
+                    status = "error"
+                    err_code = "subagent_error"
+                    sub_result_text = str(result.content)
+                elif isinstance(result, Command) and isinstance(result.update, dict):
+                    msgs_out = result.update.get("messages")
+                    if isinstance(msgs_out, (list, tuple)) and msgs_out:
+                        last_m = msgs_out[-1]
+                        if isinstance(last_m, ToolMessage):
+                            sub_result_text = str(last_m.content)
+                            if last_m.status == "error":
+                                status = "error"
+                                err_code = "subagent_error"
+                return result
+            except FatalRunError as exc:
+                status = "superseded" if exc.code == "superseded" else "error"
+                err_code = None if exc.code == "superseded" else exc.code
+                raise
+            except GraphBubbleUp:
+                status = "interrupted"
+                err_code = None
+                raise
+            except Exception as exc:
+                status = "error"
+                err_code = str(getattr(exc, "code", None) or type(exc).__name__)
+                raise
+            finally:
+                end_ts = time.time()
+                dur_ms = max(0, round((end_ts - started_at) * 1000))
+                await asyncio.to_thread(
+                    self.telemetry.store.record_trace_span,
+                    self.telemetry.run,
+                    span_id=sub_span_id,
+                    parent_span_id=tool_span_id,
+                    operation="invoke_agent",
+                    stage=sub_stage,
+                    name=f"invoke_agent {sub_display}",
+                    status=status,
+                    error_code=err_code,
+                    started_at=started_at,
+                    ended_at=end_ts,
+                    duration_ms=dur_ms,
+                    attributes={
+                        "gen_ai.operation.name": "invoke_agent",
+                        "gen_ai.agent.id": sub_agent_id,
+                        "gen_ai.agent.name": sub_display,
+                        "agentos.subagent.type": sub_type,
+                    },
+                    payload={
+                        "content": sub_result_text,
+                        "tool_args": args,
+                    },
+                )
+                await asyncio.to_thread(
+                    self.telemetry.store.record_trace_span,
+                    self.telemetry.run,
+                    span_id=tool_span_id,
+                    parent_span_id=parent_span_id,
+                    operation="execute_tool",
+                    stage=self.stage,
+                    name="task",
+                    status=status,
+                    error_code=err_code,
+                    started_at=started_at,
+                    ended_at=end_ts,
+                    duration_ms=dur_ms,
+                    attributes={
+                        "gen_ai.tool.name": "task",
+                        "gen_ai.tool.call.id": call_id or None,
+                        "agentos.tool.framework": True,
+                        "agentos.subagent.type": sub_type,
+                        "agentos.subagent.id": sub_agent_id,
+                    },
+                    payload={
+                        "tool_args": args,
+                        "tool_result": sub_result_text,
+                    },
+                )
+                self.telemetry.schedule_live(
+                    "tool_end",
+                    span_id=tool_span_id,
+                    parent_span_id=parent_span_id,
+                    stage=self.stage,
+                    tool="task",
+                    call_id=call_id,
+                    status=status,
+                )
+                await self.telemetry.flush_live()
+
+        status = "ok"
+        err_code = None
+        result_text: str | None = None
+        try:
+            result = await handler(request)
+            if isinstance(result, ToolMessage):
+                result_text = str(result.content)
+                if result.status == "error":
+                    status = "error"
+                    try:
+                        parsed_err = json.loads(result_text)
+                        if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                            err_code = str(parsed_err["error"])
+                    except ValueError:
+                        pass
+                    if err_code is None:
+                        err_code = "tool_error"
+            elif isinstance(result, Command):
+                result_text = "command_update"
+            else:
+                result_text = (
+                    result
+                    if isinstance(result, str)
+                    else json.dumps(result, ensure_ascii=False, default=str)
+                )
+            return result
+        except FatalRunError as exc:
+            status = "superseded" if exc.code == "superseded" else "error"
+            err_code = None if exc.code == "superseded" else exc.code
+            raise
+        except GraphBubbleUp:
+            status = "interrupted"
+            err_code = None
+            raise
+        except Exception as exc:
+            status = "error"
+            err_code = str(getattr(exc, "code", None) or type(exc).__name__)
+            raise
+        finally:
+            end_ts = time.time()
+            dur_ms = max(0, round((end_ts - started_at) * 1000))
+            attrs: dict[str, Any] = {
+                "gen_ai.tool.name": logical_name,
+                "gen_ai.tool.call.id": call_id or None,
+                "agentos.tool.wire_name": raw_name,
+                "agentos.tool.framework": bool(
+                    raw_name in _FRAMEWORK_TOOLS or raw_name == "ask_user"
+                ),
+            }
+            if mcp_server_name:
+                attrs["agentos.mcp.server"] = mcp_server_name
+            if raw_name in _FILE_TOOLS:
+                attrs.update(extract_virtual_fs_attributes(raw_name, args, result_text))
+            await asyncio.to_thread(
+                self.telemetry.store.record_trace_span,
+                self.telemetry.run,
+                span_id=tool_span_id,
+                parent_span_id=parent_span_id,
+                operation="execute_tool",
+                stage=self.stage,
+                name=logical_name,
+                status=status,
+                error_code=err_code,
+                started_at=started_at,
+                ended_at=end_ts,
+                duration_ms=dur_ms,
+                attributes=attrs,
+                payload={
+                    "tool_args": args,
+                    "tool_result": result_text,
+                },
+            )
+            self.telemetry.schedule_live(
+                "tool_end",
+                span_id=tool_span_id,
+                parent_span_id=parent_span_id,
+                stage=self.stage,
+                tool=logical_name,
+                call_id=call_id,
+                status=status,
+            )
+            await self.telemetry.flush_live()
 
 
 class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
@@ -597,6 +866,7 @@ def build_graph(
     tool_receipts_loader: Callable[[], list[Row]] | None = None,
     on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None,
     completed_calls: set[tuple[str, str]] | None = None,
+    telemetry: RunTelemetry | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     routes: dict[str, BackendProtocol] = dict(extra_routes or {})
     tools, permissions, sources, deferred_mcp = configure_agent_scope(
@@ -636,9 +906,31 @@ def build_graph(
     backend: BackendProtocol = (
         CompositeBackend(default=StateBackend(), routes=routes) if routes else StateBackend()
     )
+    wire_to_logical: dict[str, tuple[str, str | None]] = {}
+    for tool_id, tool_def in plugins.items():
+        disp = str(tool_def.get("remote_name") or tool_def.get("name") or tool_id)
+        srv_disp = str(tool_def["server_name"]) if tool_def.get("server_name") else None
+        wire_to_logical[wire_name(tool_id)] = (disp, srv_disp)
+        wire_to_logical[tool_id] = (disp, srv_disp)
+    subagent_map: dict[str, tuple[str, str]] = {
+        "general-purpose": ("general-purpose", "general-purpose"),
+        **{spec.subagent_name: (spec.agent_id, spec.display_name) for spec in (specialists or ())},
+    }
     budget_notice = BudgetNoticeMiddleware(budget)
     conv = conversation or ConversationMiddleware(())
     middleware: list[AgentMiddleware[Any, Any, Any]] = [
+        *(
+            [
+                TelemetryToolMiddleware(
+                    telemetry,
+                    stage="agent",
+                    wire_to_logical=wire_to_logical,
+                    subagent_map=subagent_map,
+                )
+            ]
+            if telemetry is not None
+            else []
+        ),
         MeteredFilesystemMiddleware(backend, framework_receipt, saved_result),
         conv,
         TodoListMiddleware(),
@@ -701,13 +993,27 @@ def build_graph(
             )
             return {"files": files}
 
+        grader_mw: list[AgentMiddleware[Any, Any, Any]] = [
+            *(
+                [
+                    TelemetryToolMiddleware(
+                        telemetry,
+                        stage="grader",
+                        wire_to_logical=wire_to_logical,
+                    )
+                ]
+                if telemetry is not None
+                else []
+            ),
+            budget_notice,
+        ]
         middleware.append(
             RubricMiddleware(
                 model=grader_model,
                 system_prompt=GRADER_SYSTEM_PROMPT + _GRADER_FS_HINT,
                 max_iterations=2,
                 tools=readonly_fs_tools,
-                grader_middleware=[budget_notice],
+                grader_middleware=grader_mw,
                 grader_state_schema=FilesystemState,
                 build_grader_state=build_grader_state,
                 on_evaluation=on_rubric_evaluation,
@@ -715,6 +1021,18 @@ def build_graph(
         )
 
     gp_middleware: list[AgentMiddleware[Any, Any, Any]] = [
+        *(
+            [
+                TelemetryToolMiddleware(
+                    telemetry,
+                    stage="sub:general-purpose",
+                    wire_to_logical=wire_to_logical,
+                    subagent_map=subagent_map,
+                )
+            ]
+            if telemetry is not None
+            else []
+        ),
         MeteredFilesystemMiddleware(backend, framework_receipt, saved_result),
         conv,
         TodoListMiddleware(),
@@ -738,6 +1056,18 @@ def build_graph(
     ]
     for spec, sub_tools, sub_perms, sub_sources, sub_deferred in prepared_specialists:
         sub_mw: list[AgentMiddleware[Any, Any, Any]] = [
+            *(
+                [
+                    TelemetryToolMiddleware(
+                        telemetry,
+                        stage=f"sub:{spec.agent_id}",
+                        wire_to_logical=wire_to_logical,
+                        subagent_map=subagent_map,
+                    )
+                ]
+                if telemetry is not None
+                else []
+            ),
             MeteredFilesystemMiddleware(backend, framework_receipt, saved_result),
             conv,
             TodoListMiddleware(),

@@ -101,8 +101,15 @@ CREATE TABLE IF NOT EXISTS runs (
     failed_checkpoint_ref JSONB,
     resumed_from_run TEXT REFERENCES runs(id),
     requests_logged BOOLEAN NOT NULL DEFAULT TRUE,
+    trace_id TEXT,
+    committed_lease TEXT,
+    queued_at DOUBLE PRECISION,
     UNIQUE (author, request_id)
 );
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS trace_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS committed_lease TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS queued_at DOUBLE PRECISION;
 
 CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
@@ -214,8 +221,19 @@ CREATE TABLE IF NOT EXISTS version_reasoning_policy (
 CREATE TABLE IF NOT EXISTS model_cooldowns (
     scope TEXT PRIMARY KEY,
     reason TEXT NOT NULL,
-    until DOUBLE PRECISION NOT NULL
+    until DOUBLE PRECISION NOT NULL,
+    ws TEXT,
+    revision BIGINT,
+    connection_id TEXT,
+    connection_name TEXT,
+    model TEXT
 );
+
+ALTER TABLE model_cooldowns ADD COLUMN IF NOT EXISTS ws TEXT;
+ALTER TABLE model_cooldowns ADD COLUMN IF NOT EXISTS revision BIGINT;
+ALTER TABLE model_cooldowns ADD COLUMN IF NOT EXISTS connection_id TEXT;
+ALTER TABLE model_cooldowns ADD COLUMN IF NOT EXISTS connection_name TEXT;
+ALTER TABLE model_cooldowns ADD COLUMN IF NOT EXISTS model TEXT;
 
 CREATE TABLE IF NOT EXISTS tool_calls (
     seq BIGSERIAL PRIMARY KEY,
@@ -613,3 +631,68 @@ CREATE TABLE IF NOT EXISTS pending_tool_writes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_tool_writes_task ON pending_tool_writes (task);
+
+CREATE TABLE IF NOT EXISTS observability_secrets (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    fernet_key BYTEA NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    managed BOOLEAN NOT NULL DEFAULT FALSE,
+    state TEXT NOT NULL,
+    active_run TEXT,
+    started_at DOUBLE PRECISION NOT NULL,
+    last_seen DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (worker_id, instance)
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_last_seen ON worker_heartbeats (last_seen);
+
+CREATE TABLE IF NOT EXISTS trace_spans (
+    created DOUBLE PRECISION NOT NULL,
+    span_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    attempt INTEGER NOT NULL DEFAULT 1,
+    lease TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    started_at DOUBLE PRECISION NOT NULL,
+    ended_at DOUBLE PRECISION,
+    duration_ms INTEGER,
+    has_payload BOOLEAN NOT NULL DEFAULT FALSE,
+    attributes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (created, span_id)
+) PARTITION BY RANGE (created);
+
+CREATE INDEX IF NOT EXISTS idx_trace_spans_run_started ON trace_spans (run, started_at);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_task_started ON trace_spans (task, started_at);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_id ON trace_spans (trace_id);
+
+CREATE TABLE IF NOT EXISTS trace_payloads (
+    created DOUBLE PRECISION NOT NULL,
+    span_id TEXT NOT NULL,
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    lease TEXT NOT NULL,
+    prior_message_count INTEGER NOT NULL DEFAULT 0,
+    input_delta JSONB,
+    reasoning_content TEXT,
+    content TEXT,
+    tool_args JSONB,
+    tool_result JSONB,
+    truncated BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (created, span_id)
+) PARTITION BY RANGE (created);
+
+CREATE INDEX IF NOT EXISTS idx_trace_payloads_run ON trace_payloads (run);

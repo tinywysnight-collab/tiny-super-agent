@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import json
 import secrets
 import time
 from datetime import UTC, datetime
@@ -13,7 +14,13 @@ from urllib.parse import urlencode
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 
 app = FastAPI()
 codes = {}
@@ -56,6 +63,13 @@ def _default_endpoint_state(reply: str = "ok") -> dict[str, object]:
         "reply": reply,
         "body": None,
         "calls": 0,
+        "script": [],
+        "reasoning_chunks": None,
+        "content_chunks": None,
+        "tool_calls": None,
+        "chunk_delay_ms": 0,
+        "usage": None,
+        "retry_after": None,
     }
 
 
@@ -66,34 +80,206 @@ model_control: dict[str, dict[str, object]] = {
 }
 
 
-async def _serve_simulated_chat(slot: str, request: Request) -> JSONResponse:
-    await request.json()
+def _normalize_fixture_tool_calls(raw_calls: object) -> list[dict[str, object]]:
+    if not isinstance(raw_calls, list):
+        return []
+    formatted: list[dict[str, object]] = []
+    for idx, item in enumerate(raw_calls):
+        if not isinstance(item, dict):
+            continue
+        if "function" in item and isinstance(item["function"], dict):
+            fn = item["function"]
+            name = str(fn.get("name") or "")
+            args_raw = fn.get("arguments", "{}")
+            args_str = (
+                json.dumps(args_raw, ensure_ascii=False)
+                if isinstance(args_raw, dict)
+                else str(args_raw)
+            )
+        else:
+            name = str(item.get("name") or "")
+            args_raw = item.get("args", item.get("arguments", {}))
+            args_str = (
+                json.dumps(args_raw, ensure_ascii=False)
+                if isinstance(args_raw, dict)
+                else str(args_raw)
+            )
+        formatted.append(
+            {
+                "id": str(item.get("id") or f"call_fix_{idx + 1}"),
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+    return formatted
+
+
+async def _serve_simulated_chat(slot: str, request: Request) -> Response:
+    req_payload = await request.json()
+    want_stream = bool(isinstance(req_payload, dict) and req_payload.get("stream"))
     cfg = model_control[slot]
     cfg["calls"] = int(cfg.get("calls", 0)) + 1
-    delay_ms = int(cfg.get("delay_ms", 0) or 0)
+    call_num = int(cfg["calls"])
+
+    script_list = cfg.get("script")
+    step: dict[str, object]
+    if isinstance(script_list, list) and script_list:
+        head = script_list[0]
+        if isinstance(head, dict) and head.get("repeat"):
+            step = head
+        else:
+            popped = script_list.pop(0)
+            step = popped if isinstance(popped, dict) else cfg
+    else:
+        step = cfg
+
+    delay_ms = int(step.get("delay_ms", cfg.get("delay_ms", 0)) or 0)
     if delay_ms > 0:
         await asyncio.sleep(delay_ms / 1000.0)
-    status = int(cfg.get("status", 200) or 200)
+    status = int(step.get("status", 200) or 200)
     if status >= 400:
-        err_body = cfg.get("body") or {
+        err_body = step.get("body") or cfg.get("body") or {
             "error": {"message": "insufficient_quota", "type": "insufficient_quota"}
         }
-        return JSONResponse(err_body, status_code=status)
-    reply_text = str(cfg.get("reply", "ok"))
-    call_num = int(cfg["calls"])
+        headers: dict[str, str] = {}
+        retry_after = step.get("retry_after", cfg.get("retry_after"))
+        if retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        return JSONResponse(err_body, status_code=status, headers=headers)
+
+    r_chunks_raw = step.get("reasoning_chunks")
+    r_chunks = (
+        [str(x) for x in r_chunks_raw]
+        if isinstance(r_chunks_raw, list)
+        else ([str(step["reasoning_content"])] if step.get("reasoning_content") else [])
+    )
+    c_chunks_raw = step.get("content_chunks")
+    if isinstance(c_chunks_raw, list):
+        c_chunks = [str(x) for x in c_chunks_raw]
+    elif "reply" in step and step["reply"] is not None:
+        c_chunks = [str(step["reply"])]
+    elif step is not cfg and step.get("tool_calls"):
+        c_chunks = []
+    else:
+        c_chunks = [str(cfg.get("reply", "ok"))]
+
+    t_calls = _normalize_fixture_tool_calls(step.get("tool_calls"))
+    finish_reason = str(
+        step.get("finish_reason") or ("tool_calls" if t_calls else "stop")
+    )
+    usage_obj = (
+        dict(step["usage"])
+        if isinstance(step.get("usage"), dict)
+        else {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32}
+    )
+    chunk_delay_ms = int(step.get("chunk_delay_ms", 0) or 0)
+    use_sse = want_stream and bool(
+        step.get("stream")
+        or isinstance(r_chunks_raw, list)
+        or isinstance(c_chunks_raw, list)
+        or chunk_delay_ms > 0
+    )
+    model_id = str(step.get("model") or f"glm-{slot}")
+    cmpl_id = f"chatcmpl-{slot}-{call_num}"
+
+    if use_sse:
+        async def _sse_gen():
+            def _evt(obj: dict[str, object]) -> bytes:
+                return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
+
+            yield _evt(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+            )
+            for piece in r_chunks:
+                if chunk_delay_ms > 0:
+                    await asyncio.sleep(chunk_delay_ms / 1000.0)
+                if piece:
+                    yield _evt(
+                        {
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "model": model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"reasoning_content": piece},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+            for piece in c_chunks:
+                if chunk_delay_ms > 0:
+                    await asyncio.sleep(chunk_delay_ms / 1000.0)
+                if piece:
+                    yield _evt(
+                        {
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "model": model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": piece},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+            if t_calls:
+                stream_calls = [
+                    {"index": idx, **tc} for idx, tc in enumerate(t_calls)
+                ]
+                yield _evt(
+                    {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"tool_calls": stream_calls},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+            yield _evt(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "usage": usage_obj,
+                }
+            )
+            yield b"data: [DONE]\n\n"
+
+        return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+
+    msg_obj: dict[str, object] = {"role": "assistant", "content": "".join(c_chunks)}
+    if r_chunks:
+        msg_obj["reasoning_content"] = "".join(r_chunks)
+    if t_calls:
+        msg_obj["tool_calls"] = t_calls
     return JSONResponse(
         {
-            "id": f"chatcmpl-{slot}-{call_num}",
+            "id": cmpl_id,
             "object": "chat.completion",
-            "model": f"glm-{slot}",
+            "model": model_id,
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": reply_text},
-                    "finish_reason": "stop",
+                    "message": msg_obj,
+                    "finish_reason": finish_reason,
                 }
             ],
-            "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+            "usage": usage_obj,
         }
     )
 
@@ -118,24 +304,52 @@ async def set_fixture_model_state(request: Request) -> dict[str, object]:
         if isinstance(data.get(slot), dict):
             patch = data[slot]
             target = model_control[slot]
-            for key in ("status", "delay_ms", "reply", "body"):
+            for key in (
+                "status",
+                "delay_ms",
+                "reply",
+                "body",
+                "reasoning_chunks",
+                "content_chunks",
+                "tool_calls",
+                "chunk_delay_ms",
+                "usage",
+                "retry_after",
+            ):
                 if key in patch:
                     target[key] = patch[key]
+            if "script" in patch:
+                target["script"] = list(patch["script"]) if isinstance(patch["script"], list) else []
             if "calls" in patch:
                 target["calls"] = int(patch["calls"])
-    for key in ("status", "delay_ms", "reply", "body"):
+    for key in (
+        "status",
+        "delay_ms",
+        "reply",
+        "body",
+        "reasoning_chunks",
+        "content_chunks",
+        "tool_calls",
+        "chunk_delay_ms",
+        "usage",
+        "retry_after",
+    ):
         if key in data:
             model_control["default"][key] = data[key]
+    if "script" in data:
+        model_control["default"]["script"] = (
+            list(data["script"]) if isinstance(data["script"], list) else []
+        )
     return get_fixture_model_state()
 
 
 @app.post("/v1/primary/chat/completions")
-async def primary_chat_completions(request: Request) -> JSONResponse:
+async def primary_chat_completions(request: Request) -> Response:
     return await _serve_simulated_chat("primary", request)
 
 
 @app.post("/v1/fallback/chat/completions")
-async def fallback_chat_completions(request: Request) -> JSONResponse:
+async def fallback_chat_completions(request: Request) -> Response:
     return await _serve_simulated_chat("fallback", request)
 
 
@@ -144,7 +358,7 @@ def install_default_model_route() -> None:
         return
 
     @app.post("/v1/chat/completions")
-    async def default_chat_completions(request: Request) -> JSONResponse:
+    async def default_chat_completions(request: Request) -> Response:
         return await _serve_simulated_chat("default", request)
 
 
@@ -442,6 +656,9 @@ def reset():
     channel_control.update(
         {"auth_tokens": {"pat-demo-valid"}, "force_status": None, "retry_after": None, "page_size": 100}
     )
+    model_control["default"] = _default_endpoint_state("ok")
+    model_control["primary"] = _default_endpoint_state("ok")
+    model_control["fallback"] = _default_endpoint_state("served by fallback")
     prefixes.update(east="E-", west="W-")
     permissions.update({17: {"alice"}, 18: {"alice", "bob", "sam"}})
     for number in titles:

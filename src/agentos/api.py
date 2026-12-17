@@ -12,6 +12,7 @@ from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
+from .observability_api import mount_observability_routes
 from .plugin_api import mount_plugin_routes
 from .rollouts import Rollouts
 from .skills import mount_skills
@@ -138,6 +139,7 @@ def create_app(store: Store) -> FastAPI:
     mount_mcp_routes(app, store, auth)
     mount_skills(app, store, auth)
     model_connections.mount(app, store, auth)
+    mount_observability_routes(app, store, auth, permissions)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:
@@ -236,6 +238,10 @@ def create_app(store: Store) -> FastAPI:
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.thread(user, thread)
+
+    @app.get("/api/threads/{thread}/traces")
+    def thread_traces(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
+        return store.thread_traces(user, thread)
 
     @app.post("/api/threads/{thread}/members")
     def invite_member(thread: str, body: Invitation, user: Annotated[Row, Depends(auth)]) -> Row:

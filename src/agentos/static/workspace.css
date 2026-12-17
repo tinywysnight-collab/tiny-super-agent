@@ -1696,7 +1696,7 @@ td a:hover {
 }
 .message-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .reply-preview:not(.full-reply) { max-height: 4.5em; overflow: hidden; }
-.reply-disclosure, #jump-log {
+.reply-disclosure, #jump-log, #jump-trace {
   display: inline;
   background: transparent;
   color: var(--color-primary-strong);
@@ -1708,13 +1708,13 @@ td a:hover {
   font-weight: 600;
 }
 .reply-disclosure { font-size: 14px; }
-#jump-log, .reply-disclosure:hover:not(:disabled), .reply-disclosure:focus-visible {
+#jump-log, #jump-trace, .reply-disclosure:hover:not(:disabled), .reply-disclosure:focus-visible {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-.reply-disclosure:hover:not(:disabled), #jump-log:hover:not(:disabled) { background: transparent; }
+.reply-disclosure:hover:not(:disabled), #jump-log:hover:not(:disabled), #jump-trace:hover:not(:disabled) { background: transparent; }
 @media (max-width: 640px) {
-  #jump-log { min-height: 44px; }
+  #jump-log, #jump-trace { min-height: 44px; }
 }
 
 #messages article { margin-block: 14px; }
@@ -2227,4 +2227,248 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
 .scope-warn {
   background: #fdecea;
   color: #b71c1c;
+}
+
+/* Observability & Turn Trace Inspector */
+.observability-page .obs-refresh-btn {
+  background: var(--color-surface-alt);
+  color: var(--color-primary-strong);
+  border: 1px solid var(--control-blue-stroke);
+}
+.obs-metrics-grid {
+  font-variant-numeric: tabular-nums;
+}
+.obs-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.obs-worker-idle,
+.obs-channel-ok,
+.obs-trace-ok {
+  color: var(--color-success);
+  background: var(--color-success-bg);
+}
+.obs-worker-busy,
+.obs-trace-running,
+.trace-anomaly-info {
+  color: var(--color-info);
+  background: var(--color-info-bg);
+}
+.obs-worker-draining,
+.obs-trace-interrupted,
+.trace-anomaly-warn {
+  color: var(--color-warning);
+  background: var(--color-warning-bg);
+}
+.obs-worker-stale,
+.obs-channel-error,
+.obs-trace-error {
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
+}
+.obs-channel-disabled,
+.obs-trace-superseded {
+  color: #4a4a4a;
+  background: #eeeeee;
+}
+.obs-private-run {
+  color: var(--color-text-muted);
+  font-size: 13px;
+}
+.obs-repo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.obs-error-inline {
+  display: block;
+  color: var(--color-danger);
+  margin-top: 4px;
+}
+.trace-inspector > summary small {
+  margin-inline-start: 6px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--color-surface-alt);
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.trace-run-card {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-line);
+  min-width: 0;
+}
+.trace-run-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.trace-run-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.trace-run-header h3 small {
+  font-weight: 400;
+}
+.trace-id-badge {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--color-canvas);
+  border: 1px solid var(--color-line);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+.trace-superseded-toggle {
+  margin-inline-start: auto;
+  font-size: 12px;
+  padding: 3px 10px;
+}
+.trace-waterfall {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.trace-span-row {
+  padding: 10px 12px;
+  margin-inline-start: calc(var(--trace-depth, 0) * 14px);
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-canvas);
+  min-width: 0;
+}
+.trace-span-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+}
+.trace-stage-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  color: var(--color-text-muted);
+}
+.trace-span-name {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.trace-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-line);
+  overflow: hidden;
+  margin: 6px 0;
+}
+.trace-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-primary-strong);
+}
+.trace-bar-error {
+  background: var(--color-danger);
+}
+.trace-bar-interrupted {
+  background: #8a5300;
+}
+.trace-bar-superseded {
+  background: var(--color-line-strong);
+}
+.trace-span-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.trace-span-metrics b {
+  color: var(--color-text);
+}
+.trace-span-payload {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+}
+.trace-span-payload > summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-primary-strong);
+}
+.trace-payload-block {
+  margin-top: 8px;
+}
+.trace-payload-block strong {
+  display: block;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  margin-bottom: 4px;
+}
+.trace-payload-block pre,
+.trace-reasoning-box,
+.trace-live-content {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  background: var(--color-canvas);
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.trace-pruned-note,
+.trace-empty-note {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+.trace-live-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--control-blue-stroke);
+  border-radius: 8px;
+  background: var(--color-surface-alt);
+}
+.trace-live-header,
+.trace-live-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.trace-superseded-list {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-line);
+}
+.trace-superseded-block h4 {
+  margin: 6px 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+@media (max-width: 640px) {
+  .trace-span-row {
+    margin-inline-start: calc(var(--trace-depth, 0) * 6px);
+  }
 }

@@ -11,6 +11,7 @@ import httpx
 
 from .model_stream import StreamFailure
 from .store import Row, Store
+from .telemetry import emit_otlp_log
 
 MAX_ATTEMPTS = 3
 RETRY_SECONDS = 30.0
@@ -102,19 +103,59 @@ def binding_scope(run: Row, url: str, key: str | None) -> str:
     return hashlib.sha256(json.dumps([run["ws"], ident]).encode()).hexdigest()
 
 
-def open_cooldown(store: Store, scope: str, exc: Exception) -> str | None:
+def open_cooldown(
+    store: Store,
+    scope: str,
+    exc: Exception,
+    *,
+    run: Row | None = None,
+) -> str | None:
     kind, code, _ = classify(exc, False)
     if kind != "quota":
         return None
-    until = time.time() + min(86400.0, max(300.0, _retry_after(exc)))
+    now = time.time()
+    until = now + min(86400.0, max(300.0, _retry_after(exc)))
+    ws = str(run["ws"]) if run and run.get("ws") else None
+    revision = int(run["revision"]) if run and run.get("revision") is not None else None
+    conn_id = (
+        str(run["connection_id"])
+        if run and run.get("connection_id")
+        else ("environment" if run is not None else None)
+    )
+    conn_name = (
+        str(run["connection_name"])
+        if run and run.get("connection_name")
+        else ("Environment default" if run is not None else None)
+    )
+    model_name = str(run["model"]) if run and run.get("model") else None
     with store.connection(True) as db:
         db.execute(
-            """INSERT INTO model_cooldowns (scope, reason, until) VALUES (%s, %s, %s)
+            """INSERT INTO model_cooldowns (
+                   scope, reason, until, ws, revision, connection_id, connection_name, model
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (scope) DO UPDATE
-               SET reason = EXCLUDED.reason, until = EXCLUDED.until
+               SET reason = EXCLUDED.reason,
+                   until = EXCLUDED.until,
+                   ws = COALESCE(EXCLUDED.ws, model_cooldowns.ws),
+                   revision = COALESCE(EXCLUDED.revision, model_cooldowns.revision),
+                   connection_id = COALESCE(EXCLUDED.connection_id, model_cooldowns.connection_id),
+                   connection_name = COALESCE(EXCLUDED.connection_name, model_cooldowns.connection_name),
+                   model = COALESCE(EXCLUDED.model, model_cooldowns.model)
                WHERE EXCLUDED.until > model_cooldowns.until""",
-            (scope, code, until),
+            (scope, code, until, ws, revision, conn_id, conn_name, model_name),
         )
+    emit_otlp_log(
+        event_name="agentos.model.cooldown",
+        severity="WARN",
+        body={
+            "reason": code,
+            "until": until,
+            "workspace": ws,
+            "connection_id": conn_id,
+            "connection_name": conn_name,
+            "model": model_name,
+        },
+    )
     return code
 
 
