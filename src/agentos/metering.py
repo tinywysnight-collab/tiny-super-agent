@@ -43,6 +43,7 @@ def measure(
     channel_scope: tuple[bool, tuple[str, ...]] | None = None,
     task: str | None = None,
     include_children: bool = False,
+    exclude_ingest: bool = False,
 ) -> Usage:
     if (workspace_member is None) == (task is None):
         raise ValueError("Exactly one usage scope is required")
@@ -101,6 +102,9 @@ def measure(
     else:
         scope = "r.task = %s"
         args = (task,)
+
+    if exclude_ingest:
+        scope = f"({scope}) AND r.mode <> 'channel_ingest'"
 
     rows = db.execute(
         f"""WITH scoped_runs AS (SELECT r.id FROM runs r WHERE {scope}),

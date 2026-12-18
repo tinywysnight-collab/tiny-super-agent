@@ -17,6 +17,7 @@ from .plugin_api import mount_plugin_routes
 from .rollouts import Rollouts
 from .skills import mount_skills
 from .store import TOOL_NAMES, Problem, Row, Store
+from .trace_explorer import mount_trace_explorer
 from .workspace_events import WorkspaceEvents
 
 Locale = Literal["en", "zh-CN"]
@@ -140,6 +141,7 @@ def create_app(store: Store) -> FastAPI:
     mount_skills(app, store, auth)
     model_connections.mount(app, store, auth)
     mount_observability_routes(app, store, auth, permissions)
+    mount_trace_explorer(app, store, auth)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:

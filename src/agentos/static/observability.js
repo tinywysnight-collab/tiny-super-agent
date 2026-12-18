@@ -31,7 +31,7 @@ function traceStatusPill(status, t, esc) {
   return `<span class="obs-pill obs-trace-${esc(cls)}" data-span-status="${esc(cls)}">${esc(t(keyMap[cls]))}</span>`;
 }
 
-export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText }) {
+export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, explorer }) {
   const q = state?.queue || {};
   const w = state?.workers || { items: [] };
   const cooldowns = state?.cooldowns || [];
@@ -102,6 +102,7 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText }
     <p class="settings-intro">${esc(t("observabilityIntro"))}</p>
     ${admin ? "" : `<p class="read-only-note">${esc(t("readOnlyNotice"))}</p>`}
 
+    ${explorer}
     <h2 class="connection-list-title">${esc(t("obsQueueSection"))}</h2>
     <div class="metrics obs-metrics-grid" data-obs-queue>
       ${metricCard(t("obsQueuedRuns"), fmt(q.queued ?? 0), 'data-obs-gauge="queued"')}
@@ -436,11 +437,16 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
   return blocks.join("");
 }
 
+export function traceRunStatus(state, taskStatus, latest) {
+  return state === "waiting" && (!latest || taskStatus !== "waiting") ? "teWaited" : state;
+}
+
 export function traceInspector({
   detail,
   traceData,
   liveRuns,
   showSuperseded,
+  linkedRun,
   openSet,
   t,
   esc,
@@ -480,9 +486,9 @@ export function traceInspector({
                   )
                   .join("")}</div>`
               : "";
-          return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}">
+          return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}"${r.trace_id === linkedRun ? ' data-linked-run tabindex="-1"' : ""}>
             <div class="trace-run-header">
-              <h3>Run ${idx + 1} <small>${esc(t(r.state))} · ${esc(attText)}</small></h3>
+              <h3>Run ${idx + 1} <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
               <code class="trace-id-badge" title="W3C Trace ID">${esc(r.trace_id)}</code>
               ${supToggle}
             </div>
@@ -498,7 +504,9 @@ export function traceInspector({
     : `<p class="trace-empty-note">${esc(t("traceNoRuns"))}</p>`;
 
   return `<details class="diagnostic trace-inspector" id="turn-trace-inspector"${drawerOpen}>
-    <summary>${esc(t("turnTraceInspector"))} <small>${esc(totalSpans)}</small></summary>
+    <summary>${esc(t("turnTraceInspector"))} <small>${esc(totalSpans)}</small>
+      ${traceData?.status ? `<small>${esc(t("teTask"))} · ${esc(t(traceData.status))}</small>` : ""}</summary>
+    ${linkedRun ? `<a href="#observability" class="te-back">← ${esc(t("teBack"))}</a>` : ""}
     <div id="live-trace-stream">${liveHtml}</div>
     <div class="trace-runs-container">${runsHtml}</div>
   </details>`;

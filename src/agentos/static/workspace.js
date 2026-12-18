@@ -1,10 +1,11 @@
-import { copy } from "./strings.js?v=5c16af2053bd";
+import { createTraceExplorer } from "./trace_explorer.js?v=d6a02cd74a1a";
+import { copy } from "./strings.js?v=e872d351aa0f";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
-import { observabilityPage, renderLiveTraceBanner, traceInspector } from "./observability.js?v=c50565e5a22f";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=b67217d1fb80";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -499,7 +500,8 @@ function suggestions() {
 }
 
 const t = (key) => (copy[locale] || copy.en)[key] || key;
-const path = () => location.hash.slice(1) || "router";
+const path = () => location.hash.slice(1).split("?")[0] || "router";
+const linkedRun = () => new URLSearchParams(location.hash.split("?")[1]).get("trace");
 const $ = (selector) => root.querySelector(selector);
 function inviteConfirmation() {
   return lastInvitee ? t("invited").replace("{name}", () => lastInvitee) : "";
@@ -565,6 +567,8 @@ const usd = (n) =>
         maximumFractionDigits: 6,
         minimumFractionDigits: 2,
       }).format(n);
+const traceExplorer = createTraceExplorer({api, t, esc, fmt, usd, traceRunStatus});
+
 function requestCount(count, complete) {
   return !complete && !count ? "—" : fmt(count);
 }
@@ -1375,7 +1379,7 @@ function body() {
     return routerBody(a);
   }
   if (view === "observability")
-    return observabilityPage({ state: observabilityState, admin: user.admin, t, esc, icon, fmt, errorText });
+    return observabilityPage({ state: observabilityState, admin: user.admin, t, esc, icon, fmt, errorText, explorer: traceExplorer.render() });
   if (view === "channels") return channelPage({ state: channelState, agents, admin: user.admin, t, esc, icon });
   if (view === "skills") return skillPage(skillReleases, user.admin, t, esc, icon);
   if (view === "models") return modelPage(catalog, user.admin, t, esc, icon);
@@ -1518,6 +1522,7 @@ function body() {
         traceData: threadTraces,
         liveRuns: liveTracesByTask.get(d.id),
         showSuperseded: showSupersededRuns,
+        linkedRun: linkedRun(),
         openSet: traceOpenByThread.get(d.thread_id),
         t,
         esc,
@@ -1634,6 +1639,8 @@ function draw() {
     .join("");
   const inspector = current === "router" ? renderPanel() : "";
   const sameView = root.dataset.view === path();
+  const traceInput = sameView && document.activeElement?.id === "trace-search" ? document.activeElement : null;
+  const traceScroll = sameView ? $("#trace-explorer")?.closest("main")?.scrollTop : 0;
   const phonePanel = sameView && $(".frame")?.dataset.phonePanel;
   const replyChoicesById = new Map(sameView
     ? [...root.querySelectorAll("[data-manual-expanded]")].map(body => [body.id, body.dataset.manualExpanded])
@@ -1724,6 +1731,11 @@ function draw() {
       form.elements.auth.dispatchEvent(new Event("change", {bubbles: true}));
       if (activeField) form.elements.namedItem(activeField)?.focus({preventScroll: true});
     }
+  }
+  if (traceScroll) $("main").scrollTop = traceScroll;
+  if (traceInput && $("#trace-search")) {
+    $("#trace-search").focus({preventScroll:true});
+    $("#trace-search").setSelectionRange(traceInput.selectionStart, traceInput.selectionEnd);
   }
   $("#skill-upload")?.append(notice);
   startProgressClock();
@@ -1953,6 +1965,7 @@ async function load() {
       p === "plugins" ? api("plugins") : null,
       p === "channels" ? api("channels") : null,
       p === "observability" ? api("observability") : null,
+      p === "observability" ? traceExplorer.refresh() : null,
     ]);
     if (n !== revision || p !== path() || !user) return;
     skillReleases = skills;
@@ -1967,7 +1980,15 @@ async function load() {
     detail = dd;
     threadTraces = trData;
     if (dd && !inFlight(dd.status)) liveTracesByTask.delete(dd.id);
+    const targetRun = linkedRun();
+    if (dd && trData?.runs.some(run => run.trace_id === targetRun))
+      rememberTraceOpenState(dd.thread_id, "turn-trace-inspector", true);
     draw();
+    if (dd && targetRun) {
+      const card = $("[data-linked-run]");
+      card?.focus({preventScroll:true});
+      card?.scrollIntoView({block:"start"});
+    }
   } finally {
     if (n === revision) {
       loading = false;
@@ -2003,6 +2024,7 @@ root.addEventListener("beforeinput", ({ target }) => {
   }
 });
 root.addEventListener("input", (e) => {
+  if (e.target.id === "trace-search") traceExplorer.input(e.target.value);
   if (e.target.matches(".pending-question-reply input") && root.dataset.view === path() && detail) {
     drafts.set(pendingQuestionKey(detail.thread_id, e.target.form.dataset.questionId), e.target.value);
   }
@@ -2098,6 +2120,7 @@ for (const type of ["dragover", "dragleave", "drop"]) {
 }
 
 root.addEventListener("change", async (e) => {
+  if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   if (e.target.matches("#definition [name=reasoning_enabled]")) {
     e.target.form.elements.reasoning_effort.disabled = !e.target.checked;
     return;
@@ -2139,6 +2162,7 @@ root.addEventListener("change", async (e) => {
   }
 });
 root.addEventListener("click", async (e) => {
+  if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   const phoneControl = e.target.closest(".phone-control");
   if (phoneControl) {
     const opening = phoneControl.getAttribute("aria-expanded") !== "true";
@@ -2650,6 +2674,7 @@ async function answerPendingQuestion(form, choice) {
 }
 root.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (e.target.id === "trace-filters") return traceExplorer.handle(e);
   if (e.target.matches(".pending-question-reply")) {
     await answerPendingQuestion(e.target, e.submitter?.value);
     return;
@@ -2924,16 +2949,17 @@ async function refreshShared() {
       return;
     }
     if (p === "observability") {
-      const [latestAgents, rows, latestObs] = await Promise.all([
+      const [latestAgents, rows, latestObs, tracesChanged] = await Promise.all([
         api("agents"),
         api("tasks"),
         api("observability"),
+        traceExplorer.refresh(),
       ]);
       if (!user || n !== revision || p !== path()) return;
       if (
         JSON.stringify(latestAgents) === JSON.stringify(agents) &&
         JSON.stringify(rows) === JSON.stringify(tasks) &&
-        JSON.stringify(latestObs) === JSON.stringify(observabilityState)
+        !tracesChanged && JSON.stringify(latestObs) === JSON.stringify(observabilityState)
       )
         return;
       agents = latestAgents;
@@ -2996,6 +3022,7 @@ async function refreshShared() {
   }
 }
 function endSession() {
+  traceExplorer.reset();
   discovery = {};
   mcpServers = [];
   channelState = { channels: [] };

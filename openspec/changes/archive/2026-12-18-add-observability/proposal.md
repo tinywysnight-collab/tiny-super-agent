@@ -18,7 +18,7 @@ AgentOS runs multi-turn Deep Agents workflows—combining extended reasoning (`r
 - `observability`: Hierarchical OTel `gen_ai.*` span and short-TTL incremental payload storage in UTC monthly PostgreSQL partitions, cross-chunk streaming secret redaction, schema-isolated AEAD-encrypted `pg_notify` WebSocket live trace streaming, lease-takeover attempt reconciliation, interactive in-thread Turn Trace Inspector UI, universal `worker_heartbeats` liveness tracking, read-only `#observability` live health dashboard, authenticated Prometheus/OpenMetrics `GET /metrics` endpoint, and dual-file (`traces.jsonl` + `logs.jsonl`) OTLP JSONL export.
 
 ### Modified Capabilities
-- `workspace-branding`: Add localized **Observability** (`Observability` / `可观测性`) to the **Platform** sidebar navigation group and localize Turn Trace Inspector and Observability status views in English and Simplified Chinese.
+- `workspace-branding`: Add **Observability** in English and Simplified Chinese to the **Platform** sidebar navigation group and localize Turn Trace Inspector and Observability status views in English and Simplified Chinese.
 - `workspace-access`: Enforce live session and thread-level authorization on `GET /api/threads/{thread}/traces` and every outbound WebSocket live trace frame (purging queued frames on sign-out or YAML revocation), grant all workspace members read-only access to `#observability` / `GET /api/observability` (filtering Channel rows by `AGENTOS_CHANNEL_MAP` and hiding private `active_run` IDs from non-admins), and require `AGENTOS_METRICS_TOKEN` bearer auth or an `admin` session on `GET /metrics`.
 
 ## Impact

@@ -84,6 +84,16 @@ Every Run receives a stable 32-hex W3C `trace_id` and records an OpenTelemetry-a
 
 In **Platform → Observability** (`#observability`), all signed-in workspace members can inspect live queue depth (`queued`, `running`, `awaiting_children`, active `waiting` tasks, `oldest_queued_seconds`, and `uncertain` pending external writes), registered standalone and managed Worker heartbeats (`idle`, `busy`, `draining` on `SIGTERM`, `stale` after `45s`, pruned after `24h`), active workspace `model_cooldowns`, authorized `event_channels` sync lag, and 24-hour trace volume. Active Run links on busy Workers are disclosed only to workspace administrators who also hold current access to that thread.
 
+To investigate a run, open **Platform → Observability → Traces**. Search by title, Agent, model, task ID, thread ID, exact run ID or trace ID. Filter by current task status and run time. Each page shows up to ten distinct tasks, ordered by newest matching run. Expand a task title to see all its runs from first to last. Searching by trace ID opens the task and marks the match. Click a run to open it in the conversation's Turn trace inspector or copy its full trace ID with the adjacent button. Only conversations you can currently access are included, even for administrators.
+
+Use the checkboxes to select 2–20 distinct tasks across pages or searches and click **Compare tasks**. Each task has one checkbox. Its row and comparison column cover all its own conversation runs, including nested model work in the same run. If a run asks for clarification and the next run completes the task, the task shows **Completed**. The earlier run records **Waited for reply**. Separately stored child tasks have their own rows. Filters only narrow the list.
+
+- Model turns count recorded chat spans in the current or committed attempt. Execution time adds the root span durations, excluding queue time and gaps between runs.
+- Approximate values (≈) use model receipts and recorded start and end times when spans are unavailable. A dash indicates missing data. Partial token or price totals include only reported values.
+- Tokens, cache usage and estimated USD use the billing ledger. Tool counts and failures use recorded tool calls. Background channel ingestion is excluded. These are recorded charges and calls across the task, independent of the trace attempt shown.
+
+The authenticated endpoints are `GET /api/observability/traces` (optional `q`, `state`, `days` and `before` cursor) and read-only `POST /api/observability/traces/compare` with a JSON `tasks` array of task IDs and `X-Workspace-Request: 1`. They return metadata and summary values without conversation bodies or trace payloads.
+
 Configure trace retention, Prometheus/OpenMetrics scraping (ready for external Prometheus or Kubernetes KEDA autoscalers), and optional rolling OTLP JSONL file export via environment variables:
 
 - `AGENTOS_TRACE_SPAN_RETENTION_DAYS` (default `90`) and `AGENTOS_TRACE_PAYLOAD_RETENTION_DAYS` (default `30`): whole-UTC-month retention windows enforced online via `DETACH PARTITION ... CONCURRENTLY` (skipping months referenced by active tasks or runs).
