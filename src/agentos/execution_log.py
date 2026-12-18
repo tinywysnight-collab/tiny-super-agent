@@ -8,6 +8,7 @@ from typing import Any
 import psycopg
 
 from .db import TxConn, ensure_run_events_partitions_on_conn, jsonb, utc_month_for_timestamp
+from .telemetry import run_trace_id
 
 Data = dict[str, Any]
 
@@ -44,7 +45,7 @@ def record(
 def execution_log(db: TxConn, task: str) -> list[Data]:
     runs: list[Data] = []
     for run in db.execute(
-        "SELECT id, state, requests_logged FROM runs WHERE task = %s ORDER BY seq",
+        "SELECT id, state, requests_logged, trace_id FROM runs WHERE task = %s ORDER BY seq",
         (task,),
     ):
         key = (run["id"],)
@@ -74,6 +75,7 @@ def execution_log(db: TxConn, task: str) -> list[Data]:
         runs.append(
             {
                 "run": run["id"],
+                "trace_id": str(run["trace_id"] or run_trace_id(str(run["id"]))),
                 "state": run["state"],
                 "legacy": legacy,
                 "events": events,

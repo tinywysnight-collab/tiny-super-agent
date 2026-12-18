@@ -3827,3 +3827,117 @@ async def test_pull_comment_and_issue_comment_missing_required_body_backoff_and_
         assert cur == base_ts + 60
         dispatched = [r["input"] for r in db.execute("SELECT input FROM runs WHERE mode='channel'")]
         assert len(dispatched) == 1 and "review inline 701" in dispatched[0]
+
+
+async def test_github_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from mcp_fixture import _iso
+
+    from agentos.channels import ChannelPoller
+
+    now = 1700017000.0
+    monkeypatch.setattr("agentos.channels.poll_clock", lambda: now)
+    monkeypatch.setattr("agentos.channel_api.poll_clock", lambda: now)
+    store = _make_store(tmp_path, monkeypatch)
+    owner = {"id": "owner", "username": "owner", "ws": "workspace"}
+    repo = "demo/billing"
+    with TestClient(create_app(store), headers={"x-workspace-request": "1"}) as api:
+        _login(api, "owner", "owner-pass")
+        api.post("/api/channels", json={
+            "name": "Lifecycle", "agent_id": "general", "trigger_handle": "agent",
+            "events": ["issue_mention", "pr_mention"], "repositories": [repo],
+            "token": "pat-demo-valid", "interval_seconds": 30,
+        }).raise_for_status()
+
+    old = _create_channel_task(store, owner_id="owner", repo=repo, item_number=7)
+    old_issue = _create_channel_task(
+        store, owner_id="owner", repo=repo, item_number=8, item_kind="issue"
+    )
+    activity = {t["id"]: t["last_activity_at"] for t in store.tasks(owner)}
+    # Simulate upgrading a populated pre-lifecycle workspace.
+    with store.connection(True) as db:
+        db.execute("""ALTER TABLE channel_threads DROP COLUMN github_state,
+                      DROP COLUMN github_updated_at, DROP COLUMN github_refresh_after""")
+    store.initialize_schema()
+    store.initialize_schema()
+    created = _iso(now + 1)
+    item = {"number": 9, "title": "Fix", "user": None, "state": "open",
+            "created_at": created, "updated_at": created, "pull_request": {"merged_at": None}}
+    issue = {k: v for k, v in item.items() if k != "pull_request"} | {"number": 10}
+    feed = [item, issue]
+    lookups = []
+    expire = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        path = request.url.path
+        if path.endswith("/issues/8"):
+            return httpx.Response(200, json={
+                "number": 8, "state": "closed", "user": None, "title": "Earlier",
+                "created_at": _iso(now - 12000), "updated_at": _iso(now - 10000),
+            })
+        if path.endswith("/pulls/9"):
+            return httpx.Response(200, json={
+                "number": 9, "state": "closed", "merged": True,
+                "merged_at": item["updated_at"], "updated_at": item["updated_at"],
+            })
+        if path.endswith("/pulls/7"):
+            lookups.append(path)
+            if len(lookups) == 1:
+                return httpx.Response(404)
+            return httpx.Response(200, json={
+                "number": 7, "state": "closed", "merged": True, "body": "@agent review",
+                "merged_at": _iso(now - 9000), "updated_at": _iso(now - 8000),
+            })
+        if expire:
+            with store.connection(True) as db:
+                db.execute("UPDATE event_channels SET lease_until=0")
+        return httpx.Response(200, json=feed if path.endswith("/issues") else [])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        poller = ChannelPoller(store, client)
+
+        async def tick():
+            nonlocal now
+            now += 3600
+            assert await poller.once()
+            return {t["channel_item_number"]: t for t in store.tasks(owner)}
+
+        tasks = await tick()
+        assert tasks[9]["github_state"] == tasks[10]["github_state"] == "open"
+        assert tasks[7]["github_state"] is None
+        assert tasks[8]["github_state"] == "closed"
+        assert tasks[8]["last_activity_at"] == activity[old_issue["id"]]
+        with store.connection(True) as db:
+            db.execute("UPDATE tasks SET status='waiting', question_id='pending' WHERE id=%s",
+                       (tasks[9]["id"],))
+        item.update(state="closed", updated_at=_iso(now))
+        issue.update(state="closed", updated_at=_iso(now))
+        tasks = await tick()
+        assert tasks[9]["github_state"] == tasks[10]["github_state"] == "closed"
+        assert tasks[7]["github_state"] == "merged"
+        assert tasks[7]["id"] == old["id"]
+        assert tasks[7]["last_activity_at"] == activity[old["id"]]
+        item.update(state="open", updated_at=_iso(now))
+        issue.update(state="open", updated_at=_iso(now))
+        tasks = await tick()
+        assert tasks[9]["github_state"] == tasks[10]["github_state"] == "open"
+        # Some feeds omit merge metadata. Resolve closure from a bounded detail read.
+        item.update(state="closed", updated_at=_iso(now), pull_request={})
+        expire = True
+        assert (await tick())[9]["github_state"] == "open"
+        expire = False
+        assert (await tick())[9]["github_state"] == "open"
+        for _ in range(2):
+            assert (await tick())[9]["github_state"] == "merged"
+        item.update(state="open", updated_at=created)
+        assert (await tick())[9]["github_state"] == "merged"
+        assert len(lookups) == 2
+        thread = store.thread(owner, tasks[9]["thread_id"])
+        assert thread["github_state"] == "merged"
+        assert thread["status"] == "waiting" and thread["question_id"] == "pending"
+        assert [m["role"] for m in thread["messages"]] == ["external"] * 4
+        assert len(store.thread(owner, old["thread_id"])["messages"]) == 2
+        assert len(store.thread(owner, old_issue["thread_id"])["messages"]) == 2
+        with store.connection() as db:
+            assert _val(db.execute("SELECT count(*) FROM runs").fetchone()) == 4

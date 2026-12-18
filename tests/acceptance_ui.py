@@ -2287,6 +2287,7 @@ repositories:
             agent_id="general",
         )
         thread_id = db.execute("SELECT thread_id FROM tasks WHERE id=%s", (task_id,)).fetchone()["thread_id"]
+        db.execute("UPDATE channel_threads SET github_state='merged' WHERE task=%s", (task_id,))
 
     # Switch to ordinary member gb2: sees ONLY demo/billing on #channels, read-only, no admin controls
     page.context.clear_cookies()
@@ -2298,9 +2299,21 @@ repositories:
     expect(gb2_card.locator("[data-channel-repos]")).to_contain_text("demo/billing")
     expect(gb2_card.locator("[data-channel-repos]")).not_to_contain_text("demo/payments")
 
+    page.goto("/#tasks")
+    expect(page.locator('[data-task-row] [data-github-state="merged"]').first).to_contain_text("Merged")
+    page.goto("/#router")
+    expect(page.locator('.task-card [data-github-state="merged"]').first).to_contain_text("Merged")
+    expect(page.locator('#conversation-tree [data-github-state="merged"]')).to_contain_text("Merged")
     # Open the Channel thread as gb2: sees external PR card, zero approval buttons, zero Invite button
     page.goto("/#thread/" + thread_id)
     expect(page.locator("#messages article.external")).to_contain_text("demo/billing#17")
+    expect(page.locator('[data-github-state="merged"]').first).to_contain_text("Merged")
+    expect(page.locator('[data-thread-status="completed"]')).to_be_visible()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator('[data-github-state="merged"]').first).to_contain_text("已合并")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
     expect(page.locator("#messages .review-actions")).to_have_count(0)
     expect(page.locator("[data-invite]")).to_have_count(0)
 
@@ -2788,3 +2801,401 @@ def test_trace_explorer_paging_and_refresh(page, store):
     visible_right = table.locator("..").bounding_box()
     cell = table.locator('[data-metric="runs"] td').first.bounding_box()
     assert cell["x"] + cell["width"] <= visible_right["x"] + visible_right["width"]
+
+
+def test_execution_report_and_step_table(page, store):
+    from test_trace_explorer import finish, new, reply
+
+    owner = {"ws": "workspace", "id": "owner"}
+    first = new(store, owner, "PR 17 earlier")
+    older = finish(store, 2, 250, "waiting")
+    reply(store, owner, first)
+    finish(store, 1, 500)
+    new(store, owner, "PR 17 later")
+    finish(store, 1, 700)
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO channel_threads(ws,provider,repo,item_number,item_kind,task,created,github_state)
+               VALUES('workspace','github','demo/billing',17,'pr',%s,0,'merged')""", (first["id"],)
+        )
+        row = db.execute(
+            """SELECT span_id FROM trace_spans WHERE run=%s AND operation='chat'
+               ORDER BY started_at LIMIT 1""", (older["id"],)
+        ).fetchone()
+        db.execute(
+            """UPDATE trace_spans SET duration_ms=125,
+               attributes='{"gen_ai.request.model":"test-max","gen_ai.usage.input_tokens":100,
+               "gen_ai.usage.output_tokens":20,"gen_ai.usage.cache_read_input_tokens":25}'
+               WHERE span_id=%s""", (row["span_id"],)
+        )
+        db.execute(
+            """INSERT INTO trace_spans
+               (created,span_id,trace_id,parent_span_id,task,run,ws,lease,attempt,
+                operation,stage,name,status,started_at)
+               SELECT created,'test-failed-tool',trace_id,span_id,task,run,ws,lease,attempt,
+                      'execute_tool','agent','get_pr_diff','error',started_at+0.01
+               FROM trace_spans WHERE span_id=%s""", (row["span_id"],)
+        )
+    login(page, "observability")
+    checks = page.locator("[data-trace-task]")
+    expect(page.locator('[data-trace-row] [data-github-state="merged"]')).to_contain_text("Merged")
+    checks.nth(1).check()
+    page.locator("#compare-runs").click(timeout=4000)
+    rows = page.locator("#run-report tbody tr")
+    expect(rows).to_have_count(2)
+    expect(rows.first).to_contain_text("Waited for reply")
+    expect(rows.first).to_contain_text("240")
+    checks.first.check()
+    expect(rows).to_have_count(3)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#run-report")).to_contain_text("模型轮数")
+    rows.first.locator("a").click()
+    expect(page).to_have_url(page.url.split("#")[0] + "#thread/" + first["thread_id"] + "?trace=" + older["trace_id"])
+    steps = page.locator("[data-linked-run] .step-report")
+    expect(steps.locator("tbody tr")).to_have_count(2)
+    expect(steps).to_contain_text("125ms")
+    expect(steps).to_contain_text("test-max")
+    expect(steps).to_contain_text("get_pr_diff")
+    expect(steps.locator("tbody tr").first).to_contain_text("1 / 1")
+    expect(steps.locator("tbody tr").last).to_contain_text("—")
+    expect(steps).not_to_contain_text("sensitive-preview")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert steps.evaluate("e => e.scrollWidth > e.clientWidth && e.clientWidth <= 390")
+
+
+def test_watchdog_wait_banner_localized_options_and_ask_user_isolation(page, store, browser):
+    wd_task = enqueue(store, "Enforced Watchdog task")
+    wd_run = store.claim()
+    store.trace(
+        wd_run,
+        "watchdog_child_returned",
+        {"stage": "sub:spec1", "decision_id": "wd_child_1", "reason": "repeat_read"},
+    )
+    store.finish(
+        wd_run,
+        "waiting",
+        "Watchdog paused execution because `repeat_error` persisted after wrap-up guidance.",
+        checkpoint_ref={"lease": wd_run["lease"], "checkpoint_id": "cp-ui-wd"},
+        interrupt_id="intr-ui-wd",
+        question_options=["Continue", "Finish with available evidence"],
+        pending_questions=[
+            {
+                "question_id": "q-ui-wd",
+                "interrupt_id": "intr-ui-wd",
+                "kind": "watchdog",
+                "text": "Watchdog paused execution because `repeat_error` persisted after wrap-up guidance.",
+                "options": ["Continue", "Finish with available evidence"],
+                "option_defs": [
+                    {"value": "Continue", "label_key": "wdOptContinue"},
+                    {"value": "Finish with available evidence", "label_key": "wdOptFinishEvidence"},
+                ],
+                "watchdog": {
+                    "decision_id": "wd_pause_1",
+                    "reason": "repeat_error",
+                    "reasons": ["repeat_error"],
+                    "observed_value": 3,
+                    "threshold": 3,
+                },
+            }
+        ],
+        watchdog_summary={
+            "coverage": "full",
+            "policy_version": "v1",
+            "worker_mode": "enforce",
+            "mode": "enforce",
+            "observed_count": 0,
+            "action_count": 3,
+            "highest_action": "pause",
+            "primary_reason": "repeat_error",
+            "outcome": "waiting",
+            "decision_id": "wd_pause_1",
+            "paused": True,
+            "last_event_at": 1700000000.0,
+        },
+    )
+
+    ask_task = enqueue(store, "Ordinary ask_user task")
+    ask_run = store.claim()
+    store.finish(
+        ask_run,
+        "waiting",
+        "Choose deployment target:",
+        checkpoint_ref={"lease": ask_run["lease"], "checkpoint_id": "cp-ui-ask"},
+        interrupt_id="intr-ui-ask",
+        question_options=["Continue", "Staging only"],
+    )
+
+    login(page, "thread/" + wd_task["thread_id"])
+    # Second window of the same user for live two-window synchronization
+    second_ctx = browser.new_context(base_url=page.url.split("#")[0].rstrip("/"))
+    second_page = second_ctx.new_page()
+    try:
+        login(second_page, "thread/" + wd_task["thread_id"])
+
+        # Diagnostics collapsed by default
+        assert not page.locator("#execution-log").evaluate("el => el.open")
+        assert not page.locator("#turn-trace-inspector").evaluate("el => el.open")
+        assert not page.locator("#calls").evaluate("el => el.open")
+
+        banner = page.locator("[data-watchdog-wait]")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("Watchdog paused")
+        expect(banner).to_contain_text("Repeated tool error")
+        trace_link = banner.locator("[data-watchdog-trace-link]")
+        expect(trace_link).to_be_visible()
+
+        # Type an unsent draft, then switch to zh-CN in place
+        page.locator("#composer").fill("My custom recovery draft")
+        page.locator("#account-toggle").click()
+        page.locator("#locale").select_option("zh-CN")
+        expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+        expect(page.locator("#composer")).to_have_value("My custom recovery draft")
+
+        # Watchdog diagnosis, buttons, and Execution log translate immediately
+        expect(banner).to_contain_text("看门狗已暂停")
+        expect(banner).to_contain_text("重复工具报错")
+        wd_buttons = page.locator("[data-question='q-ui-wd'] button")
+        expect(wd_buttons.nth(0)).to_contain_text("继续尝试")
+        expect(wd_buttons.nth(1)).to_contain_text("基于现有证据收敛回答")
+
+        page.locator("#jump-log").click()
+        expect(page.locator("#execution-log")).to_contain_text("看门狗暂停等待指示")
+        expect(page.locator("#execution-log")).to_contain_text("看门狗提前收回受阻子代理")
+
+        # Verify ordinary ask_user options stay verbatim untranslated even when "Continue" appears!
+        page.goto("/#thread/" + ask_task["thread_id"])
+        ask_buttons = page.locator(".reply-choices button")
+        expect(ask_buttons.nth(0)).to_have_text("Continue")
+        expect(ask_buttons.nth(1)).to_have_text("Staging only")
+
+        # Return to Watchdog thread, verify draft preserved, and submit localized button via keyboard Enter -> sends canonical English!
+        page.goto("/#thread/" + wd_task["thread_id"])
+        expect(page.locator("#composer")).to_have_value("My custom recovery draft")
+        second_btn = page.locator("[data-question='q-ui-wd'] button").nth(1)
+        second_btn.focus()
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/threads/{wd_task['thread_id']}/messages")
+            and r.request.method == "POST"
+        ) as sent_resp:
+            page.keyboard.press("Enter")
+        assert sent_resp.value.status == 200
+        assert sent_resp.value.request.post_data_json["text"] == "Finish with available evidence"
+
+        # Both windows update to show the canonical user instruction and queued status, then completion after Worker restart/claim
+        expect(second_page.locator("#messages article.user")).to_have_count(2)
+        expect(second_page.locator("#messages article.user").nth(1)).to_contain_text(
+            "Finish with available evidence"
+        )
+        resumed_run = store.claim()
+        assert resumed_run is not None
+        store.finish(resumed_run, "completed", "Finished cleanly after Watchdog resumption.")
+        expect(second_page.locator("#messages")).to_contain_text(
+            "Finished cleanly after Watchdog resumption."
+        )
+    finally:
+        second_ctx.close()
+
+
+def test_observability_watchdog_drift_filters_badges_and_replay_ui(page, store):
+    import time as _time
+    from uuid import uuid4
+
+    from agentos.watchdog import RunWatchdogCollector
+
+    now = _time.time()
+    owner = {"ws": "workspace", "id": "owner"}
+
+    # Mixed-mode live Workers (`enforce` and `observe`)
+    store.upsert_worker_heartbeat(
+        worker_id="worker-enf",
+        instance="inst-1",
+        hostname="host-a",
+        pid=2001,
+        managed=True,
+        state="idle",
+        active_run=None,
+        started_at=now - 30,
+        watchdog_mode="enforce",
+        now=now - 2,
+    )
+    store.upsert_worker_heartbeat(
+        worker_id="worker-obs",
+        instance="inst-2",
+        hostname="host-b",
+        pid=2002,
+        managed=False,
+        state="idle",
+        active_run=None,
+        started_at=now - 30,
+        watchdog_mode="observe",
+        now=now - 3,
+    )
+
+    # Task 1: Historical Watchdog pause (Run 1) later completed (Run 2)
+    t_paused = store.enqueue(owner, "Paused PR Investigation", uuid4().hex, agent="general")
+    r_p1 = store.claim()
+    col_p1 = RunWatchdogCollector(
+        run_id=r_p1["id"], worker_mode="enforce", main_effective_mode="enforce"
+    )
+    col_p1.record_confirmed_action(
+        decision_id="wd_dec_link_1",
+        action="pause",
+        reason="repeat_error",
+        stage="agent",
+        timestamp=now - 120,
+    )
+    store.record_trace_span(
+        r_p1,
+        span_id="c100000000000001",
+        parent_span_id=r_p1["root_span_id"],
+        operation="chat",
+        stage="agent",
+        name="chat wd",
+        status="ok",
+        started_at=now - 125,
+        attributes={
+            "gen_ai.request.model": "wd-m",
+            "gen_ai.usage.input_tokens": 500,
+            "gen_ai.usage.output_tokens": 20,
+            "agentos.watchdog.delivered_action": "wrap_up",
+            "agentos.watchdog.slow_call": True,
+        },
+    )
+    store.finish(
+        r_p1,
+        "waiting",
+        "Paused for instruction",
+        checkpoint_ref={"lease": r_p1["lease"], "checkpoint_id": "cp-obs-1"},
+        interrupt_id="intr-obs-1",
+        question_options=["Continue", "Finish with available evidence"],
+        pending_questions=[
+            {
+                "question_id": "q-obs-1",
+                "interrupt_id": "intr-obs-1",
+                "kind": "watchdog",
+                "text": "Paused for instruction",
+                "options": ["Continue", "Finish with available evidence"],
+                "watchdog": {
+                    "decision_id": "wd_dec_link_1",
+                    "reason": "repeat_error",
+                    "observed_value": 3,
+                    "threshold": 3,
+                    "evidence_span_ids": ["c100000000000001"],
+                },
+            }
+        ],
+        watchdog_summary=col_p1.summary(),
+    )
+    store.enqueue(owner, "Continue", uuid4().hex, thread=t_paused["thread_id"], question="q-obs-1")
+    r_p2 = store.claim()
+    store.finish(
+        r_p2,
+        "completed",
+        "Completed after resume",
+        watchdog_summary=RunWatchdogCollector(
+            run_id=r_p2["id"], worker_mode="enforce", main_effective_mode="enforce"
+        ).summary(),
+    )
+
+    # Task 2: Observed-only task with 3 repeat_error spans in `observe` mode (for Replay Watchdog!)
+    t_obs = store.enqueue(owner, "Observed Loop Candidate", uuid4().hex, agent="general")
+    r_obs = store.claim()
+    for idx in (1, 2, 3):
+        cs = f"c20000000000000{idx}"
+        ts = f"t20000000000000{idx}"
+        store.record_trace_span(
+            r_obs,
+            span_id=cs,
+            parent_span_id=r_obs["root_span_id"],
+            operation="chat",
+            stage="agent",
+            name="chat obs",
+            status="ok",
+            started_at=now - 60 + idx,
+            attributes={"gen_ai.usage.input_tokens": 400, "gen_ai.usage.output_tokens": 15},
+        )
+        store.record_trace_span(
+            r_obs,
+            span_id=ts,
+            parent_span_id=cs,
+            operation="execute_tool",
+            stage="agent",
+            name="read_repo",
+            status="error",
+            error_code="tool_http_404",
+            started_at=now - 60 + idx + 0.1,
+            attributes={
+                "gen_ai.tool.name": "read_repo",
+                "agentos.watchdog.call_order": 0,
+                "agentos.watchdog.target_label": "t#1",
+                "agentos.watchdog.outcome_label": "o#1",
+                "agentos.watchdog.immutable_read": True,
+                "agentos.watchdog.polling": False,
+            },
+        )
+    col_obs = RunWatchdogCollector(
+        run_id=r_obs["id"], worker_mode="observe", main_effective_mode="observe"
+    )
+    col_obs.record_observation(
+        decision_id="wd_obs_ui_1",
+        reason="repeat_error",
+        stage="agent",
+        timestamp=now - 50,
+    )
+    store.finish(r_obs, "completed", "Done in observe", watchdog_summary=col_obs.summary())
+
+    login(page, "observability")
+
+    # 1. Mixed-mode Worker drift alert + Worker mode badges + 24h Watchdog cards
+    expect(page.locator("[data-watchdog-mixed-alert]")).to_be_visible()
+    expect(
+        page.locator('[data-obs-worker-row="worker-enf"] [data-worker-watchdog-mode="enforce"]')
+    ).to_be_visible()
+    expect(
+        page.locator('[data-obs-worker-row="worker-obs"] [data-worker-watchdog-mode="observe"]')
+    ).to_be_visible()
+    expect(page.locator('[data-obs-gauge="watchdog_paused_24h"]')).to_contain_text("1")
+    expect(page.locator('[data-obs-gauge="watchdog_observed_24h"]')).to_contain_text("1")
+
+    # 2. Filter Trace Explorer by Watchdog `paused`, `intervened`, and `observed`, and switch language in place
+    wd_select = page.locator('#trace-filters [name="watchdog"]')
+    wd_select.select_option("paused")
+    expect(page.locator("[data-trace-row]")).to_have_count(1)
+    expect(page.locator("[data-trace-row]").first).to_contain_text("Paused PR Investigation")
+    expect(page.locator("[data-trace-row]").first.locator(".wd-badge")).to_contain_text("WD Paused")
+
+    wd_select.select_option("observed")
+    expect(page.locator("[data-trace-row]")).to_have_count(1)
+    expect(page.locator("[data-trace-row]").first).to_contain_text("Observed Loop Candidate")
+
+    # Switch to zh-CN while filter is active -> filter & results preserved, labels translate
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(wd_select).to_have_value("observed")
+    expect(page.locator("[data-trace-row]").first.locator(".wd-badge")).to_contain_text("看门狗观测")
+
+    # 3. Direct decision deep-link `#thread/<thread>?trace=<trace>&decision=wd_dec_link_1` highlights decision & step markers
+    page.goto(
+        f"/#thread/{t_paused['thread_id']}?trace={r_p1['trace_id']}&decision=wd_dec_link_1"
+    )
+    expect(page.locator("#turn-trace-inspector")).to_have_attribute("open", "")
+    linked_dec = page.locator('[data-watchdog-decision="wd_dec_link_1"]')
+    expect(linked_dec).to_be_visible()
+    expect(linked_dec).to_have_class(re.compile(r"is-linked"))
+    expect(page.locator("[data-linked-run] .step-report")).to_contain_text("收敛总结")
+
+    # 4. Read-only Replay Watchdog on `t_obs` in `#turn-trace-inspector`
+    page.goto(f"/#thread/{t_obs['thread_id']}?trace={r_obs['trace_id']}")
+    replay_btn = page.locator(f'[data-watchdog-replay="{r_obs["id"]}"]')
+    expect(replay_btn).to_be_visible()
+    replay_btn.click()
+    replay_panel = page.locator(f'[data-watchdog-replay-panel="{r_obs["id"]}"]')
+    expect(replay_panel).to_be_visible()
+    expect(replay_panel).to_contain_text("看门狗规则模拟回放")
+    expect(replay_panel).to_contain_text("重复工具报错")
+
+    # Mobile responsive check (390px) -> zero horizontal page overflow
+    page.goto("/#observability")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")

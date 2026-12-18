@@ -42,7 +42,7 @@ The platform MUST support starting a conversation from an Agent's detail page an
 
 ### Requirement: Independent waits and resumptions
 
-When an Agent explicitly calls `ask_user` (directly or from an active subagent) or requires personal MCP connection consent, the platform MUST save the pending question, end the current run and release the execution slot. Plain-text assistant replies, including replies ending with `?` or `？`, MUST complete normally without suspending the thread. An answer can resume only the target thread, and inputs in the same thread are processed in order.
+When an Agent explicitly calls `ask_user` (directly or from an active subagent), requires personal MCP connection consent, or reaches a safe Watchdog pause, the platform MUST save the pending question, end the current run and release the execution slot. Plain-text assistant replies, including replies ending with `?` or `？`, MUST complete normally without suspending the thread. An answer can resume only the target thread, and inputs in the same thread are processed in order.
 
 #### Scenario: Two tasks make independent progress with one execution slot
 
@@ -83,6 +83,19 @@ When an Agent explicitly calls `ask_user` (directly or from an active subagent) 
 
 - **WHEN** one parallel subagent completes its authorized tool call while a sibling subagent pauses waiting for personal MCP OAuth consent, the Worker restarts, and the initiating member completes OAuth
 - **THEN** the replacement Worker resumes from the thread checkpoint without re-executing the already-completed sibling subagent's tool call, completes the newly authorized subagent call under its pinned specialist version, and delivers the final parent reply.
+
+#### Scenario: Persist and resume a Watchdog question once
+
+- **WHEN** the main Agent repeats the same confirmed blocker after the wrap-up opportunity and the next model call is still eligible
+- **THEN** the Worker saves a distinct Watchdog interruption, explanation, related evidence references and checkpoint together with the existing `waiting` state before releasing the slot. Another task may run immediately.
+- **AND** after refresh or Worker restart the same question offers Continue, Finish with available evidence, and a custom reply. One authorized answer creates one new run on the same thread and pinned version, with fresh per-run limits, separate supplements and the selected instruction delivered once.
+- **AND** completed work is retained, the previous escalation cannot immediately re-pause the resumed run, and the original wait remains historical once resolved.
+
+#### Scenario: Reject invalid answers and preserve independent interrupts
+
+- **WHEN** a member retries the identical reply request, submits a new request for a consumed Watchdog question, or tries to answer another thread's question
+- **THEN** the identical retry returns the accepted run, stale or mismatched questions are rejected, and an unauthorized caller cannot read or answer the wait
+- **AND** pending ordinary questions, personal consent, deferred Channel mentions and completed sibling work keep their own identities. No Watchdog action can grant consent, bypass tool permissions or replay a write with unknown outcome.
 
 ### Requirement: Reconcile task status and usage
 
@@ -138,7 +151,7 @@ The workspace MUST provide a persistent sidebar, a conversation entry point, a t
 
 ### Requirement: Per-task execution log
 
-The platform MUST persist timestamped, observed execution events scoped to the task and grouped by run. The interface shows the routing method, actual selection, a summary of model actions, tool requests, receipts and the reason execution ended. Store only the fields needed for display. Exclude private model reasoning, authorization headers and raw response bodies.
+The platform MUST persist timestamped, observed execution events scoped to the task and grouped by run. The interface shows the routing method, actual selection, a summary of model actions, tool requests, receipts, Watchdog early child returns or pauses, and the reason execution ended. Store only the fields needed for display. Exclude private model reasoning, authorization headers and raw response bodies.
 
 #### Scenario: Inspect a failed multi-tool request
 
@@ -166,6 +179,11 @@ The platform MUST persist timestamped, observed execution events scoped to the t
 - **THEN** messages, usage and diagnostic details scroll above the composer. The reply box stays visible on desktop and mobile.
 - **WHEN** the user clicks + New Task in the workspace
 - **THEN** a separate new-task page opens with focus in its composer. The original conversation keeps its draft. The user can use automatic selection or @mention an Agent. The first submission creates the task and opens its thread.
+
+#### Scenario: Record Watchdog pause and child early-return end reasons in the execution log
+
+- **WHEN** an enforced run returns a blocked specialist early (`child_returned`) or ends in `waiting` at a safe Watchdog pause
+- **THEN** the thread's `Execution log` displays localized summary entries identifying the Watchdog child return or Watchdog pause reason alongside `Turn trace` without exposing raw tool payloads or private reasoning.
 
 ### Requirement: Share published messages across windows
 
@@ -475,7 +493,7 @@ The Worker SHALL atomically pre-reserve model calls and estimated input tokens b
 
 ### Requirement: Rerun a failed task from its latest safe checkpoint
 
-An authorized thread member SHALL be able to rerun a task whose latest run ended in `failed`, except when the failure reason is `tool_outcome_unknown` (or has an uncertain write reservation). Rerun SHALL allocate a new run with fresh per-run limits and current effective model connections without duplicating user messages, and SHALL resume from the failed LangGraph checkpoint node without re-executing completed tool calls or subagents.
+An authorized thread member SHALL be able to rerun a failed task except on `tool_outcome_unknown` (or an uncertain write reservation). Rerun SHALL allocate a new run with fresh limits and current model connections without duplicating user messages, resume from the failed LangGraph checkpoint without re-executing completed tools or subagents, and reconcile any checkpointed pending Watchdog decision against the current effective mode so mode downgrades or fresh reruns do not replay stale pauses.
 
 #### Scenario: Rerun from a failed model or subagent checkpoint without repeating completed tools
 
@@ -491,6 +509,11 @@ An authorized thread member SHALL be able to rerun a task whose latest run ended
 
 - **WHEN** a client retries `POST /api/tasks/{task}/rerun` with the same `request_id`, submits a second rerun after another action already queued or resumed the task, or an unauthorized user attempts to rerun an approved PR-scoped or private thread run
 - **THEN** the matching `request_id` returns the same queued run idempotently, stale reruns fail with HTTP 409 without creating a second run, and unauthorized callers receive HTTP 403 or 404.
+
+#### Scenario: Reconcile a checkpointed Watchdog pending decision across rerun or mode downgrade
+
+- **WHEN** an enforcing run settles its tool batch and commits a pre-model pending `wrap_up` decision (after T5) or pending `pause` decision (after T6) into checkpointed graph state, then fails in the pre-dispatch consumption step before consuming that decision (such as hitting `run_turn_limit` at 5 or 6 calls), and an authorized member triggers `POST /api/tasks/{task}/rerun` in `enforce`, `nudge`, or `observe`
+- **THEN** the failed checkpoint's persisted pending decision is re-evaluated against the current effective Watchdog mode and fresh rerun state: `observe` and `nudge` clear unpermitted `wrap_up` or `pause` actions, a fresh `enforce` rerun resets the checkpointed `pause` marker so at least one new provider turn executes under the fresh budget rather than immediately suspending into `waiting`, and previously settled tool calls are not re-executed.
 
 ### Requirement: Stream model responses with reasoning progress
 

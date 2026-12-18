@@ -110,9 +110,11 @@ CREATE TABLE IF NOT EXISTS runs (
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS trace_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS committed_lease TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS queued_at DOUBLE PRECISION;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS watchdog_summary JSONB;
 
 CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
+CREATE INDEX IF NOT EXISTS idx_runs_ws_watchdog ON runs (ws, seq DESC) WHERE watchdog_summary IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS run_model_requests (
     run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -214,9 +216,13 @@ CREATE TABLE IF NOT EXISTS version_reasoning_policy (
     max_input_tokens INTEGER NOT NULL DEFAULT 2000000,
     max_model_calls INTEGER NOT NULL DEFAULT 80,
     max_run_seconds INTEGER NOT NULL DEFAULT 1800,
+    watchdog_mode TEXT NOT NULL DEFAULT 'inherit'
+        CHECK (watchdog_mode IN ('inherit', 'observe', 'nudge', 'enforce')),
     PRIMARY KEY (agent, version),
     FOREIGN KEY (agent, version) REFERENCES versions(agent, version)
 );
+ALTER TABLE version_reasoning_policy ADD COLUMN IF NOT EXISTS watchdog_mode TEXT NOT NULL DEFAULT 'inherit'
+    CHECK (watchdog_mode IN ('inherit', 'observe', 'nudge', 'enforce'));
 
 CREATE TABLE IF NOT EXISTS model_cooldowns (
     scope TEXT PRIMARY KEY,
@@ -478,6 +484,10 @@ CREATE TABLE IF NOT EXISTS channel_threads (
     created DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (ws, provider, repo, item_number)
 );
+ALTER TABLE channel_threads ADD COLUMN IF NOT EXISTS github_state TEXT
+    CHECK (github_state IN ('open', 'closed', 'merged'));
+ALTER TABLE channel_threads ADD COLUMN IF NOT EXISTS github_updated_at DOUBLE PRECISION;
+ALTER TABLE channel_threads ADD COLUMN IF NOT EXISTS github_refresh_after DOUBLE PRECISION DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS channel_events (
     seq BIGSERIAL UNIQUE NOT NULL,
@@ -647,8 +657,12 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     active_run TEXT,
     started_at DOUBLE PRECISION NOT NULL,
     last_seen DOUBLE PRECISION NOT NULL,
+    watchdog_mode TEXT NOT NULL DEFAULT 'observe'
+        CHECK (watchdog_mode IN ('observe', 'nudge', 'enforce')),
     PRIMARY KEY (worker_id, instance)
 );
+ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS watchdog_mode TEXT NOT NULL DEFAULT 'observe'
+    CHECK (watchdog_mode IN ('observe', 'nudge', 'enforce'));
 
 CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_last_seen ON worker_heartbeats (last_seen);
 

@@ -9,13 +9,21 @@ from fastapi import Depends, FastAPI, Query
 from pydantic import BaseModel, Field
 
 from .db import TxConn
-from .metering import measure
-from .redaction import redact_text
+from .metering import measure, run_measurements
+from .redaction import redact_text, redact_value
 from .store import Problem, Row, Store
 from .telemetry import run_trace_id
+from .watchdog import aggregate_task_watchdog_summary
 
 PAGE_SIZE = 10
 TaskState = Literal["", "queued", "running", "completed", "failed", "waiting", "awaiting_children"]
+WatchdogFilter = Literal["", "intervened", "paused", "observed"]
+
+
+class RunSelection(BaseModel):
+    tasks: list[Annotated[str, Field(min_length=1, max_length=180)]] = Field(
+        min_length=1, max_length=20
+    )
 
 
 class Selection(BaseModel):
@@ -32,6 +40,7 @@ def _runs(
     q: str = "",
     state: str = "",
     days: int = 0,
+    watchdog: str = "",
     before: int | None = None,
 ) -> dict[str, list[Row]]:
     # A channel grant replaces ordinary membership, including for a delegated task.
@@ -52,6 +61,22 @@ def _runs(
     if days:
         filters.append("COALESCE(r.queued_at,t.created)>=%s")
         args.append(time.time() - days * 86400)
+    if watchdog == "intervened":
+        filters.append("COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0")
+    elif watchdog == "paused":
+        filters.append("COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)")
+    elif watchdog == "observed":
+        filters.append(
+            """(
+                COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM runs r2
+                    WHERE r2.task = r.task
+                      AND r2.mode <> 'channel_ingest'
+                      AND COALESCE((r2.watchdog_summary->>'action_count')::integer, 0) > 0
+                )
+            )"""
+        )
     if q:
         filters.append("""(strpos(lower(concat_ws(' ', t.title, a.display_name, t.model,
                          t.id, t.thread_id, r.trace_id)),lower(%s))>0 OR r.id=%s
@@ -63,11 +88,13 @@ def _runs(
     if before:
         args.append(before)
     args.append(None if tasks else PAGE_SIZE + 1)
-    hits = "array_agg(r.seq)" if q or days else "NULL::bigint[]"
+    hits = "array_agg(r.seq)" if (q or days or watchdog) else "NULL::bigint[]"
     # Apply access and pagination before reading complete run histories and their metrics.
     rows = db.execute(
         f"""WITH matched AS MATERIALIZED (
-            SELECT r.task, max(r.seq) AS latest, {hits} AS hits
+            SELECT r.task, max(r.seq) AS latest, {hits} AS hits,
+                   max(ct.github_state) AS github_state, max(ct.provider) AS channel_provider,
+                   max(ct.item_kind) AS channel_item_kind
             FROM runs r JOIN tasks t ON t.id=r.task AND t.ws=r.ws
             JOIN agents a ON a.id=t.agent_id AND a.ws=t.ws
             LEFT JOIN delegation_links l ON l.child_task=t.id
@@ -76,10 +103,12 @@ def _runs(
             GROUP BY r.task {cursor}
             ORDER BY latest DESC LIMIT %s
         ), page AS (
-            SELECT g.latest, (g.hits IS NULL OR r.seq=ANY(g.hits)) AS matched,
+            SELECT g.latest, g.github_state, g.channel_provider, g.channel_item_kind,
+                   (g.hits IS NULL OR r.seq=ANY(g.hits)) AS matched,
                    r.seq, r.id AS run_id, r.trace_id, r.state, r.task AS task_id,
                    t.thread_id, t.title, t.status AS task_status, a.display_name AS agent,
                    t.model, COALESCE(r.queued_at,t.created) AS queued_at, r.first_started_at,
+                   r.watchdog_summary,
                    COALESCE(r.committed_lease,r.lease) AS lease
             FROM matched g JOIN tasks t ON t.id=g.task
             JOIN agents a ON a.id=t.agent_id AND a.ws=t.ws
@@ -122,7 +151,7 @@ def _runs(
     for record in rows:
         row = dict(record)
         row.pop("lease")
-        run_id = row.pop("run_id")
+        run_id = row["run_id"]
         row["trace_id"] = row["trace_id"] or run_trace_id(run_id)
         row["title"] = redact_text(row["title"])
         row["agent"] = redact_text(row["agent"])
@@ -136,7 +165,33 @@ def _runs(
             if started is not None and finished is not None and finished >= started:
                 row["duration_ms"] = round((finished - started) * 1000)
             row["estimated"] = bool(receipts or row["duration_ms"] is not None)
+        wd_raw = row.pop("watchdog_summary", None)
+        if isinstance(wd_raw, dict) and wd_raw.get("coverage"):
+            clean_wd = redact_value(dict(wd_raw))
+            assert isinstance(clean_wd, dict)
+            row["watchdog"] = {**clean_wd, "trace_id": row["trace_id"]}
+        else:
+            row["watchdog"] = {
+                "coverage": "unavailable",
+                "observed_count": 0,
+                "action_count": 0,
+                "highest_action": None,
+                "primary_reason": None,
+                "outcome": None,
+                "decision_id": None,
+                "trace_id": row["trace_id"],
+                "paused": False,
+            }
         result[row["task_id"]].append(row)
+    for task_runs in result.values():
+        for idx_r, r_item in enumerate(task_runs):
+            wd_obj = r_item["watchdog"]
+            if (
+                wd_obj.get("paused")
+                and wd_obj.get("outcome") in (None, "waiting")
+                and idx_r < len(task_runs) - 1
+            ):
+                wd_obj["outcome"] = "resumed"
     return result
 
 
@@ -156,6 +211,9 @@ def _task_summary(runs: list[Row]) -> Row:
                 "title",
                 "agent",
                 "task_status",
+                "github_state",
+                "channel_provider",
+                "channel_item_kind",
                 "trace_id",
                 "queued_at",
             )
@@ -167,6 +225,7 @@ def _task_summary(runs: list[Row]) -> Row:
         "estimated": any(r["estimated"] for r in runs),
         "tokens": sum(tokens) if tokens else None,
         "incomplete": any(r["incomplete"] for r in runs),
+        "watchdog": aggregate_task_watchdog_summary([r["watchdog"] for r in runs]),
     }
 
 
@@ -183,6 +242,7 @@ def _task_row(runs: list[Row]) -> Row:
         "incomplete",
         "duration_ms",
         "estimated",
+        "watchdog",
     )
     return {
         **_task_summary(runs),
@@ -227,15 +287,57 @@ def mount_trace_explorer(app: FastAPI, store: Store, auth: Callable[..., Row]) -
         q: Annotated[str, Query(max_length=200)] = "",
         state: TaskState = "",
         days: Annotated[int, Query(ge=0, le=3650)] = 0,
+        watchdog: WatchdogFilter = "",
         before: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
     ) -> Row:
         if "\x00" in q:
             raise Problem(422, "invalid_input")
         with store.connection() as db:
-            grouped = _runs(db, user, q=q.strip(), state=state, days=days, before=before)
+            grouped = _runs(
+                db,
+                user,
+                q=q.strip(),
+                state=state,
+                days=days,
+                watchdog=watchdog,
+                before=before,
+            )
         groups = list(grouped.values())
         cursor = groups[PAGE_SIZE - 1][0]["latest"] if len(groups) > PAGE_SIZE else None
         return {"items": [_task_row(runs) for runs in groups[:PAGE_SIZE]], "next": cursor}
+
+    @app.post("/api/observability/traces/runs")
+    def executions(body: RunSelection, user: Annotated[Row, Depends(auth)]) -> Row:
+        ids = list(dict.fromkeys(body.tasks))
+        if any("\x00" in key for key in ids):
+            raise Problem(422, "invalid_input")
+        with store.connection() as db:
+            grouped = _runs(db, user, tasks=ids)
+            if len(grouped) != len(ids):
+                raise Problem(404, "not_found")
+            metrics = run_measurements(
+                db, [r["run_id"] for runs in grouped.values() for r in runs]
+            )
+        rows = []
+        for key in ids:
+            runs = grouped[key]
+            task = _task_row(runs)
+            for i, (run, trace) in enumerate(zip(runs, task["traces"], strict=True)):
+                rows.append({
+                    **trace,
+                    **metrics[run["run_id"]],
+                    "number": i + 1,
+                    "latest_run": i == len(runs) - 1,
+                    "task_id": key,
+                    "task_status": task["task_status"],
+                    "github_state": task["github_state"],
+                    "channel_provider": task["channel_provider"],
+                    "channel_item_kind": task["channel_item_kind"],
+                    "title": task["title"],
+                    "thread_id": task["thread_id"],
+                    "agent": task["agent"],
+                })
+        return {"items": rows}
 
     @app.post("/api/observability/traces/compare")
     def compare(body: Selection, user: Annotated[Row, Depends(auth)]) -> Row:

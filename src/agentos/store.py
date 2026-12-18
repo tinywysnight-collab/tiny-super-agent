@@ -37,6 +37,7 @@ from .telemetry import (
     emit_otlp_span,
     encrypt_live_frame,
     live_notify_channel,
+    new_span_id,
     root_run_span_id,
     run_trace_id,
     truncate_redacted_json,
@@ -103,6 +104,7 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                            COALESCE(p.max_model_calls, 80) AS max_model_calls,
                            COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
+                           COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode,
                            COALESCE(
                                (SELECT jsonb_agg(vs.release ORDER BY vs.release)
                                 FROM version_skills vs
@@ -335,9 +337,15 @@ class Store:
             "trace_payloads",
         )
         required_columns = (
+            ("channel_threads", "github_state"),
+            ("channel_threads", "github_updated_at"),
+            ("channel_threads", "github_refresh_after"),
             ("runs", "trace_id"),
             ("runs", "committed_lease"),
             ("runs", "queued_at"),
+            ("runs", "watchdog_summary"),
+            ("version_reasoning_policy", "watchdog_mode"),
+            ("worker_heartbeats", "watchdog_mode"),
             ("model_cooldowns", "ws"),
             ("model_cooldowns", "revision"),
             ("model_cooldowns", "connection_id"),
@@ -363,7 +371,10 @@ class Store:
                     """SELECT table_name, column_name
                        FROM information_schema.columns
                        WHERE table_schema = current_schema()
-                         AND table_name IN ('runs', 'model_cooldowns')"""
+                         AND table_name IN (
+                             'runs', 'model_cooldowns', 'channel_threads',
+                             'version_reasoning_policy', 'worker_heartbeats'
+                         )"""
                 ).fetchall()
             }
             if not set(required_tables).issubset(present_tables) or not set(
@@ -678,6 +689,40 @@ class Store:
                 return "ok"
             return "lease_superseded"
 
+    @staticmethod
+    def _receipt_steps(db: TxConn, ids: list[str]) -> dict[str, list[Row]]:
+        """Recover older single-attempt steps without reading prompts or tool payloads."""
+        result: dict[str, list[Row]] = {}
+        if not ids:
+            return result
+        rows = db.execute(
+            """SELECT m.run, m.model, m.input, m.cached_input, m.output,
+                      e.duration_ms, e.stage, e.action, t.tools, t.failures
+               FROM model_calls m
+               LEFT JOIN LATERAL (
+                   SELECT data->'duration_ms' AS duration_ms, data->>'stage' AS stage,
+                          data->>'action' AS action
+                   FROM run_events
+                   WHERE run=m.run AND kind='model_response' AND data->>'call_id'=m.id
+                   ORDER BY seq DESC LIMIT 1
+               ) e ON TRUE
+               CROSS JOIN LATERAL (
+                   SELECT array_agg(name ORDER BY seq) AS tools,
+                          count(*) FILTER (WHERE status='failed') AS failures
+                   FROM tool_calls WHERE run=m.run AND model_turn=m.id
+               ) t
+               WHERE m.run=ANY(%s) ORDER BY m.seq""",
+            (ids,),
+        )
+        for row in rows:
+            step = dict(row)
+            run_id = str(step.pop("run"))
+            step["tools"] = step["tools"] or []
+            if not isinstance(step["duration_ms"], (int, float)):
+                step["duration_ms"] = None
+            result.setdefault(run_id, []).append(redact_value(step))
+        return result
+
     def thread_traces(self, user: Row, thread_id: str) -> Row:
         """Return hierarchical OTel GenAI trace trees for all Runs in an authorized thread."""
         with self.connection() as db:
@@ -692,7 +737,7 @@ class Store:
                 raise Problem(404, "not_found")
             run_rows = db.execute(
                 """SELECT id, seq, mode, state, attempts, lease, committed_lease,
-                          trace_id, queued_at, first_started_at, error_code
+                          trace_id, queued_at, first_started_at, error_code, watchdog_summary
                    FROM runs
                    WHERE task = %s AND mode != 'channel_ingest'
                    ORDER BY seq ASC""",
@@ -714,6 +759,12 @@ class Store:
                 ).fetchall()
                 if _table_exists_in_current_schema(db, "trace_spans")
                 else []
+            )
+
+            traced = {span["run"] for span in span_rows}
+            receipt_steps = self._receipt_steps(
+                db,
+                [str(r["id"]) for r in run_rows if r["id"] not in traced and r["attempts"] <= 1],
             )
 
         spans_by_run_lease: dict[tuple[str, str], list[Row]] = {}
@@ -822,12 +873,16 @@ class Store:
                     "error_code": str(rr["error_code"])
                     if rr["error_code"] is not None
                     else None,
+                    "watchdog_summary": redact_value(dict(rr["watchdog_summary"]))
+                    if isinstance(rr["watchdog_summary"], dict)
+                    else None,
                     "current_attempt": {
                         "attempt": cur_attempt_num,
                         "root_span_id": root_sp["span_id"] if root_sp is not None else None,
                         "spans": cur_spans,
                     },
                     "superseded_attempts": superseded_out,
+                    "receipt_steps": receipt_steps.get(r_id, []),
                 }
             )
         return {
@@ -1110,6 +1165,7 @@ class Store:
             "api_compatibility": str(item.get("api_compatibility") or "openai"),
             "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
             "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
+            "watchdog_mode": str(item.get("watchdog_mode") or "inherit"),
             "fallback_model_connection": item.get("fallback_model_connection"),
             "harness_limits": limits,
         }
@@ -1146,7 +1202,8 @@ class Store:
                       p.fallback_connection AS fallback_model_connection,
                       COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                       COALESCE(p.max_model_calls, 80) AS max_model_calls,
-                      COALESCE(p.max_run_seconds, 1800) AS max_run_seconds
+                      COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
+                      COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode
                FROM tasks t
                JOIN version_delegates d ON d.agent = t.agent_id AND d.version = t.version
                JOIN agents a ON a.id = d.delegate AND a.ws = t.ws
@@ -1345,6 +1402,13 @@ class Store:
                 if "reasoning_effort" in data
                 else (current["reasoning_effort"] if current else "medium")
             )
+            watchdog_mode = str(
+                data["watchdog_mode"]
+                if "watchdog_mode" in data
+                else (current.get("watchdog_mode", "inherit") if current else "inherit")
+            )
+            if watchdog_mode not in ("inherit", "observe", "nudge", "enforce"):
+                raise Problem(422, "invalid_input")
             prior_limits = {
                 "max_input_tokens": int(current["max_input_tokens"])
                 if current
@@ -1387,6 +1451,7 @@ class Store:
                 "api_compatibility": api_compat,
                 "reasoning_enabled": reasoning_enabled,
                 "reasoning_effort": reasoning_effort,
+                "watchdog_mode": watchdog_mode,
                 "harness_limits": limits,
                 "delegate_ids": delegates,
                 "skill_ids": skills,
@@ -1426,6 +1491,7 @@ class Store:
                     and current["api_compatibility"] == api_compat
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
+                    and current.get("watchdog_mode", "inherit") == watchdog_mode
                     and prior_limits == limits
                     and set(current_tools) == set(data["tools"])
                     and set(previous_skills) == set(skills)
@@ -1469,8 +1535,9 @@ class Store:
             db.execute(
                 """INSERT INTO version_reasoning_policy (
                        agent, version, api_compatibility, reasoning_enabled, reasoning_effort,
-                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds,
+                       watchdog_mode
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
@@ -1481,6 +1548,7 @@ class Store:
                     limits["max_input_tokens"],
                     limits["max_model_calls"],
                     limits["max_run_seconds"],
+                    watchdog_mode,
                 ),
             )
             if skills:
@@ -1968,6 +2036,7 @@ class Store:
                               COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                               COALESCE(p.max_model_calls, 80) AS max_model_calls,
                               COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
+                              COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode,
                               (SELECT locale FROM users WHERE id = r.author) AS locale
                        FROM runs r
                        JOIN tasks t ON r.task = t.id
@@ -2050,7 +2119,8 @@ class Store:
                    lease_until = %s,
                    attempts = COALESCE(attempts, 0) + 1,
                    first_started_at = COALESCE(first_started_at, %s),
-                   trace_id = COALESCE(trace_id, %s)
+                   trace_id = COALESCE(trace_id, %s),
+                   watchdog_summary = NULL
                WHERE id = %s
                RETURNING attempts, first_started_at""",
             (lease, now + 120, now, trace_id, row["id"]),
@@ -2295,7 +2365,8 @@ class Store:
                           fallback_connection AS fallback_model_connection,
                           COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
                           COALESCE(max_model_calls, 80) AS max_model_calls,
-                          COALESCE(max_run_seconds, 1800) AS max_run_seconds
+                          COALESCE(max_run_seconds, 1800) AS max_run_seconds,
+                          COALESCE(watchdog_mode, 'inherit') AS watchdog_mode
                    FROM version_reasoning_policy
                    WHERE agent = %s AND version = %s""",
                 (agent["id"], agent["version"]),
@@ -2464,7 +2535,14 @@ class Store:
         pending_questions: list[Row] | None = None,
         failed_checkpoint_ref: Row | None = None,
         rubric_summary: Row | None = None,
+        watchdog_summary: Mapping[str, Any] | None = None,
     ) -> None:
+        clean_wd: dict[str, Any] | None = None
+        if watchdog_summary is not None:
+            scrubbed_wd = redact_value(dict(watchdog_summary))
+            assert isinstance(scrubbed_wd, dict)
+            clean_wd = scrubbed_wd
+
         def _finish_step() -> tuple[str | None, dict[str, Any] | None]:
             with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
                 accepted, orig_lease_until = self._lock_and_check_lease(db, run)
@@ -2476,6 +2554,12 @@ class Store:
                 ).fetchone()
                 winning_lease = str(run["lease"])
                 trace_id_val = str(run.get("trace_id") or run_trace_id(str(run["id"])))
+                eff_wd = dict(clean_wd) if clean_wd is not None else None
+                if eff_wd is not None and state == "waiting" and pending_questions:
+                    first_pq = pending_questions[0]
+                    if first_pq.get("kind") == "watchdog":
+                        eff_wd["paused"] = True
+                        eff_wd["outcome"] = "waiting"
                 changed = db.execute(
                     """UPDATE runs
                        SET state = %s,
@@ -2483,6 +2567,7 @@ class Store:
                            failed_checkpoint_ref = %s,
                            committed_lease = %s,
                            trace_id = COALESCE(trace_id, %s),
+                           watchdog_summary = COALESCE(%s, watchdog_summary),
                            lease = NULL,
                            lease_until = NULL
                        WHERE id = %s AND lease = %s AND state = 'running'""",
@@ -2494,6 +2579,7 @@ class Store:
                         else None,
                         winning_lease,
                         trace_id_val,
+                        jsonb(eff_wd) if eff_wd is not None else None,
                         run["id"],
                         run["lease"],
                     ),
@@ -2510,6 +2596,18 @@ class Store:
                 )
                 root_err = redact_text(text)[:240] if state == "failed" else None
                 root_otlp: dict[str, Any] | None = None
+                wd_root_attrs: dict[str, Any] = {}
+                if eff_wd is not None:
+                    wd_root_attrs = {
+                        "agentos.watchdog.policy_version": eff_wd.get("policy_version"),
+                        "agentos.watchdog.worker_mode": eff_wd.get("worker_mode"),
+                        "agentos.watchdog.mode": eff_wd.get("mode"),
+                        "agentos.watchdog.observed_count": eff_wd.get("observed_count"),
+                        "agentos.watchdog.action_count": eff_wd.get("action_count"),
+                        "agentos.watchdog.highest_action": eff_wd.get("highest_action"),
+                        "agentos.watchdog.primary_reason": eff_wd.get("primary_reason"),
+                        "agentos.watchdog.paused": eff_wd.get("paused"),
+                    }
                 if _table_exists_in_current_schema(db, "trace_spans"):
                     root_row = db.execute(
                         """UPDATE trace_spans
@@ -2525,7 +2623,7 @@ class Store:
                             root_err,
                             finish_now,
                             finish_now,
-                            jsonb({"agentos.run.terminal_state": state}),
+                            jsonb({"agentos.run.terminal_state": state, **wd_root_attrs}),
                             run["id"],
                             r_span_id,
                         ),
@@ -2556,6 +2654,7 @@ class Store:
                             "gen_ai.operation.name": "invoke_agent",
                             "gen_ai.agent.id": run.get("agent_id"),
                             "agentos.run.terminal_state": state,
+                            **wd_root_attrs,
                         }
                         db.execute(
                             """INSERT INTO trace_spans (
@@ -2591,6 +2690,78 @@ class Store:
                             "error_code": root_err,
                             "attributes": root_attrs,
                         }
+
+                if state == "waiting" and pending_questions:
+                    first_w = pending_questions[0]
+                    if (
+                        first_w.get("kind") == "watchdog"
+                        and _table_exists_in_current_schema(db, "trace_spans")
+                    ):
+                        wd_info = (
+                            dict(first_w["watchdog"])
+                            if isinstance(first_w.get("watchdog"), dict)
+                            else {}
+                        )
+                        ensure_table_partitions_on_conn(
+                            db,
+                            "trace_spans",
+                            (finish_now,),
+                            cache=self.db.provisioned_table_months["trace_spans"],
+                        )
+                        pause_span_id = new_span_id()
+                        pause_rsn = str(wd_info.get("reason") or "repeat_error")
+                        db.execute(
+                            """INSERT INTO trace_spans (
+                                   created, span_id, trace_id, parent_span_id, task, run, ws,
+                                   attempt, lease, operation, stage, name, status, error_code,
+                                   started_at, ended_at, duration_ms, has_payload, attributes
+                               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'watchdog', 'agent', %s, 'ok', NULL, %s, %s, 0, FALSE, %s)
+                               ON CONFLICT (created, span_id) DO NOTHING""",
+                            (
+                                finish_now,
+                                pause_span_id,
+                                trace_id_val,
+                                r_span_id,
+                                run["task"],
+                                run["id"],
+                                run.get("ws") or "workspace",
+                                max(1, int(run.get("attempts") or 1)),
+                                winning_lease,
+                                f"watchdog pause ({pause_rsn})",
+                                finish_now,
+                                finish_now,
+                                jsonb(
+                                    {
+                                        "gen_ai.operation.name": "watchdog",
+                                        "agentos.watchdog.policy_version": wd_info.get(
+                                            "policy_version", "v1"
+                                        ),
+                                        "agentos.watchdog.worker_mode": (eff_wd or {}).get(
+                                            "worker_mode", "enforce"
+                                        ),
+                                        "agentos.watchdog.mode": (eff_wd or {}).get(
+                                            "mode", "enforce"
+                                        ),
+                                        "agentos.watchdog.decision_id": wd_info.get("decision_id"),
+                                        "agentos.watchdog.episode_id": wd_info.get("episode_id"),
+                                        "agentos.watchdog.disposition": "applied",
+                                        "agentos.watchdog.action": "pause",
+                                        "agentos.watchdog.outcome": "waiting",
+                                        "agentos.watchdog.reason": pause_rsn,
+                                        "agentos.watchdog.reasons": wd_info.get(
+                                            "reasons", [pause_rsn]
+                                        ),
+                                        "agentos.watchdog.observed_value": wd_info.get(
+                                            "observed_value"
+                                        ),
+                                        "agentos.watchdog.threshold": wd_info.get("threshold"),
+                                        "agentos.watchdog.evidence_span_ids": wd_info.get(
+                                            "evidence_span_ids", []
+                                        ),
+                                    }
+                                ),
+                            ),
+                        )
 
                 waiting_qid: str | None = None
                 waiting_opts: list[str] | None = None
@@ -2841,6 +3012,10 @@ class Store:
                 event["question_id"] = first["question_id"]
                 if first.get("options"):
                     event["question_options"] = first["options"]
+                if first.get("kind") == "watchdog":
+                    event["reason"] = "watchdog_pause"
+                    if isinstance(first.get("watchdog"), dict):
+                        event["watchdog"] = first["watchdog"]
                 event["pending_questions"] = pending_questions
             else:
                 qid = preallocated_question_id or uid()
@@ -3131,6 +3306,52 @@ class Store:
                 (task_id,),
             )
             return one(db, "SELECT * FROM tasks WHERE id = %s", (task_id,))
+
+    def update_watchdog_summary(self, run: Row, summary: Mapping[str, Any]) -> bool:
+        """Persist redacted `runs.watchdog_summary` fenced strictly by active lease ownership."""
+        scrubbed = redact_value(dict(summary))
+        assert isinstance(scrubbed, dict)
+
+        def _step() -> bool:
+            with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
+                accepted, orig_lease_until = self._lock_and_check_lease(db, run)
+                if not accepted or orig_lease_until is None:
+                    return False
+                changed = db.execute(
+                    """UPDATE runs
+                       SET watchdog_summary = %s
+                       WHERE id = %s AND lease = %s AND state = 'running'""",
+                    (jsonb(scrubbed), run["id"], run["lease"]),
+                ).rowcount
+                if not changed:
+                    return False
+                if _table_exists_in_current_schema(db, "trace_spans"):
+                    r_span_id = str(
+                        run.get("root_span_id")
+                        or root_run_span_id(str(run["id"]), str(run["lease"]))
+                    )
+                    db.execute(
+                        """UPDATE trace_spans
+                           SET attributes = attributes || %s
+                           WHERE run = %s AND span_id = %s""",
+                        (
+                            jsonb(
+                                {
+                                    "agentos.watchdog.policy_version": scrubbed.get("policy_version"),
+                                    "agentos.watchdog.worker_mode": scrubbed.get("worker_mode"),
+                                    "agentos.watchdog.mode": scrubbed.get("mode"),
+                                }
+                            ),
+                            run["id"],
+                            r_span_id,
+                        ),
+                    )
+                if time.time() >= orig_lease_until:
+                    raise _ExpiredRunLeaseError
+                return True
+            return False
+
+        return run_with_db_retry(_step)
 
     def record_trace_span(
         self,
@@ -3665,7 +3886,7 @@ class Store:
                 | {"usage": measure(db, task=t["id"], include_children=True).model_dump()}
                 for t in db.execute(
                     f"""SELECT tasks.*, a.display_name AS agent_name, creator.username AS creator_name,
-                               ct.provider AS channel_provider, ct.repo AS channel_repo,
+                               ct.github_state, ct.provider AS channel_provider, ct.repo AS channel_repo,
                                ct.item_number AS channel_item_number, ct.item_kind AS channel_item_kind,
                                (SELECT MAX(e.created) FROM runs r JOIN run_events e ON e.run = r.id
                                 WHERE r.task = tasks.id AND (e.kind = 'assigned' OR
@@ -3713,7 +3934,7 @@ class Store:
                           caller.id AS caller_id,
                           caller.display_name AS caller_name,
                           d.outcome_run IS NOT NULL AS assignment_closed,
-                          ct.provider AS channel_provider,
+                          ct.github_state, ct.provider AS channel_provider,
                           ct.repo AS channel_repo,
                           ct.item_number AS channel_item_number,
                           ct.item_kind AS channel_item_kind,
@@ -4038,10 +4259,12 @@ class Store:
         state: str,
         active_run: str | None,
         started_at: float,
+        watchdog_mode: str = "observe",
         now: float | None = None,
     ) -> None:
         ts = now if now is not None else time.time()
         norm_state = state if state in ("idle", "busy", "draining") else "idle"
+        norm_wd = watchdog_mode if watchdog_mode in ("observe", "nudge", "enforce") else "observe"
 
         def _upsert() -> None:
             with self.connection(True) as db:
@@ -4049,15 +4272,17 @@ class Store:
                     return
                 db.execute(
                     """INSERT INTO worker_heartbeats (
-                           worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
-                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                           worker_id, instance, hostname, pid, managed, state, active_run,
+                           started_at, last_seen, watchdog_mode
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                        ON CONFLICT (worker_id, instance) DO UPDATE SET
                            hostname = EXCLUDED.hostname,
                            pid = EXCLUDED.pid,
                            managed = EXCLUDED.managed,
                            state = EXCLUDED.state,
                            active_run = EXCLUDED.active_run,
-                           last_seen = EXCLUDED.last_seen""",
+                           last_seen = EXCLUDED.last_seen,
+                           watchdog_mode = EXCLUDED.watchdog_mode""",
                     (
                         worker_id[:180],
                         instance[:180],
@@ -4068,6 +4293,7 @@ class Store:
                         active_run,
                         float(started_at),
                         float(ts),
+                        norm_wd,
                     ),
                 )
 

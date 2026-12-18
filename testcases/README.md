@@ -10,6 +10,8 @@ No active changes.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| add-watchdog | [Watchdog V1](add-watchdog.md) | WD-01 through WD-16, rollout modes, per-Agent ceilings, virtual scope checks, repetition and cycle rules, safe pause and localized recovery, checkpoint rerun reconciliation, Worker supervision metrics, pruning-resilient Trace Explorer filters and read-only rule replay |
+| sync-github-task-status | [GitHub status and execution reports](sync-github-task-status.md) | GH-01 through GH-05, independent status, historical reconciliation, run comparison and model steps |
 | add-observability | [Observability](add-observability.md) | OBS-01 through OBS-06, trace retention, live streaming, redaction, Worker health, metrics and OTLP export |
 | add-trace-explorer | [Trace explorer](add-trace-explorer.md) | TE-01 through TE-04, task grouping, authorized trace links, comparison and resolved questions |
 | add-web-search | [Built-in web search](add-web-search.md) | WS-01 through WS-08, version grants, source filtering, weather, local time, optional proxy routing, failure recovery, streaming responses, PostgreSQL plugin upgrades and offline time zones |

@@ -36,6 +36,94 @@ class Usage(CacheUsage):
     pricing_basis: str = "connection-rates-usd-per-million"
 
 
+# Keep billing rates and cache semantics identical for task and execution reports.
+_OBSERVATIONS = """
+        receipts AS (
+            SELECT m.*,
+                   CASE
+                       WHEN m.input IS NOT NULL AND m.cached_input IS NOT NULL
+                       THEN LEAST(m.input, m.cached_input)
+                   END AS hits,
+                   m.input - COALESCE(
+                       CASE
+                           WHEN m.input IS NOT NULL AND m.cached_input IS NOT NULL
+                           THEN LEAST(m.input, m.cached_input)
+                       END,
+                       0
+                   ) AS ordinary,
+                   p.input_rate, p.cached_rate, p.output_rate
+            FROM model_calls m
+            JOIN scoped_runs r ON r.id = m.run
+            LEFT JOIN model_revision_prices p ON p.revision = m.price_revision
+        ), observations AS (
+            SELECT run, model,
+                   1 AS receipt,
+                   0 AS request,
+                   input,
+                   output,
+                   hits,
+                   input - hits AS misses,
+                   CASE
+                       WHEN price_revision IS NOT NULL AND input IS NOT NULL AND output IS NOT NULL THEN
+                           (CASE WHEN ordinary = 0 THEN 0 ELSE ordinary * input_rate END
+                          + CASE WHEN COALESCE(hits, 0) = 0 THEN 0 ELSE hits * cached_rate END
+                          + CASE WHEN output = 0 THEN 0 ELSE output * output_rate END) / 1000000.0
+                   END AS estimate
+            FROM receipts
+            UNION ALL
+            SELECT q.run, q.model,
+                   0 AS receipt,
+                   q.count AS request,
+                   NULL::integer AS input,
+                   NULL::integer AS output,
+                   NULL::integer AS hits,
+                   NULL::integer AS misses,
+                   NULL::double precision AS estimate
+            FROM run_model_requests q
+            JOIN scoped_runs r ON r.id = q.run
+            WHERE q.count > 0
+        )
+"""
+
+
+def run_measurements(db: TxConn, ids: list[str]) -> dict[str, dict[str, object]]:
+    """Batch read only authorized runs selected by the trace explorer."""
+    rows = db.execute(
+        f"""WITH scoped_runs AS (
+            SELECT id, requests_logged, reasoning_effort FROM runs WHERE id=ANY(%s)
+        ), {_OBSERVATIONS},
+        usage AS (
+            SELECT run, sum(input) AS input, sum(output) AS output, sum(hits) AS cached_input,
+                   sum(misses) AS uncached_input, sum(receipt) AS model_calls,
+                   sum(request) AS model_requests, sum(estimate) AS estimated_usd,
+                   count(estimate)<sum(receipt) AS price_partial,
+                   count(hits)<sum(receipt) AS cache_partial
+            FROM observations GROUP BY run
+        ), tools AS (
+            SELECT run, count(*) AS calls, count(*) FILTER (WHERE status='failed') AS failures
+            FROM tool_calls WHERE run IN (SELECT id FROM scoped_runs) GROUP BY run
+        )
+        SELECT r.id, u.input, u.output, u.cached_input, u.uncached_input, u.estimated_usd,
+               u.price_partial, u.cache_partial, COALESCE(u.model_calls,0) AS model_calls,
+               CASE WHEN r.requests_logged OR u.model_requests>0
+                    THEN COALESCE(u.model_requests,0) END AS model_requests,
+               r.requests_logged AS requests_complete,
+               COALESCE(t.calls,0) AS tool_calls, COALESCE(t.failures,0) AS tool_failures,
+               (SELECT count(*) FROM delegated_tasks WHERE batch=r.id) AS children,
+               COALESCE((SELECT string_agg(DISTINCT e.data->>'reasoning_effort', ', ')
+                         FROM run_events e WHERE e.run=r.id AND e.kind='model_request'
+                         AND e.data->>'reasoning_effort' IN ('low','medium','high','max')),
+                        r.reasoning_effort) AS effort
+        FROM scoped_runs r LEFT JOIN usage u ON r.id=u.run LEFT JOIN tools t ON r.id=t.run""",
+        (ids,),
+    )
+    result = {}
+    for row in rows:
+        values = dict(row)
+        result[str(values.pop("id"))] = values
+    return result
+
+
 def measure(
     db: TxConn,
     *,
@@ -108,51 +196,7 @@ def measure(
 
     rows = db.execute(
         f"""WITH scoped_runs AS (SELECT r.id FROM runs r WHERE {scope}),
-        receipts AS (
-            SELECT m.*,
-                   CASE
-                       WHEN m.input IS NOT NULL AND m.cached_input IS NOT NULL
-                       THEN LEAST(m.input, m.cached_input)
-                   END AS hits,
-                   m.input - COALESCE(
-                       CASE
-                           WHEN m.input IS NOT NULL AND m.cached_input IS NOT NULL
-                           THEN LEAST(m.input, m.cached_input)
-                       END,
-                       0
-                   ) AS ordinary,
-                   p.input_rate, p.cached_rate, p.output_rate
-            FROM model_calls m
-            JOIN scoped_runs r ON r.id = m.run
-            LEFT JOIN model_revision_prices p ON p.revision = m.price_revision
-        ), observations AS (
-            SELECT model,
-                   1 AS receipt,
-                   0 AS request,
-                   input,
-                   output,
-                   hits,
-                   input - hits AS misses,
-                   CASE
-                       WHEN price_revision IS NOT NULL AND input IS NOT NULL AND output IS NOT NULL THEN
-                           (CASE WHEN ordinary = 0 THEN 0 ELSE ordinary * input_rate END
-                          + CASE WHEN COALESCE(hits, 0) = 0 THEN 0 ELSE hits * cached_rate END
-                          + CASE WHEN output = 0 THEN 0 ELSE output * output_rate END) / 1000000.0
-                   END AS estimate
-            FROM receipts
-            UNION ALL
-            SELECT q.model,
-                   0 AS receipt,
-                   q.count AS request,
-                   NULL::integer AS input,
-                   NULL::integer AS output,
-                   NULL::integer AS hits,
-                   NULL::integer AS misses,
-                   NULL::double precision AS estimate
-            FROM run_model_requests q
-            JOIN scoped_runs r ON r.id = q.run
-            WHERE q.count > 0
-        )
+        {_OBSERVATIONS}
         SELECT model,
                SUM(receipt) AS calls,
                SUM(request) AS requests,

@@ -41,15 +41,32 @@ from agentos.telemetry import (
     new_span_id,
     root_run_span_id,
 )
+from agentos.watchdog import InFlightSlowCallMonitor, TurnFact
 
 _BUDGET_FOOTER_RE = re.compile(r"\n\n\[Remaining budget: [^\]]+\](?: Budget or context space is running low:[^\n]*)?$")
 
 
-def _strip_budget_notice(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _strip_budget_notice(
+    messages: list[dict[str, Any]],
+    *,
+    exact_ephemeral_suffix: str | None = None,
+) -> list[dict[str, Any]]:
     if not messages:
         return messages
     tail = dict(messages[-1])
     content = tail.get("content")
+    if exact_ephemeral_suffix is not None:
+        if isinstance(content, str) and content.endswith(exact_ephemeral_suffix):
+            tail["content"] = content[: -len(exact_ephemeral_suffix)]
+        elif (
+            isinstance(content, list)
+            and content
+            and isinstance(content[-1], dict)
+            and content[-1].get("type") == "text"
+            and content[-1].get("text") == exact_ephemeral_suffix
+        ):
+            tail["content"] = list(content[:-1])
+        return [*messages[:-1], tail]
     if isinstance(content, str):
         tail["content"] = _BUDGET_FOOTER_RE.sub("", content)
     elif isinstance(content, list):
@@ -433,10 +450,17 @@ class MeteredChatModel(BaseChatModel):
         turn_started_at = time.time()
         scope_key = f"{parent_span_id}:{self.stage}"
         prev_msg_count = tel.get_prior_message_count(scope_key) if tel is not None else 0
+        exact_ephemeral: str | None = None
+        if messages and isinstance(messages[-1].additional_kwargs.get("_agentos_ephemeral_notice"), str):
+            exact_ephemeral = str(messages[-1].additional_kwargs["_agentos_ephemeral_notice"])
         new_msg_count, in_delta, delta_trunc = compute_input_delta(
-            _strip_budget_notice(history), prev_msg_count
+            _strip_budget_notice(history, exact_ephemeral_suffix=exact_ephemeral),
+            prev_msg_count,
         )
         active_live_buf: TurnLiveBuffer | None = None
+        turn_slow_call = False
+        action_confirmed_for_turn = False
+        delivered_watchdog_action: str | None = None
 
         async def _record_failed_turn(
             err_code: str,
@@ -492,6 +516,12 @@ class MeteredChatModel(BaseChatModel):
                     "agentos.retry_count": len(retry_records),
                     **({"agentos.retries": retry_records} if retry_records else {}),
                     **({"agentos.fallback_from": switched_from_model} if switched_from_model else {}),
+                    **({"agentos.watchdog.slow_call": True} if turn_slow_call else {}),
+                    **(
+                        {"agentos.watchdog.delivered_action": delivered_watchdog_action}
+                        if delivered_watchdog_action
+                        else {}
+                    ),
                 },
                 payload={
                     "prior_message_count": prev_msg_count,
@@ -614,8 +644,87 @@ class MeteredChatModel(BaseChatModel):
                     await _record_failed_turn("run_deadline")
                     raise BusinessToolError("run_deadline")
                 attempt_dispatched = True
+                if (
+                    not action_confirmed_for_turn
+                    and tel is not None
+                    and tel.watchdog is not None
+                    and self.stage not in ("router", "grader")
+                ):
+                    staged = tel.consume_prompt_notice(parent_span_id)
+                    if staged is not None and staged.get("kind") in ("nudge", "wrap_up"):
+                        act_kind = str(staged["kind"])
+                        dec_id = str(staged.get("decision_id") or uid())
+                        rsn = str(staged.get("primary_reason") or "no_progress")
+                        inv_wd = tel.get_active_invocation(
+                            invocation_id=parent_span_id,
+                            stage=eff_live_stage,
+                            is_child=eff_live_stage.startswith("sub:"),
+                        )
+                        if inv_wd is not None:
+                            inv_wd.confirm_action_dispatched(dec_id, restored_pending=staged)
+                        tel.watchdog.record_confirmed_action(
+                            decision_id=dec_id,
+                            action=act_kind,  # type: ignore[arg-type]
+                            reason=rsn,
+                            stage=eff_live_stage,
+                        )
+                        await tel.emit_watchdog_event(
+                            parent_span_id=parent_span_id,
+                            stage=eff_live_stage,
+                            reason=rsn,
+                            disposition="applied",
+                            decision_id=dec_id,
+                            episode_id=str(staged.get("episode_id") or ""),
+                            effective_mode=str(staged.get("effective_mode") or ""),
+                            action=act_kind,
+                            reasons=tuple(staged.get("reasons") or (rsn,)),
+                            observed_value=staged.get("observed_value"),
+                            threshold=staged.get("threshold"),
+                            turn_index=staged.get("turn_index"),
+                            evidence_span_ids=tuple(staged.get("evidence_span_ids") or ()),
+                        )
+                        delivered_watchdog_action = act_kind
+                        action_confirmed_for_turn = True
                 if active_live_buf is not None:
                     active_live_buf.start()
+                slow_monitor: InFlightSlowCallMonitor | None = None
+                if (
+                    tel is not None
+                    and tel.watchdog is not None
+                    and self.stage != "router"
+                    and not turn_slow_call
+                ):
+                    bound_stage = eff_live_stage
+
+                    async def _on_slow_chat(elapsed: float, _st: str = bound_stage) -> None:
+                        nonlocal turn_slow_call
+                        turn_slow_call = True
+                        if tel is None or tel.watchdog is None:
+                            return
+                        obs_id = f"wd_slow_{turn_span_id[:10]}"
+                        tel.watchdog.record_observation(
+                            decision_id=obs_id,
+                            reason="slow_call",
+                            stage=_st,
+                            span_id=turn_span_id,
+                        )
+                        await tel.emit_watchdog_event(
+                            parent_span_id=parent_span_id,
+                            stage=_st,
+                            reason="slow_call",
+                            disposition="observed",
+                            decision_id=obs_id,
+                            observed_value=round(elapsed),
+                            threshold=round(tel.slow_call_seconds),
+                            evidence_span_ids=(turn_span_id,),
+                        )
+
+                    slow_monitor = InFlightSlowCallMonitor(
+                        threshold_seconds=tel.slow_call_seconds,
+                        on_slow=_on_slow_chat,
+                        clock=tel.slow_call_clock,
+                    )
+                    slow_monitor.start()
                 run_timeout = asyncio.timeout(remaining)
                 try:
                     async with run_timeout:
@@ -635,6 +744,9 @@ class MeteredChatModel(BaseChatModel):
                         await _record_failed_turn("run_deadline", cur_timing=timing)
                         raise BusinessToolError("run_deadline") from exc
                     raise
+                finally:
+                    if slow_monitor is not None:
+                        await slow_monitor.aclose()
                 if data.get("choices") and (
                     data["choices"][0].get("finish_reason") == "content_filter"
                     or (data["choices"][0].get("message") or {}).get("refusal")
@@ -848,6 +960,50 @@ class MeteredChatModel(BaseChatModel):
         if tel is not None:
             tel.set_prior_message_count(scope_key, new_msg_count)
             tel.register_turn_span(request_id, turn_span_id)
+            tel.register_turn_fact(
+                message_id=request_id,
+                chat_span_id=turn_span_id,
+                invocation_id=parent_span_id,
+                stage=self.stage,
+                input_tokens=inp,
+                declared_call_ids=[str(c["id"]) for c in calls if c.get("id")],
+            )
+            if (
+                not calls
+                and tel.watchdog is not None
+                and self.stage not in ("router", "grader")
+            ):
+                inv_wd_done = tel.get_active_invocation(
+                    invocation_id=parent_span_id,
+                    stage=self.stage,
+                    is_child=self.stage.startswith("sub:"),
+                )
+                if inv_wd_done is not None:
+                    ans_dec = inv_wd_done.evaluate_settled_turn(
+                        TurnFact(
+                            turn_index=0,
+                            chat_span_id=turn_span_id,
+                            input_tokens=inp,
+                            operations=(),
+                            is_final_answer=True,
+                        )
+                    )
+                    if ans_dec is not None and ans_dec.outcome == "answered":
+                        tel.watchdog.record_outcome(
+                            decision_id=ans_dec.decision_id,
+                            outcome="answered",
+                        )
+                        await tel.emit_watchdog_event(
+                            parent_span_id=parent_span_id,
+                            stage=self.stage,
+                            reason=ans_dec.primary_reason,
+                            disposition="outcome",
+                            decision_id=ans_dec.decision_id,
+                            episode_id=ans_dec.episode_id,
+                            effective_mode=ans_dec.effective_mode,
+                            outcome="answered",
+                            evidence_span_ids=(turn_span_id,),
+                        )
         if active_live_buf is not None:
             buf_ok = active_live_buf
             active_live_buf = None
@@ -894,6 +1050,12 @@ class MeteredChatModel(BaseChatModel):
                 "agentos.retry_count": len(retry_records),
                 **({"agentos.retries": retry_records} if retry_records else {}),
                 **({"agentos.fallback_from": switched_from_model} if switched_from_model else {}),
+                **({"agentos.watchdog.slow_call": True} if turn_slow_call else {}),
+                **(
+                    {"agentos.watchdog.delivered_action": delivered_watchdog_action}
+                    if delivered_watchdog_action
+                    else {}
+                ),
             },
             payload={
                 "prior_message_count": prev_msg_count,

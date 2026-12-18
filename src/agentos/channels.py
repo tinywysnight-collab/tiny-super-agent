@@ -867,6 +867,86 @@ async def _fetch_feed_windowed(
     return list(collected.values()), safe_cursor
 
 
+@dataclass(frozen=True)
+class _GitHubStatus:
+    state: str | None
+    updated: float
+    changed: float
+
+
+def _github_status(item: Row, *, detail: bool = False) -> _GitHubStatus | None:
+    updated = _parse_iso_ts(item.get("updated_at"))
+    state = item.get("state")
+    if updated is None or state not in ("open", "closed"):
+        return None
+    changed = updated
+    if state == "closed":
+        changed = _parse_iso_ts(item.get("closed_at")) or updated
+        if detail or "pull_request" in item:
+            pr = item if detail else item.get("pull_request")
+            if not isinstance(pr, dict):
+                return None
+            merged = _parse_iso_ts(pr.get("merged_at"))
+            if merged or pr.get("merged") is True:
+                state, changed = "merged", merged or changed
+            elif pr.get("merged") is not False and (
+                "merged_at" not in pr or pr["merged_at"] is not None
+            ):
+                # A closed item without merge metadata needs the PR detail endpoint.
+                state = None
+    return _GitHubStatus(state, updated, changed)
+
+
+def _sync_github_status(
+    db: TxConn, ws: str, repo: str, number: int, snapshot: _GitHubStatus
+) -> None:
+    row = db.execute(
+        """SELECT task, item_kind, github_state, github_updated_at, github_refresh_after
+           FROM channel_threads
+           WHERE ws=%s AND provider='github' AND repo=%s AND item_number=%s
+           FOR UPDATE""",
+        (ws, repo, number),
+    ).fetchone()
+    if row is None:
+        return
+    previous = row["github_state"]
+    updated = row["github_updated_at"]
+    if updated is not None and snapshot.updated < updated:
+        return
+    state = snapshot.state
+    if state is None:
+        if updated is None or snapshot.updated > updated or (
+            previous == "open" and row["github_refresh_after"] is None
+        ):
+            db.execute(
+                """UPDATE channel_threads SET github_refresh_after=0, github_updated_at=%s
+                   WHERE task=%s""",
+                (snapshot.updated, row["task"]),
+            )
+        return
+    if previous == state and updated == snapshot.updated and row["github_refresh_after"] is None:
+        return
+    if previous == "merged" and state != "merged":
+        return
+    db.execute(
+        """UPDATE channel_threads SET github_state=%s, github_updated_at=%s,
+           github_refresh_after=NULL WHERE task=%s""",
+        (state, snapshot.updated, row["task"]),
+    )
+    if state == previous or (previous is None and state == "open"):
+        return
+    action = "reopened" if state == "open" else state
+    kind = "PR" if row["item_kind"] == "pr" else "Issue"
+    path = "pull" if kind == "PR" else "issues"
+    text = f"GitHub {kind} {repo}#{number} {action}\nURL: https://github.com/{repo}/{path}/{number}"
+    db.execute(
+        """INSERT INTO messages (task, run, role, text, created, time_source)
+           SELECT task, id, 'external', %s, %s, 'external'
+           FROM runs WHERE task=%s AND mode='channel_ingest' ORDER BY seq LIMIT 1""",
+        (text, snapshot.changed, row["task"]),
+    )
+
+
 async def _fetch_single_item(
     client: httpx.AsyncClient,
     base: str,
@@ -874,9 +954,12 @@ async def _fetch_single_item(
     number: int,
     headers: dict[str, str],
     now: float,
+    *,
+    pull: bool = False,
 ) -> Row | None:
+    endpoint = "pulls" if pull else "issues"
     try:
-        resp = await client.get(f"{base}/repos/{repo}/issues/{number}", headers=headers)
+        resp = await client.get(f"{base}/repos/{repo}/{endpoint}/{number}", headers=headers)
     except httpx.HTTPError as exc:
         raise _TransientPollError(str(exc)) from exc
     if resp.status_code == 429 or (
@@ -897,6 +980,10 @@ async def _fetch_single_item(
         data = resp.json()
     except ValueError as exc:
         raise _TransientPollError("github_invalid_json") from exc
+    if pull:
+        if not isinstance(data, dict) or data.get("number") != number:
+            raise _TransientPollError("github_invalid_payload")
+        return data
     validated = _validate_feed_entry(data, feed="items")
     if int(validated["number"]) != number:
         raise _TransientPollError("github_invalid_payload")
@@ -976,19 +1063,22 @@ class ChannelPoller:
 
         return run_with_db_retry(_step)
 
-    def _existing_threads(self, ws: str, repos: list[str]) -> dict[tuple[str, int], tuple[str, str]]:
+    def _existing_threads(
+        self, ws: str, repos: list[str]
+    ) -> dict[tuple[str, int], tuple[bool, float | None]]:
         if not repos:
             return {}
         placeholders = ",".join("%s" for _ in repos)
         with self.store.connection() as db:
             rows = db.execute(
-                f"""SELECT repo, item_number, task, item_kind
+                f"""SELECT repo, item_number, item_kind, github_refresh_after AS due
                     FROM channel_threads
-                    WHERE ws = %s AND provider = 'github' AND repo IN ({placeholders})""",
+                    WHERE ws = %s AND provider = 'github' AND repo IN ({placeholders})
+                    ORDER BY due, repo, item_number""",
                 (ws, *repos),
             ).fetchall()
         return {
-            (str(r["repo"]), int(r["item_number"])): (str(r["task"]), str(r["item_kind"]))
+            (str(r["repo"]), int(r["item_number"])): (r["item_kind"] == "pr", r["due"])
             for r in rows
         }
 
@@ -1126,6 +1216,9 @@ class ChannelPoller:
         comments: list[tuple[str, str, Row]],
         new_cursors: dict[tuple[str, str], float],
         stale_retry_keys: list[tuple[str, str]] | None = None,
+        *,
+        statuses: dict[tuple[str, int], _GitHubStatus] | None = None,
+        retry_details: list[tuple[str, int]] | None = None,
     ) -> None:
         def _step() -> None:
             snap = load_channel_map()
@@ -1424,6 +1517,14 @@ class ChannelPoller:
                              AND deferred_task IS NULL""",
                         (ws, repo, retry_key),
                     )
+                for (repo, number), snapshot in sorted((statuses or {}).items()):
+                    _sync_github_status(db, ws, repo, number, snapshot)
+                for repo, number in sorted(set(retry_details or ())):
+                    db.execute(
+                        """UPDATE channel_threads SET github_refresh_after=%s
+                           WHERE ws=%s AND provider='github' AND repo=%s AND item_number=%s""",
+                        (now + 300, ws, repo, number),
+                    )
                 for (repo, feed), cursor_ts in sorted(new_cursors.items()):
                     db.execute(
                         """UPDATE channel_cursors
@@ -1476,6 +1577,11 @@ class ChannelPoller:
         raw_comments: list[tuple[float, int, str, str, Row]] = []
         new_cursors: dict[tuple[str, str], float] = {}
 
+        statuses: dict[tuple[str, int], _GitHubStatus] = {}
+        retry_details: list[tuple[str, int]] = []
+        existing_threads = await asyncio.to_thread(
+            self._existing_threads, channel["ws"], channel["repositories"]
+        )
         try:
             for repo in channel["repositories"]:
                 items_base, items_cur = cursors.get((repo, "items"), (now, now))
@@ -1495,10 +1601,15 @@ class ChannelPoller:
                     now=now,
                 )
                 for item in fetched_items:
+                    key = (repo, int(item["number"]))
                     created_ts = _parse_iso_ts(item.get("created_at"))
                     if created_ts is not None and created_ts >= items_base and item.get("number"):
                         new_items.append((repo, item))
-                        new_item_keys.add((repo, int(item["number"])))
+                        new_item_keys.add(key)
+                    if key not in existing_threads and key not in new_item_keys:
+                        continue
+                    if snapshot := _github_status(item):
+                        statuses[key] = snapshot
                 new_cursors[(repo, "items")] = safe_items_ts
 
                 for feed, path_suffix, prefix in (
@@ -1551,9 +1662,6 @@ class ChannelPoller:
             raw_comments.sort(key=lambda entry: (entry[0], entry[1]))
             comments = [(repo, prefix, comment) for _, _, repo, prefix, comment in raw_comments]
 
-            existing_threads = await asyncio.to_thread(
-                self._existing_threads, channel["ws"], channel["repositories"]
-            )
             existing_evals = await asyncio.to_thread(
                 self._existing_eval_keys, channel["ws"], channel["repositories"]
             )
@@ -1589,8 +1697,32 @@ class ChannelPoller:
                 parent = await _fetch_single_item(self.client, base, repo, number, headers, now)
                 if parent is not None:
                     fetched_parents[key] = parent
+                    if snapshot := _github_status(parent):
+                        statuses[key] = snapshot
+                    else:
+                        # We just read this detail. Delay a retry if state was absent.
+                        retry_details.append(key)
                 else:
                     missed_parents.add(key)
+
+            # Resolve a bounded batch outside the lease-fenced database transaction.
+            pending = [
+                (key, is_pr) for key, (is_pr, due) in existing_threads.items()
+                if due is not None and due <= now
+                and (key not in statuses or statuses[key].state is None)
+            ]
+            for (repo, number), is_pr in pending[:5]:
+                try:
+                    detail = await _fetch_single_item(
+                        self.client, base, repo, number, headers, now, pull=is_pr
+                    )
+                except (_TransientPollError, _ChannelFatalError):
+                    detail = None
+                resolved = _github_status(detail, detail=is_pr) if detail else None
+                if resolved and resolved.state:
+                    statuses[repo, number] = resolved
+                else:
+                    retry_details.append((repo, number))
 
         except _RateLimited as exc:
             await asyncio.to_thread(self._backoff, channel, exc.delay)
@@ -1612,6 +1744,8 @@ class ChannelPoller:
             comments,
             new_cursors,
             stale_retry_keys,
+            statuses=statuses,
+            retry_details=retry_details,
         )
         return True
 

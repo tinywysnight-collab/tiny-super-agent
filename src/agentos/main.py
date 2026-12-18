@@ -15,10 +15,12 @@ from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
 from .sqlite_import import import_sqlite_workspace
 from .store import Settings, Store
+from .watchdog import parse_worker_watchdog_mode
 from .worker_plugins import WorkerPlugins, WorkerService
 
 
 async def work(store: Store) -> None:
+    worker_watchdog_mode = parse_worker_watchdog_mode()
     draining = asyncio.Event()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -44,6 +46,7 @@ async def work(store: Store) -> None:
             worker_id=service.worker_id if service else "",
             instance=service.instance if service else "",
             managed=service is not None,
+            watchdog_mode=worker_watchdog_mode,
         )
         drain_tasks: set[asyncio.Task[None]] = set()
 
@@ -96,6 +99,8 @@ def main() -> None:
     commands.add_parser("add-member").add_argument("username")
     commands.add_parser("import-sqlite").add_argument("sqlite_path", type=Path)
     args = parser.parse_args()
+    if args.command == "worker":
+        parse_worker_watchdog_mode()
     store = Store(Settings.environment())
     try:
         if args.command == "import-sqlite":

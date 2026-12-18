@@ -57,9 +57,11 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, 
       const hostCell = admin
         ? `<td>${esc(item.hostname || "—")}${item.pid != null ? ` <small>PID ${esc(item.pid)}</small>` : ""}</td>`
         : "";
+      const wdMode = item.watchdog_mode || "observe";
       return `<tr data-obs-worker-row="${esc(item.worker_id)}">
         <td><strong>${esc(item.worker_id)}</strong><small>#${esc(String(item.instance || "").slice(0, 12))}</small></td>
         <td><span class="scope-badge ${item.managed ? "scope-system" : "scope-personal"}">${esc(t(item.managed ? "obsWorkerManaged" : "obsWorkerStandalone"))}</span></td>
+        <td><span class="wd-badge" data-wd-level="mode" data-worker-watchdog-mode="${esc(wdMode)}">${esc(t("watchdogMode_" + wdMode))}</span></td>
         <td>${workerStatePill(item.state, t, esc)}</td>
         <td>${runCell}</td>
         <td>${esc(String(item.heartbeat_age_seconds ?? 0) + sec)}</td>
@@ -113,13 +115,36 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, 
       ${metricCard(t("obsUncertainWrites"), fmt(q.uncertain_writes ?? 0), 'data-obs-gauge="uncertain_writes"')}
     </div>
 
+    <h2 class="connection-list-title">${esc(t("obsWatchdogSection"))}</h2>
+    <div class="metrics obs-metrics-grid" data-obs-watchdog>
+      ${metricCard(t("obsWatchdogWaiting"), fmt(q.watchdog_waiting_tasks ?? 0), 'data-obs-gauge="watchdog_waiting_tasks"')}
+      ${metricCard(t("obsWatchdogObserved24h"), fmt(tr.watchdog_observed_24h ?? 0), 'data-obs-gauge="watchdog_observed_24h"')}
+      ${metricCard(t("obsWatchdogIntervened24h"), fmt(tr.watchdog_intervened_24h ?? 0), 'data-obs-gauge="watchdog_intervened_24h"')}
+      ${metricCard(t("obsWatchdogPaused24h"), fmt(tr.watchdog_paused_24h ?? 0), 'data-obs-gauge="watchdog_paused_24h"')}
+    </div>
+
     <h2 class="connection-list-title">${esc(t("obsWorkersSection"))} <small>${esc(w.live ?? 0)} / ${esc(w.total ?? 0)}</small></h2>
+    ${
+      w.mixed_modes
+        ? `<div class="wd-mixed-banner" data-watchdog-mixed-alert role="status">${esc(
+            t("obsWatchdogMixedModes").replace(
+              "{summary}",
+              () =>
+                Object.entries(w.watchdog_modes || {})
+                  .filter(([, cnt]) => cnt > 0)
+                  .map(([m, cnt]) => `${m}: ${cnt}`)
+                  .join(" · "),
+            ),
+          )}</div>`
+        : ""
+    }
     <div class="tablewrap" data-obs-workers>
       ${
         workerRows
           ? `<table><thead><tr>
               <th>${esc(t("obsWorkerId"))}</th>
               <th>${esc(t("obsWorkerMode"))}</th>
+              <th>${esc(t("obsWorkerWatchdogMode"))}</th>
               <th>${esc(t("obsWorkerState"))}</th>
               <th>${esc(t("obsWorkerActiveRun"))}</th>
               <th>${esc(t("obsWorkerHeartbeatAge"))}</th>
@@ -172,6 +197,7 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, 
 function stageLabel(span, t) {
   const op = span.operation;
   const st = span.stage || "";
+  if (op === "watchdog") return t("teWatchdog");
   if (op === "invoke_agent" && st === "run") return t("traceStageRun");
   if (op === "invoke_agent" && st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
   if (op === "execute_tool") return t("traceStageTool");
@@ -206,6 +232,17 @@ function spanAnomalies(span, t, esc, errorText) {
   if (attrs["agentos.fallback_used"] === true || span.stage === "fallback") {
     badges.push(
       `<span class="obs-pill trace-anomaly-info" data-trace-anomaly="fallback">${esc(t("traceAnomalyFallback"))}</span>`,
+    );
+  }
+  if (attrs["agentos.watchdog.slow_call"] === true) {
+    badges.push(
+      `<span class="wd-badge" data-wd-level="slow" data-trace-anomaly="slow_call">${esc(t("wdBadgeSlow"))}</span>`,
+    );
+  }
+  const wdSpanAct = attrs["agentos.watchdog.delivered_action"] || attrs["agentos.watchdog.action"];
+  if (wdSpanAct) {
+    badges.push(
+      `<span class="wd-badge" data-wd-level="intervened" data-watchdog-action="${esc(wdSpanAct)}">${esc(t("wdAction_" + wdSpanAct))}</span>`,
     );
   }
   if (span.status === "error" && span.error_code) {
@@ -437,8 +474,175 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
   return blocks.join("");
 }
 
+function stepReport(spans, receipts, t, esc, fmt) {
+  const calls = spans.filter(s => s.operation === "chat" && s.status !== "superseded");
+  const historical = !calls.length && receipts?.length;
+  if (!calls.length && !historical) return "";
+  const byTurn = new Map();
+  for (const tool of spans) {
+    if (tool.operation !== "execute_tool" || tool.status === "superseded") continue;
+    if (!byTurn.has(tool.parent_span_id)) byTurn.set(tool.parent_span_id, []);
+    byTurn.get(tool.parent_span_id).push(tool);
+  }
+  const steps = historical ? receipts : calls.map(s => {
+    const a = s.attributes || {};
+    const tools = byTurn.get(s.span_id) || [];
+    const wdTags = [];
+    if (a["agentos.watchdog.delivered_action"]) {
+      wdTags.push(a["agentos.watchdog.delivered_action"]);
+    }
+    if (a["agentos.watchdog.slow_call"] === true) {
+      wdTags.push("slow_call");
+    }
+    for (const tl of tools) {
+      const ta = tl.attributes || {};
+      if (ta["agentos.watchdog.action"]) wdTags.push(ta["agentos.watchdog.action"]);
+      if (ta["agentos.watchdog.slow_call"] === true && !wdTags.includes("slow_call")) {
+        wdTags.push("slow_call");
+      }
+    }
+    return {
+      status: s.status, stage: s.stage, duration_ms: s.duration_ms,
+      model: a["gen_ai.request.model"] || a["gen_ai.response.model"] || s.name.replace(/^chat\s*/, ""),
+      input: a["gen_ai.usage.input_tokens"], output: a["gen_ai.usage.output_tokens"],
+      cached_input: a["gen_ai.usage.cache_read_input_tokens"],
+      action: a["agentos.action"], tools: tools.map(x => x.attributes?.["gen_ai.tool.name"] || x.name),
+      failures: tools.filter(x => x.status === "error").length,
+      wdTags,
+    };
+  });
+  const labels = ["teStep", "teStage", "status", "traceDuration", "input", "teCached", "teUncached",
+    "output", "teTokens", "teTools", "teAction"];
+  const actions = {finish:"teFinish", ask:"teAsk", tool:"calls", tools:"calls", invalid:"teInvalid"};
+  return `<div class="step-report report-scroll" tabindex="0">
+    <table aria-label="${esc(t("teStepTitle"))}"><caption>${esc(t("teStepTitle"))}${historical ? " · " + esc(t("teReceipts")) : ""}</caption>
+    <thead><tr>${labels.map(label => `<th scope="col">${esc(t(label))}</th>`).join("")}</tr></thead>
+    <tbody>${steps.map((row, i) => {
+      const action = Object.hasOwn(actions, row.action) ? t(actions[row.action]) : "—";
+      const miss = row.input != null && row.cached_input != null ? Math.max(0, row.input - row.cached_input) : null;
+      const total = row.input != null && row.output != null ? row.input + row.output : null;
+      const status = historical ? esc(t("teReceipt")) : traceStatusPill(row.status, t, esc);
+      return `<tr><th scope="row">${fmt(i + 1)}</th>
+        <td>${row.stage ? esc(stageLabel({stage:row.stage, operation:"chat"}, t)) : "—"}
+          <small>${esc(row.model || "—")}</small></td>
+        <td>${status}</td><td>${esc(formatMs(row.duration_ms))}</td>
+        ${[row.input, row.cached_input, miss, row.output, total].map(n => `<td>${esc(fmt(n))}</td>`).join("")}
+        <td>${fmt(row.tools.length)} / ${fmt(row.failures)}</td>
+        <td class="step-action">${esc(row.tools.length ? row.tools.join(", ") : action)}${
+          (row.wdTags || [])
+            .map(tag =>
+              tag === "slow_call"
+                ? ` <span class="wd-badge" data-wd-level="slow">${esc(t("wdBadgeSlow"))}</span>`
+                : ` <span class="wd-badge" data-wd-level="intervened">${esc(t("wdAction_" + tag))}</span>`,
+            )
+            .join("")
+        }</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+}
+
 export function traceRunStatus(state, taskStatus, latest) {
   return state === "waiting" && (!latest || taskStatus !== "waiting") ? "teWaited" : state;
+}
+
+function renderRunWatchdogTimeline(r, curSpans, linkedDecision, replayData, t, esc, fmt) {
+  const wdSummary = r.watchdog_summary;
+  const wdSpans = curSpans.filter((s) => s.operation === "watchdog" && s.status !== "superseded");
+  const blocks = [];
+
+  if (wdSpans.length) {
+    const items = wdSpans
+      .map((sp) => {
+        const a = sp.attributes || {};
+        const decId = String(a["agentos.watchdog.decision_id"] || sp.span_id);
+        const act = a["agentos.watchdog.action"];
+        const out = a["agentos.watchdog.outcome"];
+        const rsn = a["agentos.watchdog.reason"] || "no_progress";
+        const mode = a["agentos.watchdog.mode"] || "observe";
+        const pol = a["agentos.watchdog.policy_version"] || "v1";
+        const obsVal = a["agentos.watchdog.observed_value"];
+        const thrVal = a["agentos.watchdog.threshold"];
+        const evIds = Array.isArray(a["agentos.watchdog.evidence_span_ids"])
+          ? a["agentos.watchdog.evidence_span_ids"]
+          : [];
+        const badgeLevel = act === "pause" ? "paused" : act ? "intervened" : "observed";
+        const badgeLabel = act
+          ? t("wdAction_" + act)
+          : out
+            ? t("wdOutcome_" + out)
+            : t("wdAction_observe");
+        const isLinked = Boolean(linkedDecision && decId === linkedDecision);
+        return `<div class="wd-decision-item${isLinked ? " is-linked" : ""}" data-watchdog-decision="${esc(decId)}" tabindex="-1">
+          <span class="wd-badge" data-wd-level="${esc(badgeLevel)}">${esc(badgeLabel)}</span>
+          <strong>${esc(t("wdReason_" + rsn))}</strong>
+          <small>${esc(mode)} · ${esc(pol)}${obsVal != null && thrVal != null ? ` · ${fmt(obsVal)}/${fmt(thrVal)}` : ""}</small>
+          ${out && act ? `<small>${esc(t("wdOutcome_" + out))}</small>` : ""}
+          ${evIds.length ? `<small>${evIds.map((eid) => `<code>${esc(String(eid).slice(0, 10))}</code>`).join(" ")}</small>` : ""}
+        </div>`;
+      })
+      .join("");
+    blocks.push(
+      `<div class="wd-decision-list" data-watchdog-decisions="${esc(r.run_id)}"><h4>${esc(t("wdDecisionsHeading"))}</h4>${items}</div>`,
+    );
+  } else if (
+    !curSpans.length &&
+    wdSummary &&
+    (Number(wdSummary.action_count || 0) > 0 || Number(wdSummary.observed_count || 0) > 0)
+  ) {
+    const level = wdSummary.paused
+      ? "paused"
+      : Number(wdSummary.action_count || 0) > 0
+        ? "intervened"
+        : "observed";
+    const labelKey = wdSummary.paused
+      ? "wdBadgePaused"
+      : Number(wdSummary.action_count || 0) > 0
+        ? "wdBadgeIntervened"
+        : "wdBadgeObserved";
+    blocks.push(
+      `<div class="wd-decision-list" data-watchdog-pruned="true">
+        <span class="wd-badge" data-wd-level="${esc(level)}">${esc(t(labelKey))}</span>
+        ${wdSummary.primary_reason ? ` <strong>${esc(t("wdReason_" + wdSummary.primary_reason))}</strong>` : ""}
+        <p class="trace-pruned-note">${esc(t("wdDecisionPrunedNote"))}</p>
+      </div>`,
+    );
+  }
+
+  if (replayData) {
+    const covText = t("wdCoverage_" + (replayData.coverage || "unavailable"));
+    const note = t("wdReplaySimulatedNote")
+      .replace("{mode}", String(replayData.simulate_mode || "enforce"))
+      .replace("{version}", String(replayData.rule_version || "v1"))
+      .replace("{coverage}", covText);
+    const div = replayData.first_divergence;
+    const divHtml = div
+      ? `<p><strong>${esc(
+          t("wdReplayDivergence")
+            .replace("{turn}", String(div.turn_index ?? "?"))
+            .replace("{would}", t("wdAction_" + (div.would_apply || "observe")))
+            .replace("{recorded}", div.recorded_action ? t("wdAction_" + div.recorded_action) : "—"),
+        )}</strong></p>`
+      : "";
+    const findings = Array.isArray(replayData.findings) ? replayData.findings : [];
+    const findingsHtml = findings.length
+      ? `<ul>${findings
+          .map(
+            (f) =>
+              `<li><strong>#${esc(String(f.turn_index ?? "?"))}</strong> · ${esc(t("wdReason_" + (f.reason || "no_progress")))} → <span class="wd-badge" data-wd-level="intervened">${esc(t("wdAction_" + (f.proposed_action || "observe")))}</span>${
+                f.conditional ? ` <small>(${esc(t("wdReplayConditional"))})</small>` : ""
+              }</li>`,
+          )
+          .join("")}</ul>`
+      : `<p class="trace-empty-note">${esc(t("wdReplayEmpty"))}</p>`;
+    blocks.push(
+      `<div class="wd-replay-panel" data-watchdog-replay-panel="${esc(r.run_id)}">
+        <h4>${esc(t("wdReplayHeading"))}</h4>
+        <small>${esc(note)}</small>
+        ${divHtml}
+        ${findingsHtml}
+      </div>`,
+    );
+  }
+  return blocks.join("");
 }
 
 export function traceInspector({
@@ -447,6 +651,8 @@ export function traceInspector({
   liveRuns,
   showSuperseded,
   linkedRun,
+  linkedDecision,
+  replayByRun,
   openSet,
   t,
   esc,
@@ -486,12 +692,16 @@ export function traceInspector({
                   )
                   .join("")}</div>`
               : "";
+          const replayBtn = `<button type="button" class="trace-superseded-toggle" data-watchdog-replay="${esc(r.run_id)}">${esc(t("wdReplayButton"))}</button>`;
           return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}"${r.trace_id === linkedRun ? ' data-linked-run tabindex="-1"' : ""}>
             <div class="trace-run-header">
               <h3>Run ${idx + 1} <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
               <code class="trace-id-badge" title="W3C Trace ID">${esc(r.trace_id)}</code>
+              ${replayBtn}
               ${supToggle}
             </div>
+            ${renderRunWatchdogTimeline(r, curSpans, linkedDecision, replayByRun?.get(r.run_id), t, esc, fmt)}
+            ${stepReport(curSpans, r.receipt_steps, t, esc, fmt)}
             ${
               curSpans.length
                 ? renderSpanWaterfall(curSpans, openSet, t, esc, fmt, errorText)

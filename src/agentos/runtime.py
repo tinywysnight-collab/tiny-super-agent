@@ -286,15 +286,23 @@ class WorkerHeartbeatDaemon:
         worker_id: str = "",
         instance: str = "",
         managed: bool = False,
+        watchdog_mode: str | None = None,
         interval_seconds: float = 15.0,
         housekeeping_interval_seconds: float = 900.0,
     ) -> None:
+        from .watchdog import parse_worker_watchdog_mode
+
         self.store = store
         self.hostname = socket.gethostname()
         self.pid = os.getpid()
         self.worker_id = worker_id or f"standalone-{self.hostname}"
         self.instance = instance or f"{self.pid}-{uid()[:8]}"
         self.managed = managed
+        self.watchdog_mode = (
+            parse_worker_watchdog_mode(watchdog_mode)
+            if watchdog_mode is not None
+            else parse_worker_watchdog_mode()
+        )
         self.interval_seconds = max(0.05, interval_seconds)
         self.housekeeping_interval_seconds = max(1.0, housekeeping_interval_seconds)
         self.started_at = time.time()
@@ -317,6 +325,7 @@ class WorkerHeartbeatDaemon:
             state=self._effective_state(),
             active_run=self._active_run,
             started_at=self.started_at,
+            watchdog_mode=self.watchdog_mode,
             now=now,
         )
 

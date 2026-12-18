@@ -1,11 +1,11 @@
-import { createTraceExplorer } from "./trace_explorer.js?v=d6a02cd74a1a";
-import { copy } from "./strings.js?v=e872d351aa0f";
+import { createTraceExplorer } from "./trace_explorer.js?v=cae771a4e893";
+import { copy } from "./strings.js?v=8983c8f80b85";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=796a1b2f8201";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=b67217d1fb80";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=d4bdb648ec5d";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -13,6 +13,7 @@ let threadTraces = null;
 const liveTracesByTask = new Map();
 const traceOpenByThread = new Map();
 const showSupersededRuns = new Set();
+const watchdogReplaysByRun = new Map();
 let discovery = {};
 let skillReleases = [];
 
@@ -103,6 +104,14 @@ const progressDots = '<span class="progress-dots" aria-hidden="true"><i></i><i><
 const inFlight = state => ["queued", "running", "awaiting_children"].includes(state);
 function statusPill(state) {
   return '<span class="pill ' + esc(state) + '">' + (inFlight(state) ? progressDots : '') + esc(t(state)) + '</span>';
+}
+
+function githubPill(task) {
+  if (task.channel_provider !== "github") return "";
+  const state = task.github_state || "unknown";
+  const kind = task.channel_item_kind === "pr" ? "PR" : "Issue";
+  return '<span class="gh-status" data-github-state="' + esc(state) + '">' +
+    icon("pull") + kind + " · " + esc(t("gh_" + state)) + "</span>";
 }
 
 const drafts = new Map();
@@ -224,6 +233,8 @@ function githubMessage(d, m) {
   const raw = String(m.text || "");
   const urlMatch = /^(?:URL:\s*)(https:\/\/github\.com\/[^\s]+)$/m.exec(raw) || /\n(https:\/\/github\.com\/[^\s]+)$/.exec(raw);
   let text = urlMatch ? raw.replace(urlMatch[0], "").replace(/\n{3,}/g, "\n\n").trim() : raw;
+  const update = /^GitHub (PR|Issue) ([^\s]+#\d+) (merged|closed|reopened)$/.exec(text);
+  if (update) text = update[1] + " " + update[2] + " · " + t("gh_" + update[3]);
   const lines = text.split("\n");
   const heading = lines[0] || t("prUpdate");
   const isComment = /comment/i.test(heading);
@@ -242,7 +253,39 @@ function githubMessage(d, m) {
     '<div class="message-body">' + linkedText(text) + "</div>" + link + "</article>";
 }
 
-function threadMessage(d, m, failedReasons, question) {
+function wdReasonText(reason) {
+  const key = "wdReason_" + (reason || "repeat_error");
+  return (copy[locale] || copy.en)[key] || reason || "repeat_error";
+}
+function optionDisplayLabel(q, optionValue) {
+  if (q?.kind !== "watchdog") return optionValue;
+  const def = (q.option_defs || []).find(item => item?.value === optionValue);
+  if (def?.label_key) return t(def.label_key);
+  if (optionValue === "Continue") return t("wdOptContinue");
+  if (optionValue === "Finish with available evidence") return t("wdOptFinishEvidence");
+  return optionValue;
+}
+function watchdogWaitBanner(d, q, runId) {
+  if (q?.kind !== "watchdog") return "";
+  const reasonLabel = wdReasonText(q.watchdog?.reason);
+  const bannerText = t("wdWaitBanner").replace("{reason}", () => reasonLabel);
+  const matchedRun = (d.execution_log || []).find(r => r.run === runId) ||
+    (d.execution_log || []).findLast(r => r.state === "waiting") ||
+    (d.execution_log || []).at(-1);
+  const traceId = matchedRun?.trace_id || "";
+  const decisionId = q.watchdog?.decision_id || "";
+  const href = "#thread/" + encodeURIComponent(d.thread_id) +
+    (traceId ? "?trace=" + encodeURIComponent(traceId) + (decisionId ? "&decision=" + encodeURIComponent(decisionId) : "") : "");
+  return '<aside class="watchdog-wait-banner" data-watchdog-wait role="note">' +
+    '<span class="pill watchdog-pill">' + esc(t("wdWaitBadge")) + '</span>' +
+    '<span class="watchdog-wait-text">' + esc(bannerText) + '</span>' +
+    (traceId || decisionId
+      ? '<a class="watchdog-trace-link" data-watchdog-trace-link href="' + esc(href) + '">' +
+        esc(t("wdInspectDecision")) + ' ↗</a>'
+      : '') +
+    '</aside>';
+}
+function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
   const isErrorCode = assistant && !m.unverified && failedReasons.get(m.run) === m.text;
@@ -255,11 +298,14 @@ function threadMessage(d, m, failedReasons, question) {
       esc(m.failure_error ? t("unverifiedFailedNote") + " · " + errorText(m.failure_error) : t("unverifiedRubricNote")) +
       '</span></aside>'
     : "";
+  const wdBanner = m === question && activePendingQ?.kind === "watchdog"
+    ? watchdogWaitBanner(d, activePendingQ, m.run)
+    : "";
   return '<article class="' + esc(m.role) + authorStyle + (m.unverified ? " unverified-draft" : "") + '">' +
     messageByline(assistant ? agentName(d) : m.author_name, "", "", m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
     messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1), assistant && !isErrorCode) +
-    unverifiedBanner +
-    (m === question ? replyChoices(d.question_id, d.question_options) : "") + '</article>';
+    unverifiedBanner + wdBanner +
+    (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
 
 function fitReply(body) {
@@ -295,7 +341,7 @@ function card(a, compact = false) {
     icon("file") +
     "<b>" +
     esc(a.title) +
-    '</b></div>' + statusPill(a.status) +
+    '</b></div>' + statusPill(a.status) + githubPill(a) +
     (preview ? "<p>" + esc(preview) + "</p>" : "") +
     '<small class="publication">' + t("published") + ' · ' + taskTime(a.created, "published") + '</small>' +
     "<footer>" +
@@ -376,6 +422,8 @@ function renderPanel() {
           '">' +
           '<span class="tree-title">' + esc(a.title) + '</span>' +
           taskTime(a.last_activity_at ?? a.created, "lastActivity", true) +
+          (a.channel_provider === "github"
+            ? '<span class="tree-status">' + statusPill(a.status) + githubPill(a) + "</span>" : "") +
           "</a>",
       )
       .join("") +
@@ -502,6 +550,7 @@ function suggestions() {
 const t = (key) => (copy[locale] || copy.en)[key] || key;
 const path = () => location.hash.slice(1).split("?")[0] || "router";
 const linkedRun = () => new URLSearchParams(location.hash.split("?")[1]).get("trace");
+const linkedDecision = () => new URLSearchParams(location.hash.split("?")[1]).get("decision");
 const $ = (selector) => root.querySelector(selector);
 function inviteConfirmation() {
   return lastInvitee ? t("invited").replace("{name}", () => lastInvitee) : "";
@@ -567,7 +616,7 @@ const usd = (n) =>
         maximumFractionDigits: 6,
         minimumFractionDigits: 2,
       }).format(n);
-const traceExplorer = createTraceExplorer({api, t, esc, fmt, usd, traceRunStatus});
+const traceExplorer = createTraceExplorer({api, t, esc, fmt, usd, traceRunStatus, githubPill});
 
 function requestCount(count, complete) {
   return !complete && !count ? "—" : fmt(count);
@@ -780,7 +829,7 @@ function catalogTable() {
           esc(t("createdBy").replace("{name}", () => a.creator_name)) + " · " +
           esc(agentName(a)) +
           '</small><small>' + t("published") + ' · ' + taskTime(a.created, "published") +
-          '</small></td><td>' + statusPill(a.status) + "</td><td>" +
+          '</small></td><td>' + statusPill(a.status) + githubPill(a) + "</td><td>" +
           requestCount(a.usage.model_requests, a.usage.requests_complete) +
           "</td><td>" +
           fmt(a.usage.model_calls) +
@@ -834,7 +883,7 @@ function taskRows() {
           '"><strong>' +
           esc(a.title) +
           "</strong><span>" +
-          t(a.status) +
+          githubPill(a) + t(a.status) +
           " · " +
           esc(fmt(a.usage.total)) +
           "</span></a>",
@@ -891,11 +940,11 @@ function compose(key) {
     "</div></form>"
   );
 }
-function replyChoices(questionId, options) {
+function replyChoices(questionId, options, q = null) {
   return '<div class="reply-choices" role="group" aria-label="' + t("replyChoices") +
     '" data-question="' + esc(questionId) + '">' +
-    options.map((label) => '<button type="submit" form="compose" formnovalidate>' +
-      icon("check") + esc(label) + '</button>').join("") + '</div>';
+    options.map((val) => '<button type="submit" form="compose" formnovalidate data-option-value="' + esc(val) + '">' +
+      icon("check") + esc(optionDisplayLabel(q, val)) + '</button>').join("") + '</div>';
 }
 function runProgress(d) {
   if (!inFlight(d.status)) return "";
@@ -956,12 +1005,13 @@ function pendingQuestionsCards(d) {
       '<div class="child-result assistant">' +
       messageByline(agentName(d), "", "", null, null, d.agent_id) +
       messageBody(q.text, "pending-q-" + q.question_id, true, true) +
+      watchdogWaitBanner(d, q) +
       '</div><form class="pending-question-reply" data-question-id="' + esc(q.question_id) + '"><label>' +
       '<input aria-label="' + esc(q.text) + '" name="answer" maxlength="10000" value="' +
       esc(drafts.get(key) || "") + '" placeholder="' + esc(t("customReply")) +
       '"></label><div class="child-actions"><button class="child-send" type="submit">' + icon("send") + t("send") + '</button>' +
       (q.options || []).map((option) =>
-        '<button class="child-option" type="submit" value="' + esc(option) + '">' + icon("check") + esc(option) + '</button>').join("") +
+        '<button class="child-option" type="submit" value="' + esc(option) + '">' + icon("check") + esc(optionDisplayLabel(q, option)) + '</button>').join("") +
       '</div></form></article>';
   });
   return '<details open id="pending-questions" class="delegated-tasks"><summary>' +
@@ -1142,11 +1192,22 @@ function executionLog(d) {
     '">' +
     icon("file") + labels.receipt +
     " ↗</button>";
-  function eventRow(e, key) {
-    const v = e.data;
+  function eventRow(e, key, runEntry) {
+    const v = e.data || {};
+    const isWdPause = e.kind === "waiting" && v.reason === "watchdog_pause";
+    const isWdChild = e.kind === "watchdog_child_returned";
+    const kindHeading = isWdPause
+      ? t("wdLogPaused").replace("{reason}", () => wdReasonText(v.watchdog?.reason))
+      : isWdChild
+        ? t("wdLogChildReturned").replace("{reason}", () => wdReasonText(v.reason))
+        : (labels[e.kind] || t(e.kind));
+    const wdDecId = isWdPause ? v.watchdog?.decision_id : (isWdChild ? v.decision_id : "");
+    const wdHref = (wdDecId && runEntry?.trace_id)
+      ? "#thread/" + encodeURIComponent(d.thread_id) + "?trace=" + encodeURIComponent(runEntry.trace_id) + "&decision=" + encodeURIComponent(wdDecId)
+      : "";
     const info = [
       labels[v.mode],
-      labels[v.stage],
+      labels[v.stage] || (typeof v.stage === "string" && v.stage.startsWith("sub:") ? v.stage : ""),
       e.kind === "readme_source" && labels["readme_" + v.source],
       v.connection_name,
       v.model,
@@ -1160,7 +1221,7 @@ function executionLog(d) {
       v.limit != null && labels.limit + " " + v.limit,
       labels[v.action],
       v.status && t(v.status),
-      labels[v.reason],
+      !isWdPause && !isWdChild && labels[v.reason],
       v.error,
       v.candidates?.join(", "),
     ]
@@ -1170,9 +1231,10 @@ function executionLog(d) {
       "<li><time>" +
       esc(new Date(e.created * 1000).toLocaleTimeString(locale)) +
       "</time><div><strong>" +
-      esc(labels[e.kind] || t(e.kind)) +
+      esc(kindHeading) +
       "</strong> " +
       esc(info) +
+      (wdHref ? ' <a class="watchdog-trace-link" href="' + esc(wdHref) + '">' + esc(t("wdInspectDecision")) + ' ↗</a>' : "") +
       (v.receipt ? receipt(v.receipt) : "") +
       (v.requests || [])
         .map(
@@ -1230,7 +1292,7 @@ function executionLog(d) {
               (r.error ? "<p><code>" + esc(r.error) + "</code></p>" : "")
             : "") +
           "<ol>" +
-          r.events.map((e, i) => eventRow(e, r.run + "-" + i)).join("") +
+          r.events.map((e, i) => eventRow(e, r.run + "-" + i, r)).join("") +
           "</ol></div>",
       )
       .join("") +
@@ -1438,6 +1500,8 @@ function body() {
       esc(skillReleases.filter(r => a.skill_ids?.includes(r.id)).map(r => r.name + " v" + r.version).join(", ") || t("noSkills")) +
       "</p><h2>" + t("subagents") + "</h2><p>" +
       esc(agents.filter((sub) => a.delegate_ids?.includes(sub.id)).map((sub) => sub.name).join(", ") || t("noSubagents")) +
+      "</p><h2>" + t("watchdogMode") + "</h2><p>" +
+      esc(t("watchdogMode_" + (a.watchdog_mode || "inherit"))) +
       '</p><a class="btn" id="start-agent" href="#start/' +
       esc(id) +
       '">' +
@@ -1483,8 +1547,12 @@ function body() {
       u = d.usage;
     const failedReasons = new Map((d.execution_log || [])
       .filter(run => run.error).map(run => [run.run, run.error]));
-    const multiPending = d.status === "waiting" && (d.pending_questions || []).filter(q => !q.mcp_server).length > 1;
-    const question = !multiPending && d.question_id && d.question_options?.length
+    const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server);
+    const multiPending = d.status === "waiting" && nonMcpPending.length > 1;
+    const activePendingQ = !multiPending && d.status === "waiting"
+      ? (nonMcpPending.find(q => q.question_id === d.question_id) || nonMcpPending[0] || null)
+      : null;
+    const question = !multiPending && d.question_id && (d.question_options?.length || activePendingQ?.kind === "watchdog")
       ? d.messages.findLast((m) => m.role === "assistant")
       : null;
     return (
@@ -1500,13 +1568,13 @@ function body() {
       esc(d.status) +
       '">' +
       t(d.status) +
-      '</span> · <button type="button" id="jump-trace" aria-controls="turn-trace-inspector">' +
+      '</span>' + githubPill(d) + ' · <button type="button" id="jump-trace" aria-controls="turn-trace-inspector">' +
       t("turnTraceInspector") +
       '</button> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
       '</button></p><section id="messages">' +
       d.messages
-        .map(m => threadMessage(d, m, failedReasons, question))
+        .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
       runProgress(d) + "</section>" + rerunBanner(d) + pendingQuestionsCards(d) + childAssignments(d.children) +
       "<h2>" +
@@ -1523,6 +1591,8 @@ function body() {
         liveRuns: liveTracesByTask.get(d.id),
         showSuperseded: showSupersededRuns,
         linkedRun: linkedRun(),
+        linkedDecision: linkedDecision(),
+        replayByRun: watchdogReplaysByRun,
         openSet: traceOpenByThread.get(d.thread_id),
         t,
         esc,
@@ -1864,12 +1934,24 @@ function handleLiveTraceFrame(frame) {
       attempt,
       turns: new Map(),
       tools: new Map(),
+      watchdogEvents: new Map(),
     };
     mapForTask.set(runId, liveRun);
   }
 
   const spanId = String(frame.span_id || "");
-  if (kind === "turn_start" && spanId) {
+  if ((kind === "watchdog_observation" || kind === "watchdog_decision") && frame.decision_id) {
+    liveRun.watchdogEvents.set(String(frame.decision_id), {
+      decision_id: String(frame.decision_id),
+      reason: String(frame.reason || "slow_call"),
+      disposition: String(frame.disposition || "observed"),
+      action: frame.action ? String(frame.action) : null,
+      outcome: frame.outcome ? String(frame.outcome) : null,
+      stage: String(frame.stage || "agent"),
+    });
+    needsRefresh = true;
+    refreshShared();
+  } else if (kind === "turn_start" && spanId) {
     liveRun.turns.set(spanId, {
       span_id: spanId,
       parent_span_id: frame.parent_span_id || null,
@@ -1985,7 +2067,9 @@ async function load() {
       rememberTraceOpenState(dd.thread_id, "turn-trace-inspector", true);
     draw();
     if (dd && targetRun) {
-      const card = $("[data-linked-run]");
+      const targetDec = linkedDecision();
+      const decEl = targetDec ? root.querySelector('[data-watchdog-decision="' + CSS.escape(targetDec) + '"]') : null;
+      const card = decEl || $("[data-linked-run]");
       card?.focus({preventScroll:true});
       card?.scrollIntoView({block:"start"});
     }
@@ -2277,6 +2361,29 @@ root.addEventListener("click", async (e) => {
     log.open = true;
     log.querySelector("summary").focus({ preventScroll: true });
     log.scrollIntoView();
+    return;
+  }
+  const replayBtn = e.target.closest("[data-watchdog-replay]");
+  if (replayBtn && detail && path() === "thread/" + detail.thread_id) {
+    const runId = replayBtn.dataset.watchdogReplay;
+    replayBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      const replayRes = await api(
+        "threads/" +
+          encodeURIComponent(detail.thread_id) +
+          "/runs/" +
+          encodeURIComponent(runId) +
+          "/watchdog-replay?mode=enforce",
+      );
+      watchdogReplaysByRun.set(runId, replayRes);
+      rememberTraceOpenState(detail.thread_id, "turn-trace-inspector", true);
+      draw();
+    } catch (err) {
+      report(err);
+    } finally {
+      if (replayBtn.isConnected) replayBtn.disabled = false;
+    }
     return;
   }
   const supToggle = e.target.closest("[data-toggle-superseded]");
@@ -2828,16 +2935,19 @@ root.addEventListener("submit", async (e) => {
       const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
       const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
       const apiCompat = v.api_compatibility || "openai";
+      const wdMode = v.watchdog_mode || boundAgent?.watchdog_mode || "inherit";
       const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
+      const supportsWatchdog = !boundAgent || Object.hasOwn(boundAgent, "watchdog_mode");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
         ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
+        ...(supportsWatchdog || wdMode !== "inherit" ? { watchdog_mode: wdMode } : {}),
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -2855,7 +2965,7 @@ root.addEventListener("submit", async (e) => {
       const choice = e.submitter?.closest("[data-question]");
       if (choice && choice.dataset.question !== detail?.question_id) return;
       const draft = $("#composer").value;
-      const text = choice ? e.submitter.textContent : draft.trim();
+      const text = choice ? (e.submitter.dataset.optionValue ?? e.submitter.textContent) : draft.trim();
       if (!text) return;
       const isReply = p.startsWith("thread/");
       const url = isReply ? "threads/" + p.slice(7) + "/messages" : "tasks";
@@ -3029,6 +3139,7 @@ function endSession() {
   observabilityState = null;
   threadTraces = null;
   liveTracesByTask.clear();
+  watchdogReplaysByRun.clear();
   traceOpenByThread.clear();
   showSupersededRuns.clear();
   skillReleases = [];

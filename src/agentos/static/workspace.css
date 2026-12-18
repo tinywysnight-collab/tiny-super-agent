@@ -2567,3 +2567,173 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
   .te-list .obs-pill { white-space: normal; max-width: 110px; }
   .te-id code { max-width: 12ch; }
 }
+
+.gh-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline: 6px;
+  padding: 2px 7px;
+  border-radius: 12px;
+  color: #414f60;
+  background: #e6ebf2;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.gh-status svg { width: 14px; height: 14px; }
+.gh-status[data-github-state=open] { color: #17623b; background: #dcf5e7; }
+.gh-status[data-github-state=closed] { color: #9b322d; background: #ffebe9; }
+.gh-status[data-github-state=merged] { color: #6435a7; background: #f0e7ff; }
+
+.report-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  font-variant-numeric: tabular-nums;
+}
+.report-scroll table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+.report-scroll :is(th,td) { padding: 8px 10px; text-align: right; white-space: nowrap; }
+.report-scroll tr > :first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  text-align: left;
+  background: var(--color-surface);
+  box-shadow: 1px 0 var(--color-line);
+}
+.report-scroll tr > :nth-child(2), .report-scroll .step-action { text-align: left; }
+.report-scroll small { display: block; color: var(--color-text-muted); font-weight: 400; }
+.report-scroll tbody tr:hover > * { background: var(--color-canvas); }
+#run-report a { display: block; max-width: min(260px,42vw); overflow: hidden; text-overflow: ellipsis; }
+#run-report th small { white-space: normal; max-width: min(260px,42vw); }
+.step-report { margin: 12px 0; font-size: 12px; }
+.step-report caption { text-align: left; font-weight: 600; padding-bottom: 6px; }
+.step-report .step-action { white-space: normal; overflow-wrap: anywhere; max-width: 260px; }
+
+.tree-status { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; }
+.te-list .gh-status, #run-report .gh-status { display: flex; width: fit-content; margin: 5px 0 0; }
+
+/* Watchdog diagnostics, recovery banner, badges, and read-only replay */
+.watchdog-wait-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #eccb8b;
+  border-radius: 8px;
+  background: #fff9ee;
+  font-size: 13px;
+  color: var(--color-text);
+}
+.pill.watchdog-pill,
+.wd-badge[data-wd-level="paused"] {
+  background: #fde8e8;
+  color: #9b1c1c;
+  border: 1px solid #f5b5b5;
+}
+.wd-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.wd-badge[data-wd-level="intervened"] {
+  background: #fdf2dc;
+  color: #8a5300;
+  border: 1px solid #eccb8b;
+}
+.wd-badge[data-wd-level="observed"],
+.wd-badge[data-wd-level="mode"] {
+  background: #e6effc;
+  color: #164e9f;
+  border: 1px solid #bdd4f7;
+}
+.wd-badge[data-wd-level="slow"] {
+  background: #f3e8ff;
+  color: #6b21a8;
+  border: 1px solid #d8b4fe;
+}
+.wd-badge[data-wd-level="unavailable"] {
+  background: #eef1f5;
+  color: #526071;
+  border: 1px solid #d5dce4;
+}
+.te-list .wd-badge,
+#run-report .wd-badge {
+  display: inline-flex;
+  width: fit-content;
+  margin: 4px 4px 0 0;
+}
+.watchdog-trace-link {
+  font-weight: 600;
+  color: var(--color-primary-strong);
+  text-decoration: none;
+}
+.watchdog-trace-link:hover {
+  text-decoration: underline;
+}
+.wd-mixed-banner {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #eccb8b;
+  background: #fff9ee;
+  color: #7c4a00;
+  font-size: 13px;
+  font-weight: 600;
+}
+.wd-decision-list {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-canvas);
+}
+.wd-decision-list h4,
+.wd-replay-panel h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+.wd-decision-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.wd-decision-item + .wd-decision-item {
+  border-top: 1px solid var(--color-line);
+}
+.wd-decision-item.is-linked {
+  outline: 2px solid var(--color-focus);
+  background: var(--color-surface-alt);
+  scroll-margin: 18px;
+}
+.wd-replay-panel {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--control-blue-stroke);
+  border-radius: 8px;
+  background: var(--color-surface-alt);
+  font-size: 12px;
+}
+.wd-replay-panel ul {
+  margin: 6px 0 0;
+  padding-inline-start: 18px;
+}
+.wd-replay-panel li + li {
+  margin-top: 4px;
+}

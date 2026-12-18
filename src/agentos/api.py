@@ -23,6 +23,7 @@ from .workspace_events import WorkspaceEvents
 Locale = Literal["en", "zh-CN"]
 ApiCompatibility = Literal["openai", "claude"]
 ReasoningEffort = Literal["low", "medium", "high", "max"]
+WatchdogMode = Literal["inherit", "observe", "nudge", "enforce"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
@@ -57,6 +58,7 @@ class Definition(AgentName):
     api_compatibility: ApiCompatibility = "openai"
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
+    watchdog_mode: WatchdogMode = "inherit"
     harness_limits: HarnessLimits | None = None
     instructions: Text
     tools: list[str]
@@ -208,6 +210,7 @@ def create_app(store: Store) -> FastAPI:
             "api_compatibility",
             "reasoning_enabled",
             "reasoning_effort",
+            "watchdog_mode",
             "harness_limits",
         } - body.model_fields_set
         payload = body.model_dump(exclude=omitted)

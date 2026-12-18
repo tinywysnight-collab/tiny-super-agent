@@ -8,8 +8,10 @@ from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request, Response
 
-from .redaction import redact_text
+from .redaction import redact_text, redact_value
 from .store import Problem, Row, Store, _table_exists_in_current_schema
+from .telemetry import run_trace_id
+from .watchdog import WorkerWatchdogMode, replay_watchdog_from_spans
 
 WORKER_STALE_SECONDS = 45.0
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -40,6 +42,22 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
             (ws,),
         ).fetchone()
         waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
+
+        wd_wait_row = db.execute(
+            """SELECT COUNT(*) AS c
+               FROM tasks t
+               JOIN thread_checkpoints tc ON tc.task = t.id
+               WHERE t.ws = %s
+                 AND t.status = 'waiting'
+                 AND tc.pending_questions IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1
+                     FROM jsonb_array_elements(tc.pending_questions) AS q
+                     WHERE q->>'kind' = 'watchdog'
+                 )""",
+            (ws,),
+        ).fetchone()
+        watchdog_waiting_tasks = int(wd_wait_row["c"]) if wd_wait_row is not None else 0
 
         state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
         for sr in db.execute(
@@ -89,10 +107,12 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
         # Universal worker_heartbeats with strict OBS-R2 active_run privacy
         worker_items: list[Row] = []
         worker_summary = {"total": 0, "live": 0, "idle": 0, "busy": 0, "draining": 0, "stale": 0}
+        watchdog_modes = {"observe": 0, "nudge": 0, "enforce": 0}
         if _table_exists_in_current_schema(db, "worker_heartbeats"):
             hb_rows = db.execute(
                 """SELECT w.worker_id, w.instance, w.hostname, w.pid, w.managed,
                           w.state, w.active_run, w.started_at, w.last_seen,
+                          COALESCE(w.watchdog_mode, 'observe') AS watchdog_mode,
                           r.ws AS run_ws, r.task AS run_task,
                           t.owner AS task_owner, t.thread_id AS task_thread_id
                    FROM worker_heartbeats w
@@ -112,10 +132,16 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
                         else "idle"
                     )
                 )
+                wd_mode = (
+                    str(wr["watchdog_mode"])
+                    if str(wr["watchdog_mode"]) in watchdog_modes
+                    else "observe"
+                )
                 worker_summary["total"] += 1
                 worker_summary[eff_state] += 1
                 if eff_state != "stale":
                     worker_summary["live"] += 1
+                    watchdog_modes[wd_mode] += 1
 
                 raw_active = str(wr["active_run"]) if wr["active_run"] else None
                 can_disclose_run = False
@@ -141,6 +167,7 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
                         "pid": int(wr["pid"]) if is_admin else None,
                         "managed": bool(wr["managed"]),
                         "state": eff_state,
+                        "watchdog_mode": wd_mode,
                         "has_active_run": raw_active is not None,
                         "active_run": raw_active if can_disclose_run else None,
                         "active_thread_id": str(wr["task_thread_id"])
@@ -222,10 +249,38 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
             "spans_24h": 0,
             "error_spans_24h": 0,
             "empty_vfs_24h": 0,
+            "watchdog_observed_24h": 0,
+            "watchdog_intervened_24h": 0,
+            "watchdog_paused_24h": 0,
             "span_retention_days": int(os.getenv("AGENTOS_TRACE_SPAN_RETENTION_DAYS", "90")),
             "payload_retention_days": int(os.getenv("AGENTOS_TRACE_PAYLOAD_RETENTION_DAYS", "30")),
             "otel_log_export_enabled": bool(os.getenv("AGENTOS_OTEL_LOG_DIR", "").strip()),
         }
+        wd_24h_row = db.execute(
+            """SELECT
+                   COUNT(*) FILTER (
+                       WHERE COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                   ) AS paused_c,
+                   COUNT(*) FILTER (
+                       WHERE NOT COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                         AND COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0
+                   ) AS intervened_c,
+                   COUNT(*) FILTER (
+                       WHERE COALESCE((r.watchdog_summary->>'action_count')::integer, 0) = 0
+                         AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
+                   ) AS observed_c
+               FROM runs r
+               WHERE r.ws = %s
+                 AND r.mode != 'channel_ingest'
+                 AND r.watchdog_summary IS NOT NULL
+                 AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
+                 AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
+            (ws, ts - 86400.0),
+        ).fetchone()
+        if wd_24h_row is not None:
+            trace_summary["watchdog_paused_24h"] = int(wd_24h_row["paused_c"] or 0)
+            trace_summary["watchdog_intervened_24h"] = int(wd_24h_row["intervened_c"] or 0)
+            trace_summary["watchdog_observed_24h"] = int(wd_24h_row["observed_c"] or 0)
         if _table_exists_in_current_schema(db, "trace_spans"):
             tr_row = db.execute(
                 """SELECT COUNT(*) AS total_c,
@@ -247,11 +302,14 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
             "running": state_counts["running"],
             "awaiting_children": state_counts["awaiting_children"],
             "waiting_tasks": waiting_tasks,
+            "watchdog_waiting_tasks": watchdog_waiting_tasks,
             "oldest_queued_seconds": oldest_queued,
             "uncertain_writes": uncertain_writes,
         },
         "workers": {
             **worker_summary,
+            "watchdog_modes": watchdog_modes,
+            "mixed_modes": sum(1 for c in watchdog_modes.values() if c > 0) > 1,
             "items": worker_items,
         },
         "cooldowns": cooldowns_out,
@@ -273,6 +331,20 @@ def render_metrics_exposition(
             "SELECT COUNT(*) AS c FROM tasks WHERE status = 'waiting'"
         ).fetchone()
         waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
+
+        wd_wait_row = db.execute(
+            """SELECT COUNT(*) AS c
+               FROM tasks t
+               JOIN thread_checkpoints tc ON tc.task = t.id
+               WHERE t.status = 'waiting'
+                 AND tc.pending_questions IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1
+                     FROM jsonb_array_elements(tc.pending_questions) AS q
+                     WHERE q->>'kind' = 'watchdog'
+                 )"""
+        ).fetchone()
+        watchdog_waiting_tasks = int(wd_wait_row["c"]) if wd_wait_row is not None else 0
 
         state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
         for sr in db.execute(
@@ -319,9 +391,10 @@ def render_metrics_exposition(
             for st in ("idle", "busy", "draining", "stale")
             for mg in ("false", "true")
         }
+        watchdog_worker_modes: dict[str, int] = {"observe": 0, "nudge": 0, "enforce": 0}
         if _table_exists_in_current_schema(db, "worker_heartbeats"):
             for wr in db.execute(
-                "SELECT managed, state, last_seen FROM worker_heartbeats"
+                "SELECT managed, state, last_seen, COALESCE(watchdog_mode, 'observe') AS watchdog_mode FROM worker_heartbeats"
             ).fetchall():
                 age_sec = max(0.0, ts - float(wr["last_seen"]))
                 eff_st = (
@@ -335,6 +408,39 @@ def render_metrics_exposition(
                 )
                 mg_label = "true" if bool(wr["managed"]) else "false"
                 worker_buckets[(eff_st, mg_label)] += 1
+                if eff_st != "stale":
+                    wd_m = (
+                        str(wr["watchdog_mode"])
+                        if str(wr["watchdog_mode"]) in watchdog_worker_modes
+                        else "observe"
+                    )
+                    watchdog_worker_modes[wd_m] += 1
+
+        wd_runs_24h: dict[str, int] = {"observed": 0, "intervened": 0, "paused": 0}
+        wd_24h_all = db.execute(
+            """SELECT
+                   COUNT(*) FILTER (
+                       WHERE COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                   ) AS paused_c,
+                   COUNT(*) FILTER (
+                       WHERE NOT COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                         AND COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0
+                   ) AS intervened_c,
+                   COUNT(*) FILTER (
+                       WHERE COALESCE((r.watchdog_summary->>'action_count')::integer, 0) = 0
+                         AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
+                   ) AS observed_c
+               FROM runs r
+               WHERE r.mode != 'channel_ingest'
+                 AND r.watchdog_summary IS NOT NULL
+                 AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
+                 AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
+            (ts - 86400.0,),
+        ).fetchone()
+        if wd_24h_all is not None:
+            wd_runs_24h["paused"] = int(wd_24h_all["paused_c"] or 0)
+            wd_runs_24h["intervened"] = int(wd_24h_all["intervened_c"] or 0)
+            wd_runs_24h["observed"] = int(wd_24h_all["observed_c"] or 0)
 
         cd_rows = db.execute(
             """SELECT COALESCE(c.ws, 'workspace') AS ws_label,
@@ -372,6 +478,11 @@ def render_metrics_exposition(
     )
     _emit_scalar("agentos_tasks_waiting", "Number of tasks currently waiting for user input or OAuth.", waiting_tasks)
     _emit_scalar(
+        "agentos_watchdog_waiting_tasks",
+        "Number of tasks currently waiting on an active Watchdog pause.",
+        watchdog_waiting_tasks,
+    )
+    _emit_scalar(
         "agentos_queue_oldest_age_seconds",
         "Age in seconds of the oldest currently queued run (0 when empty).",
         oldest_queued,
@@ -386,6 +497,20 @@ def render_metrics_exposition(
     lines.append("# TYPE agentos_workers gauge")
     for (st_label, mg_label), count_val in worker_buckets.items():
         lines.append(f'agentos_workers{{state="{st_label}",managed="{mg_label}"}} {count_val}')
+
+    lines.append(
+        "# HELP agentos_watchdog_workers Number of live non-stale Worker processes by active Watchdog mode."
+    )
+    lines.append("# TYPE agentos_watchdog_workers gauge")
+    for mode_label in ("observe", "nudge", "enforce"):
+        lines.append(f'agentos_watchdog_workers{{mode="{mode_label}"}} {watchdog_worker_modes[mode_label]}')
+
+    lines.append(
+        "# HELP agentos_watchdog_runs_24h Mutually exclusive 24-hour runs with Watchdog events by disposition."
+    )
+    lines.append("# TYPE agentos_watchdog_runs_24h gauge")
+    for disp_label in ("observed", "intervened", "paused"):
+        lines.append(f'agentos_watchdog_runs_24h{{disposition="{disp_label}"}} {wd_runs_24h[disp_label]}')
 
     lines.append(
         "# HELP agentos_model_cooldown_remaining_seconds Remaining quota cooldown seconds per model binding."
@@ -440,6 +565,90 @@ def mount_observability_routes(
     @app.get("/api/observability")
     def get_observability(user: Annotated[Row, Depends(auth)]) -> Row:
         return build_observability_snapshot(store, user)
+
+    @app.get("/api/threads/{thread_id}/runs/{run_id}/watchdog-replay")
+    def get_watchdog_replay(
+        thread_id: str,
+        run_id: str,
+        user: Annotated[Row, Depends(auth)],
+        mode: WorkerWatchdogMode = "enforce",
+    ) -> Row:
+        with store.connection() as db:
+            task = db.execute(
+                "SELECT id, thread_id, ws, owner FROM tasks WHERE thread_id = %s AND ws = %s",
+                (thread_id, user["ws"]),
+            ).fetchone()
+            if task is None or not store._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+            run_row = db.execute(
+                """SELECT id, task, lease, committed_lease, trace_id
+                   FROM runs
+                   WHERE id = %s AND task = %s AND mode <> 'channel_ingest'""",
+                (run_id, task["id"]),
+            ).fetchone()
+            if run_row is None:
+                raise Problem(404, "not_found")
+            canonical_lease = (
+                str(run_row["committed_lease"])
+                if run_row["committed_lease"]
+                else (str(run_row["lease"]) if run_row["lease"] else None)
+            )
+            spans: list[Row] = []
+            if _table_exists_in_current_schema(db, "trace_spans"):
+                if canonical_lease is None:
+                    fb_row = db.execute(
+                        """SELECT lease FROM trace_spans
+                           WHERE run = %s AND task = %s
+                           ORDER BY attempt DESC, lease DESC LIMIT 1""",
+                        (run_id, task["id"]),
+                    ).fetchone()
+                    if fb_row is not None and fb_row["lease"]:
+                        canonical_lease = str(fb_row["lease"])
+                raw_spans = db.execute(
+                    """SELECT span_id, parent_span_id, operation, stage, name, status,
+                              error_code, started_at, ended_at, duration_ms, attributes
+                       FROM trace_spans
+                       WHERE task = %s AND run = %s AND status <> 'superseded'
+                         AND (%s::text IS NULL OR lease = %s)
+                       ORDER BY started_at ASC, created ASC, span_id ASC""",
+                    (task["id"], run_id, canonical_lease, canonical_lease),
+                ).fetchall()
+                for sr in raw_spans:
+                    clean_attrs = redact_value(
+                        dict(sr["attributes"]) if isinstance(sr["attributes"], dict) else {}
+                    )
+                    spans.append(
+                        {
+                            "span_id": str(sr["span_id"]),
+                            "parent_span_id": str(sr["parent_span_id"])
+                            if sr["parent_span_id"] is not None
+                            else None,
+                            "operation": str(sr["operation"]),
+                            "stage": str(sr["stage"]),
+                            "name": redact_text(str(sr["name"])),
+                            "status": str(sr["status"]),
+                            "error_code": redact_text(str(sr["error_code"]))
+                            if sr["error_code"] is not None
+                            else None,
+                            "started_at": float(sr["started_at"]),
+                            "ended_at": float(sr["ended_at"])
+                            if sr["ended_at"] is not None
+                            else None,
+                            "duration_ms": int(sr["duration_ms"])
+                            if sr["duration_ms"] is not None
+                            else None,
+                            "attributes": clean_attrs,
+                        }
+                    )
+        replayed = replay_watchdog_from_spans(spans, simulate_mode=mode)
+        return {
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "trace_id": str(run_row["trace_id"] or run_trace_id(run_id)),
+            **replayed,
+        }
 
     @app.get("/metrics")
     def get_metrics(request: Request) -> Response:

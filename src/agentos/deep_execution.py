@@ -524,6 +524,10 @@ async def execute_graph(
     branch_tid = f"{run['thread_id']}:{run['lease']}"
     config: RunnableConfig = {"configurable": {"thread_id": branch_tid}}
     telemetry = RunTelemetry.from_run(store, run)
+    if telemetry.watchdog is not None:
+        await asyncio.to_thread(
+            store.update_watchdog_summary, run, telemetry.watchdog.summary()
+        )
     model = MeteredChatModel(
         http=chat.http,
         base_url=chat.base,
@@ -621,6 +625,7 @@ async def execute_graph(
                 enabled=sub_enabled,
                 call=make_business_call(set(sub_enabled)),
                 skill_mount=sub_skill_mount,
+                watchdog_mode=str(candidate.get("watchdog_mode") or "inherit"),
             )
         )
     if specialists:
@@ -657,6 +662,7 @@ async def execute_graph(
                 on_rubric_evaluation=on_rubric_eval if grader_model is not None else None,
                 completed_calls=prior_completed_calls,
                 telemetry=telemetry,
+                is_rerun=bool(run.get("rerun_from_checkpoint")),
             )
             prior_state = await graph.aget_state(config)
             prior_snap = await saver.aget_tuple(config)
@@ -710,15 +716,20 @@ async def execute_graph(
                 q_text = val["text"] if isinstance(val, dict) else str(val)
                 q_opts = val.get("options") if isinstance(val, dict) else None
                 q_srv = val.get("mcp_server") if isinstance(val, dict) else None
-                questions.append(
-                    {
-                        "question_id": prior_qids.get(item.id) or uid(),
-                        "interrupt_id": item.id,
-                        "text": q_text,
-                        "options": list(q_opts) if isinstance(q_opts, list) else [],
-                        "mcp_server": q_srv,
-                    }
-                )
+                q_entry: Row = {
+                    "question_id": prior_qids.get(item.id) or uid(),
+                    "interrupt_id": item.id,
+                    "text": q_text,
+                    "options": list(q_opts) if isinstance(q_opts, list) else [],
+                    "mcp_server": q_srv,
+                }
+                if isinstance(val, dict) and val.get("kind") == "watchdog":
+                    q_entry["kind"] = "watchdog"
+                    if isinstance(val.get("option_defs"), list):
+                        q_entry["option_defs"] = list(val["option_defs"])
+                    if isinstance(val.get("watchdog"), dict):
+                        q_entry["watchdog"] = dict(val["watchdog"])
+                questions.append(q_entry)
 
             rubric_summary: Row | None = None
             if questions:
@@ -727,6 +738,19 @@ async def execute_graph(
                 text = str(first["text"])
                 options = first["options"] or None
                 interrupt_id = str(first["interrupt_id"])
+                if first.get("kind") == "watchdog" and telemetry.watchdog is not None:
+                    wd_q = (
+                        dict(first["watchdog"])
+                        if isinstance(first.get("watchdog"), dict)
+                        else {}
+                    )
+                    telemetry.watchdog.record_confirmed_action(
+                        decision_id=str(wd_q.get("decision_id") or uid()),
+                        action="pause",
+                        reason=str(wd_q.get("reason") or "repeat_error"),
+                        stage="agent",
+                        outcome="waiting",
+                    )
             else:
                 state = "completed"
                 text = result["messages"][-1].text
@@ -755,6 +779,9 @@ async def execute_graph(
             question_options=options,
             pending_questions=questions or None,
             rubric_summary=rubric_summary,
+            watchdog_summary=telemetry.watchdog.summary()
+            if telemetry.watchdog is not None
+            else None,
         )
     except Exception as exc:
         if isinstance(exc, BusinessToolError):
@@ -777,4 +804,7 @@ async def execute_graph(
             code,
             partial_text=partial,
             failed_checkpoint_ref=failed_ref,
+            watchdog_summary=telemetry.watchdog.summary()
+            if telemetry.watchdog is not None
+            else None,
         )

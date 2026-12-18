@@ -1,5 +1,5 @@
 // Keep the explorer's filters and selections local to one signed-in workspace.
-export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
+export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, githubPill }) {
   const endpoint = "observability/traces";
   const selected = new Set();
   const expanded = new Map();
@@ -27,7 +27,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     try {
       const [page, result] = await Promise.all([
         api(endpoint + "?" + params),
-        comparing ? api(endpoint + "/compare", "POST", { tasks: [...selected] })
+        comparing ? api(endpoint + "/" + comparing, "POST", { tasks: [...selected] })
           .catch(err => { if (err.status === 404) return null; throw err; }) : { items: [] },
       ]);
       if (request !== generation) return;
@@ -48,7 +48,27 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     return previous !== JSON.stringify([rows, next, comparison, error]);
   }
 
-  const link = r => `#thread/${encodeURIComponent(r.thread_id)}?trace=${encodeURIComponent(r.trace_id)}`;
+  const link = (r, decId = "") =>
+    `#thread/${encodeURIComponent(r.thread_id)}?trace=${encodeURIComponent(r.trace_id)}${decId ? `&decision=${encodeURIComponent(decId)}` : ""}`;
+  function watchdogBadge(wd, { showUnavailable = false } = {}) {
+    if (!wd) return "";
+    if (wd.paused) {
+      const cnt = Number(wd.action_count || 1);
+      return `<span class="wd-badge" data-wd-level="paused">${esc(t("wdBadgePaused"))} · ${esc(fmt(cnt))}</span>`;
+    }
+    if (Number(wd.action_count || 0) > 0) {
+      const actKey = wd.highest_action ? "wdAction_" + wd.highest_action : "";
+      const actText = actKey ? " · " + t(actKey) : "";
+      return `<span class="wd-badge" data-wd-level="intervened">${esc(t("wdBadgeIntervened"))} · ${esc(fmt(wd.action_count))}${esc(actText)}</span>`;
+    }
+    if (Number(wd.observed_count || 0) > 0) {
+      return `<span class="wd-badge" data-wd-level="observed">${esc(t("wdBadgeObserved"))} · ${esc(fmt(wd.observed_count))}</span>`;
+    }
+    if (showUnavailable && wd.coverage && wd.coverage !== "full") {
+      return `<span class="wd-badge" data-wd-level="unavailable">${esc(t("wdCoverage_" + wd.coverage))}</span>`;
+    }
+    return "";
+  }
   const duration = ms => ms == null ? "—" : ms < 1000 ? fmt(ms) + " ms"
     : (ms >= 60000 ? Math.floor(ms / 60000) + t("teMinute") + " " : "")
       + fmt(Math.floor(ms % 60000 / 100) / 10) + t("teSecond");
@@ -59,12 +79,43 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     return (estimated ? "≈ " : "") + esc(format(value)) +
       (partial ? ` <small>${esc(t("tePartial"))}</small>` : "");
   };
+  function runReport() {
+    const labels = ["teTask", "model", "status", "traceDuration", "teTurns", "teRequests",
+      "teTools", "teChildren", "input", "teCached", "teUncached", "teCache", "output", "teTokens", "estCost"];
+    return `<div class="te-compare">
+      <h3>${esc(t("teReportTitle"))}</h3><p>${esc(t("teRunNote"))}</p>
+      <div class="tablewrap report-scroll" tabindex="0"><table id="run-report" aria-label="${esc(t("teReportTitle"))}">
+      <thead><tr>${labels.map(label => `<th scope="col">${esc(t(label))}</th>`).join("")}</tr></thead>
+      <tbody>${comparison.map(r => {
+        const state = traceRunStatus(r.state, r.task_status, r.latest_run);
+        const run = t("teRun").replace("{n}", fmt(r.number));
+        const rate = r.input && r.cached_input != null && !r.cache_partial && !r.incomplete
+          ? fmt(Math.round(1000 * r.cached_input / r.input) / 10) + "%" : "—";
+        const date = new Date(r.queued_at * 1000).toLocaleString(document.documentElement.lang,
+          {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+        return `<tr><th scope="row"><a href="${esc(link(r, r.watchdog?.decision_id || ""))}" title="${esc(r.title)}">${esc(r.title)}</a>
+          <small>${esc(run)} · ${esc(date)}</small></th>
+          <td>${esc(r.model)}<small>${esc(r.agent)} · ${esc(r.effort || "—")}</small></td>
+          <td>${esc(t(state))}${githubPill(r)}${watchdogBadge(r.watchdog, { showUnavailable: true })}</td><td>${metric(r, "duration_ms", duration)}</td>
+          <td>${metric(r, "turns")}</td>
+          <td>${metric(r,"model_requests",fmt,!r.requests_complete)} / ${metric(r,"model_calls")}</td>
+          <td>${metric(r,"tool_calls")} / ${metric(r,"tool_failures")}</td><td>${metric(r,"children")}</td>
+          <td>${metric(r,"input",fmt,r.incomplete)}</td>
+          <td>${metric(r,"cached_input",fmt,r.cache_partial || r.incomplete)}</td>
+          <td>${metric(r,"uncached_input",fmt,r.cache_partial || r.incomplete)}</td><td>${esc(rate)}</td>
+          <td>${metric(r,"output",fmt,r.incomplete)}</td><td>${metric(r,"tokens",fmt,r.incomplete)}</td>
+          <td>${metric(r,"estimated_usd",usd,r.price_partial || r.incomplete)}</td></tr>`;
+      }).join("")}</tbody></table></div></div>`;
+  }
+
   function compareTable() {
     if (!comparison.length) return "";
+    if (comparing === "runs") return runReport();
     const metrics = [
       ["agent", "agent", r => esc(r.agent)],
       ["model", "model", r => esc(r.model)],
       ["task_status", "status", r => esc(t(r.task_status))],
+      ["watchdog", "teWatchdog", r => watchdogBadge(r.watchdog, { showUnavailable: true }) || "—"],
       ["runs", "teRuns"], ["turns", "teTurns"],
       ["duration_ms", "traceDuration", r => metric(r, "duration_ms", duration)],
       ["tokens", "teTokens", r => metric(r, "tokens", fmt, r.partial)],
@@ -95,7 +146,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     const date = new Date(row.queued_at * 1000);
     const locale = document.documentElement.lang;
     const color = { completed: "ok", failed: "error", running: "running", teWaited: "past" }[state] || "interrupted";
-    return `<td><span class="obs-pill obs-trace-${color}">${esc(t(state))}</span></td>
+    return `<td><span class="obs-pill obs-trace-${color}">${esc(t(state))}</span>${githubPill(row)}${watchdogBadge(row.watchdog)}</td>
       <td>${agent ? `<span title="${esc(agent)}">${esc(agent)}</span>` : ""}
         <small title="${esc(row.model)}">${esc(row.model)}</small></td>
       <td>${esc(date.toLocaleDateString(locale))}<small>${esc(date.toLocaleTimeString(locale, {hour12:false}))}</small></td>
@@ -142,10 +193,11 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     const options = (items, name) => items.map(([v, key]) =>
       `<option value="${v}" ${(filters[name] || "") === v ? "selected" : ""}>${esc(t(key))}</option>`).join("");
     const states = ["queued","running","waiting","awaiting_children","completed","failed"];
-    const filtered = filters.q || filters.state || filters.days || pages.length;
+    const filtered = filters.q || filters.state || filters.days || filters.watchdog || pages.length;
     return `<div class="te-heading">
       <div><h2>${esc(t("teTitle"))}</h2><small>${esc(t(selected.size >= 20 ? "teLimit" : "teHint"))}</small></div>
       <div class="te-actions">${selected.size ? button("clear", t("teClear")) : ""}
+      ${button("runs", t("teReport"), !selected.size, "compare-runs")}
       ${button("compare", t("teCompare") + (selected.size ? ` (${selected.size})` : ""), selected.size < 2, "compare-traces")}</div>
     </div>
     ${error ? `<p role="alert">${esc(t(error))}</p>` : ""}
@@ -154,6 +206,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
       <input type="search" id="trace-search" name="q" maxlength="200" value="${esc(draft)}" placeholder="${esc(t("tePlaceholder"))}" aria-label="${esc(t("teQuery"))}" title="${esc(t("teQuery"))}">
       <select name="state" aria-label="${esc(t("status"))}">${options([["","teState"], ...states.map(s => [s,s])], "state")}</select>
       <select name="days" aria-label="${esc(t("tePeriod"))}">${options([["","teAll"],["1","teDay"],["7","teWeek"],["30","teMonth"]], "days")}</select>
+      <select name="watchdog" aria-label="${esc(t("teWatchdog"))}">${options([["","teWdAll"],["intervened","teWdIntervened"],["paused","teWdPaused"],["observed","teWdObserved"]], "watchdog")}</select>
       <button type="submit">${esc(t("teSearch"))}</button>
       ${filtered ? button("reset", t("teReset")) : ""}
     </form>
@@ -204,12 +257,13 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
       expanded.clear();
       filters = Object.fromEntries(new FormData(area.querySelector("form")));
       if (!filters.days) delete filters.days;
+      if (!filters.watchdog) delete filters.watchdog;
       pages = [];
     } else if ((field && event.type === "change") || remove) {
       const id = field?.dataset.traceTask || remove.dataset.removeTask;
       if (field?.checked) selected.add(id);
       else selected.delete(id);
-      if (selected.size < 2) comparing = false;
+      if (selected.size < (comparing === "runs" ? 1 : 2)) comparing = false;
     } else if (action === "next") pages.push(next);
     else if (action === "prev") pages.pop();
     else if (action === "reset") {
@@ -220,7 +274,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     } else if (action === "clear") {
       selected.clear();
       comparing = false;
-    } else if (action === "compare") comparing = true;
+    } else if (action === "compare" || action === "runs") comparing = action;
     else return;
 
     if ((action === "clear" || field || remove) && !comparing) {
@@ -235,7 +289,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus }) {
     if (area) {
       area.innerHTML = html();
       if (field) area.querySelector(`[data-trace-row="${CSS.escape(field.closest("tr").dataset.traceRow)}"] input`)?.focus({preventScroll:true});
-      if (action === "compare") area.querySelector(".te-compare")?.scrollIntoView({block:"nearest"});
+      if (action === "compare" || action === "runs") area.querySelector(".te-compare")?.scrollIntoView({block:"nearest"});
     }
   }
   return { render, refresh, reset, handle, input: value => { draft = value; } };

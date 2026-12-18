@@ -8,7 +8,7 @@ Help members locate the recorded execution of a conversation and compare resourc
 
 ### Requirement: Find authorized traces and open a specific run
 
-Observability SHALL page accessible tasks by newest matching run, with search by title, Agent, model or task, thread, run or trace ID. Filter by current task status and run time. Each row MUST show current task status, run count and task totals. Expansion SHALL reveal all conversation runs in order. Exclude channel ingestion, messages, span payloads and credentials.
+Observability SHALL page accessible tasks by newest matching run, with search by title, Agent, model or task, thread, run or trace ID, and filters for current task status, run time and durable `runs.watchdog_summary` history. Each row MUST show current task status, run count, task totals and a separate Watchdog summary, expanding all conversation runs in order and surfacing Watchdog actions in execution and step tables. Exclude channel ingestion, messages, span payloads and credentials.
 
 #### Scenario: Search and open one run in a multi-run thread
 - **WHEN** a member searches by a trace ID
@@ -26,6 +26,18 @@ Observability SHALL page accessible tasks by newest matching run, with search by
 - **WHEN** the viewer is an uninvited workspace administrator, is in another workspace, or loses repository access
 - **THEN** the list and comparison enforce current thread access, including inherited Channel restrictions, without revealing inaccessible task metadata.
 
+#### Scenario: Find tasks with confirmed interventions
+
+- **WHEN** a viewer selects Intervened in Observability → Traces
+- **THEN** each accessible task with a matching run containing an actual path correction, nudge, wrap-up request, child return or pause appears once with an action count and highest intervention. Expansion identifies the affected runs, reasons and outcomes and opens the corresponding decision in the inspector.
+- **AND** Observed only includes tasks with findings and no actual intervention in recorded history. Paused matches a committed Watchdog pause even if the task later completed. Neither an ordinary question nor an unexecuted suggestion qualifies as an intervention.
+
+#### Scenario: Combine Watchdog history with current status and time
+
+- **WHEN** a viewer filters completed tasks by a previous Watchdog pause, time window and search text, then changes pages or languages
+- **THEN** the same run satisfies the run filters before task grouping and pagination, the task retains its current status and complete authorized history, and expanded rows distinguish historical waits from active ones
+- **AND** only canonical decisions count. Retained `runs.watchdog_summary` keeps historical `Intervened`, `Paused` and `Observed` filters intact after whole-UTC-month `trace_spans` partitions (`bound_end <= now - retention_days * 86400`) detach, falling back to the run overview when detail spans have aged out. Missing coverage on pre-Watchdog runs appears as unavailable or partial. Canonical winning/active attempts supply Watchdog filters, badges, action counts, per-call step rows, turn counts and execution duration (excluding superseded Watchdog decisions and read-only simulations), whereas recorded billing usage (`model_requests`, `model_calls`, tokens, cache, `estimated_usd` and tool counts) across task rows, `POST /api/observability/traces/compare` and `POST /api/observability/traces/runs` preserves all deduplicated requests and receipts validly recorded before lease loss across attempts (with zero simulated usage and zero post-expiry late receipts). Changing languages preserves filters, selection and navigation.
+
 ### Requirement: Compare distinct tasks side by side
 
 Members SHALL be able to select two or more distinct tasks across result pages using one checkbox per task. The comparison MUST include all conversation runs belonging to each selected task, report model turns, tokens, execution duration, cache usage, tool calls and failures and estimated USD, and distinguish missing or partial data from measured zero.
@@ -37,3 +49,15 @@ Members SHALL be able to select two or more distinct tasks across result pages u
 #### Scenario: Compare attempts, idle time and unavailable data
 - **WHEN** a task spans multiple runs and a superseded attempt, or historical trace details are missing
 - **THEN** the winning attempt supplies each run's turn count and duration, idle gaps are excluded, recorded billing usage is preserved and fallback or missing values are identified.
+
+### Requirement: Compare individual executions and inspect their steps
+
+Members SHALL be able to compare the executions of one or more selected tasks in Observability (while keeping multi-task aggregate side-by-side comparison enabled when two or more tasks are selected) and inspect individual model calls in the associated conversation. Both localized tables SHALL respect current conversation access, exclude ingestion and distinguish unreported data from zero.
+
+#### Scenario: Compare runs of one or several tasks
+- **WHEN** a member selects a task with multiple runs or selects several accessible tasks and opens the execution table
+- **THEN** one row per run identifies the task, model, effort when recorded, status, time, requests and receipts, tool calls and failures, input, cache, output, total tokens and estimated cost. Each row links to the corresponding trace. Resolved waits are historical.
+
+#### Scenario: Inspect model calls and associated tools
+- **WHEN** a member opens a run trace with multiple calls and tool operations
+- **THEN** an ordered step table shows stage, model, status, elapsed time, token and cache data, actions and tool failure counts for the current attempt. Superseded attempts remain separate. Missing details are indicated. For older single-attempt runs without spans, available receipts can supply explicitly labeled historical steps without exposing tool inputs or outputs.

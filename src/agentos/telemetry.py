@@ -22,6 +22,15 @@ from typing import TYPE_CHECKING, Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from .redaction import StreamRedactor, redact_text, redact_value, slice_utf8_frames
+from .watchdog import (
+    SLOW_CALL_THRESHOLD_SECONDS,
+    FakeMonotonicClock,
+    InvocationWatchdog,
+    OperationFact,
+    RunWatchdogCollector,
+    parse_worker_watchdog_mode,
+    resolve_effective_mode,
+)
 
 if TYPE_CHECKING:
     from .store import Row, Store
@@ -487,10 +496,21 @@ class RunTelemetry:
     root_span_id: str
     attempt: int
     lease: str
+    watchdog: RunWatchdogCollector | None = None
+    slow_call_seconds: float = SLOW_CALL_THRESHOLD_SECONDS
+    slow_call_clock: FakeMonotonicClock | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _seq: int = 0
     _turn_spans: dict[str, str] = field(default_factory=dict)
     _prior_counts: dict[str, int] = field(default_factory=dict)
+    _turn_facts: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    _settled_ops: dict[tuple[str, str], tuple[int, OperationFact]] = field(
+        default_factory=dict, repr=False
+    )
+    _scope_misses: dict[tuple[str, str], tuple[str, str | None, str | None]] = field(
+        default_factory=dict, repr=False
+    )
+    _staged_notices: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     _live_queue: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _drain_task: asyncio.Task[None] | None = field(default=None, repr=False)
 
@@ -501,6 +521,16 @@ class RunTelemetry:
         tid = str(run.get("trace_id") or run_trace_id(run_id))
         rsid = str(run.get("root_span_id") or root_run_span_id(run_id, lease))
         attempt = max(1, int(run.get("attempts") or 1))
+        worker_mode = parse_worker_watchdog_mode()
+        main_mode = resolve_effective_mode(
+            worker_mode,
+            str(run.get("watchdog_mode") or "inherit"),
+        )
+        collector = RunWatchdogCollector(
+            run_id=run_id,
+            worker_mode=worker_mode,
+            main_effective_mode=main_mode,
+        )
         return cls(
             store=store,
             run=run,
@@ -508,6 +538,7 @@ class RunTelemetry:
             root_span_id=rsid,
             attempt=attempt,
             lease=lease,
+            watchdog=collector,
         )
 
     def root_context(self) -> SpanContext:
@@ -545,6 +576,206 @@ class RunTelemetry:
     def set_prior_message_count(self, stage_scope: str, count: int) -> None:
         with self._lock:
             self._prior_counts[stage_scope] = max(0, count)
+
+    def get_active_invocation(
+        self,
+        *,
+        invocation_id: str | None = None,
+        stage: str = "agent",
+        effective_mode: Any = None,
+        is_child: bool = False,
+        suggested_alternatives: Sequence[str] = (),
+    ) -> InvocationWatchdog | None:
+        if self.watchdog is None:
+            return None
+        inv_id = invocation_id or self.root_span_id
+        eff_mode = effective_mode or self.watchdog.main_effective_mode
+        return self.watchdog.get_or_create_invocation(
+            inv_id,
+            stage=stage,
+            effective_mode=eff_mode,
+            is_child=is_child,
+            suggested_alternatives=suggested_alternatives,
+        )
+
+    def register_turn_fact(
+        self,
+        *,
+        message_id: str,
+        chat_span_id: str,
+        invocation_id: str,
+        stage: str,
+        input_tokens: int | None,
+        declared_call_ids: Sequence[str],
+    ) -> None:
+        if not message_id:
+            return
+        with self._lock:
+            self._turn_facts[message_id] = {
+                "chat_span_id": chat_span_id,
+                "invocation_id": invocation_id,
+                "stage": stage,
+                "input_tokens": input_tokens,
+                "declared_call_ids": tuple(declared_call_ids),
+            }
+
+    def get_turn_fact(self, message_id: str | None) -> dict[str, Any] | None:
+        if not message_id:
+            return None
+        with self._lock:
+            item = self._turn_facts.get(message_id)
+            return dict(item) if item is not None else None
+
+    def record_scope_miss(
+        self,
+        message_id: str,
+        call_id: str,
+        unavailable_root: str,
+        action: str | None,
+        corrected_content: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._scope_misses[(message_id, call_id)] = (
+                unavailable_root,
+                action,
+                corrected_content,
+            )
+
+    def pop_scope_miss(
+        self,
+        message_id: str | None,
+        call_id: str | None,
+    ) -> tuple[str, str | None, str | None] | None:
+        if not message_id or not call_id:
+            return None
+        with self._lock:
+            return self._scope_misses.pop((message_id, call_id), None)
+
+    def record_settled_op(
+        self,
+        *,
+        message_id: str,
+        call_id: str,
+        call_order: int,
+        op: OperationFact,
+    ) -> None:
+        if not message_id or not call_id:
+            return
+        with self._lock:
+            key = (message_id, call_id)
+            if key not in self._settled_ops:
+                self._settled_ops[key] = (call_order, op)
+
+    def get_settled_ops(self, message_id: str) -> list[OperationFact]:
+        with self._lock:
+            items = [
+                val
+                for (m_id, _c_id), val in self._settled_ops.items()
+                if m_id == message_id
+            ]
+        items.sort(key=lambda pair: pair[0])
+        return [op for _ord, op in items]
+
+    def stage_prompt_notice(
+        self,
+        invocation_id: str,
+        pending: Mapping[str, Any] | None,
+    ) -> None:
+        with self._lock:
+            if pending is None:
+                self._staged_notices.pop(invocation_id, None)
+            else:
+                self._staged_notices[invocation_id] = dict(pending)
+
+    def peek_prompt_notice(self, invocation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._staged_notices.get(invocation_id)
+            return dict(item) if item is not None else None
+
+    def consume_prompt_notice(self, invocation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._staged_notices.pop(invocation_id, None)
+            return dict(item) if item is not None else None
+
+    async def emit_watchdog_event(
+        self,
+        *,
+        parent_span_id: str | None,
+        stage: str,
+        reason: str,
+        disposition: str,
+        decision_id: str,
+        episode_id: str = "",
+        effective_mode: str | None = None,
+        action: str | None = None,
+        proposed_action: str | None = None,
+        outcome: str | None = None,
+        reasons: Sequence[str] = (),
+        observed_value: int | None = None,
+        threshold: int | None = None,
+        turn_index: int | None = None,
+        evidence_span_ids: Sequence[str] = (),
+        timestamp: float | None = None,
+    ) -> None:
+        if self.watchdog is None:
+            return
+        ts = timestamp if timestamp is not None else time.time()
+        wd_span_id = new_span_id()
+        eff_mode = effective_mode or self.watchdog.main_effective_mode
+        attrs: dict[str, Any] = {
+            "gen_ai.operation.name": "watchdog",
+            "agentos.watchdog.policy_version": self.watchdog.policy_version,
+            "agentos.watchdog.worker_mode": self.watchdog.worker_mode,
+            "agentos.watchdog.mode": eff_mode,
+            "agentos.watchdog.decision_id": decision_id,
+            "agentos.watchdog.episode_id": episode_id or None,
+            "agentos.watchdog.disposition": disposition,
+            "agentos.watchdog.reason": reason,
+            "agentos.watchdog.reasons": list(reasons) if reasons else [reason],
+            "agentos.watchdog.action": action,
+            "agentos.watchdog.proposed_action": proposed_action,
+            "agentos.watchdog.outcome": outcome,
+            "agentos.watchdog.observed_value": observed_value,
+            "agentos.watchdog.threshold": threshold,
+            "agentos.watchdog.turn_index": turn_index,
+            "agentos.watchdog.evidence_span_ids": [str(x) for x in evidence_span_ids if x],
+        }
+        label = action or outcome or proposed_action or reason
+        await asyncio.to_thread(
+            self.store.record_trace_span,
+            self.run,
+            span_id=wd_span_id,
+            parent_span_id=parent_span_id or self.root_span_id,
+            operation="watchdog",
+            stage=stage,
+            name=f"watchdog {label} ({reason})",
+            status="ok",
+            started_at=ts,
+            ended_at=ts,
+            duration_ms=0,
+            attributes=attrs,
+        )
+        await asyncio.to_thread(
+            self.store.update_watchdog_summary,
+            self.run,
+            self.watchdog.summary(),
+        )
+        live_kind = (
+            "watchdog_observation" if disposition == "observed" else "watchdog_decision"
+        )
+        self.schedule_live(
+            live_kind,
+            span_id=wd_span_id,
+            parent_span_id=parent_span_id or self.root_span_id,
+            stage=stage,
+            decision_id=decision_id,
+            reason=reason,
+            disposition=disposition,
+            action=action,
+            outcome=outcome,
+            watchdog_summary=self.watchdog.summary(),
+        )
+        await self.flush_live()
 
     def _build_live_frame(self, kind: str, **fields: Any) -> dict[str, Any]:
         return {
