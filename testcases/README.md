@@ -4,12 +4,15 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No published casebooks are awaiting archive.
+No active changes.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| add-observability | [Observability](add-observability.md) | OBS-01 through OBS-06, trace retention, live streaming, redaction, Worker health, metrics and OTLP export |
+| add-trace-explorer | [Trace explorer](add-trace-explorer.md) | TE-01 through TE-04, task grouping, authorized trace links, comparison and resolved questions |
+| add-web-search | [Built-in web search](add-web-search.md) | WS-01 through WS-08, version grants, source filtering, weather, local time, optional proxy routing, failure recovery, streaming responses, PostgreSQL plugin upgrades and offline time zones |
 | migrate-to-postgresql | [PostgreSQL storage and SQLite migration](migrate-to-postgresql.md) | PGM-01 to PGM-05, dedicated non-`public` `agentos` schema enforcement, `test`/`dev`/`uat` isolation, `FOR UPDATE SKIP LOCKED` and post-lock lease fencing, UTC monthly `run_events` partitioning with online `DETACH CONCURRENTLY`, stateless `AsyncPostgresSaver` checkpoints, and lossless `agentos import-sqlite` cutover |
 | add-github-polling-channel | [GitHub polling channels](add-github-polling-channel.md) | GPC-01 to GPC-05, read-only GitHub polling channels, YAML identity/role mapping, canonical PR/Issue threads, sequential `@mention` deferral and retired personal PR Sync |
 | add-github-review-mcp | [GitHub Review MCP](add-github-review-mcp.md) | GRM-01 to GRM-10, stateless PAT passthrough, strict schema validation, serialized-budget pagination, pinned-blob cache isolation, snapshot drift detection and AgentOS integration |

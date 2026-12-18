@@ -12,10 +12,12 @@ from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
+from .observability_api import mount_observability_routes
 from .plugin_api import mount_plugin_routes
 from .rollouts import Rollouts
 from .skills import mount_skills
 from .store import TOOL_NAMES, Problem, Row, Store
+from .trace_explorer import mount_trace_explorer
 from .workspace_events import WorkspaceEvents
 
 Locale = Literal["en", "zh-CN"]
@@ -138,6 +140,8 @@ def create_app(store: Store) -> FastAPI:
     mount_mcp_routes(app, store, auth)
     mount_skills(app, store, auth)
     model_connections.mount(app, store, auth)
+    mount_observability_routes(app, store, auth, permissions)
+    mount_trace_explorer(app, store, auth)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:
@@ -176,7 +180,7 @@ def create_app(store: Store) -> FastAPI:
             default = model_connections.resolve(db, user["ws"], store.cfg.default_model)
         return {
             "model_connections": choices,
-            "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
+            "tools": [*TOOL_NAMES, store.web_search_id, *(tool["id"] for tool in definitions)],
             "definitions": definitions,
             "default_model": default["model"],
         }
@@ -236,6 +240,10 @@ def create_app(store: Store) -> FastAPI:
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.thread(user, thread)
+
+    @app.get("/api/threads/{thread}/traces")
+    def thread_traces(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
+        return store.thread_traces(user, thread)
 
     @app.post("/api/threads/{thread}/members")
     def invite_member(thread: str, body: Invitation, user: Annotated[Row, Depends(auth)]) -> Row:

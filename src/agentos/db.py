@@ -39,7 +39,8 @@ TRANSIENT_SQLSTATES: frozenset[str] = frozenset(
 )
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_PARTITION_NAME_RE = re.compile(r"^run_events_y(\d{4})m(\d{2})$")
+_PARTITION_SUFFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)_y(\d{4})m(\d{2})$")
+PARTITIONED_TABLES: tuple[str, ...] = ("run_events", "trace_spans", "trace_payloads")
 DEFAULT_DB_SCHEMA = "agentos"
 
 SESSION_GUARDRAILS_SQL = (
@@ -258,8 +259,15 @@ def shift_utc_month(year: int, month: int, delta: int) -> tuple[int, int]:
     return new_year, zero_month + 1
 
 
+def table_partition_name_for_month(table: str, year: int, month: int) -> str:
+    checked = validate_identifier(table)
+    if checked not in PARTITIONED_TABLES:
+        raise ValueError(f"Unsupported partitioned table: {table!r}")
+    return f"{checked}_y{year:04d}m{month:02d}"
+
+
 def partition_name_for_month(year: int, month: int) -> str:
-    return f"run_events_y{year:04d}m{month:02d}"
+    return table_partition_name_for_month("run_events", year, month)
 
 
 def _assert_non_public_current_schema(cur_schema: object) -> None:
@@ -291,7 +299,11 @@ class TxConn:
     def __init__(self, conn: psycopg.Connection[DictRow], pool_owner: Database | None = None):
         self._conn = conn
         self.database = pool_owner
-        self._staged_partitions: set[tuple[int, int]] = set()
+        self._staged_table_partitions: set[tuple[str, int, int]] = set()
+
+    @property
+    def _staged_partitions(self) -> set[tuple[int, int]]:
+        return {(y, m) for tbl, y, m in self._staged_table_partitions if tbl == "run_events"}
 
     def execute(
         self,
@@ -318,29 +330,35 @@ def rolling_partition_timestamps(now: float | None = None) -> list[float]:
     ]
 
 
-def ensure_run_events_partitions_on_conn(
+def ensure_table_partitions_on_conn(
     db: TxConn,
+    table: str,
     timestamps: Iterable[float],
     *,
     cache: set[tuple[int, int]] | None = None,
     already_locked: bool = False,
 ) -> list[str]:
-    """Idempotently create UTC monthly range partitions of `run_events` covering `timestamps`.
+    """Idempotently create UTC monthly range partitions of `table` covering `timestamps`.
 
-    Newly verified or created months are staged on `db._staged_partitions` and promoted into
-    `Database.provisioned_months` only after the enclosing transaction commits cleanly.
+    Newly verified or created `(table, year, month)` entries are staged on `db` and promoted
+    into `Database.provisioned_table_months[table]` only after the enclosing transaction commits.
     """
+    checked_table = validate_identifier(table)
+    if checked_table not in PARTITIONED_TABLES:
+        raise ValueError(f"Unsupported partitioned table: {table!r}")
     months: set[tuple[int, int]] = set()
     for ts in timestamps:
         ym = utc_month_for_timestamp(ts)
-        in_cache = (cache is not None and ym in cache) or (ym in db._staged_partitions)
+        in_cache = (cache is not None and ym in cache) or (
+            (checked_table, ym[0], ym[1]) in db._staged_table_partitions
+        )
         if not in_cache:
             months.add(ym)
     if not months:
         return []
     pending: list[tuple[int, int, str]] = []
     for year, month in sorted(months):
-        part_name = partition_name_for_month(year, month)
+        part_name = table_partition_name_for_month(checked_table, year, month)
         exists = db.execute(
             """SELECT 1
                FROM pg_class c
@@ -350,7 +368,7 @@ def ensure_run_events_partitions_on_conn(
             (part_name,),
         ).fetchone()
         if exists is not None:
-            db._staged_partitions.add((year, month))
+            db._staged_table_partitions.add((checked_table, year, month))
         else:
             pending.append((year, month, part_name))
     if not pending:
@@ -377,21 +395,39 @@ def ensure_run_events_partitions_on_conn(
             if exists is None:
                 start_bound, end_bound = utc_month_bounds(year, month)
                 stmt = sql.SQL(
-                    "CREATE TABLE IF NOT EXISTS {part} PARTITION OF run_events "
+                    "CREATE TABLE IF NOT EXISTS {part} PARTITION OF {parent} "
                     "FOR VALUES FROM ({start}) TO ({end})"
                 ).format(
                     part=sql.Identifier(part_name),
+                    parent=sql.Identifier(checked_table),
                     start=sql.Literal(start_bound),
                     end=sql.Literal(end_bound),
                 )
                 db.execute(stmt)
-            db._staged_partitions.add((year, month))
+            db._staged_table_partitions.add((checked_table, year, month))
             created.append(part_name)
     finally:
         db.execute(
             sql.SQL("SET LOCAL lock_timeout = {v}").format(v=sql.Literal(prev_lt))
         )
     return created
+
+
+def ensure_run_events_partitions_on_conn(
+    db: TxConn,
+    timestamps: Iterable[float],
+    *,
+    cache: set[tuple[int, int]] | None = None,
+    already_locked: bool = False,
+) -> list[str]:
+    """Idempotently create UTC monthly range partitions of `run_events` covering `timestamps`."""
+    return ensure_table_partitions_on_conn(
+        db,
+        "run_events",
+        timestamps,
+        cache=cache,
+        already_locked=already_locked,
+    )
 
 
 class Database:
@@ -410,7 +446,10 @@ class Database:
         self._min_size = max(1, min(min_size, configured_max))
         self._max_size = max(self._min_size, configured_max)
         self._pool: ConnectionPool[psycopg.Connection[DictRow]] | None = None
-        self.provisioned_months: set[tuple[int, int]] = set()
+        self.provisioned_table_months: dict[str, set[tuple[int, int]]] = {
+            tbl: set() for tbl in PARTITIONED_TABLES
+        }
+        self.provisioned_months: set[tuple[int, int]] = self.provisioned_table_months["run_events"]
 
     @property
     def pool(self) -> ConnectionPool[psycopg.Connection[DictRow]]:
@@ -433,10 +472,10 @@ class Database:
             tx = TxConn(conn, self)
             with conn.transaction():
                 yield tx
-            if tx._staged_partitions:
+            if tx._staged_table_partitions:
                 by_name = {
-                    partition_name_for_month(y, m): (y, m)
-                    for y, m in tx._staged_partitions
+                    table_partition_name_for_month(tbl, y, m): (tbl, y, m)
+                    for tbl, y, m in tx._staged_table_partitions
                 }
                 committed = conn.execute(
                     """SELECT c.relname
@@ -447,9 +486,10 @@ class Database:
                     (list(by_name.keys()),),
                 ).fetchall()
                 for row in committed:
-                    ym = by_name.get(str(row["relname"]))
-                    if ym is not None:
-                        self.provisioned_months.add(ym)
+                    entry = by_name.get(str(row["relname"]))
+                    if entry is not None:
+                        tbl_name, y_val, m_val = entry
+                        self.provisioned_table_months[tbl_name].add((y_val, m_val))
 
     @contextmanager
     def autocommit_connection(self) -> Iterator[psycopg.Connection[DictRow]]:
@@ -537,22 +577,47 @@ class Database:
         with self.schema_init_lock() as lock_conn:
             PostgresSaver(lock_conn).setup()
 
-    def ensure_run_events_partitions(self, timestamps: Iterable[float]) -> list[str]:
+    def ensure_table_partitions(self, table: str, timestamps: Iterable[float]) -> list[str]:
+        checked = validate_identifier(table)
+        if checked not in PARTITIONED_TABLES:
+            raise ValueError(f"Unsupported partitioned table: {table!r}")
         with self.connection(True) as db:
-            return ensure_run_events_partitions_on_conn(
-                db, timestamps, cache=self.provisioned_months
+            return ensure_table_partitions_on_conn(
+                db, checked, timestamps, cache=self.provisioned_table_months[checked]
             )
+
+    def ensure_run_events_partitions(self, timestamps: Iterable[float]) -> list[str]:
+        return self.ensure_table_partitions("run_events", timestamps)
+
+    def ensure_trace_partitions(self, timestamps: Iterable[float]) -> list[str]:
+        ts_list = list(timestamps)
+        created: list[str] = []
+        with self.connection(True) as db:
+            for tbl in ("trace_spans", "trace_payloads"):
+                created.extend(
+                    ensure_table_partitions_on_conn(
+                        db, tbl, ts_list, cache=self.provisioned_table_months[tbl]
+                    )
+                )
+        return created
 
     def ensure_rolling_run_events_partitions(self, now: float | None = None) -> list[str]:
         return self.ensure_run_events_partitions(rolling_partition_timestamps(now))
 
-    def prune_run_events_partitions(
+    def ensure_rolling_trace_partitions(self, now: float | None = None) -> list[str]:
+        return self.ensure_trace_partitions(rolling_partition_timestamps(now))
+
+    def prune_table_partitions(
         self,
+        table: str,
         *,
-        retention_days: int = 90,
+        retention_days: int,
         now: float | None = None,
     ) -> list[str]:
-        """Detach (CONCURRENTLY) and drop expired `run_events` partitions with zero active runs."""
+        """Detach (CONCURRENTLY) and drop whole-UTC-month expired partitions of `table` with zero active tasks."""
+        checked = validate_identifier(table)
+        if checked not in PARTITIONED_TABLES:
+            raise ValueError(f"Unsupported partitioned table: {table!r}")
         if retention_days < 0:
             raise ValueError("retention_days must be non-negative")
         cutoff = (now if now is not None else time.time()) - (retention_days * 86400.0)
@@ -563,18 +628,19 @@ class Database:
                    JOIN pg_class c ON c.oid = i.inhrelid
                    JOIN pg_class p ON p.oid = i.inhparent
                    JOIN pg_namespace n ON n.oid = p.relnamespace
-                   WHERE p.relname = 'run_events'
+                   WHERE p.relname = %s
                      AND n.nspname = current_schema()
-                   ORDER BY c.relname"""
+                   ORDER BY c.relname""",
+                (checked,),
             ).fetchall()
 
         candidates: list[tuple[str, int, int, float, float, bool]] = []
         for row in attached:
             part_name = str(row["part_name"])
-            match = _PARTITION_NAME_RE.fullmatch(part_name)
-            if not match:
+            match = _PARTITION_SUFFIX_RE.fullmatch(part_name)
+            if not match or match.group(1) != checked:
                 continue
-            year, month = int(match.group(1)), int(match.group(2))
+            year, month = int(match.group(2)), int(match.group(3))
             bound_start, bound_end = utc_month_bounds(year, month)
             if bound_end <= cutoff:
                 candidates.append(
@@ -592,49 +658,98 @@ class Database:
             return []
 
         pruned: list[str] = []
+        active_query = sql.SQL(
+            """SELECT 1
+               FROM {tbl} e
+               JOIN runs r ON r.id = e.run
+               JOIN tasks t ON t.id = r.task
+               WHERE e.created >= %s AND e.created < %s
+                 AND (
+                     r.state IN ('queued', 'running', 'awaiting_children')
+                     OR t.status NOT IN ('completed', 'failed')
+                     OR t.question_id IS NOT NULL
+                     OR EXISTS (
+                         SELECT 1
+                         FROM pg_class c
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = current_schema()
+                           AND c.relname = 'thread_checkpoints'
+                     ) AND EXISTS (
+                         SELECT 1 FROM thread_checkpoints tc
+                         WHERE tc.task = t.id AND tc.interrupt_id IS NOT NULL
+                     )
+                 )
+               LIMIT 1"""
+        ).format(tbl=sql.Identifier(checked))
         for part_name, year, month, bound_start, bound_end, detach_pending in candidates:
             with self.connection() as db:
-                active = db.execute(
-                    """SELECT 1
-                       FROM run_events e
-                       JOIN runs r ON r.id = e.run
-                       JOIN tasks t ON t.id = r.task
-                       WHERE e.created >= %s AND e.created < %s
-                         AND (
-                             r.state IN ('queued', 'running', 'awaiting_children')
-                             OR t.status NOT IN ('completed', 'failed')
-                             OR t.question_id IS NOT NULL
-                             OR EXISTS (
-                                 SELECT 1 FROM thread_checkpoints tc
-                                 WHERE tc.task = t.id AND tc.interrupt_id IS NOT NULL
-                             )
-                         )
-                       LIMIT 1""",
-                    (bound_start, bound_end),
-                ).fetchone()
+                active = db.execute(active_query, (bound_start, bound_end)).fetchone()
             if active is not None:
                 continue
             with self.autocommit_connection() as conn:
                 if detach_pending:
                     conn.execute(
                         sql.SQL(
-                            "ALTER TABLE run_events DETACH PARTITION {part} FINALIZE"
-                        ).format(part=sql.Identifier(part_name))
+                            "ALTER TABLE {parent} DETACH PARTITION {part} FINALIZE"
+                        ).format(
+                            parent=sql.Identifier(checked),
+                            part=sql.Identifier(part_name),
+                        )
                     )
                 else:
                     conn.execute(
                         sql.SQL(
-                            "ALTER TABLE run_events DETACH PARTITION {part} CONCURRENTLY"
-                        ).format(part=sql.Identifier(part_name))
+                            "ALTER TABLE {parent} DETACH PARTITION {part} CONCURRENTLY"
+                        ).format(
+                            parent=sql.Identifier(checked),
+                            part=sql.Identifier(part_name),
+                        )
                     )
                 conn.execute(
                     sql.SQL("DROP TABLE IF EXISTS {part}").format(
                         part=sql.Identifier(part_name)
                     )
                 )
-            self.provisioned_months.discard((year, month))
+            self.provisioned_table_months[checked].discard((year, month))
             pruned.append(part_name)
         return pruned
+
+    def prune_run_events_partitions(
+        self,
+        *,
+        retention_days: int = 90,
+        now: float | None = None,
+    ) -> list[str]:
+        """Detach (CONCURRENTLY) and drop expired `run_events` partitions with zero active runs."""
+        return self.prune_table_partitions("run_events", retention_days=retention_days, now=now)
+
+    def prune_trace_partitions(
+        self,
+        *,
+        span_retention_days: int | None = None,
+        payload_retention_days: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, list[str]]:
+        """Detach (CONCURRENTLY) and drop expired whole-UTC-month `trace_spans` and `trace_payloads` partitions."""
+        span_days = (
+            span_retention_days
+            if span_retention_days is not None
+            else int(os.getenv("AGENTOS_TRACE_SPAN_RETENTION_DAYS", "90"))
+        )
+        payload_days = (
+            payload_retention_days
+            if payload_retention_days is not None
+            else int(os.getenv("AGENTOS_TRACE_PAYLOAD_RETENTION_DAYS", "30"))
+        )
+        anchor = now if now is not None else time.time()
+        return {
+            "trace_payloads": self.prune_table_partitions(
+                "trace_payloads", retention_days=payload_days, now=anchor
+            ),
+            "trace_spans": self.prune_table_partitions(
+                "trace_spans", retention_days=span_days, now=anchor
+            ),
+        }
 
     def close(self) -> None:
         if self._pool is not None:

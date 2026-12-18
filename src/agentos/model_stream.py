@@ -46,6 +46,7 @@ async def timed_completion(
     timing: Row,
     *,
     stream_receipt: Row,
+    on_delta: Callable[[str, str], None] | None = None,
     first_seconds: float = STREAM_FIRST_SECONDS,
     stall_seconds: float = STREAM_STALL_SECONDS,
 ) -> Row:
@@ -65,6 +66,7 @@ async def timed_completion(
         timing,
         stream_receipt=stream_receipt,
         on_progress=progress if streaming else None,
+        on_delta=on_delta,
         idle=idle,
     )
 
@@ -92,6 +94,7 @@ async def completion(
     timing: Row,
     *,
     on_progress: Callable[[], None] | None = None,
+    on_delta: Callable[[str, str], None] | None = None,
     stream_receipt: Row | None = None,
     idle: asyncio.Timeout | None = None,
 ) -> Row:
@@ -161,8 +164,11 @@ async def completion(
                     meaningful = False
                     for field in ("content", "reasoning_content"):
                         if value := delta.get(field):
-                            raw[field] = str(raw.get(field, "")) + str(value)
-                            meaningful |= bool(str(value).strip())
+                            piece_str = str(value)
+                            raw[field] = str(raw.get(field, "")) + piece_str
+                            meaningful |= bool(piece_str.strip())
+                            if on_delta is not None:
+                                on_delta(field, piece_str)
                     pieces = delta.get("tool_calls")
                     if pieces is not None and not isinstance(pieces, list):
                         malformed_calls = True

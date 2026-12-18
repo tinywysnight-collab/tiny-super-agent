@@ -78,6 +78,46 @@ Set the same `AGENTOS_DB` PostgreSQL DSN for the API and every Worker. Each exec
 
 To migrate an existing legacy SQLite workspace (`.sqlite3` plus its sibling `.sqlite3.checkpoints/` directory) into an empty PostgreSQL database (`agentos_dev` or `agentos_uat`), stop all legacy SQLite API and Worker processes first, export the source workspace's original `AGENTOS_CREDENTIAL_KEY`, and run `uv run agentos import-sqlite /path/to/workspace.sqlite3` (without running `agentos init` beforehand). See [docs/DATABASE.md](docs/DATABASE.md) for pre-flight encryption, checkpoint, conflict-detection, and transactional sequence-synchronization details.
 
+### Observability, live traces, and metrics
+
+Every Run receives a stable 32-hex W3C `trace_id` and records an OpenTelemetry-aligned GenAI trace tree across `trace_spans` and `trace_payloads` (`invoke_agent` root Run span, Router `chat` span, main/fallback/SubAgent/Rubric-grader `chat` turn spans with TTFT, reasoning latency, token/cache counts, incremental `input_delta`, and redacted `reasoning_content`, plus `execute_tool` spans including virtual-filesystem `empty_result` detection). Inside any conversation (`#thread/<id>`), expand the **Turn Trace Inspector** to watch live throttled (`150ms`), schema-encrypted (`pg_notify` → `/api/events?live_trace=1`) model reasoning and active tool execution in real time without per-chunk database writes, or inspect completed waterfall spans, retries, fallbacks, and superseded lease-takeover attempts.
+
+In **Platform → Observability** (`#observability`), all signed-in workspace members can inspect live queue depth (`queued`, `running`, `awaiting_children`, active `waiting` tasks, `oldest_queued_seconds`, and `uncertain` pending external writes), registered standalone and managed Worker heartbeats (`idle`, `busy`, `draining` on `SIGTERM`, `stale` after `45s`, pruned after `24h`), active workspace `model_cooldowns`, authorized `event_channels` sync lag, and 24-hour trace volume. Active Run links on busy Workers are disclosed only to workspace administrators who also hold current access to that thread.
+
+To investigate a run, open **Platform → Observability → Traces**. Search by title, Agent, model, task ID, thread ID, exact run ID or trace ID. Filter by current task status and run time. Each page shows up to ten distinct tasks, ordered by newest matching run. Expand a task title to see all its runs from first to last. Searching by trace ID opens the task and marks the match. Click a run to open it in the conversation's Turn trace inspector or copy its full trace ID with the adjacent button. Only conversations you can currently access are included, even for administrators.
+
+Use the checkboxes to select 2–20 distinct tasks across pages or searches and click **Compare tasks**. Each task has one checkbox. Its row and comparison column cover all its own conversation runs, including nested model work in the same run. If a run asks for clarification and the next run completes the task, the task shows **Completed**. The earlier run records **Waited for reply**. Separately stored child tasks have their own rows. Filters only narrow the list.
+
+- Model turns count recorded chat spans in the current or committed attempt. Execution time adds the root span durations, excluding queue time and gaps between runs.
+- Approximate values (≈) use model receipts and recorded start and end times when spans are unavailable. A dash indicates missing data. Partial token or price totals include only reported values.
+- Tokens, cache usage and estimated USD use the billing ledger. Tool counts and failures use recorded tool calls. Background channel ingestion is excluded. These are recorded charges and calls across the task, independent of the trace attempt shown.
+
+The authenticated endpoints are `GET /api/observability/traces` (optional `q`, `state`, `days` and `before` cursor) and read-only `POST /api/observability/traces/compare` with a JSON `tasks` array of task IDs and `X-Workspace-Request: 1`. They return metadata and summary values without conversation bodies or trace payloads.
+
+Configure trace retention, Prometheus/OpenMetrics scraping (ready for external Prometheus or Kubernetes KEDA autoscalers), and optional rolling OTLP JSONL file export via environment variables:
+
+- `AGENTOS_TRACE_SPAN_RETENTION_DAYS` (default `90`) and `AGENTOS_TRACE_PAYLOAD_RETENTION_DAYS` (default `30`): whole-UTC-month retention windows enforced online via `DETACH PARTITION ... CONCURRENTLY` (skipping months referenced by active tasks or runs).
+- `AGENTOS_METRICS_TOKEN`: enables constant-time Bearer token scraping on `GET /metrics` (workspace administrators can also inspect `/metrics` via session cookie). `GET /metrics` defaults to Prometheus `0.0.4` (`text/plain; version=0.0.4; charset=utf-8`) and negotiates OpenMetrics `1.0.0` (`application/openmetrics-text; version=1.0.0; charset=utf-8` with `# EOF`) when `Accept: application/openmetrics-text` is supplied.
+- `AGENTOS_OTEL_LOG_DIR`: when set, API and Worker processes emit dual size-rotated standard OTLP JSON files (`traces.jsonl` with `{"resourceSpans": [...]}` and `logs.jsonl` with `{"resourceLogs": [...]}`, bounded by `AGENTOS_OTEL_LOG_MAX_BYTES`, default `52428800`, and `AGENTOS_OTEL_LOG_BACKUPS`, default `5`) ready for zero-code Fluent Bit / OpenTelemetry Collector shipping to OpenSearch or ClickHouse. All persisted spans, live WebSocket chunks, and OTLP JSONL lines pass through stateful secret redaction (`src/agentos/redaction.py`).
+
+## Built-in web search
+
+As workspace administrator, go to **Agents**, edit an Agent, check **Web search** and save. Start a **new** conversation with that Agent. Existing threads retain their original tool permissions. No plugin, MCP connection, search key or proxy setup is required. The model must support tool calls.
+
+| Example request | Tool arguments |
+| --- | --- |
+| Find the official Python zoneinfo documentation and cite it. | `{"query":"zoneinfo","domain":"docs.python.org"}` |
+| What is the current weather in Shanghai? | `{"kind":"weather","query":"Shanghai"}` |
+| What time is it now in Singapore? | `{"kind":"time","query":"Asia/Singapore"}` |
+
+The Worker sends public queries to [Exa's keyless search endpoint](https://exa.ai/mcp). The service has free usage limits. Searches return up to five source URLs with bounded excerpts. Only structured search records supply citation URLs. Text from a page cannot create extra source records. A domain filter includes subdomains. Search snippets can be incomplete or untrusted. Never send confidential text. Agents should cite relevant sources and report gaps.
+
+City names go to [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) using GeoNames data. Check the matched location for ambiguous names. Coordinates go to [Open-Meteo](https://open-meteo.com/en/docs) for current modeled conditions, Celsius temperature, WMO weather code and local timestamp. Attribute Open-Meteo when using the data. Its [free service terms](https://open-meteo.com/en/terms) restrict use to non-commercial purposes. Clock queries use the Worker clock and IANA zone data. Exact installed zone keys, including GMT, CET and EST, take precedence over place names and work offline. Other city queries use geocoding.
+
+Traffic is direct by default, including when the host defines HTTP proxy environment variables. For an optional search-only HTTP or HTTPS proxy, set `AGENTOS_WEB_SEARCH_PROXY` on each Worker and restart those Workers. Leave it unset for direct access. A failing proxy does not fall back to direct traffic. Check the thread receipt for a timeout, rate limit, unavailable source or unknown place. Search requests have a 15-second deadline and each response is limited to 512 KiB.
+
+Upgrade the API and Workers together before granting search. The platform reserves `web_search` for new installations. If a PostgreSQL workspace already has a plugin registered under that ID, the existing wheel retains the name and its old grants. Only its registered digest can reload it. The built-in tool uses `builtin:web_search` in that workspace and needs a separate grant. An unpublished plugin stays hidden until its normal rollout completes.
+
 ## Distribute a Python tool to Workers
 
 The first release supports Workers running as ordinary service accounts on a VM or local machine. Set up a managed Worker pool before the first upload. All processes share the same PostgreSQL workspace database (`AGENTOS_DB`). Wheel delivery uses the API over HTTP and each Worker needs its own writable plugin directory. Use HTTPS when the service connection leaves the host.

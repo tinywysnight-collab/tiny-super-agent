@@ -1,0 +1,513 @@
+function workerStatePill(state, t, esc) {
+  const keyMap = {
+    idle: "obsWorkerStateIdle",
+    busy: "obsWorkerStateBusy",
+    draining: "obsWorkerStateDraining",
+    stale: "obsWorkerStateStale",
+  };
+  const cls = ["idle", "busy", "draining", "stale"].includes(state) ? state : "idle";
+  return `<span class="obs-pill obs-worker-${esc(cls)}" data-worker-state="${esc(cls)}">${esc(t(keyMap[cls] || "obsWorkerStateIdle"))}</span>`;
+}
+
+function channelStatusPill(status, t, esc) {
+  const keyMap = {
+    ok: "obsChannelStatusOk",
+    error: "obsChannelStatusError",
+    disabled: "obsChannelStatusDisabled",
+  };
+  const cls = ["ok", "error", "disabled"].includes(status) ? status : "ok";
+  return `<span class="obs-pill obs-channel-${esc(cls)}" data-channel-status="${esc(cls)}">${esc(t(keyMap[cls] || "obsChannelStatusOk"))}</span>`;
+}
+
+function traceStatusPill(status, t, esc) {
+  const keyMap = {
+    ok: "traceStatusOk",
+    error: "traceStatusError",
+    interrupted: "traceStatusInterrupted",
+    running: "traceStatusRunning",
+    superseded: "traceStatusSuperseded",
+  };
+  const cls = Object.hasOwn(keyMap, status) ? status : "ok";
+  return `<span class="obs-pill obs-trace-${esc(cls)}" data-span-status="${esc(cls)}">${esc(t(keyMap[cls]))}</span>`;
+}
+
+export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, explorer }) {
+  const q = state?.queue || {};
+  const w = state?.workers || { items: [] };
+  const cooldowns = state?.cooldowns || [];
+  const channels = state?.channels || [];
+  const tr = state?.traces || {};
+  const sec = t("obsSecondsSuffix");
+  const day = t("obsDaysSuffix");
+
+  const metricCard = (label, value, attr = "") =>
+    `<div class="obs-gauge-item" ${attr}><small>${esc(label)}</small><b>${esc(value)}</b></div>`;
+
+  const workerRows = (w.items || [])
+    .map((item) => {
+      let runCell = "—";
+      if (item.active_run) {
+        const code = `<code data-active-run="${esc(item.active_run)}">${esc(item.active_run)}</code>`;
+        runCell = item.active_thread_id
+          ? `<a href="#thread/${esc(item.active_thread_id)}">${code}</a>`
+          : code;
+      } else if (item.has_active_run) {
+        runCell = `<span class="obs-private-run">${esc(t("obsActiveRunPrivate"))}</span>`;
+      }
+      const hostCell = admin
+        ? `<td>${esc(item.hostname || "—")}${item.pid != null ? ` <small>PID ${esc(item.pid)}</small>` : ""}</td>`
+        : "";
+      return `<tr data-obs-worker-row="${esc(item.worker_id)}">
+        <td><strong>${esc(item.worker_id)}</strong><small>#${esc(String(item.instance || "").slice(0, 12))}</small></td>
+        <td><span class="scope-badge ${item.managed ? "scope-system" : "scope-personal"}">${esc(t(item.managed ? "obsWorkerManaged" : "obsWorkerStandalone"))}</span></td>
+        <td>${workerStatePill(item.state, t, esc)}</td>
+        <td>${runCell}</td>
+        <td>${esc(String(item.heartbeat_age_seconds ?? 0) + sec)}</td>
+        ${hostCell}
+      </tr>`;
+    })
+    .join("");
+
+  const cooldownRows = cooldowns
+    .map(
+      (c) => `<tr data-obs-cooldown-row>
+        <td><strong>${esc(c.connection_name)}</strong></td>
+        <td><code>${esc(c.model)}</code></td>
+        <td>${esc(errorText(c.reason))}</td>
+        <td>${esc(String(c.remaining_seconds ?? 0) + sec)}</td>
+      </tr>`,
+    )
+    .join("");
+
+  const channelRows = channels
+    .map((ch) => {
+      const repos = (ch.repositories || [])
+        .map((r) => `<span class="repo-chip">${esc(r)}</span>`)
+        .join(" ");
+      const errNote = ch.error ? `<small class="obs-error-inline">${esc(errorText(ch.error))}</small>` : "";
+      return `<tr data-obs-channel-row="${esc(ch.name)}">
+        <td><strong>${esc(ch.name)}</strong><small>${esc(ch.provider)}</small>${errNote}</td>
+        <td>${channelStatusPill(ch.status, t, esc)}</td>
+        <td><div class="obs-repo-chips">${repos}</div></td>
+        <td>${esc(String(ch.lag_seconds ?? 0) + sec)}</td>
+      </tr>`;
+    })
+    .join("");
+
+  return `<div class="connections-page observability-page" data-observability-page>
+    <div class="connections-title">
+      <h1>${esc(t("observability"))}</h1>
+      <button type="button" class="obs-refresh-btn" data-refresh-observability>${icon("refresh")}${esc(t("refreshObservability"))}</button>
+    </div>
+    <p class="settings-intro">${esc(t("observabilityIntro"))}</p>
+    ${admin ? "" : `<p class="read-only-note">${esc(t("readOnlyNotice"))}</p>`}
+
+    ${explorer}
+    <h2 class="connection-list-title">${esc(t("obsQueueSection"))}</h2>
+    <div class="metrics obs-metrics-grid" data-obs-queue>
+      ${metricCard(t("obsQueuedRuns"), fmt(q.queued ?? 0), 'data-obs-gauge="queued"')}
+      ${metricCard(t("obsRunningRuns"), fmt(q.running ?? 0), 'data-obs-gauge="running"')}
+      ${metricCard(t("obsAwaitingChildren"), fmt(q.awaiting_children ?? 0), 'data-obs-gauge="awaiting_children"')}
+      ${metricCard(t("obsWaitingTasks"), fmt(q.waiting_tasks ?? 0), 'data-obs-gauge="waiting_tasks"')}
+      ${metricCard(t("obsOldestQueued"), String(q.oldest_queued_seconds ?? 0) + sec, 'data-obs-gauge="oldest_queued"')}
+      ${metricCard(t("obsUncertainWrites"), fmt(q.uncertain_writes ?? 0), 'data-obs-gauge="uncertain_writes"')}
+    </div>
+
+    <h2 class="connection-list-title">${esc(t("obsWorkersSection"))} <small>${esc(w.live ?? 0)} / ${esc(w.total ?? 0)}</small></h2>
+    <div class="tablewrap" data-obs-workers>
+      ${
+        workerRows
+          ? `<table><thead><tr>
+              <th>${esc(t("obsWorkerId"))}</th>
+              <th>${esc(t("obsWorkerMode"))}</th>
+              <th>${esc(t("obsWorkerState"))}</th>
+              <th>${esc(t("obsWorkerActiveRun"))}</th>
+              <th>${esc(t("obsWorkerHeartbeatAge"))}</th>
+              ${admin ? `<th>${esc(t("obsWorkerHostPid"))}</th>` : ""}
+            </tr></thead><tbody>${workerRows}</tbody></table>`
+          : `<p class="empty">${esc(t("obsNoWorkers"))}</p>`
+      }
+    </div>
+
+    <h2 class="connection-list-title">${esc(t("obsCooldownsSection"))} <small>${esc(cooldowns.length)}</small></h2>
+    <div class="tablewrap" data-obs-cooldowns>
+      ${
+        cooldownRows
+          ? `<table><thead><tr>
+              <th>${esc(t("obsCooldownConnection"))}</th>
+              <th>${esc(t("model"))}</th>
+              <th>${esc(t("obsCooldownReason"))}</th>
+              <th>${esc(t("obsCooldownRemaining"))}</th>
+            </tr></thead><tbody>${cooldownRows}</tbody></table>`
+          : `<p class="empty">${esc(t("obsNoCooldowns"))}</p>`
+      }
+    </div>
+
+    <h2 class="connection-list-title">${esc(t("obsChannelsSection"))} <small>${esc(channels.length)}</small></h2>
+    <div class="tablewrap" data-obs-channels>
+      ${
+        channelRows
+          ? `<table><thead><tr>
+              <th>${esc(t("name"))}</th>
+              <th>${esc(t("status"))}</th>
+              <th>${esc(t("channels"))}</th>
+              <th>${esc(t("obsChannelLag"))}</th>
+            </tr></thead><tbody>${channelRows}</tbody></table>`
+          : `<p class="empty">${esc(t(admin ? "noChannels" : "noAuthorizedChannels"))}</p>`
+      }
+    </div>
+
+    <h2 class="connection-list-title">${esc(t("obsTracesSection"))}</h2>
+    <div class="metrics obs-metrics-grid" data-obs-traces>
+      ${metricCard(t("obsSpans24h"), fmt(tr.spans_24h ?? 0))}
+      ${metricCard(t("obsErrorSpans24h"), fmt(tr.error_spans_24h ?? 0))}
+      ${metricCard(t("obsEmptyVfs24h"), fmt(tr.empty_vfs_24h ?? 0))}
+      ${metricCard(t("obsSpanRetention"), String(tr.span_retention_days ?? 90) + day)}
+      ${metricCard(t("obsPayloadRetention"), String(tr.payload_retention_days ?? 30) + day)}
+      ${metricCard(t("obsOtelExport"), t(tr.otel_log_export_enabled ? "obsOtelEnabled" : "obsOtelDisabled"))}
+    </div>
+  </div>`;
+}
+
+function stageLabel(span, t) {
+  const op = span.operation;
+  const st = span.stage || "";
+  if (op === "invoke_agent" && st === "run") return t("traceStageRun");
+  if (op === "invoke_agent" && st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
+  if (op === "execute_tool") return t("traceStageTool");
+  if (st === "router") return t("traceStageRouter");
+  if (st === "grader") return t("traceStageGrader");
+  if (st === "fallback") return t("traceStageFallback");
+  if (st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
+  return t("traceStageAgent");
+}
+
+function formatMs(ms) {
+  if (ms == null) return "—";
+  const num = Number(ms);
+  if (!Number.isFinite(num)) return "—";
+  return num >= 1000 ? (num / 1000).toFixed(2) + "s" : Math.round(num) + "ms";
+}
+
+function spanAnomalies(span, t, esc, errorText) {
+  const attrs = span.attributes || {};
+  const badges = [];
+  if (attrs["agentos.vfs.empty_result"] === true) {
+    badges.push(
+      `<span class="obs-pill trace-anomaly-warn" data-trace-anomaly="empty_result">${esc(t("traceAnomalyEmptyResult"))}</span>`,
+    );
+  }
+  const retries = Number(attrs["agentos.retry_count"] || 0);
+  if (retries > 0) {
+    badges.push(
+      `<span class="obs-pill trace-anomaly-warn" data-trace-anomaly="retry">${esc(t("traceAnomalyRetry").replace("{count}", String(retries)))}</span>`,
+    );
+  }
+  if (attrs["agentos.fallback_used"] === true || span.stage === "fallback") {
+    badges.push(
+      `<span class="obs-pill trace-anomaly-info" data-trace-anomaly="fallback">${esc(t("traceAnomalyFallback"))}</span>`,
+    );
+  }
+  if (span.status === "error" && span.error_code) {
+    badges.push(
+      `<span class="obs-pill obs-trace-error" data-trace-anomaly="error">${esc(errorText(span.error_code))}</span>`,
+    );
+  }
+  return badges.join("");
+}
+
+function spanMetricsLine(span, t, esc, fmt) {
+  const attrs = span.attributes || {};
+  const chips = [];
+  chips.push(`<span>${esc(t("traceDuration"))} <b>${esc(formatMs(span.duration_ms))}</b></span>`);
+
+  if (span.operation === "chat") {
+    if (attrs["agentos.timing.first_data_ms"] != null) {
+      chips.push(`<span>${esc(t("traceTtft"))} <b>${esc(formatMs(attrs["agentos.timing.first_data_ms"]))}</b></span>`);
+    }
+    if (attrs["agentos.timing.first_reasoning_ms"] != null) {
+      chips.push(
+        `<span>${esc(t("traceReasoningStart"))} <b>${esc(formatMs(attrs["agentos.timing.first_reasoning_ms"]))}</b></span>`,
+      );
+    }
+    if (attrs["agentos.timing.first_content_ms"] != null) {
+      chips.push(
+        `<span>${esc(t("traceContentStart"))} <b>${esc(formatMs(attrs["agentos.timing.first_content_ms"]))}</b></span>`,
+      );
+    }
+    const inTok = attrs["gen_ai.usage.input_tokens"];
+    const outTok = attrs["gen_ai.usage.output_tokens"];
+    if (inTok != null || outTok != null) {
+      chips.push(`<span>${esc(t("traceTokensInOut"))} <b>${esc(fmt(inTok ?? 0))} / ${esc(fmt(outTok ?? 0))}</b></span>`);
+    }
+    const cachedTok = attrs["gen_ai.usage.cache_read_input_tokens"];
+    if (inTok != null && Number(inTok) > 0 && cachedTok != null) {
+      const pct = Math.round((Number(cachedTok) / Number(inTok)) * 100);
+      chips.push(`<span>${esc(t("traceCacheRatio"))} <b>${esc(pct + "%")}</b></span>`);
+    }
+    if (attrs["agentos.budget.remaining_calls"] != null) {
+      chips.push(`<span>${esc(t("traceBudgetLeft"))} <b>${esc(fmt(attrs["agentos.budget.remaining_calls"]))}</b></span>`);
+    }
+  } else if (span.operation === "execute_tool") {
+    const vfsBits = [
+      attrs["agentos.vfs.path"],
+      attrs["agentos.vfs.pattern"] && `pattern=${attrs["agentos.vfs.pattern"]}`,
+      attrs["agentos.vfs.glob"] && `glob=${attrs["agentos.vfs.glob"]}`,
+    ].filter(Boolean);
+    if (vfsBits.length) {
+      chips.push(`<code>${esc(vfsBits.join(" · "))}</code>`);
+    }
+  }
+  return chips.join("");
+}
+
+function formatPayloadJson(val) {
+  if (
+    val &&
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    val._truncated === true &&
+    typeof val._preview === "string"
+  ) {
+    return val._preview;
+  }
+  return typeof val === "string" ? val : JSON.stringify(val, null, 2);
+}
+
+function renderSpanPayload(span, openSet, t, esc) {
+  if (!span.has_payload && !span.payload_pruned) return "";
+  const detId = "trace-payload-" + span.span_id;
+  const openAttr = openSet?.has(detId) ? " open" : "";
+  if (span.payload_pruned) {
+    return `<details class="trace-span-payload" id="${esc(detId)}" data-payload-pruned="true"${openAttr}>
+      <summary>${esc(t("tracePayloadToggle"))}</summary>
+      <p class="trace-pruned-note">${esc(t("tracePayloadPruned"))}</p>
+    </details>`;
+  }
+  const pl = span.payload;
+  if (!pl) return "";
+  const blocks = [];
+  if (pl.truncated) {
+    blocks.push(`<div class="trace-truncated-note"><span class="obs-pill trace-anomaly-warn">${esc(t("tracePayloadTruncated"))}</span></div>`);
+  }
+  if (pl.reasoning_content) {
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(t("traceReasoningHeading"))}</strong><pre class="trace-reasoning-box">${esc(pl.reasoning_content)}</pre></div>`,
+    );
+  }
+  if (Array.isArray(pl.input_delta) && pl.input_delta.length) {
+    const heading = t("traceInputDeltaHeading")
+      .replace("{count}", String(pl.input_delta.length))
+      .replace("{prior}", String(pl.prior_message_count ?? 0));
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(heading)}</strong><pre>${esc(JSON.stringify(pl.input_delta, null, 2))}</pre></div>`,
+    );
+  } else if (pl.input_delta && typeof pl.input_delta === "object") {
+    const heading = t("traceInputDeltaHeading")
+      .replace("{count}", "1")
+      .replace("{prior}", String(pl.prior_message_count ?? 0));
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(heading)}</strong><pre>${esc(formatPayloadJson(pl.input_delta))}</pre></div>`,
+    );
+  }
+  if (pl.content) {
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(t("traceOutputHeading"))}</strong><pre>${esc(pl.content)}</pre></div>`,
+    );
+  }
+  if (pl.tool_args != null) {
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(t("traceToolArgsHeading"))}</strong><pre>${esc(formatPayloadJson(pl.tool_args))}</pre></div>`,
+    );
+  }
+  if (pl.tool_result != null) {
+    blocks.push(
+      `<div class="trace-payload-block"><strong>${esc(t("traceToolResultHeading"))}</strong><pre>${esc(formatPayloadJson(pl.tool_result))}</pre></div>`,
+    );
+  }
+  if (!blocks.length) return "";
+  return `<details class="trace-span-payload" id="${esc(detId)}"${openAttr}>
+    <summary>${esc(t("tracePayloadToggle"))}</summary>
+    ${blocks.join("")}
+  </details>`;
+}
+
+function buildSpanTreeOrder(spans) {
+  const byId = new Map(spans.map((s) => [s.span_id, s]));
+  const childrenByParent = new Map();
+  const roots = [];
+  for (const s of spans) {
+    const p = s.parent_span_id;
+    if (p && byId.has(p)) {
+      if (!childrenByParent.has(p)) childrenByParent.set(p, []);
+      childrenByParent.get(p).push(s);
+    } else {
+      roots.push(s);
+    }
+  }
+  const ordered = [];
+  const visited = new Set();
+  function walk(node, depth) {
+    if (visited.has(node.span_id)) return;
+    visited.add(node.span_id);
+    ordered.push({ span: node, depth });
+    for (const child of childrenByParent.get(node.span_id) || []) {
+      walk(child, Math.min(depth + 1, 6));
+    }
+  }
+  for (const r of roots) walk(r, 0);
+  for (const s of spans) if (!visited.has(s.span_id)) walk(s, 0);
+  return ordered;
+}
+
+function renderSpanWaterfall(spans, openSet, t, esc, fmt, errorText) {
+  if (!spans?.length) return "";
+  const minStart = Math.min(...spans.map((s) => Number(s.started_at || 0)));
+  const maxEnd = Math.max(
+    ...spans.map((s) => Number(s.ended_at ?? (Number(s.started_at || 0) + Number(s.duration_ms || 0) / 1000))),
+  );
+  const totalWindow = Math.max(0.001, maxEnd - minStart);
+  const ordered = buildSpanTreeOrder(spans);
+
+  return `<ol class="trace-waterfall">${ordered
+    .map(({ span, depth }) => {
+      const st = Number(span.started_at || minStart);
+      const en = Number(span.ended_at ?? st + Number(span.duration_ms || 0) / 1000);
+      const leftPct = Math.min(96, Math.max(0, ((st - minStart) / totalWindow) * 100));
+      const widthPct = Math.min(100 - leftPct, Math.max(2, ((en - st) / totalWindow) * 100));
+      return `<li class="trace-span-row" data-span-id="${esc(span.span_id)}" data-span-op="${esc(span.operation)}" style="--trace-depth:${depth}">
+        <div class="trace-span-head">
+          <span class="trace-stage-tag">${esc(stageLabel(span, t))}</span>
+          <strong class="trace-span-name">${esc(span.name)}</strong>
+          ${traceStatusPill(span.status, t, esc)}
+          ${spanAnomalies(span, t, esc, errorText)}
+        </div>
+        <div class="trace-bar-track" aria-hidden="true">
+          <div class="trace-bar-fill trace-bar-${esc(span.status)}" style="margin-inline-start:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
+        </div>
+        <div class="trace-span-metrics">${spanMetricsLine(span, t, esc, fmt)}</div>
+        ${renderSpanPayload(span, openSet, t, esc)}
+      </li>`;
+    })
+    .join("")}</ol>`;
+}
+
+export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inFlight, progressDots }) {
+  if (!detail || !inFlight(detail.status) || !liveRuns?.size) return "";
+  const persistedIds = new Set();
+  for (const r of traceData?.runs || []) {
+    for (const s of r.current_attempt?.spans || []) persistedIds.add(s.span_id);
+  }
+  const blocks = [];
+  for (const live of liveRuns.values()) {
+    const activeTurns = [...live.turns.values()].filter((turn) => !persistedIds.has(turn.span_id));
+    const activeTools = [...live.tools.values()].filter(
+      (tl) => tl.status === "running" && !persistedIds.has(tl.span_id),
+    );
+    if (!activeTurns.length && !activeTools.length) continue;
+    const attemptBadge = `<span class="scope-badge scope-system">${esc(t("traceAttemptLabel").replace("{attempt}", String(live.attempt || 1)))}</span>`;
+    const toolChips = activeTools
+      .map(
+        (tl) =>
+          `<span class="obs-pill obs-trace-running" data-live-tool="${esc(tl.tool)}">${esc(t("usingTool").replace("{tool}", () => tl.tool))}</span>`,
+      )
+      .join(" ");
+    const turnHtml = activeTurns
+      .map(
+        (turn) => `<div class="trace-live-turn" data-live-span="${esc(turn.span_id)}">
+          <div class="trace-live-meta">
+            <strong>${esc(turn.model || "")}</strong>
+            <small>${esc(turn.stage || "agent")}</small>
+          </div>
+          ${turn.reasoning ? `<pre class="trace-reasoning-box" data-live-reasoning>${esc(turn.reasoning)}</pre>` : ""}
+          ${turn.content ? `<pre class="trace-live-content" data-live-content>${esc(turn.content)}</pre>` : ""}
+        </div>`,
+      )
+      .join("");
+    blocks.push(`<div class="trace-live-card" data-live-run="${esc(live.run)}" data-live-attempt="${esc(live.attempt || 1)}">
+      <div class="trace-live-header">
+        ${progressDots}
+        <strong>${esc(t("traceLiveStreaming"))}</strong>
+        ${attemptBadge}
+        ${toolChips}
+      </div>
+      ${turnHtml}
+    </div>`);
+  }
+  return blocks.join("");
+}
+
+export function traceRunStatus(state, taskStatus, latest) {
+  return state === "waiting" && (!latest || taskStatus !== "waiting") ? "teWaited" : state;
+}
+
+export function traceInspector({
+  detail,
+  traceData,
+  liveRuns,
+  showSuperseded,
+  linkedRun,
+  openSet,
+  t,
+  esc,
+  fmt,
+  errorText,
+  inFlight,
+  progressDots,
+}) {
+  const runs = traceData?.runs || [];
+  const totalSpans = runs.reduce((acc, r) => acc + (r.current_attempt?.spans?.length || 0), 0);
+  const drawerOpen = openSet?.has("turn-trace-inspector") ? " open" : "";
+  const liveHtml = renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inFlight, progressDots });
+
+  const runsHtml = runs.length
+    ? runs
+        .map((r, idx) => {
+          const curSpans = r.current_attempt?.spans || [];
+          const supList = r.superseded_attempts || [];
+          const supExpanded = Boolean(showSuperseded?.has(r.run_id));
+          const attText = t("traceAttemptLabel").replace(
+            "{attempt}",
+            String(r.current_attempt?.attempt || r.attempts || 1),
+          );
+          const supToggle = supList.length
+            ? `<button type="button" class="trace-superseded-toggle" data-toggle-superseded="${esc(r.run_id)}" aria-expanded="${supExpanded}">
+                ${esc(t(supExpanded ? "traceHideSuperseded" : "traceShowSuperseded").replace("{count}", String(supList.length)))}
+              </button>`
+            : "";
+          const supHtml =
+            supExpanded && supList.length
+              ? `<div class="trace-superseded-list" data-superseded-for="${esc(r.run_id)}">${supList
+                  .map(
+                    (sup) => `<div class="trace-superseded-block">
+                      <h4>${esc(t("traceSupersededHeading").replace("{attempt}", String(sup.attempt)))}</h4>
+                      ${renderSpanWaterfall(sup.spans || [], openSet, t, esc, fmt, errorText)}
+                    </div>`,
+                  )
+                  .join("")}</div>`
+              : "";
+          return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}"${r.trace_id === linkedRun ? ' data-linked-run tabindex="-1"' : ""}>
+            <div class="trace-run-header">
+              <h3>Run ${idx + 1} <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
+              <code class="trace-id-badge" title="W3C Trace ID">${esc(r.trace_id)}</code>
+              ${supToggle}
+            </div>
+            ${
+              curSpans.length
+                ? renderSpanWaterfall(curSpans, openSet, t, esc, fmt, errorText)
+                : `<p class="trace-empty-note">${esc(t(inFlight(r.state) ? "waitingForModel" : "traceLegacyEmpty"))}</p>`
+            }
+            ${supHtml}
+          </div>`;
+        })
+        .join("")
+    : `<p class="trace-empty-note">${esc(t("traceNoRuns"))}</p>`;
+
+  return `<details class="diagnostic trace-inspector" id="turn-trace-inspector"${drawerOpen}>
+    <summary>${esc(t("turnTraceInspector"))} <small>${esc(totalSpans)}</small>
+      ${traceData?.status ? `<small>${esc(t("teTask"))} · ${esc(t(traceData.status))}</small>` : ""}</summary>
+    ${linkedRun ? `<a href="#observability" class="te-back">← ${esc(t("teBack"))}</a>` : ""}
+    <div id="live-trace-stream">${liveHtml}</div>
+    <div class="trace-runs-container">${runsHtml}</div>
+  </details>`;
+}

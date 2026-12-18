@@ -1,0 +1,59 @@
+# observability Specification
+
+## Purpose
+
+Provide end-to-end OpenTelemetry-aligned per-turn inference tracing, schema-isolated live WebSocket reasoning and tool progress streaming, independent short-TTL PostgreSQL monthly partition retention, universal Worker liveness heartbeats, instantaneous workspace health visibility, low-cardinality Prometheus/OpenMetrics scraping, and dual-file OTLP JSONL export without requiring external monitoring services to operate AgentOS.
+
+## Requirements
+
+### Requirement: Capture hierarchical OTel GenAI traces and redacted turn payloads
+
+Each Run SHALL have one stable 32-hex W3C `trace_id` across retries and lease takeovers, recording 16-hex `span_id` / `parent_span_id` spans tagged with `(attempt, lease)` across the root Run (`invoke_agent`, finalized atomically in `Store.finish`), Router/Agent/Grader turns (`chat`), parallel SubAgents (`invoke_agent`), and tools (`execute_tool`) in `trace_spans` and `trace_payloads`.
+
+#### Scenario: Inspect a multi-turn run with reasoning, parallel subagents, framework tools, and rubric grading
+
+- **WHEN** an authorized member runs a task that invokes a model returning `reasoning_content`, dispatches two parallel SubAgents via `task`, executes both an MCP tool and a virtual-filesystem `grep` returning `"No matches found"`, and runs `/verify` rubric grading
+- **THEN** `GET /api/threads/{thread}/traces` returns one W3C `trace_id` tree for the Run's winning `attempt` parenting each `chat` turn, both parallel `SubAgent` `invoke_agent` subtrees (each parenting only its own `chat` and `execute_tool` spans), the `/verify` grader `chat` span, and all `execute_tool` spans, with the root Run span reflecting the exact committed terminal status
+- **AND** each `chat` span records token/cache counts, `first_data_ms`, `first_reasoning_ms`, `first_content_ms`, `duration_ms`, remaining budget snapshot, and redacted `reasoning_content` plus incremental `input_delta` (excluding repeated prior-turn history), while the virtual-filesystem `grep` span records sanitized `path`, `pattern`, and `empty_result: true` without altering `Store.tool_call` source-receipt linking.
+
+#### Scenario: Scrub split streaming credentials and isolate superseded Worker lease attempts
+
+- **WHEN** credentials (`Bearer`, `Cookie`, `ghp_*`, `github_pat_*`, `sk-*`, Fernet tokens, or runtime deployment keys) appear adjacent to ASCII delimiters or directly adjacent to non-ASCII Chinese/CJK characters (without ASCII word boundaries) across full strings, SSE chunks, 150ms flush timers, byte thresholds, or stream aborts—or Worker A writes Turn 1 and queues live frames for a slow client before its lease expires, Worker B reclaims the Run as Attempt 2, and Worker A emits late frames and a late DB write
+- **THEN** character-class-bounded lookahead redaction holds back uncertain secret prefixes across chunk boundaries (redacting unfinished candidates on overflow or abort) so zero secret substrings ever appear in reassembled live WebSocket frames, `trace_spans.attributes`, `trace_payloads`, or JSONL files while preserving non-header CJK text and numeric `*_tokens` counters
+- **AND** Worker B's reclaim marks Worker A's prior-attempt spans `superseded`, purges any already-queued Attempt 1 live frames before sending, resets live viewers to Attempt 2, drops late Worker A frames and isolates late Worker A DB writes as `superseded` under Attempt 1, and `GET /api/threads/{thread}/traces` presents Attempt 2 as the canonical Run tree with terminal root status.
+
+### Requirement: Stream live turn reasoning and tool progress over WebSocket without per-chunk database writes
+
+While a Run holds an active lease, the Worker SHALL broadcast throttled, lookahead-redacted live trace updates encrypted with a per-schema authenticated key via PostgreSQL `LISTEN`/`NOTIFY` to authorized WebSocket viewers, committing persisted rows only at run claim/takeover, turn, tool, or run completion boundaries.
+
+#### Scenario: Watch schema-isolated live reasoning and reconcile on completion, reload, or revocation
+
+- **WHEN** two isolated schemas share one PostgreSQL database while an authorized thread member watches `#thread/<id>` as a model streams multi-chunk `reasoning_content` and invokes a slow tool, refreshes mid-run or post-run, a slow client holds buffered frames across a Worker lease takeover, or another viewer with queued frames signs out or loses `AGENTOS_CHANNEL_MAP` repository access
+- **THEN** only the target schema's API listener can decrypt and dispatch its `NOTIFY` frames (with zero cross-schema plaintext exposure and zero per-chunk rows inserted into `trace_spans` or `trace_payloads`), outbound WebSocket delivery re-verifies live session validity, current task access, and current active Run attempt/lease immediately before sending each frame (purging queued frames on sign-out, repository revocation, or lease takeover while authorized viewers continue streaming the active attempt), and turn completion or page reload reconciles cleanly with persisted PostgreSQL spans without duplicates.
+
+### Requirement: Partition and prune trace spans and payloads on independent UTC monthly lifecycles
+
+Both `trace_spans` and `trace_payloads` SHALL reside in the dedicated non-`public` PostgreSQL schema as `DEFAULT`-free UTC monthly range partitions (`PARTITION BY RANGE (created)`), enforcing minimum whole-month retention windows (`bound_end <= now - retention_days`: default `90` days for `trace_spans`, `30` days for `trace_payloads`) via online `DETACH PARTITION ... CONCURRENTLY`.
+
+#### Scenario: Prune expired whole-month trace partitions online while skipping months with active waits
+
+- **WHEN** at a fixed UTC clock `trace_spans` and `trace_payloads` hold data in four distinct UTC monthly partitions—`M-5` (upper bound `>90` days old, terminal), `M-3` (upper bound `31–89` days old, terminal), `M-2` (upper bound `>30` days old, containing both a completed task and an active `waiting` task), and `M-1` (straddling the `30`-day cutoff with upper bound `<30` days old)—and the pruner runs alongside concurrent current-month trace writes
+- **THEN** `M-5` detaches `CONCURRENTLY` and drops from both tables, `M-3` detaches `CONCURRENTLY` and drops from `trace_payloads` while remaining in `trace_spans` (rendering the `M-3` thread's full span waterfall with `payload_pruned: true`), `M-2` is skipped until its `waiting` task completes (after which re-running pruning detaches `M-2` `trace_payloads`), and `M-1` remains intact without blocking current-month writes.
+
+### Requirement: Track Worker liveness and expose live observability UI and low-cardinality metrics
+
+Every `agentos worker` process SHALL maintain one `worker_heartbeats` row (`15s` interval, `stale` after `45s`, `draining` on shutdown signal, deleted on clean exit, and pruned after `24h` stale). Live gauges (active `tasks.status = 'waiting'`, `runs.queued_at` queue age, and workspace-attributed `model_cooldowns`) SHALL be computed on demand for `#observability` and `GET /metrics` (Prometheus `0.0.4` and negotiated OpenMetrics `1.0.0`) without storing historical metric samples.
+
+#### Scenario: Monitor live Worker heartbeats, graceful draining, queue backlog age, cooldowns, and Channels
+
+- **WHEN** standalone and managed Workers start, claim runs (including a private ordinary task created by a non-admin member), enter `SIGTERM` draining, or crash (`last_seen > 45s` ago plus a `25h`-old dead row), while threads that previously waited and completed coexist with currently waiting tasks, newly queued runs on old threads, active `model_cooldowns` (across edited connection revisions, environment models, and separate workspaces), `uncertain` pending writes, and GitHub Channels
+- **THEN** housekeeping prunes the `25h`-old dead heartbeat row while displaying the `>45s` crashed Worker as `stale`, `GET /api/observability` reports accurate active waiting tasks (excluding historical answered `waiting` runs on finished threads), `oldest_queued_seconds` from the queued Run's `queued_at` timestamp (`0` when empty), workspace-scoped cooldowns with connection/model labels (no secrets), and Worker rows exposing `active_run` IDs only to workspace administrators who also hold current task access to that Run's thread in the same workspace (reporting only summary state and `has_active_run` otherwise), and `GET /metrics` emits valid Prometheus `0.0.4` or negotiated OpenMetrics `1.0.0` (with `# EOF`) using only escaped low-cardinality labels.
+
+### Requirement: Emit separate rolling OTLP JSONL trace and log files when configured
+
+When `AGENTOS_OTEL_LOG_DIR` is configured, the API and Workers SHALL append redacted OTLP JSON `{"resourceSpans": [...]}` lines to `<dir>/traces.jsonl` and redacted OTLP JSON `{"resourceLogs": [...]}` lines (covering GenAI turn/tool Events and operational daemon logs) to `<dir>/logs.jsonl`, correlated by W3C `traceId` and `spanId`, with multi-process size rotation (`AGENTOS_OTEL_LOG_MAX_BYTES`, `AGENTOS_OTEL_LOG_BACKUPS`) and non-fatal fault isolation.
+
+#### Scenario: Export standard OTLP traces.jsonl and logs.jsonl with multi-process rotation and fault safety
+
+- **WHEN** `AGENTOS_OTEL_LOG_DIR` is enabled with a small `AGENTOS_OTEL_LOG_MAX_BYTES` threshold across concurrent API and Worker operations (including a multi-turn run with credentials, a Channel poll error, and Worker startup/drain), and a filesystem write failure is subsequently simulated on the log directory
+- **THEN** every line in `<dir>/traces.jsonl*` decodes as a valid OTLP `resourceSpans` JSON record and every line in `<dir>/logs.jsonl*` decodes as a valid OTLP `resourceLogs` JSON record (carrying matching hex `traceId` and `spanId` on run-scoped log records and empty/absent IDs on daemon logs, with zero leaked secrets), size rotation stays within `AGENTOS_OTEL_LOG_BACKUPS` without corrupting lines, and the simulated write failure does not interrupt user task execution.

@@ -1,11 +1,18 @@
-import { copy } from "./strings.js?v=d54ee5c96e7f";
+import { createTraceExplorer } from "./trace_explorer.js?v=d6a02cd74a1a";
+import { copy } from "./strings.js?v=e872d351aa0f";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=111b1f67db60";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=b67217d1fb80";
 let mcpServers = [];
 let channelState = { channels: [] };
+let observabilityState = null;
+let threadTraces = null;
+const liveTracesByTask = new Map();
+const traceOpenByThread = new Map();
+const showSupersededRuns = new Set();
 let discovery = {};
 let skillReleases = [];
 
@@ -31,6 +38,7 @@ let agents = [],
   revision = 0,
   pending = false;
 let events = null;
+let subscribedLiveThread;
 let reconnectTimer;
 let loading = false;
 let composing = false;
@@ -76,6 +84,7 @@ const iconPaths = {
   bubble: "M4 4h16v13h-9l-6 4v-4H4z",
   settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6 M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1",
   alert: "M12 9v4 M12 17h.01 M10.3 3.9 1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0",
+  activity: "M22 12h-4l-3 9L9 3l-3 9H2",
 };
 const icon = (name) =>
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
@@ -491,7 +500,8 @@ function suggestions() {
 }
 
 const t = (key) => (copy[locale] || copy.en)[key] || key;
-const path = () => location.hash.slice(1) || "router";
+const path = () => location.hash.slice(1).split("?")[0] || "router";
+const linkedRun = () => new URLSearchParams(location.hash.split("?")[1]).get("trace");
 const $ = (selector) => root.querySelector(selector);
 function inviteConfirmation() {
   return lastInvitee ? t("invited").replace("{name}", () => lastInvitee) : "";
@@ -557,6 +567,8 @@ const usd = (n) =>
         maximumFractionDigits: 6,
         minimumFractionDigits: 2,
       }).format(n);
+const traceExplorer = createTraceExplorer({api, t, esc, fmt, usd, traceRunStatus});
+
 function requestCount(count, complete) {
   return !complete && !count ? "—" : fmt(count);
 }
@@ -1282,10 +1294,13 @@ async function refreshPlugins() {
   }
 }
 function toolLabel(id) {
+  if (id === "builtin:web_search") return t("web_search");
   return catalog.definitions?.find((tool) => tool.id === id)?.label || t(id);
 }
 function toolCheckbox(id, checked) {
-  const description = catalog.definitions?.find(tool => tool.id === id)?.description || "";
+  const definition = catalog.definitions?.find(tool => tool.id === id);
+  const description = definition?.description ||
+    (id === "web_search" || id === "builtin:web_search" ? t("webSearchDesc") : "");
   return '<label class="check" title="' + esc(description) + '"><input type="checkbox" name="tools" value="' + esc(id) +
     '"' + (checked ? " checked" : "") + ">" + esc(toolLabel(id)) + "</label>";
 }
@@ -1363,6 +1378,8 @@ function body() {
   if (["router", "start", "new-task"].includes(view)) {
     return routerBody(a);
   }
+  if (view === "observability")
+    return observabilityPage({ state: observabilityState, admin: user.admin, t, esc, icon, fmt, errorText, explorer: traceExplorer.render() });
   if (view === "channels") return channelPage({ state: channelState, agents, admin: user.admin, t, esc, icon });
   if (view === "skills") return skillPage(skillReleases, user.admin, t, esc, icon);
   if (view === "models") return modelPage(catalog, user.admin, t, esc, icon);
@@ -1483,7 +1500,9 @@ function body() {
       esc(d.status) +
       '">' +
       t(d.status) +
-      '</span> · <button type="button" id="jump-log" aria-controls="execution-log">' +
+      '</span> · <button type="button" id="jump-trace" aria-controls="turn-trace-inspector">' +
+      t("turnTraceInspector") +
+      '</button> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
       '</button></p><section id="messages">' +
       d.messages
@@ -1497,7 +1516,22 @@ function body() {
       '">' +
       stats(u) +
       modelTable(u) + assignmentUsage(d) +
-      '</div><details class="diagnostic" id="calls"><summary>' +
+      "</div>" +
+      traceInspector({
+        detail: d,
+        traceData: threadTraces,
+        liveRuns: liveTracesByTask.get(d.id),
+        showSuperseded: showSupersededRuns,
+        linkedRun: linkedRun(),
+        openSet: traceOpenByThread.get(d.thread_id),
+        t,
+        esc,
+        fmt,
+        errorText,
+        inFlight,
+        progressDots,
+      }) +
+      '<details class="diagnostic" id="calls"><summary>' +
       t("calls") +
       "</summary>" +
       (d.calls
@@ -1562,11 +1596,11 @@ function draw() {
       : view;
   const navGroups = [
     { key: "workspace", label: "navWorkspace", items: ["router", "tasks", "agents"] },
-    { key: "platform", label: "navPlatform", items: ["channels", "models", "connections", "skills", "plugins"] },
+    { key: "platform", label: "navPlatform", items: ["observability", "channels", "models", "connections", "skills", "plugins"] },
     { key: "personal", label: "navPersonal", items: ["settings"] },
   ];
-  const navIcons = { router: "chat", tasks: "threads", agents: "agent", channels: "pull", skills: "file",
-    models: "model", connections: "plug", plugins: "layout", settings: "settings" };
+  const navIcons = { router: "chat", tasks: "threads", agents: "agent", observability: "activity",
+    channels: "pull", skills: "file", models: "model", connections: "plug", plugins: "layout", settings: "settings" };
   const nav = navGroups
     .map(
       (group) =>
@@ -1605,6 +1639,8 @@ function draw() {
     .join("");
   const inspector = current === "router" ? renderPanel() : "";
   const sameView = root.dataset.view === path();
+  const traceInput = sameView && document.activeElement?.id === "trace-search" ? document.activeElement : null;
+  const traceScroll = sameView ? $("#trace-explorer")?.closest("main")?.scrollTop : 0;
   const phonePanel = sameView && $(".frame")?.dataset.phonePanel;
   const replyChoicesById = new Map(sameView
     ? [...root.querySelectorAll("[data-manual-expanded]")].map(body => [body.id, body.dataset.manualExpanded])
@@ -1696,6 +1732,11 @@ function draw() {
       if (activeField) form.elements.namedItem(activeField)?.focus({preventScroll: true});
     }
   }
+  if (traceScroll) $("main").scrollTop = traceScroll;
+  if (traceInput && $("#trace-search")) {
+    $("#trace-search").focus({preventScroll:true});
+    $("#trace-search").setSelectionRange(traceInput.selectionStart, traceInput.selectionEnd);
+  }
   $("#skill-upload")?.append(notice);
   startProgressClock();
   setPhonePanel(phonePanel || "");
@@ -1757,6 +1798,142 @@ async function readThread(p) {
     throw err;
   }
 }
+async function readThreadTraces(p) {
+  if (!p.startsWith("thread/")) return null;
+  try {
+    return await api("threads/" + encodeURIComponent(p.slice(7)) + "/traces");
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+function rememberTraceOpenState(threadId, elementId, isOpen) {
+  if (!threadId || !elementId) return;
+  let openSet = traceOpenByThread.get(threadId);
+  if (!openSet) {
+    openSet = new Set();
+    traceOpenByThread.set(threadId, openSet);
+  }
+  if (isOpen) openSet.add(elementId);
+  else openSet.delete(elementId);
+}
+function refreshLiveTraceDom() {
+  const container = $("#live-trace-stream");
+  if (!container || !detail || path() !== "thread/" + detail.thread_id) return;
+  container.innerHTML = renderLiveTraceBanner({
+    detail,
+    traceData: threadTraces,
+    liveRuns: liveTracesByTask.get(detail.id),
+    t,
+    esc,
+    inFlight,
+    progressDots,
+  });
+}
+function handleLiveTraceFrame(frame) {
+  if (!frame || typeof frame !== "object") return;
+  const taskId = String(frame.task || "");
+  const runId = String(frame.run || "");
+  const attempt = Number(frame.attempt || 1);
+  const kind = String(frame.kind || "");
+  if (!taskId || !runId || !kind) return;
+
+  if (kind === "run_end") {
+    const mapForTask = liveTracesByTask.get(taskId);
+    if (mapForTask) {
+      mapForTask.delete(runId);
+      if (!mapForTask.size) liveTracesByTask.delete(taskId);
+    }
+    refreshLiveTraceDom();
+    needsRefresh = true;
+    refreshShared();
+    return;
+  }
+
+  let mapForTask = liveTracesByTask.get(taskId);
+  if (!mapForTask) {
+    mapForTask = new Map();
+    liveTracesByTask.set(taskId, mapForTask);
+  }
+  let liveRun = mapForTask.get(runId);
+  if (liveRun && attempt < liveRun.attempt) return;
+  if (!liveRun || kind === "attempt_reset" || attempt > liveRun.attempt) {
+    liveRun = {
+      run: runId,
+      trace_id: String(frame.trace_id || ""),
+      attempt,
+      turns: new Map(),
+      tools: new Map(),
+    };
+    mapForTask.set(runId, liveRun);
+  }
+
+  const spanId = String(frame.span_id || "");
+  if (kind === "turn_start" && spanId) {
+    liveRun.turns.set(spanId, {
+      span_id: spanId,
+      parent_span_id: frame.parent_span_id || null,
+      stage: String(frame.stage || "agent"),
+      model: String(frame.model || ""),
+      reasoning: "",
+      content: "",
+      status: "running",
+    });
+  } else if ((kind === "reasoning_delta" || kind === "content_delta") && spanId) {
+    let turn = liveRun.turns.get(spanId);
+    if (!turn) {
+      turn = {
+        span_id: spanId,
+        parent_span_id: frame.parent_span_id || null,
+        stage: String(frame.stage || "agent"),
+        model: "",
+        reasoning: "",
+        content: "",
+        status: "running",
+      };
+      liveRun.turns.set(spanId, turn);
+    }
+    const piece = String(frame.delta || "");
+    if (kind === "reasoning_delta") turn.reasoning += piece;
+    else turn.content += piece;
+  } else if (kind === "turn_end" && spanId) {
+    const turn = liveRun.turns.get(spanId);
+    if (turn) turn.status = String(frame.status || "ok");
+    needsRefresh = true;
+    refreshShared();
+  } else if (kind === "tool_start" && spanId) {
+    liveRun.tools.set(spanId, {
+      span_id: spanId,
+      tool: String(frame.tool || ""),
+      stage: String(frame.stage || "agent"),
+      status: "running",
+    });
+  } else if (kind === "tool_end" && spanId) {
+    const tool = liveRun.tools.get(spanId);
+    if (tool) tool.status = String(frame.status || "ok");
+    needsRefresh = true;
+    refreshShared();
+  }
+  refreshLiveTraceDom();
+}
+function syncLiveTraceSubscription() {
+  if (!events || events.readyState !== WebSocket.OPEN) return;
+  const p = path();
+  const targetThread = user && p.startsWith("thread/") ? p.slice(7) : null;
+  if (subscribedLiveThread === targetThread) return;
+  subscribedLiveThread = targetThread;
+  try {
+    events.send(
+      JSON.stringify(
+        targetThread
+          ? { subscribe: "live_trace", thread_id: targetThread }
+          : { unsubscribe: "live_trace" },
+      ),
+    );
+  } catch {
+    // Ignore transient send errors while closing.
+  }
+}
 async function load() {
   const n = ++revision,
     p = path();
@@ -1764,6 +1941,7 @@ async function load() {
     draw();
     return;
   }
+  syncLiveTraceSubscription();
   if ((p === "new" || p.startsWith("edit/")) && !user.admin) {
     location.replace("#agents");
     return;
@@ -1775,28 +1953,42 @@ async function load() {
   }
   loading = true;
   try {
-    const [aa, tt, cc, dd, meter, connections, skills, pluginData, channelsData] = await Promise.all([
+    const [aa, tt, cc, dd, trData, meter, connections, skills, pluginData, channelsData, obsData] = await Promise.all([
       api("agents"),
       api("tasks"),
       api("tools"),
       readThread(p),
+      readThreadTraces(p),
       p === "tasks" ? api("usage") : null,
       p === "connections" || p === "settings" ? api("mcp/servers") : [],
       /^(skills|agent|new|edit)(\/|$)/.test(p) ? api("skills") : [],
       p === "plugins" ? api("plugins") : null,
       p === "channels" ? api("channels") : null,
+      p === "observability" ? api("observability") : null,
+      p === "observability" ? traceExplorer.refresh() : null,
     ]);
     if (n !== revision || p !== path() || !user) return;
     skillReleases = skills;
     mcpServers = connections;
     if (pluginData) releases = pluginData.releases;
     if (channelsData) channelState = channelsData;
+    if (obsData) observabilityState = obsData;
     summary = meter;
     agents = aa;
     tasks = tt;
     catalog = cc;
     detail = dd;
+    threadTraces = trData;
+    if (dd && !inFlight(dd.status)) liveTracesByTask.delete(dd.id);
+    const targetRun = linkedRun();
+    if (dd && trData?.runs.some(run => run.trace_id === targetRun))
+      rememberTraceOpenState(dd.thread_id, "turn-trace-inspector", true);
     draw();
+    if (dd && targetRun) {
+      const card = $("[data-linked-run]");
+      card?.focus({preventScroll:true});
+      card?.scrollIntoView({block:"start"});
+    }
   } finally {
     if (n === revision) {
       loading = false;
@@ -1805,6 +1997,16 @@ async function load() {
     }
   }
 }
+root.addEventListener(
+  "toggle",
+  (e) => {
+    if (!detail || path() !== "thread/" + detail.thread_id) return;
+    if (e.target.id === "turn-trace-inspector" || e.target.classList?.contains("trace-span-payload")) {
+      rememberTraceOpenState(detail.thread_id, e.target.id, e.target.open);
+    }
+  },
+  true,
+);
 root.addEventListener("compositionstart", (e) => {
   if (e.target.matches("#composer, .child-reply input, .pending-question-reply input")) composing = true;
 });
@@ -1822,6 +2024,7 @@ root.addEventListener("beforeinput", ({ target }) => {
   }
 });
 root.addEventListener("input", (e) => {
+  if (e.target.id === "trace-search") traceExplorer.input(e.target.value);
   if (e.target.matches(".pending-question-reply input") && root.dataset.view === path() && detail) {
     drafts.set(pendingQuestionKey(detail.thread_id, e.target.form.dataset.questionId), e.target.value);
   }
@@ -1917,6 +2120,7 @@ for (const type of ["dragover", "dragleave", "drop"]) {
 }
 
 root.addEventListener("change", async (e) => {
+  if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   if (e.target.matches("#definition [name=reasoning_enabled]")) {
     e.target.form.elements.reasoning_effort.disabled = !e.target.checked;
     return;
@@ -1958,6 +2162,7 @@ root.addEventListener("change", async (e) => {
   }
 });
 root.addEventListener("click", async (e) => {
+  if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   const phoneControl = e.target.closest(".phone-control");
   if (phoneControl) {
     const opening = phoneControl.getAttribute("aria-expanded") !== "true";
@@ -2057,11 +2262,41 @@ root.addEventListener("click", async (e) => {
     suggestions();
     return;
   }
+  if (e.target.closest("#jump-trace")) {
+    const inspectorEl = $("#turn-trace-inspector");
+    if (inspectorEl) {
+      inspectorEl.open = true;
+      if (detail) rememberTraceOpenState(detail.thread_id, "turn-trace-inspector", true);
+      inspectorEl.querySelector("summary").focus({ preventScroll: true });
+      inspectorEl.scrollIntoView();
+    }
+    return;
+  }
   if (e.target.closest("#jump-log")) {
     const log = $("#execution-log");
     log.open = true;
     log.querySelector("summary").focus({ preventScroll: true });
     log.scrollIntoView();
+    return;
+  }
+  const supToggle = e.target.closest("[data-toggle-superseded]");
+  if (supToggle) {
+    const runId = supToggle.dataset.toggleSuperseded;
+    if (showSupersededRuns.has(runId)) showSupersededRuns.delete(runId);
+    else showSupersededRuns.add(runId);
+    draw();
+    return;
+  }
+  const refreshObs = e.target.closest("[data-refresh-observability]");
+  if (refreshObs && path() === "observability") {
+    refreshObs.disabled = true;
+    try {
+      await load();
+    } catch (err) {
+      report(err);
+    } finally {
+      if (refreshObs.isConnected) refreshObs.disabled = false;
+    }
     return;
   }
   const receipt = e.target.closest("[data-receipt]");
@@ -2439,6 +2674,7 @@ async function answerPendingQuestion(form, choice) {
 }
 root.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (e.target.id === "trace-filters") return traceExplorer.handle(e);
   if (e.target.matches(".pending-question-reply")) {
     await answerPendingQuestion(e.target, e.submitter?.value);
     return;
@@ -2701,7 +2937,7 @@ async function refreshShared() {
   const p = path(),
     n = revision;
   needsRefresh = false;
-  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit", "channels"].includes(p.split("/")[0])) return;
+  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit", "channels", "observability"].includes(p.split("/")[0])) return;
   refreshing = true;
   try {
     if ($("#definition")) {
@@ -2710,6 +2946,26 @@ async function refreshShared() {
         agents = latest;
         refreshDelegateChoices(latest);
       }
+      return;
+    }
+    if (p === "observability") {
+      const [latestAgents, rows, latestObs, tracesChanged] = await Promise.all([
+        api("agents"),
+        api("tasks"),
+        api("observability"),
+        traceExplorer.refresh(),
+      ]);
+      if (!user || n !== revision || p !== path()) return;
+      if (
+        JSON.stringify(latestAgents) === JSON.stringify(agents) &&
+        JSON.stringify(rows) === JSON.stringify(tasks) &&
+        !tracesChanged && JSON.stringify(latestObs) === JSON.stringify(observabilityState)
+      )
+        return;
+      agents = latestAgents;
+      tasks = rows;
+      observabilityState = latestObs;
+      draw();
       return;
     }
     if (p === "channels" && !$("#channel-form:not([hidden])")) {
@@ -2731,10 +2987,11 @@ async function refreshShared() {
       draw();
       return;
     }
-    const [latestAgents, rows, threadDetail, meter] = await Promise.all([
+    const [latestAgents, rows, threadDetail, latestTraces, meter] = await Promise.all([
       api("agents"),
       api("tasks"),
       readThread(p),
+      readThreadTraces(p),
       p === "tasks" ? api("usage") : null,
     ]);
     if (!user || n !== revision || p !== path()) return;
@@ -2746,12 +3003,15 @@ async function refreshShared() {
       JSON.stringify(latestAgents) === JSON.stringify(agents) &&
       JSON.stringify(rows) === JSON.stringify(tasks) &&
       JSON.stringify(threadDetail) === JSON.stringify(detail) &&
+      JSON.stringify(latestTraces) === JSON.stringify(threadTraces) &&
       JSON.stringify(meter) === JSON.stringify(summary)
     )
       return;
     agents = latestAgents;
     tasks = rows;
     detail = threadDetail;
+    threadTraces = latestTraces;
+    if (threadDetail && !inFlight(threadDetail.status)) liveTracesByTask.delete(threadDetail.id);
     summary = meter;
     draw();
   } catch (err) {
@@ -2762,14 +3022,21 @@ async function refreshShared() {
   }
 }
 function endSession() {
+  traceExplorer.reset();
   discovery = {};
   mcpServers = [];
   channelState = { channels: [] };
+  observabilityState = null;
+  threadTraces = null;
+  liveTracesByTask.clear();
+  traceOpenByThread.clear();
+  showSupersededRuns.clear();
   skillReleases = [];
   lastInvitee = "";
   clearComposerSession();
   const previous = events;
   events = null;
+  subscribedLiveThread = undefined;
   previous?.close();
   clearTimeout(reconnectTimer);
   clearTimeout(pluginTimer);
@@ -2788,11 +3055,20 @@ function connectEvents() {
   if (!user || events) return;
   const socket = new WebSocket("/api/events");
   events = socket;
+  subscribedLiveThread = undefined;
   let catalogRevision;
   let taskRevision;
+  socket.onopen = () => {
+    if (events !== socket) return;
+    syncLiveTraceSubscription();
+  };
   socket.onmessage = ({data}) => {
     if (events !== socket) return;
     const message = JSON.parse(data);
+    if (message.live_trace) {
+      handleLiveTraceFrame(message.live_trace);
+      return;
+    }
     const next = message.catalog_revision ?? 0;
     if (next !== catalogRevision) {
       catalogRevision = next;
@@ -2808,6 +3084,7 @@ function connectEvents() {
   socket.onclose = ({code}) => {
     if (events !== socket) return;
     events = null;
+    subscribedLiveThread = undefined;
     if (code === 1008) {
       endSession();
       return;

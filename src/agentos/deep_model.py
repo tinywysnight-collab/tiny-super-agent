@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -32,6 +33,38 @@ from agentos.store import (
     Store,
     uid,
 )
+from agentos.telemetry import (
+    RunTelemetry,
+    TurnLiveBuffer,
+    compute_input_delta,
+    current_span_context,
+    new_span_id,
+    root_run_span_id,
+)
+
+_BUDGET_FOOTER_RE = re.compile(r"\n\n\[Remaining budget: [^\]]+\](?: Budget or context space is running low:[^\n]*)?$")
+
+
+def _strip_budget_notice(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not messages:
+        return messages
+    tail = dict(messages[-1])
+    content = tail.get("content")
+    if isinstance(content, str):
+        tail["content"] = _BUDGET_FOOTER_RE.sub("", content)
+    elif isinstance(content, list):
+        cleaned_blocks = [
+            b
+            for b in content
+            if not (
+                isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance(b.get("text"), str)
+                and b["text"].startswith("\n\n[Remaining budget: ")
+            )
+        ]
+        tail["content"] = cleaned_blocks
+    return [*messages[:-1], tail]
 
 
 class FatalRunError(GraphBubbleUp):
@@ -256,6 +289,7 @@ class MeteredChatModel(BaseChatModel):
     store: Store = Field(exclude=True, repr=False)
     run: Row = Field(exclude=True, repr=False)
     budget: RunBudget | None = Field(default=None, exclude=True, repr=False)
+    telemetry: Any = Field(default=None, exclude=True, repr=False)
     stage: str = "agent"
     fallback_stage: str = "fallback"
     _plain_json: bool = PrivateAttr(default=False)
@@ -372,14 +406,109 @@ class MeteredChatModel(BaseChatModel):
         key = self.api_key.get_secret_value() if self.api_key else None
         use_fallback = self._switched_fallback and bool(fallback)
         fallback_reason: str | None = None
+        switched_from_model: str | None = None
+        retry_records: list[dict[str, Any]] = []
         attempt = 0
         retry_started: float | None = None
 
+        tel: RunTelemetry | None = (
+            self.telemetry if isinstance(self.telemetry, RunTelemetry) else None
+        )
+        parent_ctx = current_span_context()
+        parent_span_id = (
+            parent_ctx.span_id
+            if parent_ctx is not None
+            else (
+                tel.root_span_id
+                if tel is not None
+                else str(
+                    self.run.get("root_span_id")
+                    or root_run_span_id(
+                        str(self.run["id"]), str(self.run.get("lease") or "unleased")
+                    )
+                )
+            )
+        )
+        turn_span_id = new_span_id()
+        turn_started_at = time.time()
+        scope_key = f"{parent_span_id}:{self.stage}"
+        prev_msg_count = tel.get_prior_message_count(scope_key) if tel is not None else 0
+        new_msg_count, in_delta, delta_trunc = compute_input_delta(
+            _strip_budget_notice(history), prev_msg_count
+        )
+        active_live_buf: TurnLiveBuffer | None = None
+
+        async def _record_failed_turn(
+            err_code: str,
+            *,
+            cur_timing: Row | None = None,
+            partial_content: str | None = None,
+            partial_reasoning: str | None = None,
+            cur_inp: int | None = None,
+            cur_out: int | None = None,
+            cur_cached: int | None = None,
+        ) -> None:
+            nonlocal active_live_buf
+            if active_live_buf is not None:
+                buf_to_close = active_live_buf
+                active_live_buf = None
+                await buf_to_close.abort_and_drain(error_code=err_code)
+            end_ts = time.time()
+            eff_stage = "fallback" if use_fallback and self.stage == "agent" else self.stage
+            span_status = "superseded" if err_code == "superseded" else "error"
+            t_map = cur_timing or {}
+            assert self.budget is not None
+            rem_c, rem_t, rem_s = self.budget.snapshot()
+            await asyncio.to_thread(
+                self.store.record_trace_span,
+                actual,
+                span_id=turn_span_id,
+                parent_span_id=parent_span_id,
+                operation="chat",
+                stage=eff_stage,
+                name=f"chat {actual['model']}",
+                status=span_status,
+                error_code=None if span_status == "superseded" else err_code,
+                started_at=turn_started_at,
+                ended_at=end_ts,
+                duration_ms=int(t_map["duration_ms"])
+                if isinstance(t_map.get("duration_ms"), int)
+                else max(0, round((end_ts - turn_started_at) * 1000)),
+                attributes={
+                    "gen_ai.system": "openai",
+                    "gen_ai.request.model": actual["model"],
+                    "gen_ai.usage.input_tokens": cur_inp,
+                    "gen_ai.usage.output_tokens": cur_out,
+                    "gen_ai.usage.cache_read_input_tokens": cur_cached,
+                    "agentos.connection_id": actual.get("connection_id"),
+                    "agentos.connection_name": actual.get("connection_name"),
+                    "agentos.timing.first_data_ms": t_map.get("first_data_ms"),
+                    "agentos.timing.first_reasoning_ms": t_map.get("first_reasoning_ms"),
+                    "agentos.timing.first_content_ms": t_map.get("first_content_ms"),
+                    "agentos.timing.duration_ms": t_map.get("duration_ms"),
+                    "agentos.budget.remaining_calls": rem_c,
+                    "agentos.budget.remaining_tokens": rem_t,
+                    "agentos.budget.remaining_seconds": round(rem_s, 1),
+                    "agentos.retry_count": len(retry_records),
+                    **({"agentos.retries": retry_records} if retry_records else {}),
+                    **({"agentos.fallback_from": switched_from_model} if switched_from_model else {}),
+                },
+                payload={
+                    "prior_message_count": prev_msg_count,
+                    "input_delta": in_delta,
+                    "reasoning_content": partial_reasoning,
+                    "content": partial_content,
+                    "truncated": delta_trunc,
+                },
+            )
+
         while True:
             if not await asyncio.to_thread(self.store.renew, self.run):
+                await _record_failed_turn("superseded")
                 raise BusinessToolError("superseded")
 
             if fallback_reason is not None:
+                switched_from_model = str(actual["model"])
                 await asyncio.to_thread(
                     self.store.trace,
                     self.run,
@@ -418,6 +547,7 @@ class MeteredChatModel(BaseChatModel):
                 if fallback and not use_fallback:
                     fallback_reason = cooled
                     continue
+                await _record_failed_turn(cooled)
                 if self.stage == "grader":
                     raise RuntimeError(cooled)
                 raise BusinessToolError(cooled)
@@ -439,7 +569,11 @@ class MeteredChatModel(BaseChatModel):
             if self._streaming:
                 payload["stream_options"] = {"include_usage": True}
 
-            reserved_est = self.budget.reserve(est_tokens)
+            try:
+                reserved_est = self.budget.reserve(est_tokens)
+            except BusinessToolError as budget_exc:
+                await _record_failed_turn(budget_exc.code)
+                raise
             attempt_dispatched = False
             attempt_completed = False
             attempt_settled_inp: int | None = None
@@ -448,6 +582,18 @@ class MeteredChatModel(BaseChatModel):
             headers = {"Authorization": "Bearer " + key} if key else {}
             timing: Row = {}
             stream_receipt: Row = {}
+            eff_live_stage = "fallback" if use_fallback and self.stage == "agent" else self.stage
+            active_live_buf = (
+                TurnLiveBuffer(
+                    tel,
+                    span_id=turn_span_id,
+                    parent_span_id=parent_span_id,
+                    stage=eff_live_stage,
+                    model=str(actual["model"]),
+                )
+                if tel is not None
+                else None
+            )
             try:
                 await asyncio.to_thread(
                     self.store.trace,
@@ -465,8 +611,11 @@ class MeteredChatModel(BaseChatModel):
                 )
                 remaining = self.budget.deadline - time.monotonic()
                 if remaining <= 0:
+                    await _record_failed_turn("run_deadline")
                     raise BusinessToolError("run_deadline")
                 attempt_dispatched = True
+                if active_live_buf is not None:
+                    active_live_buf.start()
                 run_timeout = asyncio.timeout(remaining)
                 try:
                     async with run_timeout:
@@ -477,9 +626,13 @@ class MeteredChatModel(BaseChatModel):
                             payload,
                             timing,
                             stream_receipt=stream_receipt,
+                            on_delta=active_live_buf.on_delta
+                            if active_live_buf is not None
+                            else None,
                         )
                 except TimeoutError as exc:
                     if run_timeout.expired():
+                        await _record_failed_turn("run_deadline", cur_timing=timing)
                         raise BusinessToolError("run_deadline") from exc
                     raise
                 if data.get("choices") and (
@@ -516,10 +669,12 @@ class MeteredChatModel(BaseChatModel):
                     err_body = exc.response.text.lower()
                     if self._streaming and "stream" in err_body:
                         self._streaming = False
+                        active_live_buf = None
                         attempt -= 1
                         continue
                     if active_effort is not None and "reasoning" in err_body:
                         self._reasoning_supported = False
+                        active_live_buf = None
                         attempt -= 1
                         continue
                     if (
@@ -528,6 +683,7 @@ class MeteredChatModel(BaseChatModel):
                         and "tool_choice" in err_body
                     ):
                         self._tool_choice_supported = False
+                        active_live_buf = None
                         attempt -= 1
                         continue
 
@@ -536,7 +692,7 @@ class MeteredChatModel(BaseChatModel):
                 )
                 if kind == "quota":
                     await asyncio.to_thread(
-                        model_recovery.open_cooldown, self.store, scope, exc
+                        model_recovery.open_cooldown, self.store, scope, exc, run=actual
                     )
                 delay = model_recovery.retry_delay(exc, attempt) if eligible else 0.0
                 retry_started = time.monotonic() if retry_started is None else retry_started
@@ -547,6 +703,15 @@ class MeteredChatModel(BaseChatModel):
                     and attempt < model_recovery.MAX_ATTEMPTS
                     and (time.monotonic() - retry_started + delay < model_recovery.RETRY_SECONDS)
                     and (time.monotonic() + delay < self.budget.deadline)
+                )
+                retry_records.append(
+                    {
+                        "attempt": attempt,
+                        "model": actual["model"],
+                        "failure_class": kind,
+                        "error": code,
+                        "will_retry": can_retry,
+                    }
                 )
                 await asyncio.to_thread(
                     self.store.trace,
@@ -564,6 +729,10 @@ class MeteredChatModel(BaseChatModel):
                     },
                 )
                 if can_retry:
+                    if active_live_buf is not None:
+                        buf_retry = active_live_buf
+                        active_live_buf = None
+                        await buf_retry.abort_and_drain(error_code=code)
                     await asyncio.sleep(delay)
                     continue
                 if fallback and not use_fallback and kind in {
@@ -572,8 +741,19 @@ class MeteredChatModel(BaseChatModel):
                     "timeout",
                     "transport",
                 }:
+                    if active_live_buf is not None:
+                        buf_fb = active_live_buf
+                        active_live_buf = None
+                        await buf_fb.abort_and_drain(error_code=code)
                     fallback_reason = code
                     continue
+                await _record_failed_turn(
+                    code,
+                    cur_timing=timing,
+                    cur_inp=partial_inp,
+                    cur_out=partial_out,
+                    cur_cached=partial_cached,
+                )
                 if self.stage == "grader":
                     raise RuntimeError(code) from exc
                 raise BusinessToolError(code) from exc
@@ -608,6 +788,17 @@ class MeteredChatModel(BaseChatModel):
                 cached,
                 meta_cut,
             )
+            await _record_failed_turn(
+                "model_output_truncated",
+                cur_timing=timing,
+                partial_content=partial_text,
+                partial_reasoning=str(raw.get("reasoning_content"))
+                if raw.get("reasoning_content")
+                else None,
+                cur_inp=inp,
+                cur_out=out,
+                cur_cached=cached,
+            )
             if self.stage == "grader":
                 raise RuntimeError("model_output_truncated")
             raise BusinessToolError("model_output_truncated", partial_text=partial_text)
@@ -638,9 +829,82 @@ class MeteredChatModel(BaseChatModel):
             meta,
         )
         if invalid:
+            await _record_failed_turn(
+                "invalid_tool",
+                cur_timing=timing,
+                partial_content=content or None,
+                partial_reasoning=str(raw.get("reasoning_content"))
+                if raw.get("reasoning_content")
+                else None,
+                cur_inp=inp,
+                cur_out=out,
+                cur_cached=cached,
+            )
             if self.stage == "grader":
                 raise RuntimeError("invalid_tool")
             raise BusinessToolError("invalid_tool")
+
+        # Finalize live stream and record completed `chat` trace span
+        if tel is not None:
+            tel.set_prior_message_count(scope_key, new_msg_count)
+            tel.register_turn_span(request_id, turn_span_id)
+        if active_live_buf is not None:
+            buf_ok = active_live_buf
+            active_live_buf = None
+            await buf_ok.finish_and_drain(status="ok")
+        end_ok = time.time()
+        eff_ok_stage = "fallback" if use_fallback and self.stage == "agent" else self.stage
+        rem_c, rem_t, rem_s = self.budget.snapshot()
+        await asyncio.to_thread(
+            self.store.record_trace_span,
+            actual,
+            span_id=turn_span_id,
+            parent_span_id=parent_span_id,
+            operation="chat",
+            stage=eff_ok_stage,
+            name=f"chat {data.get('model') or actual['model']}",
+            status="ok",
+            started_at=turn_started_at,
+            ended_at=end_ok,
+            duration_ms=int(timing["duration_ms"])
+            if isinstance(timing.get("duration_ms"), int)
+            else max(0, round((end_ok - turn_started_at) * 1000)),
+            attributes={
+                "gen_ai.system": "openai",
+                "gen_ai.request.model": actual["model"],
+                "gen_ai.response.model": str(data.get("model") or actual["model"]),
+                "gen_ai.response.id": str(data.get("id") or request_id),
+                "gen_ai.response.finish_reasons": [finish_reason] if finish_reason else [],
+                "gen_ai.usage.input_tokens": inp,
+                "gen_ai.usage.output_tokens": out,
+                "gen_ai.usage.cache_read_input_tokens": cached,
+                "agentos.connection_id": actual.get("connection_id"),
+                "agentos.connection_name": actual.get("connection_name"),
+                "agentos.action": action,
+                "agentos.tool_call_count": len(calls),
+                "agentos.timing.first_data_ms": timing.get("first_data_ms"),
+                "agentos.timing.first_output_ms": timing.get("first_output_ms"),
+                "agentos.timing.first_reasoning_ms": timing.get("first_reasoning_ms"),
+                "agentos.timing.last_reasoning_ms": timing.get("last_reasoning_ms"),
+                "agentos.timing.first_content_ms": timing.get("first_content_ms"),
+                "agentos.timing.duration_ms": timing.get("duration_ms"),
+                "agentos.budget.remaining_calls": rem_c,
+                "agentos.budget.remaining_tokens": rem_t,
+                "agentos.budget.remaining_seconds": round(rem_s, 1),
+                "agentos.retry_count": len(retry_records),
+                **({"agentos.retries": retry_records} if retry_records else {}),
+                **({"agentos.fallback_from": switched_from_model} if switched_from_model else {}),
+            },
+            payload={
+                "prior_message_count": prev_msg_count,
+                "input_delta": in_delta,
+                "reasoning_content": str(raw["reasoning_content"])
+                if raw.get("reasoning_content")
+                else None,
+                "content": content or None,
+                "truncated": delta_trunc,
+            },
+        )
         reported = None
         if inp is not None and out is not None:
             reported = UsageMetadata(

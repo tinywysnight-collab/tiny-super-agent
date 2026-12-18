@@ -934,6 +934,25 @@ def test_navigation_retires_previous_composer_before_router_loads(page, store):
     assert [m["text"] for m in detail["messages"]] == ["Already open"]
 
 
+def test_builtin_search_localized_selection(page, store):
+    login(page, "edit/general")
+    field = page.locator('#tool-choices input[value="web_search"]')
+    expect(field).to_have_count(1)
+    expect(field).not_to_be_checked()
+    expect(page.get_by_role("checkbox", name="Web search", exact=True)).to_be_visible()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("public sources"))
+    field.check()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.get_by_role("checkbox", name="网络搜索", exact=True)).to_be_checked()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("公开网页"))
+    page.locator("#save-agent").click()
+    expect(page.locator("h1")).to_have_text("General Agent")
+    assert store.agents({"id": "owner", "ws": "workspace"})[0]["tools"] == ["web_search"]
+    page.reload()
+    expect(page.locator("body")).to_contain_text("网络搜索")
+
+
 def test_agent_rename_across_windows_preserves_selection_and_history(browser, base, store):
     page = browser.new_context(base_url=base).new_page()
     user = {"ws": "workspace", "id": "owner"}
@@ -2301,3 +2320,471 @@ repositories:
     page.on("dialog", lambda d: d.accept())
     page.locator("[data-delete-channel]").click()
     expect(page.locator("[data-channel-card]")).to_have_count(0)
+
+
+def test_observability_dashboard_privacy_and_bilingual_turn_trace_inspector(
+    page, store, tmp_path, monkeypatch
+):
+    import httpx
+    from cryptography.fernet import Fernet
+
+    from agentos import model_recovery
+    from agentos.crypto import cipher as fernet_cipher
+    from agentos.telemetry import RunTelemetry, compute_input_delta, new_span_id
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    cmap = tmp_path / "obs-ui-channels.yaml"
+    cmap.write_text(
+        "users:\n"
+        "  owner: gh-owner\n"
+        "  bob: gh-bob\n"
+        "repositories:\n"
+        "  demo/billing:\n"
+        "    developers: [bob]\n"
+        "  demo/secret-repo:\n"
+        "    developers: []\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENTOS_CHANNEL_MAP", str(cmap))
+    store.add_member("bob", "test-only")
+    owner = {"id": "owner", "ws": "workspace"}
+
+    # 1. Live streaming, XSS escaping, lease takeover attempt_reset, and persisted waterfall in #thread/<id>
+    traced_task = store.enqueue(owner, "Inspect auth traces", "ui-obs-trace-1", agent="general")
+    login(page, "thread/" + traced_task["thread_id"])
+
+    jump_trace = page.locator("#jump-trace")
+    assert_plain_action(jump_trace)
+    # Confirm #send remains the sole #0473EA primary button inside #thread/<id>
+    primary_in_thread = page.locator(".view.thread button, .view.thread .btn").evaluate_all(
+        "els => els.filter(e => getComputedStyle(e).backgroundColor === 'rgb(4, 115, 234)').map(e => e.id)"
+    )
+    assert primary_in_thread == ["send"]
+
+    jump_trace.click()
+    inspector = page.locator("#turn-trace-inspector")
+    expect(inspector).to_have_attribute("open", "")
+
+    run_a = store.claim()
+    assert run_a is not None
+    tel_a = RunTelemetry.from_run(store, run_a)
+    live_turn_a = new_span_id()
+    # Wait briefly so the browser WebSocket subscription finishes its live_trace handshake
+    page.wait_for_timeout(120)
+    tel_a.emit_live(
+        "turn_start",
+        span_id=live_turn_a,
+        parent_span_id=tel_a.root_span_id,
+        stage="agent",
+        model="glm-primary",
+    )
+    tel_a.emit_live(
+        "reasoning_delta",
+        span_id=live_turn_a,
+        parent_span_id=tel_a.root_span_id,
+        stage="agent",
+        delta="流式推理进行中 <script>window.__trace_xss=1</script>",
+    )
+    tel_a.emit_live(
+        "tool_start",
+        span_id=new_span_id(),
+        parent_span_id=live_turn_a,
+        stage="agent",
+        tool="grep",
+    )
+    expect(page.locator("#live-trace-stream")).to_contain_text("流式推理进行中")
+    expect(page.locator("#live-trace-stream")).to_contain_text("<script>window.__trace_xss=1</script>")
+    assert page.evaluate("() => window.__trace_xss === undefined")
+
+    # Record Turn 1 on Worker A, expire lease, and reclaim on Worker B (triggers attempt_reset!)
+    store.record_trace_span(
+        run_a,
+        span_id=live_turn_a,
+        parent_span_id=tel_a.root_span_id,
+        operation="chat",
+        stage="agent",
+        name="chat glm-attempt-1",
+        status="ok",
+        started_at=time.time() - 2.0,
+        ended_at=time.time() - 1.5,
+        attributes={"gen_ai.usage.input_tokens": 40, "gen_ai.usage.output_tokens": 10},
+        payload={"reasoning_content": "Attempt 1 superseded thought"},
+    )
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET lease_until = 1.0 WHERE id = %s", (run_a["id"],))
+    run_b = store.claim()
+    assert run_b is not None and run_b["attempts"] == 2
+    tel_b = RunTelemetry.from_run(store, run_b)
+
+    t0 = time.time() - 1.2
+    chat_sid = new_span_id()
+    sub_sid = new_span_id()
+    grep_sid = new_span_id()
+    pruned_sid = new_span_id()
+    _, trunc_delta, is_trunc = compute_input_delta(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "prev"},
+            {"role": "user", "content": "预览前缀_UI_C7_" + ("长" * 20000)},
+        ],
+        2,
+    )
+    assert is_trunc is True
+    store.record_trace_span(
+        run_b,
+        span_id=chat_sid,
+        parent_span_id=tel_b.root_span_id,
+        operation="chat",
+        stage="fallback",
+        name="chat glm-fallback",
+        status="ok",
+        started_at=t0,
+        ended_at=t0 + 0.4,
+        attributes={
+            "gen_ai.usage.input_tokens": 200,
+            "gen_ai.usage.output_tokens": 50,
+            "gen_ai.usage.cache_read_input_tokens": 100,
+            "agentos.timing.first_data_ms": 35,
+            "agentos.timing.first_reasoning_ms": 40,
+            "agentos.timing.first_content_ms": 180,
+            "agentos.retry_count": 1,
+            "agentos.fallback_used": True,
+            "agentos.budget.remaining_calls": 79,
+        },
+        payload={
+            "prior_message_count": 2,
+            "input_delta": trunc_delta,
+            "reasoning_content": "核查认证路径与空检索上下文",
+            "truncated": is_trunc,
+        },
+    )
+    store.record_trace_span(
+        run_b,
+        span_id=sub_sid,
+        parent_span_id=chat_sid,
+        operation="invoke_agent",
+        stage="sub:specreviewer",
+        name="invoke_agent specreviewer",
+        status="ok",
+        started_at=t0 + 0.41,
+        ended_at=t0 + 0.7,
+    )
+    store.record_trace_span(
+        run_b,
+        span_id=grep_sid,
+        parent_span_id=sub_sid,
+        operation="execute_tool",
+        stage="sub:specreviewer",
+        name="grep",
+        status="ok",
+        started_at=t0 + 0.45,
+        ended_at=t0 + 0.55,
+        attributes={
+            "agentos.vfs.path": "src/auth.py",
+            "agentos.vfs.pattern": "401",
+            "agentos.vfs.empty_result": True,
+        },
+        payload={"tool_args": {"path": "src/auth.py", "pattern": "401"}, "tool_result": "No matches found"},
+    )
+    store.record_trace_span(
+        run_b,
+        span_id=pruned_sid,
+        parent_span_id=tel_b.root_span_id,
+        operation="chat",
+        stage="grader",
+        name="chat glm-grader",
+        status="ok",
+        started_at=t0 + 0.75,
+        ended_at=t0 + 0.95,
+        payload={"reasoning_content": "Will simulate 30d payload pruning"},
+    )
+    with store.connection(True) as db:
+        db.execute("DELETE FROM trace_payloads WHERE span_id = %s", (pruned_sid,))
+    store.finish(run_b, "completed", "Observability report complete.")
+
+    expect(page.locator("#messages .assistant")).to_contain_text("Observability report complete.")
+    expect(page.locator(".progress-dots")).to_have_count(0)
+    expect(inspector).to_contain_text("50%")
+    expect(inspector.locator('[data-trace-anomaly="empty_result"]')).to_have_text("Empty result")
+    expect(inspector.locator('[data-trace-anomaly="retry"]')).to_have_text("Retried ×1")
+    expect(inspector.locator('[data-trace-anomaly="fallback"]')).to_have_text("Fallback model")
+    assert contrast(inspector.locator('[data-trace-anomaly="empty_result"]')) >= 4.5
+
+    # Expand payload & pruned notice, plus superseded Attempt #1
+    chat_payload = page.locator(f"#trace-payload-{chat_sid}")
+    chat_payload.locator("summary").click()
+    expect(chat_payload).to_contain_text("Truncated at 16 KB")
+    expect(chat_payload).to_contain_text("预览前缀_UI_C7_")
+    expect(chat_payload).to_contain_text("核查认证路径与空检索上下文")
+    expect(chat_payload).to_contain_text("Incremental input delta (+1 messages after 2 prior)")
+
+    pruned_payload = page.locator(f"#trace-payload-{pruned_sid}")
+    pruned_payload.locator("summary").click()
+    expect(pruned_payload).to_contain_text("30-day retention window")
+
+    sup_btn = inspector.locator("[data-toggle-superseded]")
+    expect(sup_btn).to_have_attribute("aria-expanded", "false")
+    sup_btn.click()
+    expect(sup_btn).to_have_attribute("aria-expanded", "true")
+    expect(inspector).to_contain_text("Attempt #1 · Superseded")
+    expect(inspector).to_contain_text("chat glm-attempt-1")
+
+    # Preserve open drawer, open payload, and unsent draft across language switches & #settings round-trip
+    page.locator("#composer").fill("保留未发送草稿")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(inspector).to_have_attribute("open", "")
+    expect(chat_payload).to_have_attribute("open", "")
+    expect(page.locator("#composer")).to_have_value("保留未发送草稿")
+    expect(inspector.locator('[data-trace-anomaly="empty_result"]')).to_have_text("空检索结果")
+    expect(inspector.locator('[data-trace-anomaly="retry"]')).to_have_text("已重试 ×1")
+    expect(inspector.locator('[data-trace-anomaly="fallback"]')).to_have_text("已切换备用模型")
+
+    page.locator("#settings-link").click()
+    page.locator("#settings-locale").select_option("en")
+    page.goto("/#thread/" + traced_task["thread_id"])
+    expect(inspector).to_have_attribute("open", "")
+    expect(chat_payload).to_have_attribute("open", "")
+    expect(page.locator("#composer")).to_have_value("保留未发送草稿")
+
+    # Legacy untraced run renders graceful empty notice
+    legacy_task = store.enqueue(owner, "Legacy untraced run", "ui-obs-legacy-1", agent="general")
+    legacy_run = store.claim()
+    assert legacy_run is not None
+    with store.connection(True) as db:
+        db.execute("DELETE FROM trace_spans WHERE run = %s", (legacy_run["id"],))
+    store.finish(legacy_run, "completed", "Legacy done.")
+    with store.connection(True) as db:
+        db.execute("DELETE FROM trace_spans WHERE run = %s", (legacy_run["id"],))
+    page.goto("/#thread/" + legacy_task["thread_id"])
+    page.locator("#jump-trace").click()
+    expect(page.locator("#turn-trace-inspector")).to_contain_text(
+        "Detailed per-turn trace spans were not recorded for this run."
+    )
+
+    # 2. #observability platform view: Worker heartbeats, active_run privacy, cooldowns, and YAML-filtered Channels
+    now_ts = time.time()
+    bob_user = {"id": store.login("bob", "test-only", None)[1]["id"], "ws": "workspace", "username": "bob"}
+    bob_task = store.enqueue(bob_user, "Bob private task", "ui-bob-priv-1", agent="general")
+    with store.connection(True) as db:
+        bob_run_id = str(
+            db.execute("SELECT id FROM runs WHERE task = %s", (bob_task["id"],)).fetchone()["id"]
+        )
+        db.execute(
+            "UPDATE runs SET state = 'running', lease = 'lb1', lease_until = %s WHERE id = %s",
+            (now_ts + 120.0, bob_run_id),
+        )
+        db.execute("UPDATE tasks SET status = 'running' WHERE id = %s", (bob_task["id"],))
+        db.execute(
+            """INSERT INTO worker_heartbeats (
+                   worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
+               ) VALUES
+               ('vm-a', 'inst-1', 'worker-host', 4242, TRUE, 'busy', %s, %s, %s),
+               ('crashed-60s', 'inst-2', 'dead-host', 9999, FALSE, 'busy', NULL, %s, %s)""",
+            (bob_run_id, now_ts - 20.0, now_ts, now_ts - 120.0, now_ts - 65.0),
+        )
+        for cid, cname, crepo in (
+            ("ch_ui_1", "BillingChannel", "demo/billing"),
+            ("ch_ui_2", "SecretChannel", "demo/secret-repo"),
+        ):
+            db.execute(
+                """INSERT INTO event_channels (
+                       id, ws, provider, name, agent_id, trigger_handle, events, repositories,
+                       secret, secret_revision, interval_seconds, enabled, next_due, last_sync, created
+                   ) VALUES (%s, 'workspace', 'github', %s, 'general', 'agent', '["pr_mention"]'::jsonb,
+                             %s::jsonb, %s, 'rev1', 60, TRUE, %s, %s, %s)""",
+                (
+                    cid,
+                    cname,
+                    f'["{crepo}"]',
+                    fernet_cipher().encrypt(b"ghp_ui_obs_pat_999"),
+                    now_ts + 60.0,
+                    now_ts - 5.0,
+                    now_ts - 60.0,
+                ),
+            )
+    q_resp = httpx.Response(
+        402,
+        json={"error": {"message": "insufficient credit"}},
+        request=httpx.Request("POST", "https://glm.example/v1/chat/completions"),
+    )
+    q_exc = httpx.HTTPStatusError("402", request=q_resp.request, response=q_resp)
+    run_cd = {"ws": "workspace", "revision": None, "model": "glm-5.4"}
+    model_recovery.open_cooldown(
+        store,
+        model_recovery.binding_scope(run_cd, "https://glm.example/v1", "sk-hidden"),
+        q_exc,
+        run=run_cd,
+    )
+
+    # Uninvited admin (`owner`) opens #observability -> sees Busy worker WITHOUT bob_run_id!
+    page.locator("#observability-link").click()
+    expect(page.locator("[data-observability-page] h1")).to_have_text("Observability")
+    vm_row = page.locator('[data-obs-worker-row="vm-a"]')
+    expect(vm_row.locator('[data-worker-state="busy"]')).to_have_text("Busy")
+    expect(vm_row).to_contain_text("Active run (private)")
+    assert bob_run_id not in page.content()
+    stale_row = page.locator('[data-obs-worker-row="crashed-60s"]')
+    expect(stale_row.locator('[data-worker-state="stale"]')).to_have_text("Stale")
+    assert contrast(vm_row.locator('[data-worker-state="busy"]')) >= 4.5
+    assert contrast(stale_row.locator('[data-worker-state="stale"]')) >= 4.5
+    expect(page.locator("[data-obs-cooldowns]")).to_contain_text("glm-5.4")
+    expect(page.locator('[data-obs-channel-row="BillingChannel"]')).to_be_visible()
+    expect(page.locator('[data-obs-channel-row="SecretChannel"]')).to_be_visible()
+
+    # Non-admin `bob` opens #observability -> read-only, no bob_run_id, sees ONLY BillingChannel
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "observability", "bob")
+    expect(page.locator(".read-only-note")).to_be_visible()
+    expect(page.locator('[data-obs-worker-row="vm-a"]')).to_contain_text("Active run (private)")
+    assert bob_run_id not in page.content()
+    expect(page.locator('[data-obs-channel-row="BillingChannel"]')).to_be_visible()
+    expect(page.locator('[data-obs-channel-row="SecretChannel"]')).to_have_count(0)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#observability-link")).to_have_text("可观测性")
+    expect(page.locator("[data-observability-page] h1")).to_have_text("可观测性")
+    expect(page.locator('[data-obs-worker-row="vm-a"] [data-worker-state="busy"]')).to_have_text("忙碌")
+
+    # Bob invites owner to bob_task -> invited admin `owner` refreshes #observability and sees bob_run_id link!
+    store.invite(bob_user, bob_task["thread_id"], "owner")
+    page.context.clear_cookies()
+    page.reload()
+    login(page, "observability", "owner")
+    expect(page.locator(f'[data-active-run="{bob_run_id}"]')).to_be_visible()
+
+
+def test_trace_explorer_links_filters_and_comparison(page, store):
+    from test_trace_explorer import finish, new, reply
+
+    owner = {"ws": "workspace", "id": "owner"}
+    first = new(store, owner, "Calendar <b>example</b>")
+    older = finish(store, 2, 250, "waiting")
+    reply(store, owner, first)
+    finish(store, 1, 500)
+    for name in ("Budget", "Restaurants"):
+        new(store, owner, name)
+        finish(store, 1, 1000)
+    login(page, "observability")
+    area = page.locator("#trace-explorer")
+    expect(area).to_be_visible(timeout=4000)
+    rows = area.locator("[data-trace-row]")
+    expect(rows).to_have_count(3)
+    children = area.locator("[data-trace-child]")
+    expect(children).to_have_count(0)
+    field = page.locator("#trace-search")
+    field.fill("calendar")
+    field.press("Enter")
+    expect(rows).to_have_count(1)
+    toggle = rows.first.locator("[data-toggle-task]")
+    expect(toggle).to_contain_text("<b>example</b>")
+    expect(rows.first.locator(".obs-pill")).to_have_text("Completed")
+    expect(rows.first).to_contain_text("360")
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(children).to_have_count(2)
+    expect(children.locator("a")).to_have_text(["Run 1", "Run 2"])
+    expect(children.locator(".obs-pill")).to_have_text(["Waited for reply", "Completed"])
+    expect(children.locator("input")).to_have_count(0)
+    expect(area.locator(".te-list input")).to_have_count(1)
+    rows.first.locator("input").check()
+    expect(children).to_have_count(2)
+    toggle.click()
+    expect(children).to_have_count(0)
+    expect(page.locator("#compare-traces")).to_be_disabled()
+    field.fill("Unknown-999")
+    field.press("Enter")
+    expect(rows).to_have_count(0)
+    area.locator("[data-trace-action=reset]").click()
+    expect(rows).to_have_count(3)
+    rows.nth(0).locator("input").check()
+    rows.nth(1).locator("input").check()
+    page.locator("#compare-traces").click()
+    table = page.locator("#trace-comparison")
+    expect(table.locator("thead a")).to_have_count(3)
+    expect(table.locator('[data-metric="runs"] td')).to_have_text(["2", "1", "1"])
+    expect(table.locator('[data-metric="task_status"] td').first).to_have_text("Completed")
+    expect(table.locator('[data-metric="turns"] td')).to_have_text(["3", "1", "1"])
+    expect(table.locator('[data-metric="tokens"] td')).to_have_text(["360", "120", "120"])
+    expect(table.locator('[data-metric="duration_ms"] td').first).to_contain_text("750")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(table).to_contain_text("模型轮数")
+    expect(table.locator("thead a")).to_have_count(3)
+    table.locator("[data-remove-task]").last.click()
+    expect(table.locator("thead a")).to_have_count(2)
+    area.locator("[data-trace-action=clear]").click()
+    expect(table).to_have_count(0)
+    field.fill(older["trace_id"])
+    field.press("Enter")
+    expect(rows).to_have_count(1)
+    expect(rows.first.locator(".obs-pill")).to_have_text("已完成")
+    expect(children).to_have_count(2)
+    match = area.locator("[data-trace-child].te-hit")
+    expect(match).to_contain_text(older["trace_id"])
+    expect(match).to_contain_text("当时等待回复")
+    match.locator("a").click()
+    card = page.locator(f'[data-trace-run="{older["id"]}"]')
+    expect(card.locator("h3")).to_contain_text("当时等待回复")
+    expect(page.locator("#turn-trace-inspector > summary")).to_contain_text("已完成")
+    expect(page.locator("#turn-trace-inspector")).to_have_attribute("open", "")
+    expect(card).to_be_in_viewport()
+    page.reload()
+    expect(card).to_be_in_viewport()
+    page.go_back()
+    expect(area).to_be_visible()
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(area.locator("#trace-search")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def test_trace_explorer_updates_expanded_task_after_reply(page, store):
+    from test_trace_explorer import finish, new, reply
+
+    owner = {"ws": "workspace", "id": "owner"}
+    task = new(store, owner, "Check the forecast")
+    finish(store, 1, 250, "waiting")
+    login(page, "observability")
+    row = page.locator("[data-trace-row]")
+    expect(row.locator(".obs-pill")).to_have_text("Waiting for your reply")
+    row.locator("[data-toggle-task]").click()
+    runs = page.locator("[data-trace-child]")
+    expect(runs.locator(".obs-pill")).to_have_text("Waiting for your reply")
+    reply(store, owner, task)
+    finish(store, 1, 500)
+    expect(row.locator(".obs-pill")).to_have_text("Completed")
+    expect(runs.locator(".obs-pill")).to_have_text(["Waited for reply", "Completed"])
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(row.locator(".obs-pill")).to_be_in_viewport(ratio=1)
+    expect(runs.first.locator(".obs-pill")).to_be_in_viewport(ratio=1)
+
+
+def test_trace_explorer_paging_and_refresh(page, store):
+    for i in range(12):
+        enqueue(store, f"Trial {i} with a long title to test a narrow mobile comparison view")
+    login(page, "observability")
+    rows = page.locator("[data-trace-row]")
+    expect(rows).to_have_count(10)
+    rows.first.locator("input").check()
+    page.locator('[data-trace-action="next"]').click()
+    expect(rows).to_have_count(2)
+    rows.first.locator("input").check()
+    page.locator("#compare-traces").click()
+    expect(page.locator("#trace-comparison thead a")).to_have_count(2)
+    page.locator("[data-refresh-observability]").click()
+    expect(page.locator("#trace-comparison thead a")).to_have_count(2)
+    page.locator('[data-trace-action="prev"]').click()
+    expect(rows).to_have_count(10)
+    expect(rows.first.locator("input")).to_be_checked()
+    rows.nth(1).locator("input").check()
+    expect(page.locator("#trace-comparison thead a")).to_have_count(3)
+    page.locator('#trace-filters [name=state]').select_option("failed")
+    expect(rows).to_have_count(0)
+    page.locator('[data-trace-action="reset"]').click()
+    expect(rows).to_have_count(10)
+    page.set_viewport_size({"width": 390, "height": 844})
+    table = page.locator("#trace-comparison")
+    visible_right = table.locator("..").bounding_box()
+    cell = table.locator('[data-metric="runs"] td').first.bounding_box()
+    assert cell["x"] + cell["width"] <= visible_right["x"] + visible_right["width"]

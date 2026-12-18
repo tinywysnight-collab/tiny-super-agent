@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import os
+import socket
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -12,9 +14,10 @@ from typing import Protocol
 
 import httpx
 
-from . import model_recovery
+from . import model_recovery, web_search
 from .db import is_transient_db_error
-from .store import Problem, Row, Store, uid
+from .store import BUILTIN_SEARCH_ALIAS, WEB_SEARCH, Problem, Row, Store, uid
+from .telemetry import emit_otlp_log, new_span_id, root_run_span_id
 from .worker_plugins import WorkerPlugins
 
 LOG = logging.getLogger(__name__)
@@ -29,8 +32,13 @@ TOOL_PARAMS = {
 class Adapter:
     def __init__(self, http: httpx.AsyncClient, plugins: WorkerPlugins | None = None):
         self.plugins = plugins
+        self.search_id = (
+            BUILTIN_SEARCH_ALIAS if plugins and plugins.legacy_search_digest else WEB_SEARCH
+        )
 
     async def call(self, name: str, args: Row) -> object:
+        if name == self.search_id:
+            return await web_search.search(args)
         if self.plugins and name in self.plugins.definitions:
             return await self.plugins.call(name, args)
         raise ValueError("invalid_tool")
@@ -156,7 +164,10 @@ class ChatModel:
                     "required": [arg],
                 }
             else:
-                spec = self.plugins[name]
+                if name in (WEB_SEARCH, BUILTIN_SEARCH_ALIAS) and name not in self.plugins:
+                    spec = web_search.DEFINITION
+                else:
+                    spec = self.plugins[name]
                 description, parameters = spec["description"], spec["parameters"]
             schemas[name] = parameters
             functions.append(
@@ -265,6 +276,123 @@ def run_failure_code(error: Exception) -> str:
     return "run_failed"
 
 
+class WorkerHeartbeatDaemon:
+    """Universal heartbeat and periodic observability housekeeping loop for standalone and managed Workers."""
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        worker_id: str = "",
+        instance: str = "",
+        managed: bool = False,
+        interval_seconds: float = 15.0,
+        housekeeping_interval_seconds: float = 900.0,
+    ) -> None:
+        self.store = store
+        self.hostname = socket.gethostname()
+        self.pid = os.getpid()
+        self.worker_id = worker_id or f"standalone-{self.hostname}"
+        self.instance = instance or f"{self.pid}-{uid()[:8]}"
+        self.managed = managed
+        self.interval_seconds = max(0.05, interval_seconds)
+        self.housekeeping_interval_seconds = max(1.0, housekeeping_interval_seconds)
+        self.started_at = time.time()
+        self._active_run: str | None = None
+        self._draining = False
+        self._last_housekeeping = self.started_at
+
+    def _effective_state(self) -> str:
+        if self._draining:
+            return "draining"
+        return "busy" if self._active_run is not None else "idle"
+
+    def sync_now(self, *, now: float | None = None) -> None:
+        self.store.upsert_worker_heartbeat(
+            worker_id=self.worker_id,
+            instance=self.instance,
+            hostname=self.hostname,
+            pid=self.pid,
+            managed=self.managed,
+            state=self._effective_state(),
+            active_run=self._active_run,
+            started_at=self.started_at,
+            now=now,
+        )
+
+    def set_busy(self, run_id: str) -> None:
+        self._active_run = run_id
+        self.sync_now()
+
+    def set_idle(self) -> None:
+        self._active_run = None
+        self.sync_now()
+
+    def begin_drain(self) -> None:
+        if not self._draining:
+            self._draining = True
+            with suppress(Exception):
+                self.sync_now()
+            emit_otlp_log(
+                event_name="agentos.worker.lifecycle",
+                severity="INFO",
+                body="Worker draining",
+                attributes={
+                    "worker_id": self.worker_id,
+                    "instance": self.instance,
+                    "managed": self.managed,
+                    "state": "draining",
+                },
+            )
+
+    async def serve(self, stop: asyncio.Event) -> None:
+        await asyncio.to_thread(self.sync_now)
+        emit_otlp_log(
+            event_name="agentos.worker.lifecycle",
+            severity="INFO",
+            body="Worker started",
+            attributes={
+                "worker_id": self.worker_id,
+                "instance": self.instance,
+                "hostname": self.hostname,
+                "pid": self.pid,
+                "managed": self.managed,
+                "state": self._effective_state(),
+            },
+        )
+        try:
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=self.interval_seconds)
+                    break
+                except TimeoutError:
+                    pass
+                with suppress(Exception):
+                    await asyncio.to_thread(self.sync_now)
+                now = time.time()
+                if now - self._last_housekeeping >= self.housekeeping_interval_seconds:
+                    self._last_housekeeping = now
+                    with suppress(Exception):
+                        await asyncio.to_thread(self.store.run_observability_housekeeping, now=now)
+        finally:
+            with suppress(Exception):
+                await asyncio.to_thread(
+                    self.store.delete_worker_heartbeat,
+                    worker_id=self.worker_id,
+                    instance=self.instance,
+                )
+            emit_otlp_log(
+                event_name="agentos.worker.lifecycle",
+                severity="INFO",
+                body="Worker stopped",
+                attributes={
+                    "worker_id": self.worker_id,
+                    "instance": self.instance,
+                    "managed": self.managed,
+                },
+            )
+
+
 class Worker:
     def __init__(
         self,
@@ -286,12 +414,16 @@ class Worker:
             if not current:
                 return
 
-    async def once(self, worker: tuple[str, str] | None = None) -> bool:
+    async def once(
+        self,
+        worker: tuple[str, str] | None = None,
+        heartbeat: WorkerHeartbeatDaemon | None = None,
+    ) -> bool:
         try:
             run = await asyncio.to_thread(self.store.claim, worker=worker)
             if run is None:
                 return False
-            await self._run_claimed(run)
+            await self._run_claimed(run, process_heartbeat=heartbeat)
         except Exception as exc:
             if database_busy(exc):
                 LOG.warning("Workspace database contention; returning to queue polling")
@@ -299,7 +431,15 @@ class Worker:
             raise
         return True
 
-    async def _run_claimed(self, run: Row) -> None:
+    async def _run_claimed(
+        self,
+        run: Row,
+        *,
+        process_heartbeat: WorkerHeartbeatDaemon | None = None,
+    ) -> None:
+        if process_heartbeat is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(process_heartbeat.set_busy, str(run["id"]))
         heartbeat = asyncio.create_task(self.heartbeat(run))
         try:
             await self.execute(run)
@@ -312,6 +452,9 @@ class Worker:
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat
+            if process_heartbeat is not None:
+                with suppress(Exception):
+                    await asyncio.to_thread(process_heartbeat.set_idle)
 
     async def turn_model(self, run: Row) -> Model:
         if isinstance(self.model, ChatModel) and run.get("revision") is not None:
@@ -326,6 +469,10 @@ class Worker:
 
     async def execute(self, run: Row) -> None:
         model = await self.turn_model(run)
+        r_span_id = str(
+            run.get("root_span_id")
+            or root_run_span_id(str(run["id"]), str(run.get("lease") or "unleased"))
+        )
         if run["candidates"]:
             router_scope = (
                 model_recovery.binding_scope(run, model.base, model.key)
@@ -339,6 +486,8 @@ class Worker:
                 if cooled is not None:
                     await asyncio.to_thread(self.store.finish, run, "failed", cooled)
                     return
+            router_span_id = new_span_id()
+            router_started = time.time()
             await asyncio.to_thread(
                 self.store.trace,
                 run,
@@ -350,14 +499,29 @@ class Worker:
                     run["model"], run["route_prompt"], run["candidates"]
                 )
             except httpx.HTTPError as exc:
-                if router_scope is not None:
-                    kind, code, _ = model_recovery.classify(exc, False)
-                    if kind == "quota":
-                        await asyncio.to_thread(
-                            model_recovery.open_cooldown, self.store, router_scope, exc
-                        )
-                        await asyncio.to_thread(self.store.finish, run, "failed", code)
-                        return
+                r_end = time.time()
+                kind, code, _ = model_recovery.classify(exc, False)
+                await asyncio.to_thread(
+                    self.store.record_trace_span,
+                    run,
+                    span_id=router_span_id,
+                    parent_span_id=r_span_id,
+                    operation="chat",
+                    stage="router",
+                    name=f"chat {run['model']}",
+                    status="error",
+                    error_code=code,
+                    started_at=router_started,
+                    ended_at=r_end,
+                    attributes={"gen_ai.request.model": run["model"]},
+                    payload={"input_delta": [{"role": "user", "content": run["route_prompt"]}]},
+                )
+                if router_scope is not None and kind == "quota":
+                    await asyncio.to_thread(
+                        model_recovery.open_cooldown, self.store, router_scope, exc, run=run
+                    )
+                    await asyncio.to_thread(self.store.finish, run, "failed", code)
+                    return
                 raise
             selected_id = reply.action.get("agent_id")
             agent = next((a for a in run["candidates"] if a["id"] == selected_id), None)
@@ -373,6 +537,32 @@ class Worker:
                 reply.output_tokens,
                 reply.cached_input,
                 decision,
+            )
+            r_end = time.time()
+            await asyncio.to_thread(
+                self.store.record_trace_span,
+                run,
+                span_id=router_span_id,
+                parent_span_id=r_span_id,
+                operation="chat",
+                stage="router",
+                name=f"chat {reply.model}",
+                status="ok" if agent is not None else "error",
+                error_code=None if agent is not None else "invalid_router_choice",
+                started_at=router_started,
+                ended_at=r_end,
+                attributes={
+                    "gen_ai.request.model": run["model"],
+                    "gen_ai.response.model": reply.model,
+                    "gen_ai.usage.input_tokens": reply.input_tokens,
+                    "gen_ai.usage.output_tokens": reply.output_tokens,
+                    "gen_ai.usage.cache_read_input_tokens": reply.cached_input,
+                    "agentos.router.selected_id": selected_id,
+                },
+                payload={
+                    "input_delta": [{"role": "user", "content": run["route_prompt"]}],
+                    "content": str(selected_id or ""),
+                },
             )
             if agent is None:
                 raise ValueError("invalid_router_choice")
@@ -449,11 +639,11 @@ class Worker:
                     if self.tool is None:
                         raise ValueError("invalid_tool")
                     result = await self.tool(name, args)
-                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
                     code = (
                         f"tool_http_{exc.response.status_code}"
                         if isinstance(exc, httpx.HTTPStatusError)
-                        else "tool_failed"
+                        else exc.code if isinstance(exc, Problem) else "tool_failed"
                     )
                     await asyncio.to_thread(
                         self.store.tool_call,

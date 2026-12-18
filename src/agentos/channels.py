@@ -26,6 +26,7 @@ from .crypto import cipher
 from .db import TxConn, run_with_db_retry
 from .execution_log import record
 from .store import Problem, Row, Store, one, uid
+from .telemetry import emit_otlp_log, run_trace_id
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", re.ASCII)
 TRIGGER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", re.ASCII)
@@ -528,9 +529,19 @@ def ensure_channel_thread(
     ingest_run = uid()
     db.execute(
         """INSERT INTO runs (
-               id, task, ws, author, request_id, input, state, reasoning_effort, mode, requests_logged
-           ) VALUES (%s, %s, %s, %s, %s, %s, 'completed', NULL, 'channel_ingest', TRUE)""",
-        (ingest_run, task_id, ws, owner_id, f"ingest:github:{repo}:{number}", title),
+               id, task, ws, author, request_id, input, state, reasoning_effort, mode,
+               requests_logged, trace_id, queued_at
+           ) VALUES (%s, %s, %s, %s, %s, %s, 'completed', NULL, 'channel_ingest', TRUE, %s, %s)""",
+        (
+            ingest_run,
+            task_id,
+            ws,
+            owner_id,
+            f"ingest:github:{repo}:{number}",
+            title,
+            run_trace_id(ingest_run),
+            now,
+        ),
     )
     db.execute(
         """INSERT INTO messages (task, run, role, text, created, time_source)
@@ -1055,6 +1066,16 @@ class ChannelPoller:
                     raise _StaleChannelLeaseError
 
         run_with_db_retry(_step)
+        emit_otlp_log(
+            event_name="agentos.channel.error",
+            severity="ERROR",
+            body={
+                "channel_id": str(channel.get("id") or ""),
+                "channel_name": str(channel.get("name") or ""),
+                "workspace": str(channel.get("ws") or ""),
+                "error": code,
+            },
+        )
 
     def _backoff(self, channel: Row, delay: float) -> None:
         def _step() -> None:
@@ -1086,6 +1107,16 @@ class ChannelPoller:
                     raise _StaleChannelLeaseError
 
         run_with_db_retry(_step)
+        emit_otlp_log(
+            event_name="agentos.channel.backoff",
+            severity="WARN",
+            body={
+                "channel_id": str(channel.get("id") or ""),
+                "channel_name": str(channel.get("name") or ""),
+                "workspace": str(channel.get("ws") or ""),
+                "delay_seconds": round(delay, 2),
+            },
+        )
 
     def _commit_poll(
         self,
