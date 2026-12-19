@@ -936,19 +936,29 @@ def test_navigation_retires_previous_composer_before_router_loads(page, store):
 
 def test_builtin_search_localized_selection(page, store):
     login(page, "edit/general")
-    field = page.locator('#tool-choices input[value="web_search"]')
+    sys_boxes = page.locator('#tool-choices input[name="system_tools"]')
+    expect(sys_boxes).to_have_count(23)
+    field = page.locator('#tool-choices input[name="system_tools"][value="web_search"]')
+    fetch_field = page.locator('#tool-choices input[name="system_tools"][value="web_fetch"]')
     expect(field).to_have_count(1)
-    expect(field).not_to_be_checked()
+    expect(field).to_be_checked()
+    expect(fetch_field).to_be_checked()
     expect(page.get_by_role("checkbox", name="Web search", exact=True)).to_be_visible()
-    expect(field.locator("..")).to_have_attribute("title", re.compile("public sources"))
-    field.check()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("public search query"))
+    expect(page.locator("#sys-tool-help-web_search")).to_contain_text("public search query")
+    fetch_field.uncheck()
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(page.get_by_role("checkbox", name="网络搜索", exact=True)).to_be_checked()
-    expect(field.locator("..")).to_have_attribute("title", re.compile("公开网页"))
+    expect(fetch_field).not_to_be_checked()
+    expect(field.locator("..")).to_have_attribute("title", re.compile("公开搜索查询"))
     page.locator("#save-agent").click()
     expect(page.locator("h1")).to_have_text("General Agent")
-    assert store.agents({"id": "owner", "ws": "workspace"})[0]["tools"] == ["web_search"]
+    saved_agent = store.agents({"id": "owner", "ws": "workspace"})[0]
+    assert "web_search" in saved_agent["system_tools"]
+    assert "web_fetch" not in saved_agent["system_tools"]
+    assert len(saved_agent["system_tools"]) == 22
+    assert saved_agent["tools"] == []
     page.reload()
     expect(page.locator("body")).to_contain_text("网络搜索")
 
@@ -3199,3 +3209,596 @@ def test_observability_watchdog_drift_filters_badges_and_replay_ui(page, store):
     page.goto("/#observability")
     page.set_viewport_size({"width": 390, "height": 844})
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def test_general_tools_grouped_editor_uploads_media_progress_and_rename_ui(
+    page, store, monkeypatch, tmp_path
+):
+    from cryptography.fernet import Fernet
+
+    import agentos.mcp_connections as mcp
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store.add_member("bea", "test-only")
+
+    # Seed an MCP server with resources, markup description, and missing description
+    login(page, "connections")
+    expect(page.locator("[data-add-server]")).to_be_visible()
+    srv_resp = page.request.post(
+        "/api/mcp/servers",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Docs & Markup", "url": "http://127.0.0.1:5190/res", "auth": "anonymous"},
+    )
+    assert srv_resp.ok
+    srv_id = srv_resp.json()["id"]
+    mcp.replace_catalog(
+        store,
+        srv_id,
+        [
+            {
+                "name": "markup_op",
+                "description": "<b>unsafe markup</b> & long text " + ("word " * 20),
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "silent_op",
+                "description": "",
+                "inputSchema": {"type": "object"},
+            },
+        ],
+        None,
+        supports_resources=True,
+    )
+
+    # 1. Model connection input_media checkboxes (Admin)
+    page.goto("/#models")
+    mform = page.locator("form.model-connection").last
+    expect(mform).to_be_visible()
+    mform.locator("[name=name]").fill("Multimodal Studio")
+    mform.locator("[name=base_url]").fill("https://studio.model.local/v1")
+    mform.locator("[name=model]").fill("studio-mm-1")
+    mform.locator('input[name="input_media"][value="image"]').check()
+    mform.locator('input[name="input_media"][value="pdf"]').check()
+    mform.locator("button.primary-action").click()
+    expect(page.locator("details.model-card > summary").filter(has_text="Multimodal Studio")).to_be_visible()
+
+    # 2. Create Agent screen: 23 checked system tools, external/resource unchecked, inert markup, missing-desc fallback, 360px layout
+    page.goto("/#new")
+    expect(page.locator('#tool-choices input[name="system_tools"]:checked')).to_have_count(23)
+    expect(page.locator('#tool-choices input[name="tools"]:checked')).to_have_count(0)
+    expect(page.locator("#tool-choices")).to_contain_text("<b>unsafe markup</b>")
+    assert page.locator("#tool-choices b", has_text="unsafe markup").count() == 0
+    expect(page.locator("#tool-choices")).to_contain_text("No description provided by this tool source.")
+    expect(page.locator("#tool-choices")).to_contain_text("Docs & Markup · Resources")
+
+    # Uncheck read_file -> live dependency warning highlights export_file
+    page.locator('#tool-choices input[name="system_tools"][value="read_file"]').uncheck()
+    expect(page.locator('[data-system-tool-row="export_file"] .tool-dep-notice')).to_have_class(
+        re.compile(r"is-warn")
+    )
+    page.locator('#tool-choices input[name="system_tools"][value="read_file"]').check()
+
+    # 360px mobile check on grouped tool editor -> no horizontal page overflow
+    page.set_viewport_size({"width": 360, "height": 800})
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
+    page.set_viewport_size({"width": 1280, "height": 860})
+
+    # Save Agent with resource grant
+    res_box = page.locator(f'#tool-choices input[name="tools"][value="builtin:mcp_resources:{srv_id}:1"]')
+    res_box.check()
+    page.locator("#definition [name=name]").fill("Resource & Media Assistant")
+    page.locator("#definition [name=instructions]").fill("Help with files and titles.")
+    page.locator("#save-agent").click()
+    expect(page.locator("h1")).to_have_text("Resource & Media Assistant")
+    expect(page.locator(".readonly-tool-list").nth(1)).to_contain_text("Docs & Markup · Resources")
+
+    # 3. Composer upload: valid .txt + invalid .exe -> switch language while error is visible -> draft & valid file survive!
+    valid_txt = tmp_path / "notes.txt"
+    valid_txt.write_text("hello world\n", encoding="utf-8")
+    bad_zip = tmp_path / "bad.txt"
+    bad_zip.write_bytes(b"PK\x03\x04fake-zip")
+
+    page.locator("#start-agent").click()
+    page.locator("#composer").fill("Inspect attached notes")
+    page.locator("#composer-file-input").set_input_files([str(valid_txt), str(bad_zip)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    expect(page.locator('[data-attach-chip][data-status="error"]')).to_have_count(1)
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#composer")).to_have_value("Inspect attached notes")
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    expect(page.locator('[data-attach-chip][data-status="error"]')).to_contain_text("请选择 PNG")
+
+    # Remove invalid chip, switch back to English, and dispatch task with valid attachment!
+    page.locator('[data-attach-chip][data-status="error"] [data-attach-remove]').click()
+    expect(page.locator('[data-attach-chip]')).to_have_count(1)
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    page.locator("#send").click()
+    expect(page).to_have_url(re.compile(r"#thread/"))
+
+    # Verify attachment chip renders on the user message
+    expect(page.locator("[data-attachment-download]")).to_contain_text("notes.txt")
+
+    # 4. Seed a progress note, an exported deliverable, and an open rename_thread proposal -> confirm rename in UI!
+    assert "#thread/" in page.url
+    run = store.claim()
+    assert run is not None
+    now_ts = 1_700_000_100.0
+    with store.connection(True) as db:
+        db.execute(
+            "INSERT INTO messages (task, run, role, kind, text, created) VALUES (%s, %s, 'assistant', 'progress', %s, %s)",
+            (run["task"], run["id"], "Step 1 of 2 complete", now_ts),
+        )
+        db.execute(
+            """INSERT INTO thread_files (
+                   id, ws, creator, task, run, message_seq, role, scope,
+                   digest, display_name, mime_type, suffix, width, height,
+                   page_count, size_bytes, created, expires_at, content
+               ) VALUES (
+                   'exp_ui_1', 'workspace', 'owner', %s, %s, NULL, 'export', 'main',
+                   'abc123', 'report.md', 'text/markdown', '.md', NULL, NULL,
+                   NULL, 14, %s, NULL, %s
+               )""",
+            (run["task"], run["id"], now_ts, b"# Report Done\n"),
+        )
+    store.finish(
+        run,
+        "waiting",
+        "Rename thread to “Reviewed Notes”?",
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": "cp-ren-ui"},
+        interrupt_id="intr-ren-ui",
+        pending_questions=[
+            {
+                "question_id": "q-ren-ui-1",
+                "interrupt_id": "intr-ren-ui",
+                "text": "Rename thread to “Reviewed Notes”?",
+                "options": [],
+                "mcp_server": None,
+                "kind": "rename_thread",
+                "proposed_title": "Reviewed Notes",
+                "title_revision": 0,
+                "owner": "owner",
+            }
+        ],
+    )
+    page.reload()
+    expect(page.locator("article.progress-note")).to_contain_text("Step 1 of 2 complete")
+    expect(page.locator("[data-export-download='exp_ui_1']")).to_contain_text("report.md")
+    expect(page.locator("[data-rename-question='q-ren-ui-1']")).to_contain_text("Reviewed Notes")
+    page.locator('[data-rename-decision="confirm"][data-question-id="q-ren-ui-1"]').click()
+    expect(page.locator("h1")).to_have_text("Reviewed Notes")
+
+    # 5. Member read-only inspection of #models and #agent/<id>
+    page.locator("#account-toggle").click()
+    page.get_by_role("button", name="Sign out").click()
+    expect(page.locator("#login-submit")).to_be_visible()
+    login(page, "models", "bea")
+    page.get_by_role("link", name="Model connections").click()
+    expect(page.locator(".model-readonly").filter(has_text="Multimodal Studio")).to_contain_text(
+        "Images (PNG, JPEG) · PDF documents"
+    )
+    page.get_by_role("link", name="Agents").click()
+    page.get_by_role("link", name="Resource & Media Assistant").click()
+    expect(page.locator(".readonly-tool-list").nth(1)).to_contain_text("Docs & Markup · Resources")
+
+
+def _fault_next_post(page_obj, url_pattern: str, *, forward_to_server: bool):
+    seen_methods: list[str] = []
+    intercepted_posts: list[dict] = []
+
+    def _handler(route):
+        method = route.request.method
+        seen_methods.append(method)
+        if method != "POST" or intercepted_posts:
+            route.fallback()
+            return
+        intercepted_posts.append(
+            {
+                "url": route.request.url,
+                "body": route.request.post_data_json,
+            }
+        )
+        if forward_to_server:
+            resp = route.fetch()
+            assert resp.ok, f"expected 2xx before dropping response, got {resp.status}"
+        route.abort("failed")
+
+    page_obj.route(url_pattern, _handler)
+
+    def _finish_and_unroute() -> tuple[list[str], list[dict]]:
+        page_obj.unroute(url_pattern, _handler)
+        assert len(intercepted_posts) == 1, f"expected 1 intercepted POST, got {seen_methods!r}"
+        return seen_methods, intercepted_posts
+
+    return _finish_and_unroute
+
+
+def test_attachment_lost_response_retry_and_account_switch_isolation(page, store, tmp_path):
+    import io
+
+    from PIL import Image
+    from pypdf import PdfWriter
+
+    store.add_member("bea", "test-only")
+    owner = {"ws": "workspace", "id": "owner"}
+
+    png_file = tmp_path / "chart.png"
+    p_buf = io.BytesIO()
+    Image.new("RGB", (12, 12), (30, 120, 200)).save(p_buf, format="PNG")
+    png_file.write_bytes(p_buf.getvalue())
+
+    pdf_file = tmp_path / "spec.pdf"
+    pdf_buf = io.BytesIO()
+    pw = PdfWriter()
+    pw.add_blank_page(width=140, height=140)
+    pw.write(pdf_buf)
+    pdf_file.write_bytes(pdf_buf.getvalue())
+
+    txt_file = tmp_path / "reply.txt"
+    txt_file.write_text("reply attachment payload\n", encoding="utf-8")
+
+    # GT-C1 (a) + GT-C13: Router new task with ordered PNG + PDF; trigger background GET /api/tasks refresh BEFORE submit
+    # while fault injector is armed -> GET passes through, target POST reaches server and drops response -> reload & retry!
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    page.locator("#composer").fill("Compare chart and spec")
+    page.locator("#composer-file-input").set_input_files([str(png_file), str(pdf_file)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(2)
+
+    finish_drop_post = _fault_next_post(page, "**/api/tasks", forward_to_server=True)
+    assert page.evaluate("() => fetch('/api/tasks').then((r) => r.ok)") is True
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as sent_task:
+        page.locator("#send").click()
+    first_payload = sent_task.value.post_data_json
+    assert len(first_payload["attachment_ids"]) == 2
+    expect(page.locator("#notice")).to_be_visible()
+    seen_a, posts_a = finish_drop_post()
+    assert seen_a[0] == "GET" and "POST" in seen_a
+    assert posts_a[0]["body"] == first_payload
+    assert len(store.tasks(owner)) == 1
+
+    page.reload()
+    expect(page.locator("#composer")).to_have_value("Compare chart and spec")
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(2)
+    expect(page.locator('[data-attach-chip] b')).to_have_text(["chart.png", "spec.pdf"])
+
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as retried_task:
+        page.locator("#send").click()
+    assert retried_task.value.post_data_json == first_payload
+    expect(page.locator(".timeline .task-card")).to_have_count(1)
+    tasks_after_retry = store.tasks(owner)
+    assert len(tasks_after_retry) == 1
+    thread_id = tasks_after_retry[0]["thread_id"]
+    first_detail = store.thread(owner, thread_id)
+    assert [a["name"] for a in first_detail["messages"][0]["attachments"]] == ["chart.png", "spec.pdf"]
+
+    # GT-C1 (b) + GT-C13: Server-not-received POST failure both with a pre-submit background GET refresh
+    # and without a background refresh; active attachment removal after reload starts a fresh request_id!
+    mod_txt = tmp_path / "removable.txt"
+    mod_txt.write_text("to be removed\n", encoding="utf-8")
+    page.locator("#composer").fill("Task with removable file")
+    page.locator("#composer-file-input").set_input_files([str(mod_txt)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+
+    finish_abort_with_get = _fault_next_post(page, "**/api/tasks", forward_to_server=False)
+    assert page.evaluate("() => fetch('/api/tasks').then((r) => r.ok)") is True
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as aborted_mod:
+        page.locator("#send").click()
+    aborted_payload = aborted_mod.value.post_data_json
+    assert len(aborted_payload["attachment_ids"]) == 1
+    expect(page.locator("#notice")).to_be_visible()
+    seen_b1, posts_b1 = finish_abort_with_get()
+    assert seen_b1[0] == "GET" and "POST" in seen_b1
+    assert posts_b1[0]["body"] == aborted_payload
+    assert len(store.tasks(owner)) == 1
+
+    # Also verify POST-only interception without any pre-submit GET refresh keeps exact same request_id before edit!
+    finish_abort_no_get = _fault_next_post(page, "**/api/tasks", forward_to_server=False)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")):
+        page.locator("#send").click()
+    expect(page.locator("#notice")).to_be_visible()
+    seen_b2, posts_b2 = finish_abort_no_get()
+    assert "POST" in seen_b2
+    assert posts_b2[0]["body"] == aborted_payload
+    assert len(store.tasks(owner)) == 1
+
+    page.reload()
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    page.locator("[data-attach-remove]").click()
+    expect(page.locator("[data-attach-chip]")).to_have_count(0)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as fresh_mod:
+        page.locator("#send").click()
+    fresh_payload = fresh_mod.value.post_data_json
+    assert fresh_payload["request_id"] != aborted_payload["request_id"]
+    assert "attachment_ids" not in fresh_payload
+    expect(page.locator(".timeline .task-card")).to_have_count(2)
+
+    # GT-C1 (c): Question reply with attachment -> lost response -> reload & retry keeps request_id, question_id, attachment_ids & message count!
+    run1 = store.claim()
+    assert run1 is not None
+    store.finish(run1, "waiting", "Which section?", question_options=["Overview", "Appendix"])
+    waiting_qid = store.thread(owner, thread_id)["question_id"]
+
+    page.goto("/#thread/" + thread_id)
+    expect(page.get_by_role("button", name="Appendix")).to_be_visible()
+    page.locator("#composer-file-input").set_input_files([str(txt_file)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+
+    finish_drop_reply = _fault_next_post(page, "**/messages", forward_to_server=True)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")) as sent_reply:
+        page.get_by_role("button", name="Appendix").click()
+    sent_reply_json = sent_reply.value.post_data_json
+    assert sent_reply_json["question_id"] == waiting_qid
+    assert len(sent_reply_json["attachment_ids"]) == 1
+    expect(page.locator("#notice")).to_be_visible()
+    finish_drop_reply()
+
+    page.reload()
+    expect(page.locator("#composer")).to_have_value("Appendix")
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/messages")) as retried_reply:
+        page.locator("#composer").press("Enter")
+    assert retried_reply.value.post_data_json == sent_reply_json
+    after_reply = store.thread(owner, thread_id)
+    assert [m["text"] for m in after_reply["messages"] if m["role"] == "user"] == [
+        "Compare chart and spec",
+        "Appendix",
+    ]
+    assert [a["name"] for a in after_reply["messages"][-1]["attachments"]] == ["reply.txt"]
+
+    # GT-C2: Account switch in same tab isolates ready, failed-retryable, and in-flight uploading attachments!
+    ready_a = tmp_path / "draft-owner-ready.txt"
+    ready_a.write_text("owner ready\n", encoding="utf-8")
+    fail_a = tmp_path / "draft-owner-fail.txt"
+    fail_a.write_text("owner fail\n", encoding="utf-8")
+    inflight_a = tmp_path / "draft-owner-inflight.txt"
+    inflight_a.write_text("owner inflight\n", encoding="utf-8")
+
+    page.goto("/#router")
+    expect(page.locator("#composer")).to_be_visible()
+    page.locator("#composer-file-input").set_input_files([str(ready_a)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+
+    page.route(
+        "**/api/uploads*draft-owner-fail.txt*",
+        lambda route: route.fulfill(status=503, content_type="application/json", body='{"detail":"busy"}'),
+        times=1,
+    )
+    page.locator("#composer-file-input").set_input_files([str(fail_a)])
+    expect(page.locator('[data-attach-chip][data-status="error"]')).to_have_count(1)
+    expect(page.locator("[data-attach-retry]")).to_have_count(1)
+
+    held_uploads = []
+    page.route("**/api/uploads*draft-owner-inflight.txt*", lambda route: held_uploads.append(route), times=1)
+    page.goto("/#new-task")
+    expect(page.locator("#composer")).to_be_visible()
+    page.locator("#composer-file-input").set_input_files([str(inflight_a)])
+    expect(page.locator('[data-attach-chip][data-status="uploading"]')).to_have_count(1)
+    assert len(held_uploads) == 1
+
+    # Sign out owner and sign in bea in the SAME tab, then release owner's in-flight upload callback!
+    page.locator("#account-toggle").click()
+    page.get_by_role("button", name="Sign out").click()
+    expect(page.locator("#login-submit")).to_be_visible()
+    login(page, "router", "bea")
+    expect(page.locator("#composer")).to_be_visible()
+    held_uploads.pop().fulfill(
+        status=201,
+        content_type="application/json",
+        body='{"id":"up_stale_owner","size_bytes":15}',
+    )
+    expect(page.locator("[data-attach-chip]")).to_have_count(0)
+    expect(page.locator("[data-attach-retry]")).to_have_count(0)
+    assert "draft-owner" not in page.locator("#app").inner_text()
+
+    page.goto("/#new-task")
+    expect(page.locator("#composer")).to_be_visible()
+    expect(page.locator("[data-attach-chip]")).to_have_count(0)
+    assert "draft-owner" not in page.locator("#app").inner_text()
+
+
+def test_inflight_submission_preserves_later_draft_attachments_and_reasoning_effort_retry(page, store, tmp_path):
+    import io
+
+    from PIL import Image
+    from pypdf import PdfWriter
+
+    owner = {"ws": "workspace", "id": "owner"}
+    second_txt = tmp_path / "second.txt"
+    second_txt.write_text("second attachment\n", encoding="utf-8")
+    third_txt = tmp_path / "third.txt"
+    third_txt.write_text("third attachment\n", encoding="utf-8")
+
+    png_file = tmp_path / "effort-chart.png"
+    p_buf = io.BytesIO()
+    Image.new("RGB", (10, 10), (80, 160, 40)).save(p_buf, format="PNG")
+    png_file.write_bytes(p_buf.getvalue())
+
+    pdf_file = tmp_path / "effort-spec.pdf"
+    pdf_buf = io.BytesIO()
+    pw = PdfWriter()
+    pw.add_blank_page(width=120, height=120)
+    pw.write(pdf_buf)
+    pdf_file.write_bytes(pdf_buf.getvalue())
+
+    # GT-C9 (a): First plain-text send held in flight; user types 2nd message and uploads second.txt to "ready"
+    # BEFORE first response arrives -> releasing first 200 preserves second.txt and 2nd send includes it!
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+
+    held_post_1 = []
+
+    def _hold_first_task_post(route):
+        if route.request.method != "POST" or held_post_1:
+            route.fallback()
+            return
+        held_post_1.append(route)
+
+    page.route("**/api/tasks", _hold_first_task_post)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")):
+        page.locator("#composer").fill("First plain message")
+        page.locator("#send").click()
+    assert len(held_post_1) == 1
+
+    page.locator("#composer").fill("Second message with ready file")
+    page.locator("#composer-file-input").set_input_files([str(second_txt)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    expect(page.locator("[data-attach-chip] b")).to_have_text(["second.txt"])
+
+    r1 = held_post_1.pop()
+    r1.fulfill(response=r1.fetch())
+    expect(page.locator(".timeline .task-card")).to_have_count(1)
+    page.unroute("**/api/tasks", _hold_first_task_post)
+
+    expect(page.locator("#composer")).to_have_value("Second message with ready file")
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    expect(page.locator("[data-attach-chip] b")).to_have_text(["second.txt"])
+
+    # GT-C9 (b): Now send 2nd message (carrying second.txt) while holding its POST response, AND stage third.txt
+    # whose upload is STILL IN FLIGHT ("uploading") when 2nd POST completes -> second.txt is removed, third.txt stays!
+    held_post_2 = []
+    second_sent_payloads: list[dict] = []
+
+    def _hold_second_task_post(route):
+        if route.request.method != "POST" or held_post_2:
+            route.fallback()
+            return
+        second_sent_payloads.append(route.request.post_data_json)
+        held_post_2.append(route)
+
+    held_upload_3 = []
+
+    def _hold_third_upload(route):
+        if held_upload_3:
+            route.fallback()
+            return
+        held_upload_3.append(route)
+
+    page.route("**/api/tasks", _hold_second_task_post)
+    page.route("**/api/uploads*third.txt*", _hold_third_upload)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")):
+        page.locator("#send").click()
+    assert len(held_post_2) == 1
+    assert len(second_sent_payloads[0].get("attachment_ids") or []) == 1
+
+    page.locator("#composer").fill("Third message with uploading file")
+    page.locator("#composer-file-input").set_input_files([str(third_txt)])
+    expect(page.locator('[data-attach-chip][data-status="uploading"]')).to_have_count(1)
+    assert len(held_upload_3) == 1
+
+    r2 = held_post_2.pop()
+    r2.fulfill(response=r2.fetch())
+    expect(page.locator(".timeline .task-card")).to_have_count(2)
+    page.unroute("**/api/tasks", _hold_second_task_post)
+
+    # Confirm second.txt was removed while third.txt remained uploading, then finishes to ready and sends!
+    expect(page.locator("#composer")).to_have_value("Third message with uploading file")
+    expect(page.locator("[data-attach-chip] b")).to_have_text(["third.txt"])
+    u3 = held_upload_3.pop()
+    u3.continue_()
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(1)
+    page.unroute("**/api/uploads*third.txt*", _hold_third_upload)
+
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as third_req:
+        page.locator("#send").click()
+    third_payload = third_req.value.post_data_json
+    assert len(third_payload.get("attachment_ids") or []) == 1
+    assert third_payload["attachment_ids"] != second_sent_payloads[0]["attachment_ids"]
+    expect(page.locator(".timeline .task-card")).to_have_count(3)
+
+    # GT-C10: Agent with default reasoning_effort="low" -> select "high", lost response -> reload preserves "high" & request_id!
+    effort_agent = store.save_agent(
+        owner,
+        {
+            "name": "Reasoning Specialist",
+            "instructions": "Think carefully.",
+            "reasoning_enabled": True,
+            "reasoning_effort": "low",
+        },
+    )
+    baseline_task_count = len(store.tasks(owner))
+
+    # (1) With PNG + PDF attachments:
+    page.goto("/#start/" + effort_agent["id"])
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
+    page.locator("#turn-reasoning-effort").select_option("high")
+    page.locator("#composer").fill("Analyze with high reasoning and attachments")
+    page.locator("#composer-file-input").set_input_files([str(png_file), str(pdf_file)])
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(2)
+
+    finish_effort_att_drop = _fault_next_post(page, "**/api/tasks", forward_to_server=True)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_att_1:
+        page.locator("#send").click()
+    eff_att_payload = eff_att_1.value.post_data_json
+    assert eff_att_payload["reasoning_effort"] == "high"
+    assert len(eff_att_payload["attachment_ids"]) == 2
+    expect(page.locator("#notice")).to_be_visible()
+    finish_effort_att_drop()
+    assert len(store.tasks(owner)) == baseline_task_count + 1
+
+    page.reload()
+    expect(page.locator("#composer")).to_have_value("Analyze with high reasoning and attachments")
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("high")
+    expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(2)
+
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_att_retry:
+        page.locator("#send").click()
+    assert eff_att_retry.value.post_data_json == eff_att_payload
+    expect(page).to_have_url(re.compile(r".*#thread/.*"))
+    assert len(store.tasks(owner)) == baseline_task_count + 1
+
+    # (2) Without attachments (server received, response dropped -> reload & retry creates only ONE task):
+    page.goto("/#start/" + effort_agent["id"])
+    page.reload()
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
+    page.locator("#turn-reasoning-effort").select_option("high")
+    page.locator("#composer").fill("Plain high reasoning prompt")
+
+    finish_effort_plain_drop = _fault_next_post(page, "**/api/tasks", forward_to_server=True)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_plain_1:
+        page.locator("#send").click()
+    eff_plain_payload = eff_plain_1.value.post_data_json
+    assert eff_plain_payload["reasoning_effort"] == "high"
+    expect(page.locator("#notice")).to_be_visible()
+    finish_effort_plain_drop()
+    assert len(store.tasks(owner)) == baseline_task_count + 2
+
+    page.reload()
+    expect(page.locator("#composer")).to_have_value("Plain high reasoning prompt")
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("high")
+
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_plain_retry:
+        page.locator("#send").click()
+    assert eff_plain_retry.value.post_data_json == eff_plain_payload
+    expect(page).to_have_url(re.compile(r".*#thread/.*"))
+    assert len(store.tasks(owner)) == baseline_task_count + 2
+
+    # (3) Manual reasoning_effort change after reload generates a fresh request_id with the new effort:
+    page.goto("/#start/" + effort_agent["id"])
+    page.reload()
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
+    page.locator("#turn-reasoning-effort").select_option("high")
+    page.locator("#composer").fill("Manual effort override after reload")
+
+    finish_effort_manual_abort = _fault_next_post(page, "**/api/tasks", forward_to_server=False)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_manual_1:
+        page.locator("#send").click()
+    eff_manual_first = eff_manual_1.value.post_data_json
+    assert eff_manual_first["reasoning_effort"] == "high"
+    expect(page.locator("#notice")).to_be_visible()
+    finish_effort_manual_abort()
+
+    page.reload()
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("high")
+    page.locator("#turn-reasoning-effort").select_option("max")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as eff_manual_2:
+        page.locator("#send").click()
+    eff_manual_second = eff_manual_2.value.post_data_json
+    assert eff_manual_second["reasoning_effort"] == "max"
+    assert eff_manual_second["request_id"] != eff_manual_first["request_id"]
+    expect(page).to_have_url(re.compile(r".*#thread/.*"))
+    assert len(store.tasks(owner)) == baseline_task_count + 3
+
+

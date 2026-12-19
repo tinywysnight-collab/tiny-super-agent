@@ -73,16 +73,43 @@ def test_accepted_interrupt_survives_restart_and_includes_only_new_inputs(worksp
         task["id"], thread, "general", 1,
     )
     assert answer["checkpoint_ref"] == checkpoint and answer["interrupt_id"] == "city"
+    # Cross-author supplement ("Use Celsius" by owner) stays queued rather than merging into guest's answer run
     assert [(row["text"], row["question_id"]) for row in answer["engine_inputs"]] == [
-        ("Use Celsius", None), ("Shanghai", question)
+        ("Shanghai", question)
     ]
     assert first["engine_inputs"][-1]["seq"] < answer["engine_inputs"][0]["seq"]
     restarted.enqueue(owner, "Give me tomorrow too", "more", thread=thread)
     completed = {"lease": answer["lease"], "checkpoint_id": "delivered"}
     restarted.finish(answer, "completed", "Shanghai weather", checkpoint_ref=completed)
+    # Owner's deferred "Use Celsius" and "Give me tomorrow too" execute in FIFO order under owner's authority
+    deferred = restarted.claim()
+    assert deferred["author"] == "owner"
+    assert deferred["checkpoint_ref"] == completed and deferred["interrupt_id"] is None
+    assert [row["text"] for row in deferred["engine_inputs"]] == ["Use Celsius"]
+    completed_2 = {"lease": deferred["lease"], "checkpoint_id": "delivered-2"}
+    restarted.finish(deferred, "completed", "Using Celsius", checkpoint_ref=completed_2)
     followup = restarted.claim()
-    assert followup["checkpoint_ref"] == completed and followup["interrupt_id"] is None
+    assert followup["checkpoint_ref"] == completed_2 and followup["interrupt_id"] is None
     assert [row["text"] for row in followup["engine_inputs"]] == ["Give me tomorrow too"]
+    restarted.finish(followup, "completed", "Tomorrow forecast", checkpoint_ref={"lease": followup["lease"], "checkpoint_id": "delivered-3"})
+
+    # Same-author queued supplement DOES merge into same-author answer run
+    same_task = restarted.enqueue(owner, "Book meeting", "same-init", agent="general")
+    same_first = restarted.claim()
+    restarted.enqueue(owner, "Morning preferred", "same-supp", thread=same_task["thread_id"])
+    restarted.finish(
+        same_first,
+        "waiting",
+        "Which day?",
+        checkpoint_ref={"lease": same_first["lease"], "checkpoint_id": "same-cp"},
+        interrupt_id="same-day",
+    )
+    same_qid = restarted.thread(owner, same_task["thread_id"])["question_id"]
+    restarted.enqueue(owner, "Friday", "same-ans", thread=same_task["thread_id"], question=same_qid)
+    same_ans = restarted.claim()
+    assert [(row["text"], row["question_id"]) for row in same_ans["engine_inputs"]] == [
+        ("Morning preferred", None), ("Friday", same_qid)
+    ]
     assert restarted.thread(owner, other["thread_id"])["status"] == "waiting"
     messages = restarted.thread(owner, thread)["messages"]
     assert [m["text"] for m in messages].count("Shanghai") == 1

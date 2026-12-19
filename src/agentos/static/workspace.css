@@ -2737,3 +2737,191 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
 .wd-replay-panel li + li {
   margin-top: 4px;
 }
+
+/* Grouped system/MCP/plugin tool rows, attachments, exports, progress notes & rename cards */
+.tool-option-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--color-line);
+  min-width: 0;
+}
+.tool-option-row:last-child {
+  border-bottom: none;
+}
+.tool-option-row > label.check {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.tool-option-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding-inline-start: 24px;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tool-source-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-line);
+  color: var(--color-info);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 100%;
+}
+.tool-option-desc {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.tool-dep-notice {
+  width: 100%;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.tool-dep-notice.is-warn {
+  color: #8a5300;
+  font-weight: 600;
+}
+.readonly-tool-group {
+  margin: 8px 0 14px;
+}
+.readonly-tool-group h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.readonly-tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+}
+.readonly-tool-list li {
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.readonly-tool-list li + li {
+  border-top: 1px solid var(--color-line);
+}
+.readonly-tool-list .tool-option-meta {
+  padding-inline-start: 0;
+  margin-top: 2px;
+}
+.model-media-fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+}
+.composer-attach-area {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.composer-sharing-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.attachment-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.attachment-chip[data-status="error"] {
+  border-color: var(--color-danger);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+.attachment-chip button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.message-attachments,
+.export-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.attachment-download,
+.export-card {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-primary-strong);
+  text-decoration: none;
+  font-size: 13px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.attachment-download:hover,
+.export-card:hover {
+  background: var(--color-surface-alt);
+}
+.attachment-download small,
+.export-card small {
+  color: var(--color-text-muted);
+}
+article.progress-note {
+  border-inline-start: 3px solid var(--color-brand-blue);
+  background: var(--color-surface-alt);
+}
+.progress-pill {
+  background: var(--color-blue-surface);
+  color: var(--color-info);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  margin-inline-start: 6px;
+}
+.rename-proposal-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--control-blue-stroke);
+  background: var(--color-surface-alt);
+}
+.rename-proposal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

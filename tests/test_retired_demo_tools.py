@@ -13,7 +13,11 @@ async def test_clean_workspace_has_no_demo_tools(pg_dsn):
     store.initialize()
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as client:
         login(client)
-        assert client.get("/api/tools").json()["tools"] == ["web_search"]
+        catalog = client.get("/api/tools").json()
+        assert catalog["tools"] == []
+        assert "web_search" in catalog["system_tools"]
+        assert "weather" not in catalog["system_tools"]
+        assert "github_readme" not in catalog["system_tools"]
         general, = client.get("/api/agents").json()
         assert general["name"] == "General Agent" and general["tools"] == []
         async with httpx.AsyncClient() as http:

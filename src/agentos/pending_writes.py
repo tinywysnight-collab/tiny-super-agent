@@ -123,6 +123,9 @@ def completed_write_signatures(store: Store, run: Row) -> tuple[set[tuple[str, s
     return hashed, unhashed_tools
 
 
+TERMINAL_WRITE_ERROR_KEY = "__agentos_terminal_write_error__"
+
+
 def check_existing_write(
     store: Store, run: Row, call_key: str
 ) -> tuple[bool, object | None]:
@@ -151,6 +154,43 @@ def check_existing_write(
         if time.time() >= lease_until:
             raise BusinessToolError("superseded")
         raise BusinessToolError("tool_outcome_unknown")
+
+
+def check_existing_write_across_rerun_chain(
+    store: Store,
+    run: Row,
+    tool_name: str,
+    call_id: str,
+    model_turn: str | None,
+    args: Row,
+) -> tuple[bool, object | None]:
+    """Check `pending_tool_writes` for the active run and, on checkpoint rerun, its ancestor `resumed_from_run` chain."""
+    primary_key, _ = write_keys(run, tool_name, call_id, model_turn, args)
+    found, res = check_existing_write(store, run, primary_key)
+    if found or not run.get("rerun_from_checkpoint") or not run.get("resumed_from_run"):
+        return found, res
+    with store.connection() as db:
+        ancestor_ids: list[str] = []
+        cur = str(run["resumed_from_run"])
+        seen_runs: set[str] = {str(run["id"])}
+        while cur and cur not in seen_runs and len(ancestor_ids) < 16:
+            seen_runs.add(cur)
+            ancestor_ids.append(cur)
+            parent_row = db.execute(
+                "SELECT resumed_from_run FROM runs WHERE id = %s AND task = %s",
+                (cur, run["task"]),
+            ).fetchone()
+            cur = (
+                str(parent_row["resumed_from_run"])
+                if parent_row and parent_row["resumed_from_run"]
+                else ""
+            )
+    for anc_id in ancestor_ids:
+        anc_key, _ = write_keys({"id": anc_id}, tool_name, call_id, model_turn, args)
+        anc_found, anc_res = check_existing_write(store, run, anc_key)
+        if anc_found:
+            return True, anc_res
+    return False, None
 
 
 def reserve_write(

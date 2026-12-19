@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from itertools import groupby
@@ -30,6 +30,14 @@ from .db import (
     run_with_db_retry,
 )
 from .execution_log import execution_log, record
+from .general_tools import (
+    SYSTEM_TOOL_DEFINITIONS,
+    SYSTEM_TOOL_NAMES,
+    is_platform_search_id,
+    normalize_version_tools,
+    sanitize_tool_diagnostic_args,
+    sanitize_tool_diagnostic_result,
+)
 from .metering import Usage, measure
 from .redaction import redact_text, redact_value
 from .telemetry import (
@@ -94,7 +102,7 @@ def parse_verify_directive(text: str) -> tuple[str, str | None]:
 
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
-                           v.version, v.instructions, v.tools, v.model,
+                           v.version, v.instructions, v.system_tools, v.tools, v.model,
                            (SELECT connection FROM version_model_connections m
                             WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
                            COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
@@ -217,7 +225,60 @@ def _table_exists_in_current_schema(db: TxConn, table_name: str) -> bool:
     )
 
 
+def _load_message_attachments_map(
+    db: TxConn,
+    task_id: str,
+) -> dict[int, list[dict[str, Any]]]:
+    if not _table_exists_in_current_schema(db, "thread_files"):
+        return {}
+    rows = db.execute(
+        """SELECT tf.id, tf.message_seq, tf.display_name, tf.mime_type, tf.suffix,
+                  tf.width, tf.height, tf.page_count, tf.size_bytes,
+                  COALESCE(r.attachment_ids, '[]'::jsonb) AS attachment_ids
+           FROM thread_files tf
+           LEFT JOIN runs r ON r.id = tf.run
+           WHERE tf.task = %s
+             AND tf.role = 'upload'
+             AND tf.message_seq IS NOT NULL
+           ORDER BY tf.message_seq, tf.created, tf.id""",
+        (task_id,),
+    ).fetchall()
+    by_seq_raw: dict[int, tuple[list[str], dict[str, dict[str, Any]]]] = {}
+    for row in rows:
+        mseq = int(row["message_seq"])
+        raw_order = row["attachment_ids"]
+        order_list = (
+            [str(x) for x in raw_order]
+            if isinstance(raw_order, list)
+            else [str(x) for x in json.loads(str(raw_order or "[]"))]
+        )
+        entry = {
+            "id": str(row["id"]),
+            "name": str(row["display_name"]),
+            "display_name": str(row["display_name"]),
+            "mime_type": str(row["mime_type"]),
+            "suffix": str(row["suffix"]),
+            "width": row["width"],
+            "height": row["height"],
+            "page_count": row["page_count"],
+            "size_bytes": int(row["size_bytes"]),
+        }
+        cur_order, cur_map = by_seq_raw.setdefault(mseq, (order_list, {}))
+        if not cur_order and order_list:
+            by_seq_raw[mseq] = (order_list, cur_map)
+        cur_map[entry["id"]] = entry
+
+    out: dict[int, list[dict[str, Any]]] = {}
+    for mseq, (order_list, item_map) in by_seq_raw.items():
+        ordered = [item_map[fid] for fid in order_list if fid in item_map]
+        seen = {item["id"] for item in ordered}
+        ordered.extend(v for k, v in item_map.items() if k not in seen)
+        out[mseq] = ordered
+    return out
+
+
 def model_history(db: TxConn, task: str, through_run: int) -> list[Row]:
+    att_by_seq = _load_message_attachments_map(db, task)
     rows = db.execute(
         """WITH scoped AS (
                SELECT id,
@@ -232,7 +293,7 @@ def model_history(db: TxConn, task: str, through_run: int) -> list[Row]:
                   NULL::text AS call_id, NULL::text AS model_turn
            FROM messages m
            JOIN scoped r ON m.run = r.id
-           WHERE m.role IN ('user', 'assistant')
+           WHERE m.role IN ('user', 'assistant') AND COALESCE(m.kind, 'message') != 'progress'
            UNION ALL
            SELECT r.turn, c.seq, 1, 'tool', NULL::text, c.result,
                   c.name, c.args, c.call_id, c.model_turn
@@ -247,7 +308,13 @@ def model_history(db: TxConn, task: str, through_run: int) -> list[Row]:
         rows, lambda r: (r["run_seq"], r["role"], r["model_turn"] or r["item_seq"])
     ):
         if role != "tool":
-            history.extend({"role": role, "text": row["text_val"]} for row in group)
+            for row in group:
+                item: Row = {"role": role, "text": row["text_val"]}
+                if role == "user":
+                    atts = att_by_seq.get(int(row["item_seq"]))
+                    if atts:
+                        item["attachments"] = atts
+                history.append(item)
             continue
         results = [
             {
@@ -278,6 +345,18 @@ class Store:
         self.db = Database(cfg.database, schema=cfg.schema)
         self._obs_fernet_key: bytes | None = None
         self.legacy_search_digest: str | None = None
+        self._legacy_search_checked: bool = False
+
+    def _resolve_legacy_search_digest(self, db: TxConn) -> str | None:
+        if self.legacy_search_digest is not None or self._legacy_search_checked:
+            return self.legacy_search_digest
+        if _table_exists_in_current_schema(db, "plugin_tools"):
+            legacy = db.execute(
+                "SELECT digest FROM plugin_tools WHERE id = %s", (WEB_SEARCH,)
+            ).fetchone()
+            self.legacy_search_digest = str(legacy["digest"]) if legacy else None
+            self._legacy_search_checked = True
+        return self.legacy_search_digest
 
     @property
     def web_search_id(self) -> str:
@@ -335,8 +414,15 @@ class Store:
             "worker_heartbeats",
             "trace_spans",
             "trace_payloads",
+            "mcp_server_resources",
+            "thread_files",
+            "tool_effects",
         )
         required_columns = (
+            ("versions", "system_tools"),
+            ("tasks", "title_revision"),
+            ("tasks", "attachments_mount_prefix"),
+            ("tasks", "generated_mount_prefix"),
             ("channel_threads", "github_state"),
             ("channel_threads", "github_updated_at"),
             ("channel_threads", "github_refresh_after"),
@@ -344,6 +430,16 @@ class Store:
             ("runs", "committed_lease"),
             ("runs", "queued_at"),
             ("runs", "watchdog_summary"),
+            ("runs", "attachment_ids"),
+            ("runs", "included_in_run"),
+            ("runs", "active_checkpoint_ref"),
+            ("runs", "sleep_seconds_reserved"),
+            ("runs", "resume_payload"),
+            ("messages", "kind"),
+            ("messages", "consumed_by_run"),
+            ("model_connection_revisions", "input_media"),
+            ("mcp_servers", "supports_resources"),
+            ("mcp_servers", "resource_identity_gen"),
             ("version_reasoning_policy", "watchdog_mode"),
             ("worker_heartbeats", "watchdog_mode"),
             ("model_cooldowns", "ws"),
@@ -372,7 +468,9 @@ class Store:
                        FROM information_schema.columns
                        WHERE table_schema = current_schema()
                          AND table_name IN (
-                             'runs', 'model_cooldowns', 'channel_threads',
+                             'versions', 'tasks', 'runs', 'messages',
+                             'model_connection_revisions', 'mcp_servers',
+                             'model_cooldowns', 'channel_threads',
                              'version_reasoning_policy', 'worker_heartbeats'
                          )"""
                 ).fetchall()
@@ -432,6 +530,7 @@ class Store:
             db.execute("SET LOCAL lock_timeout = '30s'")
             legacy = db.execute("SELECT digest FROM plugin_tools WHERE id = %s", (WEB_SEARCH,)).fetchone()
             self.legacy_search_digest = str(legacy["digest"]) if legacy else None
+            self._legacy_search_checked = True
             db.execute(
                 """UPDATE tool_calls
                    SET server_name = COALESCE(
@@ -535,11 +634,12 @@ class Store:
                    VALUES ('general', 'workspace', 'owner', 'General Agent')"""
             )
             db.execute(
-                """INSERT INTO versions (agent, version, name, instructions, tools, model)
-                   VALUES ('general', 1, %s, %s, %s, '')""",
+                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model)
+                   VALUES ('general', 1, %s, %s, %s, %s, '')""",
                 (
                     "General Agent",
                     "Help the user with their request.",
+                    jsonb(list(SYSTEM_TOOL_NAMES)),
                     jsonb(list(TOOL_NAMES)),
                 ),
             )
@@ -1143,15 +1243,29 @@ class Store:
         return {**user, "locale": locale}
 
     @staticmethod
-    def _format_agent(row: Row, effective_model: str | None = None) -> Row:
+    def _format_agent(
+        row: Row,
+        effective_model: str | None = None,
+        *,
+        legacy_search_digest: str | None = None,
+    ) -> Row:
         item = dict(row)
         limits = {
             "max_input_tokens": int(item.pop("max_input_tokens", DEFAULT_MAX_INPUT_TOKENS)),
             "max_model_calls": int(item.pop("max_model_calls", DEFAULT_MAX_MODEL_CALLS)),
             "max_run_seconds": int(item.pop("max_run_seconds", DEFAULT_MAX_RUN_SECONDS)),
         }
+        raw_sys = item.get("system_tools")
+        parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
+        raw_tools = (
+            json.loads(item["tools"]) if isinstance(item["tools"], str) else list(item["tools"])
+        )
+        norm_sys, norm_ext = normalize_version_tools(
+            parsed_sys, raw_tools, legacy_search_digest=legacy_search_digest
+        )
         result = item | {
-            "tools": json.loads(item["tools"]) if isinstance(item["tools"], str) else list(item["tools"]),
+            "system_tools": norm_sys,
+            "tools": norm_ext,
             "delegate_ids": (
                 json.loads(item["delegate_ids"])
                 if isinstance(item["delegate_ids"], str)
@@ -1177,13 +1291,16 @@ class Store:
         from .model_connections import resolve
 
         with self.connection() as db:
+            legacy_digest = self._resolve_legacy_search_digest(db)
             rows = db.execute(
                 CURRENT_AGENTS + " ORDER BY a.seq",
                 (user["ws"],),
             ).fetchall()
             return [
                 self._format_agent(
-                    r, resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"]
+                    r,
+                    resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
+                    legacy_search_digest=legacy_digest,
                 )
                 for r in rows
             ]
@@ -1191,9 +1308,10 @@ class Store:
     def _delegate_candidates(self, db: TxConn, run: Row) -> list[Row]:
         from .model_connections import binding, resolve
 
+        legacy_digest = self._resolve_legacy_search_digest(db)
         rows = db.execute(
             """SELECT a.id, v.agent, a.display_name AS name, tdv.subagent_name,
-                      v.version, v.instructions, v.tools, v.model,
+                      v.version, v.instructions, v.system_tools, v.tools, v.model,
                       (SELECT connection FROM version_model_connections m
                        WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
                       COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
@@ -1224,11 +1342,19 @@ class Store:
             bound = binding(db, run["id"], f"sub:{sub_id}") if run.get("id") else {}
             if not bound:
                 bound = resolve(db, run["ws"], self.cfg.default_model, sub_id)
+            raw_sys = row["system_tools"]
+            parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
             tools_val = row["tools"]
+            parsed_tools = list(tools_val) if isinstance(tools_val, list) else json.loads(str(tools_val))
+            norm_sys, norm_ext = normalize_version_tools(
+                parsed_sys, parsed_tools, legacy_search_digest=legacy_digest
+            )
             result.append(
                 dict(row)
                 | {
-                    "tools": list(tools_val) if isinstance(tools_val, list) else json.loads(str(tools_val)),
+                    "system_tools": norm_sys,
+                    "system_tools_raw": parsed_sys,
+                    "tools": norm_ext,
                     "model_binding": bound,
                 }
             )
@@ -1362,6 +1488,8 @@ class Store:
             )
             if current and "model" not in data:
                 data = data | {"model": current["model"]}
+            elif not current and "model" not in data:
+                data = data | {"model": ""}
             connection = data.get("model_connection")
             if current and "model_connection" not in data and current["model"] == data["model"]:
                 connection = current["model_connection"]
@@ -1445,18 +1573,70 @@ class Store:
                 ).fetchall()
                 if len(chosen) != len(skills):
                     raise Problem(422, "invalid_skill_selection")
-            data = data | {
-                "model_connection": connection,
-                "fallback_model_connection": fallback,
-                "api_compatibility": api_compat,
-                "reasoning_enabled": reasoning_enabled,
-                "reasoning_effort": reasoning_effort,
-                "watchdog_mode": watchdog_mode,
-                "harness_limits": limits,
-                "delegate_ids": delegates,
-                "skill_ids": skills,
-            }
-            available = {*TOOL_NAMES, self.web_search_id}
+            legacy_digest = self._resolve_legacy_search_digest(db)
+            current_norm_sys: list[str] = []
+            current_norm_ext: list[str] = []
+            if current is not None:
+                cur_raw_sys = current.get("system_tools")
+                cur_parsed_sys = json.loads(cur_raw_sys) if isinstance(cur_raw_sys, str) else cur_raw_sys
+                cur_raw_tools = (
+                    json.loads(current["tools"])
+                    if isinstance(current["tools"], str)
+                    else list(current["tools"])
+                )
+                current_norm_sys, current_norm_ext = normalize_version_tools(
+                    cur_parsed_sys, cur_raw_tools, legacy_search_digest=legacy_digest
+                )
+
+            sys_explicit = "system_tools" in data
+            tools_explicit = "tools" in data
+            if sys_explicit and (
+                not isinstance(data["system_tools"], list)
+                or any(not isinstance(x, str) for x in data["system_tools"])
+            ):
+                raise Problem(422, "invalid_input")
+            if tools_explicit and (
+                not isinstance(data["tools"], list)
+                or any(not isinstance(x, str) for x in data["tools"])
+            ):
+                raise Problem(422, "invalid_input")
+
+            if sys_explicit:
+                raw_sys_in = [str(x) for x in data["system_tools"]]
+                if len(set(raw_sys_in)) != len(raw_sys_in) or any(
+                    x not in SYSTEM_TOOL_DEFINITIONS for x in raw_sys_in
+                ):
+                    raise Problem(422, "invalid_tool")
+                chosen_sys_set = set(raw_sys_in)
+            elif current is not None:
+                chosen_sys_set = set(current_norm_sys)
+            else:
+                chosen_sys_set = set(SYSTEM_TOOL_NAMES)
+
+            if tools_explicit:
+                raw_tools_in = [str(x) for x in data["tools"]]
+                if len(set(raw_tools_in)) != len(raw_tools_in):
+                    raise Problem(422, "invalid_tool")
+                has_legacy_search_in_tools = any(
+                    is_platform_search_id(x, legacy_search_digest=legacy_digest)
+                    for x in raw_tools_in
+                )
+                if has_legacy_search_in_tools:
+                    if sys_explicit and "web_search" not in chosen_sys_set:
+                        raise Problem(422, "invalid_tool")
+                    chosen_sys_set.add("web_search")
+                chosen_ext_tools = [
+                    x
+                    for x in raw_tools_in
+                    if not is_platform_search_id(x, legacy_search_digest=legacy_digest)
+                ]
+            elif current is not None:
+                chosen_ext_tools = list(current_norm_ext)
+            else:
+                chosen_ext_tools = []
+
+            norm_sys = [name for name in SYSTEM_TOOL_NAMES if name in chosen_sys_set]
+            available = set(TOOL_NAMES)
             if user["ws"] == "workspace":
                 available.update(
                     str(row["id"])
@@ -1474,10 +1654,33 @@ class Store:
                     (user["ws"],),
                 )
             )
-            if any(tool not in available for tool in data["tools"]):
+            if _table_exists_in_current_schema(db, "mcp_server_resources"):
+                available.update(
+                    str(r["id"])
+                    for r in db.execute(
+                        """SELECT r.id
+                           FROM mcp_server_resources r
+                           JOIN mcp_servers s ON s.id = r.server
+                           WHERE r.active AND NOT s.deleted AND s.ws = %s""",
+                        (user["ws"],),
+                    )
+                )
+            if any(tool not in available for tool in chosen_ext_tools):
                 raise Problem(422, "invalid_tool")
+            data = data | {
+                "model_connection": connection,
+                "fallback_model_connection": fallback,
+                "api_compatibility": api_compat,
+                "reasoning_enabled": reasoning_enabled,
+                "reasoning_effort": reasoning_effort,
+                "watchdog_mode": watchdog_mode,
+                "harness_limits": limits,
+                "delegate_ids": delegates,
+                "skill_ids": skills,
+                "system_tools": norm_sys,
+                "tools": chosen_ext_tools,
+            }
             if current:
-                current_tools = list(current["tools"])
                 if data["name"] != current["name"]:
                     db.execute(
                         "UPDATE agents SET display_name = %s WHERE id = %s",
@@ -1493,7 +1696,8 @@ class Store:
                     and current["reasoning_effort"] == reasoning_effort
                     and current.get("watchdog_mode", "inherit") == watchdog_mode
                     and prior_limits == limits
-                    and set(current_tools) == set(data["tools"])
+                    and set(current_norm_sys) == set(norm_sys)
+                    and set(current_norm_ext) == set(chosen_ext_tools)
                     and set(previous_skills) == set(skills)
                     and set(previous) == set(delegates)
                 ):
@@ -1503,7 +1707,8 @@ class Store:
                         **data,
                         "id": agent_id,
                         "version": current["version"],
-                        "tools": current_tools,
+                        "system_tools": current_norm_sys,
+                        "tools": current_norm_ext,
                     }
                 version = int(current["version"]) + 1
             else:
@@ -1516,14 +1721,15 @@ class Store:
             assert agent_id is not None
             agent_catalog_changed(db, user["ws"])
             db.execute(
-                """INSERT INTO versions (agent, version, name, instructions, tools, model)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
                     data["name"],
                     data["instructions"],
-                    jsonb(list(data["tools"])),
+                    jsonb(norm_sys),
+                    jsonb(chosen_ext_tools),
                     data["model"],
                 ),
             )
@@ -1563,6 +1769,451 @@ class Store:
                 )
         return {**data, "id": agent_id, "version": version}
 
+    @staticmethod
+    def _run_bindings_signature(db: TxConn, run_id: str) -> tuple[tuple[str, int | None, str], ...]:
+        rows = db.execute(
+            "SELECT stage, revision, model FROM run_model_bindings WHERE run = %s ORDER BY stage",
+            (run_id,),
+        ).fetchall()
+        return tuple(
+            (
+                str(r["stage"]),
+                int(r["revision"]) if r["revision"] is not None else None,
+                str(r["model"]),
+            )
+            for r in rows
+        )
+
+    @staticmethod
+    def _merge_eligible_queued_prefix(
+        db: TxConn,
+        *,
+        task_id: str,
+        target_run_id: str,
+        author: str,
+        reasoning_effort: str | None,
+        event_meta: Mapping[str, Any],
+    ) -> list[str]:
+        target_sig = Store._run_bindings_signature(db, target_run_id)
+        candidates = db.execute(
+            """SELECT id, author, reasoning_effort
+               FROM runs
+               WHERE task = %s
+                 AND state = 'queued'
+                 AND question_id IS NULL
+                 AND resume_payload IS NULL
+                 AND id != %s
+               ORDER BY seq ASC
+               FOR UPDATE""",
+            (task_id, target_run_id),
+        ).fetchall()
+        merged_ids: list[str] = []
+        for cand in candidates:
+            cid = str(cand["id"])
+            if (
+                str(cand["author"]) != str(author)
+                or cand["reasoning_effort"] != reasoning_effort
+                or Store._run_bindings_signature(db, cid) != target_sig
+            ):
+                break
+            db.execute(
+                "UPDATE runs SET state = 'included', included_in_run = %s WHERE id = %s",
+                (target_run_id, cid),
+            )
+            record(db, cid, "included", dict(event_meta))
+            merged_ids.append(cid)
+        return merged_ids
+
+    def peek_eligible_live_supplements(self, run: Row) -> list[Row]:
+        """Return contiguous leading queued supplement messages matching `run`'s author and model bindings."""
+        with self.connection() as db:
+            locked = db.execute(
+                """SELECT state, lease, lease_until, author, reasoning_effort
+                   FROM runs WHERE id = %s""",
+                (run["id"],),
+            ).fetchone()
+            if (
+                locked is None
+                or locked["state"] != "running"
+                or locked["lease"] != run.get("lease")
+                or locked["lease_until"] is None
+                or float(locked["lease_until"]) <= time.time()
+            ):
+                return []
+            target_sig = self._run_bindings_signature(db, str(run["id"]))
+            queued = db.execute(
+                """SELECT id, author, reasoning_effort
+                   FROM runs
+                   WHERE task = %s
+                     AND state = 'queued'
+                     AND question_id IS NULL
+                     AND resume_payload IS NULL
+                     AND id != %s
+                   ORDER BY seq ASC""",
+                (run["task"], run["id"]),
+            ).fetchall()
+            eligible_run_ids: list[str] = []
+            for cand in queued:
+                cid = str(cand["id"])
+                if (
+                    str(cand["author"]) != str(locked["author"])
+                    or cand["reasoning_effort"] != locked["reasoning_effort"]
+                    or self._run_bindings_signature(db, cid) != target_sig
+                ):
+                    break
+                eligible_run_ids.append(cid)
+            if not eligible_run_ids:
+                return []
+            att_map = _load_message_attachments_map(db, str(run["task"]))
+            msgs = db.execute(
+                """SELECT m.seq, m.text, m.run
+                   FROM messages m
+                   JOIN runs r ON r.id = m.run
+                   WHERE m.task = %s
+                     AND m.role = 'user'
+                     AND m.consumed_by_run IS NULL
+                     AND m.run = ANY(%s)
+                   ORDER BY m.seq ASC""",
+                (run["task"], eligible_run_ids),
+            ).fetchall()
+            return [
+                {
+                    "seq": int(m["seq"]),
+                    "text": str(m["text"]),
+                    "run": str(m["run"]),
+                    "attachments": att_map.get(int(m["seq"]), []),
+                }
+                for m in msgs
+            ]
+
+    @staticmethod
+    def _inspect_sleep_queued_runs_on_conn(
+        db: TxConn,
+        run: Row,
+        *,
+        delivered_input_seqs: Collection[int] = (),
+        baseline_queued_seq: int | None = None,
+    ) -> tuple[bool, bool, int]:
+        """Return `(lease_valid, should_wake, next_baseline_queued_seq)` for `run`."""
+        locked = db.execute(
+            """SELECT seq, state, lease, lease_until, author, reasoning_effort
+               FROM runs WHERE id = %s""",
+            (run["id"],),
+        ).fetchone()
+        if (
+            locked is None
+            or locked["state"] != "running"
+            or locked["lease"] != run.get("lease")
+            or locked["lease_until"] is None
+            or float(locked["lease_until"]) <= time.time()
+        ):
+            return False, False, 0
+        delivered_set = {int(s) for s in delivered_input_seqs}
+        target_sig = Store._run_bindings_signature(db, str(run["id"]))
+        queued = db.execute(
+            """SELECT r.id, r.seq AS run_seq, r.author, r.reasoning_effort,
+                      m.seq AS msg_seq, m.consumed_by_run
+               FROM runs r
+               LEFT JOIN messages m ON m.run = r.id AND m.role = 'user'
+               WHERE r.task = %s
+                 AND r.state = 'queued'
+                 AND r.question_id IS NULL
+                 AND r.resume_payload IS NULL
+                 AND r.id != %s
+               ORDER BY r.seq ASC""",
+            (run["task"], run["id"]),
+        ).fetchall()
+        computed_baseline = int(locked["seq"])
+        should_wake = False
+        prefix_open = True
+        for cand in queued:
+            cid = str(cand["id"])
+            rseq = int(cand["run_seq"])
+            if prefix_open and (
+                str(cand["author"]) != str(locked["author"])
+                or cand["reasoning_effort"] != locked["reasoning_effort"]
+                or Store._run_bindings_signature(db, cid) != target_sig
+            ):
+                prefix_open = False
+            if prefix_open:
+                mseq = int(cand["msg_seq"]) if cand["msg_seq"] is not None else None
+                already_delivered = (
+                    cand["consumed_by_run"] is not None
+                    or (mseq is not None and mseq in delivered_set)
+                )
+                if already_delivered:
+                    computed_baseline = max(computed_baseline, rseq)
+                else:
+                    should_wake = True
+            else:
+                computed_baseline = max(computed_baseline, rseq)
+                if baseline_queued_seq is None or rseq > baseline_queued_seq:
+                    should_wake = True
+        return True, should_wake, computed_baseline
+
+    def check_sleep_wake_state(
+        self,
+        run: Row,
+        *,
+        delivered_input_seqs: Collection[int] = (),
+        baseline_queued_seq: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Return `(lease_valid, has_new_queued_message)` without holding locks across waits."""
+        with self.connection() as db:
+            lease_ok, wake_now, _ = self._inspect_sleep_queued_runs_on_conn(
+                db,
+                run,
+                delivered_input_seqs=delivered_input_seqs,
+                baseline_queued_seq=baseline_queued_seq,
+            )
+            return lease_ok, wake_now
+
+    def get_sleep_seconds_reserved(self, run_id: str) -> int:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT sleep_seconds_reserved FROM runs WHERE id = %s",
+                (run_id,),
+            ).fetchone()
+            return int(row["sleep_seconds_reserved"] or 0) if row is not None else 0
+
+    def check_rename_thread_eligibility(self, run: Row) -> dict[str, Any]:
+        with self.connection() as db:
+            t = db.execute(
+                """SELECT t.owner, COALESCE(t.title_revision, 0) AS title_revision,
+                          EXISTS(SELECT 1 FROM channel_threads ct WHERE ct.task = t.id) AS is_channel,
+                          EXISTS(SELECT 1 FROM delegated_tasks d WHERE d.child_task = t.id) AS is_child
+                   FROM tasks t
+                   WHERE t.id = %s""",
+                (run["task"],),
+            ).fetchone()
+            if t is None:
+                return {"eligible": False, "reason": "not_found"}
+            if bool(t["is_channel"]):
+                return {"eligible": False, "reason": "channel_thread_title_managed"}
+            if bool(t["is_child"]):
+                return {"eligible": False, "reason": "child_thread_rename_denied"}
+            if str(run.get("author") or "") != str(t["owner"]):
+                return {"eligible": False, "reason": "rename_not_authorized"}
+            return {
+                "eligible": True,
+                "owner": str(t["owner"]),
+                "title_revision": int(t["title_revision"]),
+            }
+
+    def confirm_thread_rename(
+        self,
+        user: Row,
+        thread: str,
+        question_id: str,
+        decision: str,
+        request_id: str,
+        *,
+        reasoning_effort: str | None = None,
+    ) -> Row:
+        from .model_connections import bind, resolve
+
+        if decision not in ("confirm", "cancel"):
+            raise Problem(422, "invalid_decision")
+        with self.connection(True) as db:
+            db.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext('agentos_request_id'), hashtext(%s || ':' || %s || ':' || %s))",
+                (str(user["ws"]), str(user["id"]), request_id),
+            )
+            old = db.execute(
+                """SELECT t.*, r.mode AS run_mode, r.input AS run_decision,
+                          r.question_id AS run_question_id,
+                          r.reasoning_effort AS run_reasoning_effort
+                   FROM runs r
+                   JOIN tasks t ON t.id = r.task
+                   WHERE r.ws = %s AND r.author = %s AND r.request_id = %s""",
+                (user["ws"], user["id"], request_id),
+            ).fetchone()
+            if old is not None:
+                if not self._can_access_task_row(
+                    db, user, str(old["id"]), str(old["ws"]), str(old["owner"])
+                ):
+                    raise Problem(404, "not_found")
+                if (
+                    old["run_mode"] != "rename_confirm"
+                    or old["thread_id"] != thread
+                    or old["run_question_id"] != question_id
+                    or old["run_decision"] != decision
+                    or old["run_reasoning_effort"] != reasoning_effort
+                ):
+                    raise Problem(409, "request_conflict")
+                res = dict(old)
+                for extra_k in (
+                    "run_mode",
+                    "run_decision",
+                    "run_question_id",
+                    "run_reasoning_effort",
+                ):
+                    res.pop(extra_k, None)
+                return res
+
+            task = one(
+                db,
+                """SELECT t.*,
+                          EXISTS(SELECT 1 FROM channel_threads ct WHERE ct.task = t.id) AS is_channel,
+                          EXISTS(SELECT 1 FROM delegated_tasks d WHERE d.child_task = t.id) AS is_child
+                   FROM tasks t
+                   WHERE t.thread_id = %s AND t.ws = %s
+                   FOR UPDATE OF t""",
+                (thread, user["ws"]),
+            )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+            is_ch = bool(task.pop("is_channel", False))
+            is_chd = bool(task.pop("is_child", False))
+            if is_ch or is_chd or str(task["owner"]) != str(user["id"]):
+                raise Problem(403, "owner_confirmation_required")
+
+            active_pending = self._active_pending_questions(db, str(task["id"]))
+            target_q = next(
+                (
+                    q
+                    for q in active_pending
+                    if q.get("question_id") == question_id and q.get("kind") == "rename_thread"
+                ),
+                None,
+            )
+            if target_q is None or not target_q.get("interrupt_id"):
+                raise Problem(409, "stale_question")
+
+            proposed = str(target_q.get("proposed_title") or "").strip()
+            cur_rev = int(task.get("title_revision") or 0)
+            resume_map: dict[str, Any] = {}
+            remaining_pending: list[Row] = []
+
+            if decision == "confirm":
+                q_rev = int(target_q.get("title_revision", cur_rev))
+                if q_rev != cur_rev or not proposed:
+                    raise Problem(409, "stale_question")
+                new_rev = cur_rev + 1
+                db.execute(
+                    "UPDATE tasks SET title = %s, title_revision = %s WHERE id = %s",
+                    (proposed, new_rev, task["id"]),
+                )
+                task["title"] = proposed
+                task["title_revision"] = new_rev
+                resume_map[str(target_q["interrupt_id"])] = {
+                    "confirmed": True,
+                    "title": proposed,
+                }
+                for sq in active_pending:
+                    if sq.get("question_id") == question_id:
+                        continue
+                    if sq.get("kind") == "rename_thread" and sq.get("interrupt_id"):
+                        resume_map[str(sq["interrupt_id"])] = {
+                            "confirmed": False,
+                            "reason": "superseded",
+                        }
+                    else:
+                        remaining_pending.append(sq)
+            else:
+                resume_map[str(target_q["interrupt_id"])] = {
+                    "confirmed": False,
+                    "reason": "declined",
+                }
+                remaining_pending = [
+                    sq for sq in active_pending if sq.get("question_id") != question_id
+                ]
+
+            rem_first_qid = (
+                str(remaining_pending[0]["question_id"]) if remaining_pending else None
+            )
+            rem_first_opts = (
+                list(remaining_pending[0].get("options") or [])
+                if remaining_pending and remaining_pending[0].get("options")
+                else None
+            )
+            db.execute(
+                """UPDATE thread_checkpoints
+                   SET pending_questions = %s,
+                       question_id = %s,
+                       question_options = %s
+                   WHERE task = %s""",
+                (
+                    jsonb(remaining_pending) if remaining_pending else None,
+                    rem_first_qid,
+                    jsonb(rem_first_opts) if rem_first_opts else None,
+                    task["id"],
+                ),
+            )
+
+            run_id = uid()
+            queued_now = time.time()
+            prior_rubric = db.execute(
+                """SELECT rubric, has_rubric
+                   FROM runs
+                   WHERE task = %s AND has_rubric = TRUE
+                   ORDER BY seq DESC LIMIT 1""",
+                (task["id"],),
+            ).fetchone()
+            run_rubric = prior_rubric["rubric"] if (prior_rubric and prior_rubric["has_rubric"]) else None
+            has_run_rubric = bool(prior_rubric and prior_rubric["has_rubric"])
+
+            db.execute(
+                """INSERT INTO runs (
+                       id, task, ws, author, request_id, input, state, reasoning_effort, mode,
+                       question_id, answered_interrupt_id, rubric, has_rubric, requests_logged,
+                       trace_id, queued_at, resume_payload
+                   ) VALUES (
+                       %s, %s, %s, %s, %s, %s, 'queued', %s, 'rename_confirm',
+                       %s, %s, %s, %s, TRUE, %s, %s, %s
+                   )""",
+                (
+                    run_id,
+                    task["id"],
+                    user["ws"],
+                    user["id"],
+                    request_id,
+                    decision,
+                    reasoning_effort,
+                    question_id,
+                    str(target_q["interrupt_id"]),
+                    run_rubric,
+                    has_run_rubric,
+                    run_trace_id(run_id),
+                    queued_now,
+                    jsonb(resume_map),
+                ),
+            )
+            setting = resolve(db, user["ws"], self.cfg.default_model, task["agent_id"])
+            bind(db, run_id, "agent", setting, agent=task["agent_id"])
+            self._bind_delegate_models(db, run_id, user["ws"], task["id"])
+            if not remaining_pending:
+                self._merge_eligible_queued_prefix(
+                    db,
+                    task_id=str(task["id"]),
+                    target_run_id=run_id,
+                    author=str(user["id"]),
+                    reasoning_effort=reasoning_effort,
+                    event_meta={"answer_run": run_id, "question_id": question_id},
+                )
+            if task["status"] != "running":
+                task["status"] = "queued"
+            task["question_id"] = None
+            db.execute(
+                "UPDATE tasks SET question_id = NULL, status = %s WHERE id = %s",
+                (task["status"], task["id"]),
+            )
+            record(
+                db,
+                run_id,
+                "queued",
+                {
+                    "mode": "rename_confirm",
+                    "question_id": question_id,
+                    "decision": decision,
+                    **({"title": proposed} if decision == "confirm" else {}),
+                },
+            )
+            return task
+
     def enqueue(
         self,
         user: Row,
@@ -1575,8 +2226,14 @@ class Store:
         transaction: TxConn | None = None,
         consent: bool = False,
         reasoning_effort: str | None = None,
+        attachment_ids: Sequence[str] | None = None,
     ) -> Row:
         from .model_connections import bind, resolve
+        from .thread_files import MAX_ATTACHMENTS_PER_MESSAGE, bind_staged_attachments_locked
+
+        att_ids = [str(x) for x in (attachment_ids or ())]
+        if consent and att_ids:
+            raise Problem(422, "attachments_not_allowed")
 
         explicit_new_task = not thread
         rubric: str | None = None
@@ -1591,7 +2248,8 @@ class Store:
             old = db.execute(
                 """SELECT t.*, r.input, r.mode AS run_mode, r.reasoning_effort AS run_reasoning_effort,
                           r.rubric AS run_rubric, r.has_rubric AS has_run_rubric,
-                          r.question_id AS run_question_id
+                          r.question_id AS run_question_id,
+                          COALESCE(r.attachment_ids, '[]'::jsonb) AS run_attachment_ids
                    FROM runs r
                    JOIN tasks t ON t.id = r.task
                    WHERE r.ws = %s AND r.author = %s AND r.request_id = %s""",
@@ -1607,9 +2265,16 @@ class Store:
                     if old["has_run_rubric"]
                     else (old["rubric"] if explicit_new_task else None)
                 )
+                raw_old_atts = old["run_attachment_ids"]
+                old_atts = (
+                    [str(x) for x in raw_old_atts]
+                    if isinstance(raw_old_atts, list)
+                    else [str(x) for x in json.loads(str(raw_old_atts or "[]"))]
+                )
                 if (
                     old["run_mode"] != "normal"
                     or old["input"] != text
+                    or old_atts != att_ids
                     or (explicit_new_task and old_rubric != rubric)
                     or old["run_reasoning_effort"] != reasoning_effort
                     or old["run_question_id"] != question
@@ -1625,9 +2290,15 @@ class Store:
                     "run_rubric",
                     "has_run_rubric",
                     "run_question_id",
+                    "run_attachment_ids",
                 ):
                     result.pop(extra, None)
                 return result
+
+            if len(att_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
+                raise Problem(422, "too_many_attachments")
+            if len(set(att_ids)) != len(att_ids):
+                raise Problem(422, "duplicate_attachment_id")
 
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
@@ -1667,11 +2338,28 @@ class Store:
                     ).fetchone()
                     if wait and (not consent or wait["member"] != user["id"]):
                         raise Problem(403, "personal_authorization_required")
-                    active_pending = (
-                        self._active_pending_questions(db, str(task["id"]))
-                        if task["question_id"] is not None
-                        else []
-                    )
+                    already_answered = db.execute(
+                        "SELECT 1 FROM runs WHERE task = %s AND question_id = %s LIMIT 1",
+                        (task["id"], question),
+                    ).fetchone()
+                    if already_answered is not None:
+                        raise Problem(409, "stale_question")
+                    if task["question_id"] is not None:
+                        active_pending = self._active_pending_questions(db, str(task["id"]))
+                    else:
+                        cp_open = db.execute(
+                            """SELECT pending_questions
+                               FROM thread_checkpoints
+                               WHERE task = %s
+                                 AND interrupt_id IS NOT NULL
+                                 AND pending_questions IS NOT NULL""",
+                            (task["id"],),
+                        ).fetchone()
+                        active_pending = (
+                            [dict(x) for x in cp_open["pending_questions"]]
+                            if cp_open is not None and isinstance(cp_open["pending_questions"], list)
+                            else []
+                        )
                     valid_qids = {
                         str(q["question_id"])
                         for q in active_pending
@@ -1681,13 +2369,16 @@ class Store:
                         valid_qids.add(str(task["question_id"]))
                     if question not in valid_qids:
                         raise Problem(409, "stale_question")
-                    answered_interrupt_id = next(
-                        (
-                            str(q["interrupt_id"])
-                            for q in active_pending
-                            if q.get("question_id") == question and q.get("interrupt_id")
-                        ),
+                    matched_pq = next(
+                        (q for q in active_pending if q.get("question_id") == question),
                         None,
+                    )
+                    if matched_pq is not None and matched_pq.get("kind") == "rename_thread":
+                        raise Problem(409, "rename_confirmation_required")
+                    answered_interrupt_id = (
+                        str(matched_pq["interrupt_id"])
+                        if matched_pq is not None and matched_pq.get("interrupt_id")
+                        else None
                     )
                     if answered_interrupt_id is None:
                         tc_row = db.execute(
@@ -1706,17 +2397,6 @@ class Store:
                     if prior_rubric is not None and prior_rubric["has_rubric"]:
                         run_rubric = prior_rubric["rubric"]
                         has_run_rubric = True
-                    included = db.execute(
-                        "UPDATE runs SET state = 'included' WHERE task = %s AND state = 'queued' RETURNING id",
-                        (task["id"],),
-                    ).fetchall()
-                    for item in included:
-                        record(
-                            db,
-                            str(item["id"]),
-                            "included",
-                            {"answer_run": run, "question_id": question},
-                        )
                 elif task["question_id"] is not None:
                     raise Problem(409, "stale_question")
                 if task["status"] != "running":
@@ -1804,8 +2484,11 @@ class Store:
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort, mode,
                        question_id, answered_interrupt_id, rubric, has_rubric, requests_logged,
-                       trace_id, queued_at
-                   ) VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, 'normal', %s, %s, %s, %s, TRUE, %s, %s)""",
+                       trace_id, queued_at, attachment_ids
+                   ) VALUES (
+                       %s, %s, %s, %s, %s, %s, 'queued', %s, 'normal',
+                       %s, %s, %s, %s, TRUE, %s, %s, %s
+                   )""",
                 (
                     run,
                     task["id"],
@@ -1820,12 +2503,27 @@ class Store:
                     has_run_rubric,
                     run_trace_id(run),
                     queued_now,
+                    jsonb(att_ids),
                 ),
             )
-            db.execute(
-                "INSERT INTO messages (task, run, role, text) VALUES (%s, %s, 'user', %s)",
+            msg_row = db.execute(
+                """INSERT INTO messages (task, run, role, text)
+                   VALUES (%s, %s, 'user', %s)
+                   RETURNING seq""",
                 (task["id"], run, text),
-            )
+            ).fetchone()
+            assert msg_row is not None
+            if att_ids:
+                bind_staged_attachments_locked(
+                    db,
+                    ws=str(user["ws"]),
+                    author_id=str(user["id"]),
+                    task_id=str(task["id"]),
+                    run_id=run,
+                    message_seq=int(msg_row["seq"]),
+                    attachment_ids=att_ids,
+                    now=queued_now,
+                )
             stage = "router" if options else "agent"
             setting = resolve(
                 db, user["ws"], self.cfg.default_model, None if options else task["agent_id"]
@@ -1839,6 +2537,15 @@ class Store:
             )
             if not options:
                 self._bind_delegate_models(db, run, user["ws"], task["id"])
+            if question is not None:
+                self._merge_eligible_queued_prefix(
+                    db,
+                    task_id=str(task["id"]),
+                    target_run_id=run,
+                    author=str(user["id"]),
+                    reasoning_effort=reasoning_effort,
+                    event_meta={"answer_run": run, "question_id": question},
+                )
             if options and not thread:
                 db.execute(
                     "INSERT INTO pending_routes (run, task, candidates) VALUES (%s, %s, %s)",
@@ -2027,8 +2734,9 @@ class Store:
                 self.promote_next_deferred_channel_event(db)
                 row = db.execute(
                     """SELECT r.*, t.thread_id, t.model, t.owner, t.agent_id, t.version,
+                              t.title_revision, t.attachments_mount_prefix, t.generated_mount_prefix,
                               t.rubric AS task_rubric, t.question_id AS task_question_id,
-                              v.instructions, v.tools,
+                              v.instructions, v.system_tools, v.tools,
                               COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
                               COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(p.reasoning_effort, 'medium') AS default_reasoning_effort,
@@ -2044,11 +2752,65 @@ class Store:
                        LEFT JOIN version_reasoning_policy p ON p.agent = v.agent AND p.version = v.version
                        WHERE (r.state = 'queued' OR (r.state = 'running' AND r.lease_until < %s))
                          AND t.question_id IS NULL
-                         AND NOT EXISTS (
-                             SELECT 1 FROM runs prior
-                             WHERE prior.task = r.task
-                               AND prior.seq < r.seq
-                               AND prior.state IN ('queued', 'running')
+                         AND (
+                             (
+                                 EXISTS (
+                                     SELECT 1 FROM thread_checkpoints tc
+                                     WHERE tc.task = r.task AND tc.interrupt_id IS NOT NULL
+                                 )
+                                 AND EXISTS (
+                                     SELECT 1 FROM runs q_ans
+                                     WHERE q_ans.task = r.task
+                                       AND q_ans.state IN ('queued', 'running')
+                                       AND (
+                                           q_ans.question_id IS NOT NULL
+                                           OR q_ans.resume_payload IS NOT NULL
+                                       )
+                                 )
+                                 AND (
+                                     r.state = 'running'
+                                     OR r.question_id IS NOT NULL
+                                     OR r.resume_payload IS NOT NULL
+                                 )
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM runs prior
+                                     WHERE prior.task = r.task
+                                       AND prior.seq < r.seq
+                                       AND (
+                                           prior.state = 'running'
+                                           OR (
+                                               prior.state = 'queued'
+                                               AND (
+                                                   prior.question_id IS NOT NULL
+                                                   OR prior.resume_payload IS NOT NULL
+                                               )
+                                           )
+                                       )
+                                 )
+                             )
+                             OR (
+                                 (
+                                     NOT EXISTS (
+                                         SELECT 1 FROM thread_checkpoints tc
+                                         WHERE tc.task = r.task AND tc.interrupt_id IS NOT NULL
+                                     )
+                                     OR NOT EXISTS (
+                                         SELECT 1 FROM runs q_ans
+                                         WHERE q_ans.task = r.task
+                                           AND q_ans.state IN ('queued', 'running')
+                                           AND (
+                                               q_ans.question_id IS NOT NULL
+                                               OR q_ans.resume_payload IS NOT NULL
+                                           )
+                                     )
+                                 )
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM runs prior
+                                     WHERE prior.task = r.task
+                                       AND prior.seq < r.seq
+                                       AND prior.state IN ('queued', 'running')
+                                 )
+                             )
                          )
                        ORDER BY r.seq ASC
                        FOR UPDATE OF t, r SKIP LOCKED
@@ -2059,12 +2821,43 @@ class Store:
                     return ("empty", None)
                 if row["task_question_id"] is not None:
                     return ("retry", None)
-                prior_busy = db.execute(
-                    """SELECT 1 FROM runs
-                       WHERE task = %s AND seq < %s AND state IN ('queued', 'running')
-                       LIMIT 1""",
-                    (row["task"], row["seq"]),
-                ).fetchone()
+                has_open_cp_intr = (
+                    db.execute(
+                        "SELECT 1 FROM thread_checkpoints WHERE task = %s AND interrupt_id IS NOT NULL",
+                        (row["task"],),
+                    ).fetchone()
+                    is not None
+                    and db.execute(
+                        """SELECT 1 FROM runs
+                           WHERE task = %s
+                             AND state IN ('queued', 'running')
+                             AND (question_id IS NOT NULL OR resume_payload IS NOT NULL)
+                           LIMIT 1""",
+                        (row["task"],),
+                    ).fetchone()
+                    is not None
+                )
+                if has_open_cp_intr:
+                    prior_busy = db.execute(
+                        """SELECT 1 FROM runs
+                           WHERE task = %s AND seq < %s
+                             AND (
+                                 state = 'running'
+                                 OR (
+                                     state = 'queued'
+                                     AND (question_id IS NOT NULL OR resume_payload IS NOT NULL)
+                                 )
+                             )
+                           LIMIT 1""",
+                        (row["task"], row["seq"]),
+                    ).fetchone()
+                else:
+                    prior_busy = db.execute(
+                        """SELECT 1 FROM runs
+                           WHERE task = %s AND seq < %s AND state IN ('queued', 'running')
+                           LIMIT 1""",
+                        (row["task"], row["seq"]),
+                    ).fetchone()
                 if prior_busy is not None:
                     return ("retry", None)
                 if row["state"] == "running" and int(row["attempts"] or 0) >= 3:
@@ -2094,7 +2887,15 @@ class Store:
                     self._publish_outcome(db, dict(row), "failed", "run_attempts_exhausted")
                     self.promote_next_deferred_channel_event(db, str(row["task"]))
                     return ("retry", None)
-                return ("claimed", self._start(db, row, now))
+                return (
+                    "claimed",
+                    self._start(
+                        db,
+                        row,
+                        now,
+                        legacy_search_digest=self._resolve_legacy_search_digest(db),
+                    ),
+                )
 
         while True:
             outcome, claimed = run_with_db_retry(_claim_step)
@@ -2103,7 +2904,13 @@ class Store:
             return claimed
 
     @staticmethod
-    def _start(db: TxConn, row: Row, now: float) -> Row:
+    def _start(
+        db: TxConn,
+        row: Row,
+        now: float,
+        *,
+        legacy_search_digest: str | None = None,
+    ) -> Row:
         from .model_connections import binding
 
         prev_expired_lease = (
@@ -2221,15 +3028,39 @@ class Store:
                WHERE task = %s""",
             (row["task"],),
         ).fetchone()
+        active_interrupt = checkpoint["interrupt_id"] if checkpoint else None
+        att_map_for_inputs = _load_message_attachments_map(db, str(row["task"]))
         inputs = db.execute(
             """SELECT m.seq, m.text, r.question_id, r.answered_interrupt_id
                FROM runs r
                JOIN messages m ON m.run = r.id
-               WHERE r.task = %s AND r.seq <= %s AND m.role = 'user' AND m.seq > %s
+               WHERE r.task = %s
+                 AND m.role = 'user'
+                 AND m.consumed_by_run IS NULL
+                 AND (
+                     r.id = %s
+                     OR r.included_in_run = %s
+                     OR (
+                         r.seq < %s
+                         AND r.state IN ('included', 'failed')
+                         AND r.author = %s
+                         AND m.seq > %s
+                     )
+                 )
                ORDER BY m.seq""",
-            (row["task"], row["seq"], checkpoint["input_seq"] if checkpoint else 0),
+            (
+                row["task"],
+                row["id"],
+                row["id"],
+                row["seq"],
+                row["author"],
+                checkpoint["input_seq"] if checkpoint else 0,
+            ),
         ).fetchall()
-        active_interrupt = checkpoint["interrupt_id"] if checkpoint else None
+        enriched_inputs = [
+            dict(m) | {"attachments": att_map_for_inputs.get(int(m["seq"]), [])}
+            for m in inputs
+        ]
         pending_questions = (
             Store._active_pending_questions(db, str(row["task"]), active_interrupt)
             if active_interrupt
@@ -2260,6 +3091,12 @@ class Store:
             else None
         )
         rerun_from_checkpoint = False
+        takeover_active_checkpoint = False
+        if row["state"] == "running" and row["mode"] != "rerun" and isinstance(row.get("active_checkpoint_ref"), dict):
+            checkpoint_ref = dict(row["active_checkpoint_ref"])
+            active_interrupt = None
+            pending_questions = []
+            takeover_active_checkpoint = True
         if row["mode"] == "rerun":
             failed_row = (
                 db.execute(
@@ -2287,7 +3124,44 @@ class Store:
                WHERE question = %s AND member = %s AND task = %s AND %s = 'Connection declined'""",
             (answered_qid, row["author"], row["task"], row["input"]),
         ).fetchone()
+        legacy_digest = legacy_search_digest
+        if legacy_digest is None and _table_exists_in_current_schema(db, "plugin_tools"):
+            leg_row = db.execute(
+                "SELECT digest FROM plugin_tools WHERE id = %s", (WEB_SEARCH,)
+            ).fetchone()
+            legacy_digest = str(leg_row["digest"]) if leg_row else None
+        raw_sys = row.get("system_tools")
+        parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
         tools_raw = row["tools"]
+        parsed_tools = (
+            list(tools_raw) if isinstance(tools_raw, list) else json.loads(str(tools_raw))
+        )
+        norm_sys, norm_ext = normalize_version_tools(
+            parsed_sys, parsed_tools, legacy_search_digest=legacy_digest
+        )
+        normalized_candidates: list[Row] = []
+        if pending_route:
+            for cand in pending_route["candidates"]:
+                c_dict = dict(cand)
+                c_sys_raw = c_dict.get("system_tools")
+                c_sys_parsed = json.loads(c_sys_raw) if isinstance(c_sys_raw, str) else c_sys_raw
+                c_tools_raw = c_dict.get("tools", [])
+                c_tools_parsed = (
+                    list(c_tools_raw)
+                    if isinstance(c_tools_raw, list)
+                    else json.loads(str(c_tools_raw))
+                )
+                c_norm_sys, c_norm_ext = normalize_version_tools(
+                    c_sys_parsed, c_tools_parsed, legacy_search_digest=legacy_digest
+                )
+                normalized_candidates.append(
+                    c_dict
+                    | {
+                        "system_tools": c_norm_sys,
+                        "system_tools_raw": c_sys_parsed,
+                        "tools": c_norm_ext,
+                    }
+                )
         base_row = dict(row)
         base_row.pop("task_rubric", None)
         base_row.pop("task_question_id", None)
@@ -2301,20 +3175,21 @@ class Store:
                 "rubric": run_rubric,
                 "checkpoint_ref": checkpoint_ref,
                 "rerun_from_checkpoint": rerun_from_checkpoint,
+                "takeover_active_checkpoint": takeover_active_checkpoint,
                 "interrupt_id": active_interrupt,
                 "checkpoint_question_id": checkpoint["question_id"] if checkpoint else None,
                 "pending_questions": pending_questions,
                 "checkpoint_input_seq": checkpoint["input_seq"] if checkpoint else None,
-                "engine_inputs": [dict(m) for m in inputs],
-                "candidates": list(pending_route["candidates"]) if pending_route else [],
+                "engine_inputs": enriched_inputs,
+                "candidates": normalized_candidates,
                 "route_prompt": pending_route["input"] if pending_route else None,
                 "declined_mcp_server": str(decline["server"]) if decline else None,
                 "lease": lease,
                 "trace_id": trace_id,
                 "root_span_id": r_span_id,
-                "tools": list(tools_raw)
-                if isinstance(tools_raw, list)
-                else json.loads(str(tools_raw)),
+                "system_tools": norm_sys,
+                "system_tools_raw": parsed_sys,
+                "tools": norm_ext,
                 "history": history,
             }
         )
@@ -2380,10 +3255,16 @@ class Store:
                     run["task"],
                 ),
             )
+            legacy_digest = self._resolve_legacy_search_digest(db)
+            raw_sys = agent.get("system_tools_raw", agent.get("system_tools"))
+            parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
             tools_val = (
                 list(agent["tools"])
                 if isinstance(agent["tools"], list)
                 else json.loads(str(agent["tools"]))
+            )
+            norm_sys, norm_ext = normalize_version_tools(
+                parsed_sys, tools_val, legacy_search_digest=legacy_digest
             )
             record(
                 db,
@@ -2397,7 +3278,8 @@ class Store:
                         (agent["id"],),
                     )["display_name"],
                     "version": agent["version"],
-                    "tools": tools_val,
+                    "system_tools": norm_sys,
+                    "tools": norm_ext,
                 },
             )
             db.execute("DELETE FROM pending_routes WHERE task = %s", (run["task"],))
@@ -2407,6 +3289,9 @@ class Store:
                 binding(db, run["id"], "agent"),
                 agent_id=agent["id"],
                 version=agent["version"],
+                system_tools=norm_sys,
+                system_tools_raw=parsed_sys,
+                tools=norm_ext,
                 **(dict(policy) if policy else {}),
             )
             return True
@@ -2536,6 +3421,8 @@ class Store:
         failed_checkpoint_ref: Row | None = None,
         rubric_summary: Row | None = None,
         watchdog_summary: Mapping[str, Any] | None = None,
+        delivered_input_seqs: Collection[int] | None = None,
+        suppress_message: bool = False,
     ) -> None:
         clean_wd: dict[str, Any] | None = None
         if watchdog_summary is not None:
@@ -2565,6 +3452,7 @@ class Store:
                        SET state = %s,
                            error_code = %s,
                            failed_checkpoint_ref = %s,
+                           active_checkpoint_ref = NULL,
                            committed_lease = %s,
                            trace_id = COALESCE(trace_id, %s),
                            watchdog_summary = COALESCE(%s, watchdog_summary),
@@ -2800,12 +3688,99 @@ class Store:
                             (run["task"],),
                         )
 
+                eff_cp_input_seq = checkpoint_input_seq
+                if state in ("completed", "waiting"):
+                    delivered_set = (
+                        {int(s) for s in delivered_input_seqs}
+                        if delivered_input_seqs is not None
+                        else {int(item["seq"]) for item in run.get("engine_inputs", ())}
+                    )
+                    if delivered_set:
+                        target_sig = self._run_bindings_signature(db, str(run["id"]))
+                        queued_cands = db.execute(
+                            """SELECT r.id, r.author, r.reasoning_effort, m.seq AS msg_seq
+                               FROM runs r
+                               JOIN messages m ON m.run = r.id AND m.role = 'user'
+                               WHERE r.task = %s
+                                 AND r.state = 'queued'
+                                 AND r.question_id IS NULL
+                                 AND r.resume_payload IS NULL
+                                 AND r.id != %s
+                               ORDER BY r.seq ASC
+                               FOR UPDATE OF r""",
+                            (run["task"], run["id"]),
+                        ).fetchall()
+                        for qcand in queued_cands:
+                            qcid = str(qcand["id"])
+                            qmseq = int(qcand["msg_seq"])
+                            if (
+                                qmseq not in delivered_set
+                                or str(qcand["author"]) != str(run["author"])
+                                or qcand["reasoning_effort"] != run.get("reasoning_effort")
+                                or self._run_bindings_signature(db, qcid) != target_sig
+                            ):
+                                break
+                            db.execute(
+                                "UPDATE runs SET state = 'included', included_in_run = %s WHERE id = %s",
+                                (run["id"], qcid),
+                            )
+                            record(db, qcid, "included", {"active_run": str(run["id"])})
+                        db.execute(
+                            """UPDATE messages
+                               SET consumed_by_run = COALESCE(consumed_by_run, %s)
+                               WHERE task = %s AND role = 'user' AND seq = ANY(%s)""",
+                            (run["id"], run["task"], sorted(delivered_set)),
+                        )
+                    elif state == "completed":
+                        db.execute(
+                            """UPDATE messages
+                               SET consumed_by_run = COALESCE(consumed_by_run, %s)
+                               WHERE task = %s
+                                 AND role = 'user'
+                                 AND (
+                                     run = %s
+                                     OR run IN (
+                                         SELECT id FROM runs
+                                         WHERE task = %s AND included_in_run = %s
+                                     )
+                                 )""",
+                            (run["id"], run["task"], run["id"], run["task"], run["id"]),
+                        )
+
+                    unconsumed_row = db.execute(
+                        """SELECT MIN(m.seq) AS min_unconsumed
+                           FROM messages m
+                           JOIN runs r ON r.id = m.run
+                           WHERE m.task = %s
+                             AND m.role = 'user'
+                             AND m.consumed_by_run IS NULL
+                             AND r.state IN ('queued', 'running')""",
+                        (run["task"],),
+                    ).fetchone()
+                    if unconsumed_row is not None and unconsumed_row["min_unconsumed"] is not None:
+                        contig_max = db.execute(
+                            """SELECT COALESCE(MAX(seq), 0) AS max_seq
+                               FROM messages
+                               WHERE task = %s AND role = 'user' AND seq < %s""",
+                            (run["task"], int(unconsumed_row["min_unconsumed"])),
+                        ).fetchone()
+                        eff_cp_input_seq = int(contig_max["max_seq"]) if contig_max else 0
+                    elif eff_cp_input_seq is None:
+                        max_cons = db.execute(
+                            """SELECT MAX(seq) AS max_seq
+                               FROM messages
+                               WHERE task = %s AND role = 'user' AND consumed_by_run IS NOT NULL""",
+                            (run["task"],),
+                        ).fetchone()
+                        if max_cons is not None and max_cons["max_seq"] is not None:
+                            eff_cp_input_seq = int(max_cons["max_seq"])
+
                 if checkpoint_ref is not None:
                     self._save_checkpoint(
                         db,
                         run,
                         checkpoint_ref,
-                        checkpoint_input_seq,
+                        eff_cp_input_seq,
                         interrupt_id,
                         question_id=waiting_qid,
                         question_options=waiting_opts,
@@ -2818,7 +3793,7 @@ class Store:
                     ).fetchone()
                     if has_cp is None:
                         self._save_checkpoint(
-                            db, run, failed_checkpoint_ref, checkpoint_input_seq, None
+                            db, run, failed_checkpoint_ref, eff_cp_input_seq, None
                         )
 
                 draft_seq: int | None = None
@@ -2851,6 +3826,7 @@ class Store:
                     draft_seq=draft_seq,
                     rubric_summary=rubric_summary,
                     preallocated_question_id=waiting_qid,
+                    suppress_message=suppress_message,
                 )
                 if state == "waiting":
                     member = mcp_execution_member(run)
@@ -2954,9 +3930,10 @@ class Store:
             return True
         run_ref = db.execute(
             """SELECT 1 FROM runs
-               WHERE task = %s AND failed_checkpoint_ref->>'lease' = %s
+               WHERE task = %s
+                 AND (failed_checkpoint_ref->>'lease' = %s OR active_checkpoint_ref->>'lease' = %s)
                LIMIT 1""",
-            (task_id, lease_id),
+            (task_id, lease_id, lease_id),
         ).fetchone()
         return run_ref is not None
 
@@ -2996,6 +3973,7 @@ class Store:
         draft_seq: int | None = None,
         rubric_summary: Row | None = None,
         preallocated_question_id: str | None = None,
+        suppress_message: bool = False,
     ) -> Row:
         event: Row = {"error": text} if state == "failed" else {}
         if state == "failed":
@@ -3032,29 +4010,30 @@ class Store:
                     }
                 ]
         record(db, run["id"], state, event)
-        is_completed_unverified = bool(state == "completed" and event.get("unverified"))
-        msg_row = db.execute(
-            """INSERT INTO messages (task, run, role, text, unverified, rubric_result)
-               VALUES (%s, %s, 'assistant', %s, %s, %s)
-               RETURNING seq""",
-            (
-                run["task"],
-                run["id"],
-                text,
-                is_completed_unverified,
-                jsonb(event.get("rubric_result"))
-                if is_completed_unverified and event.get("rubric_result") is not None
-                else None,
-            ),
-        ).fetchone()
-        assert msg_row is not None
-        if is_completed_unverified:
-            db.execute(
-                """UPDATE run_events
-                   SET data = data || jsonb_build_object('unverified_message_seq', %s)
-                   WHERE run = %s AND kind = 'completed'""",
-                (msg_row["seq"], run["id"]),
-            )
+        if not suppress_message:
+            is_completed_unverified = bool(state == "completed" and event.get("unverified"))
+            msg_row = db.execute(
+                """INSERT INTO messages (task, run, role, text, unverified, rubric_result)
+                   VALUES (%s, %s, 'assistant', %s, %s, %s)
+                   RETURNING seq""",
+                (
+                    run["task"],
+                    run["id"],
+                    text,
+                    is_completed_unverified,
+                    jsonb(event.get("rubric_result"))
+                    if is_completed_unverified and event.get("rubric_result") is not None
+                    else None,
+                ),
+            ).fetchone()
+            assert msg_row is not None
+            if is_completed_unverified:
+                db.execute(
+                    """UPDATE run_events
+                       SET data = data || jsonb_build_object('unverified_message_seq', %s)
+                       WHERE run = %s AND kind = 'completed'""",
+                    (msg_row["seq"], run["id"]),
+                )
         pending = db.execute(
             "SELECT 1 FROM runs WHERE task = %s AND state = 'queued'",
             (run["task"],),
@@ -3637,6 +4616,160 @@ class Store:
             if time.time() >= lease_until:
                 raise _ExpiredRunLeaseError
 
+    def record_local_tool_effect(
+        self,
+        run: Row,
+        *,
+        effect_key: str,
+        tool_name: str,
+        scope: str,
+        model_turn: str | None,
+        call_id: str | None,
+        args: Row,
+        active_checkpoint_ref: Mapping[str, Any] | None,
+        mutate_fn: Callable[[TxConn], Mapping[str, Any]],
+        wake_at: float | None = None,
+        lookup_run_ids: Sequence[str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Execute a local DB tool effect once per `(run, effect_key)` under active lease, pairing `runs.active_checkpoint_ref` and a sanitized `tool_calls` receipt atomically."""
+        candidate_runs: list[str] = (
+            [str(r_id) for r_id in lookup_run_ids if r_id]
+            if lookup_run_ids is not None
+            else [
+                str(r_id)
+                for r_id in (run.get("id"), run.get("resumed_from_run"))
+                if r_id
+            ]
+        )
+
+        def _step() -> tuple[dict[str, Any], bool]:
+            try:
+                with self.connection(True) as db:
+                    accepted, lease_until = self._lock_and_check_lease(db, run)
+                    if not accepted or lease_until is None:
+                        raise Problem(409, "superseded")
+                    existing = db.execute(
+                        """SELECT result_json, wake_at
+                           FROM tool_effects
+                           WHERE run = ANY(%s) AND effect_key = %s
+                           ORDER BY (run = %s) DESC, created DESC
+                           LIMIT 1""",
+                        (candidate_runs, effect_key, str(run["id"])),
+                    ).fetchone()
+                    if existing is not None:
+                        if active_checkpoint_ref is not None:
+                            db.execute(
+                                """UPDATE runs
+                                   SET active_checkpoint_ref = %s
+                                   WHERE id = %s AND lease = %s AND state = 'running'""",
+                                (jsonb(dict(active_checkpoint_ref)), run["id"], run["lease"]),
+                            )
+                        if time.time() >= lease_until:
+                            raise _ExpiredRunLeaseError
+                        stored = dict(existing["result_json"])
+                        if existing["wake_at"] is not None and "_wake_at" not in stored:
+                            stored["_wake_at"] = float(existing["wake_at"])
+                        return stored, True
+
+                    raw_out = dict(mutate_fn(db))
+                    eff_wake: float | None = wake_at
+                    popped_wake = raw_out.pop("_wake_at", None)
+                    if eff_wake is None and isinstance(popped_wake, (int, float)):
+                        eff_wake = float(popped_wake)
+                    now = time.time()
+                    db.execute(
+                        """INSERT INTO tool_effects (
+                               run, effect_key, tool, scope, model_turn, call_id,
+                               result_json, wake_at, created
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (
+                            run["id"],
+                            effect_key,
+                            tool_name,
+                            scope,
+                            model_turn,
+                            call_id,
+                            jsonb(raw_out),
+                            eff_wake,
+                            now,
+                        ),
+                    )
+                    if active_checkpoint_ref is not None:
+                        db.execute(
+                            """UPDATE runs
+                               SET active_checkpoint_ref = %s
+                               WHERE id = %s AND lease = %s AND state = 'running'""",
+                            (jsonb(dict(active_checkpoint_ref)), run["id"], run["lease"]),
+                        )
+                    safe_args = sanitize_tool_diagnostic_args(tool_name, args, framework=True)
+                    safe_result = sanitize_tool_diagnostic_result(
+                        tool_name, raw_out, framework=True
+                    )
+                    if model_turn is not None and call_id is not None:
+                        inserted = db.execute(
+                            """INSERT INTO tool_calls (
+                                   run, name, args, result, status, model_turn, call_id,
+                                   framework, server_name, remote_name
+                               ) VALUES (%s, %s, %s, %s, 'completed', %s, %s, TRUE, NULL, NULL)
+                               ON CONFLICT (run, model_turn, call_id)
+                                   WHERE model_turn IS NOT NULL AND call_id IS NOT NULL
+                                   DO UPDATE SET
+                                       args = EXCLUDED.args,
+                                       result = EXCLUDED.result,
+                                       status = 'completed'
+                               RETURNING seq""",
+                            (
+                                run["id"],
+                                tool_name,
+                                jsonb(safe_args),
+                                jsonb(safe_result),
+                                model_turn,
+                                call_id,
+                            ),
+                        ).fetchone()
+                    else:
+                        inserted = db.execute(
+                            """INSERT INTO tool_calls (
+                                   run, name, args, result, status, model_turn, call_id,
+                                   framework, server_name, remote_name
+                               ) VALUES (%s, %s, %s, %s, 'completed', %s, %s, TRUE, NULL, NULL)
+                               RETURNING seq""",
+                            (
+                                run["id"],
+                                tool_name,
+                                jsonb(safe_args),
+                                jsonb(safe_result),
+                                model_turn,
+                                call_id,
+                            ),
+                        ).fetchone()
+                    assert inserted is not None
+                    event_payload: dict[str, Any] = {
+                        "name": tool_name,
+                        "status": "completed",
+                        "receipt": int(inserted["seq"]),
+                    }
+                    if call_id is not None:
+                        event_payload["id"] = call_id
+                    if model_turn is not None:
+                        event_payload["model_turn"] = model_turn
+                    record(
+                        db,
+                        str(run["id"]),
+                        "tool_result",
+                        event_payload,
+                    )
+                    if time.time() >= lease_until:
+                        raise _ExpiredRunLeaseError
+                    ret_out = dict(raw_out)
+                    if eff_wake is not None:
+                        ret_out["_wake_at"] = eff_wake
+                    return ret_out, False
+            except _ExpiredRunLeaseError as exc:
+                raise Problem(409, "superseded") from exc
+
+        return run_with_db_retry(_step)
+
     def tool_call(
         self,
         run: Row,
@@ -3650,6 +4783,8 @@ class Store:
         framework: bool = False,
         file_evidence: Row | None = None,
         reused_receipt: int | None = None,
+        server_name: str | None = None,
+        remote_name: str | None = None,
     ) -> bool:
         with self.connection(True) as db:
             # Every physical call is metered once. Only the current non-expired lease delivers evidence.
@@ -3766,9 +4901,13 @@ class Store:
                 accepted = False
                 evidence = {}
             receipt_status = status if accepted else "superseded"
-            srv_name, rem_name = self._tool_snapshot_names(
+            safe_args = sanitize_tool_diagnostic_args(name, args, framework=bool(framework))
+            safe_result = sanitize_tool_diagnostic_result(name, result, framework=bool(framework))
+            snap_srv, snap_rem = self._tool_snapshot_names(
                 db, receipt_run, name, framework=bool(framework)
             )
+            srv_name = server_name if server_name is not None else snap_srv
+            rem_name = remote_name if remote_name is not None else snap_rem
             if model_turn is not None and call_id is not None:
                 inserted = db.execute(
                     """INSERT INTO tool_calls (
@@ -3782,8 +4921,8 @@ class Store:
                     (
                         receipt_run,
                         name,
-                        jsonb(args | evidence),
-                        jsonb(result),
+                        jsonb(safe_args | evidence),
+                        jsonb(safe_result),
                         receipt_status,
                         model_turn,
                         call_id,
@@ -3805,8 +4944,8 @@ class Store:
                     (
                         receipt_run,
                         name,
-                        jsonb(args | evidence),
-                        jsonb(result),
+                        jsonb(safe_args | evidence),
+                        jsonb(safe_result),
                         receipt_status,
                         model_turn,
                         call_id,
@@ -3824,7 +4963,7 @@ class Store:
                 evidence = {}
                 db.execute(
                     "UPDATE tool_calls SET status = 'superseded', args = %s WHERE seq = %s",
-                    (jsonb(args), receipt_seq),
+                    (jsonb(safe_args), receipt_seq),
                 )
 
             record(
@@ -3840,7 +4979,7 @@ class Store:
                 accepted = False
                 db.execute(
                     "UPDATE tool_calls SET status = 'superseded', args = %s WHERE seq = %s",
-                    (jsonb(args), receipt_seq),
+                    (jsonb(safe_args), receipt_seq),
                 )
                 db.execute(
                     """UPDATE run_events
@@ -3904,7 +5043,10 @@ class Store:
                         JOIN users creator ON creator.id = tasks.owner
                         LEFT JOIN channel_threads ct ON ct.task = tasks.id
                         LEFT JOIN messages latest ON latest.seq = (
-                            SELECT MAX(seq) FROM messages WHERE task = tasks.id AND role = 'assistant'
+                            SELECT MAX(seq) FROM messages
+                            WHERE task = tasks.id
+                              AND role = 'assistant'
+                              AND COALESCE(kind, 'message') != 'progress'
                         )
                         LEFT JOIN runs reply ON reply.id = latest.run
                         WHERE tasks.ws = %s
@@ -3997,7 +5139,8 @@ class Store:
                     )
                 ]
             messages = db.execute(
-                """SELECT m.seq, m.role, m.text, m.run, m.created, m.time_source,
+                """SELECT m.seq, m.role, COALESCE(m.kind, 'message') AS kind,
+                          m.text, m.run, m.created, m.time_source,
                           m.unverified, m.failure_error, m.rubric_result,
                           r.state AS run_state, u.id AS author_id, u.username AS author_name
                    FROM messages m
@@ -4068,10 +5211,53 @@ class Store:
                     (t["id"],),
                 )
             ]
+            att_by_seq = _load_message_attachments_map(db, str(t["id"]))
+            exports_list: list[Row] = []
+            if _table_exists_in_current_schema(db, "thread_files"):
+                exp_rows = db.execute(
+                    """SELECT id, run, display_name, mime_type, suffix, width, height,
+                              page_count, size_bytes, digest, created
+                       FROM thread_files
+                       WHERE task = %s AND role = 'export'
+                       ORDER BY created, id""",
+                    (t["id"],),
+                ).fetchall()
+                for er in exp_rows:
+                    exports_list.append(
+                        {
+                            "id": str(er["id"]),
+                            "run": str(er["run"]) if er["run"] else None,
+                            "role": "export",
+                            "name": str(er["display_name"]),
+                            "display_name": str(er["display_name"]),
+                            "mime_type": str(er["mime_type"]),
+                            "suffix": str(er["suffix"]),
+                            "width": er["width"],
+                            "height": er["height"],
+                            "page_count": er["page_count"],
+                            "size_bytes": int(er["size_bytes"]),
+                            "digest": str(er["digest"]),
+                            "created": float(er["created"]),
+                            "download_path": f"/api/threads/{thread_id}/files/{er['id']}",
+                        }
+                    )
+
             own_usage = measure(db, task=t["id"]).model_dump()
             history: list[Row] = []
             for raw_m in messages:
                 msg_dict = dict(raw_m)
+                msg_atts = att_by_seq.get(int(msg_dict["seq"]), [])
+                if msg_atts:
+                    msg_dict["attachments"] = [
+                        att
+                        | {
+                            "role": "upload",
+                            "download_path": f"/api/threads/{thread_id}/files/{att['id']}",
+                        }
+                        for att in msg_atts
+                    ]
+                else:
+                    msg_dict["attachments"] = []
                 is_unv = bool(msg_dict.pop("unverified", False))
                 fail_err = msg_dict.pop("failure_error", None)
                 rub_res = msg_dict.pop("rubric_result", None)
@@ -4153,9 +5339,13 @@ class Store:
                        EXISTS(SELECT 1 FROM mcp_view_choices v WHERE v.member = %s AND v.thread = %s AND v.server = s.id) AS viewed
                    FROM versions v
                    CROSS JOIN LATERAL jsonb_array_elements_text(v.tools) AS granted(tool_id)
-                   JOIN mcp_tools tool ON tool.id = granted.tool_id
-                   JOIN mcp_servers s ON s.id = tool.server
-                   WHERE s.ws = %s AND NOT s.deleted AND tool.active AND s.auth IN ('bearer', 'oauth') AND (
+                   JOIN (
+                       SELECT id AS grant_id, server FROM mcp_tools WHERE active
+                       UNION ALL
+                       SELECT id AS grant_id, server FROM mcp_server_resources WHERE active
+                   ) granted_item ON granted_item.grant_id = granted.tool_id
+                   JOIN mcp_servers s ON s.id = granted_item.server
+                   WHERE s.ws = %s AND NOT s.deleted AND s.auth IN ('bearer', 'oauth') AND (
                        (v.agent = %s AND v.version = %s)
                        OR EXISTS (
                            SELECT 1 FROM version_delegates d
@@ -4240,6 +5430,7 @@ class Store:
                 "mcp_servers": mcp_servers,
                 "execution_log": execution_log(db, str(t["id"])),
                 "messages": history,
+                "exports": exports_list,
                 "calls": [dict(c) for c in calls],
                 "children": children,
                 "own_usage": own_usage,

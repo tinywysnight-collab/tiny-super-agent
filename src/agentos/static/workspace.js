@@ -1,8 +1,8 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=cae771a4e893";
-import { copy } from "./strings.js?v=8983c8f80b85";
+import { copy } from "./strings.js?v=dd44fc346831";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=796a1b2f8201";
-import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=55ab838a06a7";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=495991b7f8a9";
+import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
 import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=d4bdb648ec5d";
@@ -50,6 +50,137 @@ let pluginTimer;
 let pluginRequest = 0;
 let catalogDirty = false;
 let refreshingCatalog = false;
+const composerAttachments = new Map();
+const renameSubmissions = new Map();
+let nextLocalAttachSeq = 0;
+let composerSessionEpoch = 0;
+
+function clearStagedComposerAttachments() {
+  composerSessionEpoch++;
+  for (const items of composerAttachments.values()) {
+    for (const item of items) item.file = null;
+  }
+  composerAttachments.clear();
+  renameSubmissions.clear();
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, "") + " KB";
+  return (n / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, "") + " MB";
+}
+
+function getRouteAttachments(route = path()) {
+  if (!composerAttachments.has(route)) composerAttachments.set(route, []);
+  return composerAttachments.get(route);
+}
+
+function composerAttachmentsHtml(route = path()) {
+  const items = composerAttachments.get(route) || [];
+  const chips = items.map((item) => {
+    const statusText = item.status === "uploading"
+      ? t("attachUploading")
+      : item.status === "error"
+        ? errorText(item.errorCode || "invalid_input")
+        : formatBytes(item.size);
+    const retryBtn = item.status === "error" && item.file
+      ? '<button type="button" data-attach-retry="' + esc(item.localId) + '">' + icon("refresh") + esc(t("attachRetry")) + '</button>'
+      : '';
+    return '<span class="attachment-chip" data-attach-chip="' + esc(item.localId) + '" data-status="' + esc(item.status) + '">' +
+      icon("file") + '<b>' + esc(item.name) + '</b> <small>' + esc(statusText) + '</small>' +
+      retryBtn +
+      '<button type="button" data-attach-remove="' + esc(item.localId) + '" aria-label="' + esc(t("attachRemove") + " " + item.name) + '">' +
+      icon("close") + esc(t("attachRemove")) + '</button></span>';
+  }).join("");
+  return '<div class="composer-attach-area"><input type="file" id="composer-file-input" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>' +
+    '<p class="composer-sharing-note">' + esc(t("attachSharingNote")) + '</p>' +
+    '<div class="composer-attachments" id="composer-attachments">' + chips + '</div></div>';
+}
+
+function refreshComposerAttachmentsDom(route = path()) {
+  if (path() !== route) return;
+  const wrap = $("#compose .composer-attach-area");
+  if (wrap) wrap.outerHTML = composerAttachmentsHtml(route);
+  const sendBtn = $("#send");
+  if (sendBtn) {
+    const items = composerAttachments.get(route) || [];
+    sendBtn.disabled = items.some((it) => it.status === "uploading" || it.status === "error");
+  }
+}
+
+async function uploadSingleComposerItem(route, item) {
+  const sessionEpoch = composerSessionEpoch;
+  const sessionUserId = user?.id;
+  item.status = "uploading";
+  item.errorCode = null;
+  refreshComposerAttachmentsDom(route);
+  try {
+    const res = await api("uploads?name=" + encodeURIComponent(item.name), "POST", item.file);
+    if (composerSessionEpoch !== sessionEpoch || !user || user.id !== sessionUserId) {
+      item.file = null;
+      return;
+    }
+    const list = composerAttachments.get(route) || [];
+    if (!list.includes(item)) {
+      if (res?.id) api("uploads/" + encodeURIComponent(res.id), "DELETE").catch(() => {});
+      return;
+    }
+    item.uploadId = res.id;
+    item.size = res.size_bytes ?? item.size;
+    item.status = "ready";
+  } catch (err) {
+    if (composerSessionEpoch !== sessionEpoch || !user || user.id !== sessionUserId) {
+      item.file = null;
+      return;
+    }
+    item.status = "error";
+    item.errorCode = err.message || "invalid_input";
+  }
+  refreshComposerAttachmentsDom(route);
+}
+
+async function stageComposerFiles(route, fileList) {
+  if (!fileList?.length) return;
+  const list = getRouteAttachments(route);
+  for (const file of Array.from(fileList)) {
+    if (list.length >= 2) {
+      report(Error("attachment_limit_exceeded"));
+      break;
+    }
+    const item = {
+      localId: "att-" + (++nextLocalAttachSeq),
+      file,
+      name: file.name,
+      size: file.size,
+      status: "uploading",
+      uploadId: null,
+      errorCode: null,
+    };
+    list.push(item);
+    uploadSingleComposerItem(route, item);
+  }
+  refreshComposerAttachmentsDom(route);
+}
+
+async function removeComposerAttachment(route, localId) {
+  const list = composerAttachments.get(route);
+  if (!list) return;
+  const idx = list.findIndex((x) => x.localId === localId);
+  if (idx < 0) return;
+  const [removed] = list.splice(idx, 1);
+  refreshComposerAttachmentsDom(route);
+  if (removed.uploadId) {
+    api("uploads/" + encodeURIComponent(removed.uploadId), "DELETE").catch(() => {});
+  }
+}
+
+async function retryComposerAttachment(route, localId) {
+  const list = composerAttachments.get(route);
+  const item = list?.find((x) => x.localId === localId);
+  if (!item || !item.file) return;
+  await uploadSingleComposerItem(route, item);
+}
 const iconPaths = {
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2",
   check: "m4 12 5 5L20 6",
@@ -133,6 +264,36 @@ function restoreSubmissions() {
   )) {
     submissions.set(route, submission);
     drafts.set(route, submission.body.text);
+    if (submission.body?.reasoning_effort) {
+      reasoningEfforts.set(route, String(submission.body.reasoning_effort));
+    }
+    if (Array.isArray(submission.attachments) && submission.attachments.length) {
+      composerAttachments.set(
+        route,
+        submission.attachments.map((att) => ({
+          localId: "att-" + (++nextLocalAttachSeq),
+          file: null,
+          name: String(att.name || att.uploadId || "attachment"),
+          size: Number(att.size || 0),
+          status: "ready",
+          uploadId: String(att.uploadId),
+          errorCode: null,
+        })),
+      );
+    } else if (Array.isArray(submission.body?.attachment_ids) && submission.body.attachment_ids.length) {
+      composerAttachments.set(
+        route,
+        submission.body.attachment_ids.map((id) => ({
+          localId: "att-" + (++nextLocalAttachSeq),
+          file: null,
+          name: String(id),
+          size: 0,
+          status: "ready",
+          uploadId: String(id),
+          errorCode: null,
+        })),
+      );
+    }
     if (submission.mention) {
       const mention = submission.mention;
       // Older saved submissions retained the ID and name but omitted the text offset.
@@ -150,6 +311,7 @@ function clearComposerSession() {
   reasoningEfforts.clear();
   rerunRequests.clear();
   mentions.clear();
+  clearStagedComposerAttachments();
 }
 let panelFilter = "all";
 function agentName(a) {
@@ -285,10 +447,45 @@ function watchdogWaitBanner(d, q, runId) {
       : '') +
     '</aside>';
 }
+function messageAttachmentsHtml(d, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return "";
+  return '<div class="message-attachments">' + attachments.map((att) =>
+    '<a class="attachment-download" data-attachment-download="' + esc(att.id) + '" href="/api/threads/' +
+    encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(att.id) + '" download="' + esc(att.display_name) + '">' +
+    icon("file") + '<span>' + esc(att.display_name) + '</span><small>' + esc(formatBytes(att.size_bytes)) + '</small></a>'
+  ).join("") + '</div>';
+}
+function renderThreadExports(d) {
+  if (!Array.isArray(d.exports) || !d.exports.length) return "";
+  return '<section class="thread-exports" id="thread-exports"><h2>' + esc(t("exportedFilesHeading")) + '</h2><div class="export-cards">' +
+    d.exports.map((exp) =>
+      '<a class="export-card" data-export-download="' + esc(exp.id) + '" href="/api/threads/' +
+      encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(exp.id) + '" download="' + esc(exp.display_name) + '">' +
+      icon("file") + '<strong>' + esc(exp.display_name) + '</strong><small>' +
+      esc(exp.mime_type + " · " + formatBytes(exp.size_bytes)) + '</small></a>'
+    ).join("") + '</div></section>';
+}
+function renderRenameProposals(d) {
+  const proposals = (d.pending_questions || []).filter(q => q.kind === "rename_thread" && q.question_id);
+  if (d.status !== "waiting" || !proposals.length) return "";
+  return proposals.map((q) => {
+    const isOwner = user && user.id === (q.owner || d.owner);
+    const promptText = t("renameProposalPrompt").replace("{title}", () => String(q.proposed_title || ""));
+    const controls = isOwner
+      ? '<div class="rename-proposal-actions">' +
+        '<button type="button" data-rename-decision="confirm" data-question-id="' + esc(q.question_id) + '">' + icon("check") + esc(t("confirmRename")) + '</button>' +
+        '<button type="button" data-rename-decision="cancel" data-question-id="' + esc(q.question_id) + '">' + icon("close") + esc(t("declineRename")) + '</button></div>'
+      : '<small class="rename-owner-note">' + esc(t("renameOwnerOnlyNote")) + '</small>';
+    return '<aside class="rename-proposal-card" data-rename-question="' + esc(q.question_id) + '">' +
+      '<div><span class="pill progress-pill">' + esc(t("renameProposalBadge")) + '</span> <strong>' + esc(promptText) + '</strong></div>' +
+      controls + '</aside>';
+  }).join("");
+}
 function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
-  const isErrorCode = assistant && !m.unverified && failedReasons.get(m.run) === m.text;
+  const isProgress = m.kind === "progress";
+  const isErrorCode = assistant && !isProgress && !m.unverified && failedReasons.get(m.run) === m.text;
   const text = isErrorCode ? errorText(m.text) : m.text;
   const authorStyle = m.author_agent_id ? " agent-authored" :
     m.role === "user" && m.author_id === user.id ? " from-me" : "";
@@ -301,9 +498,11 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
   const wdBanner = m === question && activePendingQ?.kind === "watchdog"
     ? watchdogWaitBanner(d, activePendingQ, m.run)
     : "";
-  return '<article class="' + esc(m.role) + authorStyle + (m.unverified ? " unverified-draft" : "") + '">' +
-    messageByline(assistant ? agentName(d) : m.author_name, "", "", m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
-    messageBody(text, "message-body-" + m.seq, assistant, m === d.messages.at(-1), assistant && !isErrorCode) +
+  const progressBadge = isProgress ? '<span class="pill progress-pill">' + esc(t("progressBadge")) + '</span>' : "";
+  return '<article class="' + esc(m.role) + authorStyle + (isProgress ? " progress-note" : "") + (m.unverified ? " unverified-draft" : "") + '">' +
+    messageByline(assistant ? agentName(d) : m.author_name, "", progressBadge, m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
+    messageBody(text, "message-body-" + m.seq, assistant && !isProgress, m === d.messages.at(-1), assistant && !isErrorCode) +
+    messageAttachmentsHtml(d, m.attachments) +
     unverifiedBanner + wdBanner +
     (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
@@ -486,11 +685,12 @@ function routerBody(a) {
     t("routerPrompt") +
     '">' +
     esc(drafts.get(path()) || "") +
-    '</textarea><div class="toolbar"><button type="button" id="mention" aria-label="' +
+    '</textarea>' + composerAttachmentsHtml(path()) + '<div class="toolbar"><button type="button" id="mention" aria-label="' +
     t("mentionAgent") +
     '">@ <span>' +
     t("agent") +
-    "</span></button>" +
+    '</span></button><button type="button" id="attach-file-btn" class="attach-btn">' +
+    icon("upload") + '<span>' + esc(t("attachFiles")) + '</span></button>' +
     reasoningPicker(activeComposerAgent()) +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
@@ -572,7 +772,7 @@ async function api(url, method = "GET", body) {
     r = await fetch("/api/" + url, {
       method,
       headers: {
-        "Content-Type": file ? "application/octet-stream" : "application/json",
+        "Content-Type": file ? (body.type || "application/octet-stream") : "application/json",
         "X-Workspace-Request": "1",
       },
       body: file ? body : body && JSON.stringify(body),
@@ -892,8 +1092,12 @@ function taskRows() {
   );
 }
 function sendButton() {
+  const items = composerAttachments.get(path()) || [];
+  const blocked = items.some((it) => it.status === "uploading" || it.status === "error");
   return (
-    '<button type="submit" id="send" aria-label="' +
+    '<button type="submit" id="send"' +
+    (blocked ? " disabled" : "") +
+    ' aria-label="' +
     t("send") +
     '" title="' +
     t("send") +
@@ -932,9 +1136,11 @@ function compose(key) {
     t(key) +
     '">' +
     esc(drafts.get(path()) || "") +
-    '</textarea><div class="toolbar"><small>' +
+    '</textarea>' + composerAttachmentsHtml(path()) + '<div class="toolbar"><small>' +
     t("sendHint") +
-    "</small>" + (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
+    '</small><button type="button" id="attach-file-btn" class="attach-btn">' +
+    icon("upload") + '<span>' + esc(t("attachFiles")) + '</span></button>' +
+    (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
     reasoningPicker(activeComposerAgent()) +
     sendButton() +
     "</div></form>"
@@ -997,7 +1203,7 @@ function pendingQuestionKey(threadId, questionId) {
   return "pending/" + threadId + "/" + questionId;
 }
 function pendingQuestionsCards(d) {
-  const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.question_id);
+  const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread" && q.question_id);
   if (d.status !== "waiting" || items.length <= 1) return "";
   const cards = items.map((q) => {
     const key = pendingQuestionKey(d.thread_id, q.question_id);
@@ -1355,27 +1561,169 @@ async function refreshPlugins() {
     if (current()) pluginTimer = setTimeout(refreshPlugins, 1000);
   }
 }
+function systemToolLabel(name) {
+  const dict = copy[locale] || copy.en;
+  return dict["sysTool_" + name] || t(name);
+}
+function systemToolDesc(name) {
+  const dict = copy[locale] || copy.en;
+  return dict["sysDesc_" + name] || (name === "web_search" ? t("webSearchDesc") : "");
+}
 function toolLabel(id) {
-  if (id === "builtin:web_search") return t("web_search");
-  return catalog.definitions?.find((tool) => tool.id === id)?.label || t(id);
+  if (id === "builtin:web_search") return systemToolLabel("web_search");
+  const def = catalog.definitions?.find((tool) => tool.id === id);
+  if (def?.kind === "mcp_resource") {
+    return t("mcpResourceLabel").replace("{server}", () => String(def.server_name || def.server));
+  }
+  if (def?.label) return def.label;
+  if ((copy[locale] || copy.en)["sysTool_" + id]) return systemToolLabel(id);
+  return t(id);
+}
+function domSafeId(prefix, raw) {
+  return prefix + "-" + String(raw).replace(/[^A-Za-z0-9_-]/g, "_");
+}
+function systemToolCheckbox(name, checked, activeSysSet) {
+  const sdef = catalog.system_definitions?.find((d) => d.id === name);
+  const desc = systemToolDesc(name) || t("missingToolDesc");
+  const source = sdef?.source || "System";
+  const deps = Array.isArray(sdef?.depends_on) ? sdef.depends_on : [];
+  const missingDeps = deps.filter((d) => !activeSysSet.has(d));
+  const descId = domSafeId("sys-tool-help", name);
+  let depHtml = "";
+  if (deps.length) {
+    const depNames = deps.map(systemToolLabel).join(", ");
+    const missingNames = missingDeps.map(systemToolLabel).join(", ");
+    depHtml = '<span class="tool-dep-notice' + (missingDeps.length ? ' is-warn' : '') + '" data-tool-deps="' + esc(deps.join(",")) + '">' +
+      esc(missingDeps.length
+        ? t("depDisabledWarn").replace("{deps}", () => missingNames)
+        : t("depRequires").replace("{deps}", () => depNames)) +
+      '</span>';
+  }
+  return '<div class="tool-option-row" data-system-tool-row="' + esc(name) + '">' +
+    '<label class="check" title="' + esc(desc) + '"><input type="checkbox" name="system_tools" value="' + esc(name) + '"' +
+    (checked ? " checked" : "") + ' aria-describedby="' + esc(descId) + '"><span>' + esc(systemToolLabel(name)) + '</span></label>' +
+    '<div class="tool-option-meta" id="' + esc(descId) + '"><span class="tool-source-badge">' + esc(source) + '</span>' +
+    '<span class="tool-option-desc">' + esc(desc) + '</span>' + depHtml + '</div></div>';
+}
+function syncSystemToolDependencyHints(form) {
+  if (!form) return;
+  const checkedSys = new Set(
+    Array.from(form.querySelectorAll('input[name="system_tools"]:checked'), (el) => el.value)
+  );
+  for (const noticeEl of form.querySelectorAll("[data-tool-deps]")) {
+    const deps = String(noticeEl.dataset.toolDeps || "").split(",").filter(Boolean);
+    if (!deps.length) continue;
+    const missing = deps.filter((d) => !checkedSys.has(d));
+    noticeEl.classList.toggle("is-warn", missing.length > 0);
+    noticeEl.textContent = missing.length
+      ? t("depDisabledWarn").replace("{deps}", () => missing.map(systemToolLabel).join(", "))
+      : t("depRequires").replace("{deps}", () => deps.map(systemToolLabel).join(", "));
+  }
 }
 function toolCheckbox(id, checked) {
   const definition = catalog.definitions?.find(tool => tool.id === id);
-  const description = definition?.description ||
-    (id === "web_search" || id === "builtin:web_search" ? t("webSearchDesc") : "");
-  return '<label class="check" title="' + esc(description) + '"><input type="checkbox" name="tools" value="' + esc(id) +
-    '"' + (checked ? " checked" : "") + ">" + esc(toolLabel(id)) + "</label>";
+  const isRes = definition?.kind === "mcp_resource";
+  const rawDesc = isRes
+    ? t("mcpResourceDesc").replace("{server}", () => String(definition.server_name || definition.server))
+    : (definition?.description || (id === "web_search" || id === "builtin:web_search" ? t("webSearchDesc") : ""));
+  const desc = String(rawDesc || "").trim() || t("missingToolDesc");
+  const sourceLabel = definition?.server_name
+    ? ("MCP · " + definition.server_name)
+    : (definition?.package ? ("Plugin · " + definition.package + (definition.version ? " " + definition.version : "")) : t("pluginToolsGroup"));
+  const credScope = definition?.credential_scope;
+  const scopeHtml = credScope
+    ? '<span class="scope-badge scope-' + esc(credScope) + '">' + esc(t(credScope === "system" ? "scopeSystem" : "scopePersonal")) + '</span>'
+    : "";
+  const descId = domSafeId("ext-tool-help", id);
+  return '<div class="tool-option-row" data-ext-tool-row="' + esc(id) + '">' +
+    '<label class="check" title="' + esc(desc) + '"><input type="checkbox" name="tools" value="' + esc(id) +
+    '"' + (checked ? " checked" : "") + ' aria-describedby="' + esc(descId) + '"><span>' + esc(toolLabel(id)) + '</span></label>' +
+    '<div class="tool-option-meta" id="' + esc(descId) + '"><span class="tool-source-badge">' + esc(sourceLabel) + '</span>' +
+    scopeHtml + '<span class="tool-option-desc">' + esc(desc) + '</span></div></div>';
 }
-function toolChoices(selected = []) {
-  const sources = new Map();
-  for (const id of catalog.tools) {
-    const source = catalog.definitions?.find(tool => tool.id === id)?.server_name || "";
-    if (!sources.has(source)) sources.set(source, []);
-    sources.get(source).push(toolCheckbox(id, selected.includes(id)));
+function externalToolGroupInfo(id) {
+  const def = catalog.definitions?.find((tool) => tool.id === id);
+  if (def?.server_name) return { kind: "mcp", legend: def.server_name };
+  if (def?.package) return { kind: "plugin", legend: def.package + (def.version ? " " + def.version : "") };
+  return { kind: "plugin", legend: "" };
+}
+function toolChoices(selected = [], selectedSystem = null) {
+  const parts = [];
+  if (Array.isArray(catalog.system_tools) && catalog.system_tools.length) {
+    const activeSys = Array.isArray(selectedSystem) ? selectedSystem : catalog.system_tools;
+    const activeSet = new Set(activeSys);
+    const sysRows = catalog.system_tools.map((sname) =>
+      systemToolCheckbox(sname, activeSet.has(sname), activeSet)
+    );
+    parts.push('<fieldset data-tool-group="system"><legend>' + esc(t("systemToolsGroup")) + '</legend>' + sysRows.join("") + '</fieldset>');
   }
-  return [...sources].map(([source, boxes]) => source
-    ? '<fieldset><legend>' + esc(source) + '</legend>' + boxes.join("") + '</fieldset>'
-    : boxes.join("")).join("");
+  const mcpGroups = new Map();
+  const pluginGroups = new Map();
+  for (const id of (catalog.tools || [])) {
+    const info = externalToolGroupInfo(id);
+    const targetMap = info.kind === "mcp" ? mcpGroups : pluginGroups;
+    if (!targetMap.has(info.legend)) targetMap.set(info.legend, []);
+    targetMap.get(info.legend).push(toolCheckbox(id, selected.includes(id)));
+  }
+  for (const [srvName, boxes] of mcpGroups) {
+    parts.push('<fieldset data-tool-group="mcp" data-group-legend="' + esc(srvName) + '"><legend>' + esc(srvName) + '</legend>' + boxes.join("") + '</fieldset>');
+  }
+  for (const [pkgName, boxes] of pluginGroups) {
+    const legendText = pkgName || t("pluginToolsGroup");
+    parts.push(
+      Array.isArray(catalog.system_tools) || pkgName
+        ? '<fieldset data-tool-group="plugin" data-group-legend="' + esc(pkgName) + '"><legend>' + esc(legendText) + '</legend>' + boxes.join("") + '</fieldset>'
+        : boxes.join("")
+    );
+  }
+  return parts.join("");
+}
+function readonlyToolGroups(a) {
+  const sysNames = Array.isArray(a.system_tools)
+    ? a.system_tools
+    : (Array.isArray(catalog.system_tools) ? catalog.system_tools : []);
+  const extIds = Array.isArray(a.tools) ? a.tools : [];
+  if (!sysNames.length && !extIds.length) return "<p>" + esc(t("noTools")) + "</p>";
+  const sections = [];
+  if (sysNames.length) {
+    const items = sysNames.map((sname) => {
+      const sdef = catalog.system_definitions?.find((d) => d.id === sname);
+      const desc = systemToolDesc(sname) || t("missingToolDesc");
+      return '<li><strong>' + esc(systemToolLabel(sname)) + '</strong>' +
+        '<div class="tool-option-meta"><span class="tool-source-badge">' + esc(sdef?.source || "System") + '</span>' +
+        '<span class="tool-option-desc">' + esc(desc) + '</span></div></li>';
+    }).join("");
+    sections.push('<div class="readonly-tool-group"><h3>' + esc(t("systemToolsGroup")) + '</h3><ul class="readonly-tool-list">' + items + '</ul></div>');
+  }
+  if (extIds.length) {
+    const mcpItems = [];
+    const pluginItems = [];
+    for (const id of extIds) {
+      const def = catalog.definitions?.find((d) => d.id === id);
+      const isRes = def?.kind === "mcp_resource";
+      const rawDesc = isRes
+        ? t("mcpResourceDesc").replace("{server}", () => String(def.server_name || def.server))
+        : (def?.description || "");
+      const desc = String(rawDesc || "").trim() || t("missingToolDesc");
+      const src = def?.server_name ? ("MCP · " + def.server_name) : (def?.package ? ("Plugin · " + def.package) : t("pluginToolsGroup"));
+      const credScope = def?.credential_scope;
+      const scopeHtml = credScope
+        ? '<span class="scope-badge scope-' + esc(credScope) + '">' + esc(t(credScope === "system" ? "scopeSystem" : "scopePersonal")) + '</span>'
+        : "";
+      const rowHtml = '<li><strong>' + esc(toolLabel(id)) + '</strong>' +
+        '<div class="tool-option-meta"><span class="tool-source-badge">' + esc(src) + '</span>' +
+        scopeHtml + '<span class="tool-option-desc">' + esc(desc) + '</span></div></li>';
+      if (def?.server_name) mcpItems.push(rowHtml);
+      else pluginItems.push(rowHtml);
+    }
+    if (mcpItems.length) {
+      sections.push('<div class="readonly-tool-group"><h3>' + esc(t("mcpToolsGroup")) + '</h3><ul class="readonly-tool-list">' + mcpItems.join("") + '</ul></div>');
+    }
+    if (pluginItems.length) {
+      sections.push('<div class="readonly-tool-group"><h3>' + esc(t("pluginToolsGroup")) + '</h3><ul class="readonly-tool-list">' + pluginItems.join("") + '</ul></div>');
+    }
+  }
+  return sections.join("");
 }
 function delegateCheckbox(agent, checked) {
   return '<label class="check"><input type="checkbox" name="delegate_ids" value="' +
@@ -1410,17 +1758,24 @@ async function refreshToolChoices() {
     const options = $("#tool-choices");
     if (!options || active !== revision || root.dataset.view !== path()) return;
     catalog = latest;
-    const shown = new Map(Array.from(options.querySelectorAll("input"), input => [input.value, input]));
-    for (const [id, input] of shown) if (!catalog.tools.includes(id)) input.closest("label").remove();
+    const shown = new Map(Array.from(options.querySelectorAll('input[name="tools"]'), input => [input.value, input]));
+    for (const [id, input] of shown) {
+      if (!catalog.tools.includes(id)) {
+        (input.closest(".tool-option-row") || input.closest("label"))?.remove();
+      }
+    }
     for (const id of catalog.tools) {
       if (shown.has(id)) continue;
-      const source = catalog.definitions?.find(tool => tool.id === id)?.server_name;
+      const info = externalToolGroupInfo(id);
+      const legendText = info.legend || (Array.isArray(catalog.system_tools) ? t("pluginToolsGroup") : "");
       let group = options;
-      if (source) {
-        group = [...options.querySelectorAll("fieldset")].find(el => el.querySelector("legend").textContent === source);
+      if (legendText) {
+        group = [...options.querySelectorAll("fieldset")].find(el => el.dataset.toolGroup !== "system" && el.querySelector("legend")?.textContent === legendText);
         if (!group) {
           group = document.createElement("fieldset");
-          group.innerHTML = "<legend>" + esc(source) + "</legend>";
+          group.dataset.toolGroup = info.kind;
+          group.dataset.groupLegend = info.legend;
+          group.innerHTML = "<legend>" + esc(legendText) + "</legend>";
           options.append(group);
         }
       }
@@ -1494,9 +1849,9 @@ function body() {
       esc(a.instructions) +
       "</p><h2>" +
       t("enabled") +
-      "</h2><p>" +
-      esc(a.tools.map(toolLabel).join(", ") || t("noTools")) +
-      "</p><h2>" + t("skills") + "</h2><p>" +
+      "</h2>" +
+      readonlyToolGroups(a) +
+      "<h2>" + t("skills") + "</h2><p>" +
       esc(skillReleases.filter(r => a.skill_ids?.includes(r.id)).map(r => r.name + " v" + r.version).join(", ") || t("noSkills")) +
       "</p><h2>" + t("subagents") + "</h2><p>" +
       esc(agents.filter((sub) => a.delegate_ids?.includes(sub.id)).map((sub) => sub.name).join(", ") || t("noSubagents")) +
@@ -1529,7 +1884,7 @@ function body() {
       "</label>" + modelPolicy(a, catalog, t, esc) + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
-      toolChoices(a?.tools) +
+      toolChoices(a?.tools || [], a ? a.system_tools : null) +
       "</fieldset>" + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
       '<fieldset id="delegate-choices"><legend>'  + t("subagents") +
       '</legend><p class="field-hint">' + t("chooseSubagents") +
@@ -1547,13 +1902,13 @@ function body() {
       u = d.usage;
     const failedReasons = new Map((d.execution_log || [])
       .filter(run => run.error).map(run => [run.run, run.error]));
-    const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server);
+    const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread");
     const multiPending = d.status === "waiting" && nonMcpPending.length > 1;
     const activePendingQ = !multiPending && d.status === "waiting"
       ? (nonMcpPending.find(q => q.question_id === d.question_id) || nonMcpPending[0] || null)
       : null;
-    const question = !multiPending && d.question_id && (d.question_options?.length || activePendingQ?.kind === "watchdog")
-      ? d.messages.findLast((m) => m.role === "assistant")
+    const question = !multiPending && activePendingQ && (d.question_options?.length || activePendingQ?.kind === "watchdog")
+      ? d.messages.findLast((m) => m.role === "assistant" && m.kind !== "progress")
       : null;
     return (
       '<div class="thread-scroll"><div class="thread-content">' +
@@ -1576,7 +1931,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + "</section>" + rerunBanner(d) + pendingQuestionsCards(d) + childAssignments(d.children) +
+      runProgress(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + pendingQuestionsCards(d) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2213,6 +2568,15 @@ root.addEventListener("change", async (e) => {
     reasoningEfforts.set(path(), e.target.value);
     return;
   }
+  if (e.target.id === "composer-file-input") {
+    await stageComposerFiles(path(), e.target.files);
+    e.target.value = "";
+    return;
+  }
+  if (e.target.matches('#definition input[name="system_tools"]')) {
+    syncSystemToolDependencyHints(e.target.form);
+    return;
+  }
   if (e.target.id === "plugin-wheel") {
     selectWheel(e.target, e.target.files);
     return;
@@ -2240,6 +2604,7 @@ root.addEventListener("change", async (e) => {
           el.checked = saved.getAll(el.name).includes(el.value);
         else if (el.name) el.value = saved.get(el.name) || "";
       }
+      syncSystemToolDependencyHints($("#definition"));
     }
   } catch (err) {
     report(err);
@@ -2247,6 +2612,46 @@ root.addEventListener("change", async (e) => {
 });
 root.addEventListener("click", async (e) => {
   if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
+  if (e.target.closest("#attach-file-btn")) {
+    $("#composer-file-input")?.click();
+    return;
+  }
+  const removeAttach = e.target.closest("[data-attach-remove]");
+  if (removeAttach) {
+    await removeComposerAttachment(path(), removeAttach.dataset.attachRemove);
+    return;
+  }
+  const retryAttach = e.target.closest("[data-attach-retry]");
+  if (retryAttach) {
+    await retryComposerAttachment(path(), retryAttach.dataset.attachRetry);
+    return;
+  }
+  const renameBtn = e.target.closest("[data-rename-decision]");
+  if (renameBtn && detail && path() === "thread/" + detail.thread_id) {
+    const qId = renameBtn.dataset.questionId;
+    const dec = renameBtn.dataset.renameDecision;
+    const cacheKey = detail.thread_id + ":" + qId + ":" + dec;
+    const reqId = renameSubmissions.get(cacheKey) || crypto.randomUUID();
+    renameSubmissions.set(cacheKey, reqId);
+    renameBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      const effortSelect = $("#turn-reasoning-effort");
+      const payload = { question_id: qId, decision: dec, request_id: reqId };
+      if (effortSelect?.value) payload.reasoning_effort = effortSelect.value;
+      await api("threads/" + encodeURIComponent(detail.thread_id) + "/rename-confirmation", "POST", payload);
+      renameSubmissions.delete(cacheKey);
+      await load();
+    } catch (err) {
+      if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+        renameSubmissions.delete(cacheKey);
+      }
+      report(err);
+    } finally {
+      if (renameBtn.isConnected) renameBtn.disabled = false;
+    }
+    return;
+  }
   const phoneControl = e.target.closest(".phone-control");
   if (phoneControl) {
     const opening = phoneControl.getAttribute("aria-expanded") !== "true";
@@ -2800,6 +3205,7 @@ root.addEventListener("submit", async (e) => {
     if (f.matches(".model-connection")) {
       const id = f.dataset.id;
       v.default = f.elements.default.checked;
+      v.input_media = new FormData(f).getAll("input_media");
       v.context_window = v.context_window === "" || v.context_window == null ? 128000 : Number(v.context_window);
       for (const key of ["input_rate", "cached_rate", "output_rate"]) {
         v[key] = v[key] === "" ? null : Number(v[key]);
@@ -2901,6 +3307,12 @@ root.addEventListener("submit", async (e) => {
         ...v,
         locale: explicit ? locale : null,
       });
+      submissions.clear();
+      drafts.clear();
+      reasoningEfforts.clear();
+      rerunRequests.clear();
+      mentions.clear();
+      clearStagedComposerAttachments();
       restoreSubmissions();
       locale = user.locale;
       localStorage.setItem("workspace-language", locale);
@@ -2923,8 +3335,11 @@ root.addEventListener("submit", async (e) => {
       }
     }
     if (f.id === "definition") {
-      v.tools = new FormData(f).getAll("tools");
-      v.delegate_ids = new FormData(f).getAll("delegate_ids");
+      const fd = new FormData(f);
+      v.tools = fd.getAll("tools");
+      const hasSystemInputs = Boolean(f.querySelector('input[name="system_tools"]'));
+      const selectedSys = hasSystemInputs ? fd.getAll("system_tools") : null;
+      v.delegate_ids = fd.getAll("delegate_ids");
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
       const boundAgent = agents.find(a => a.id === id);
@@ -2944,10 +3359,11 @@ root.addEventListener("submit", async (e) => {
         ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         ...(supportsWatchdog || wdMode !== "inherit" ? { watchdog_mode: wdMode } : {}),
+        ...(hasSystemInputs ? { system_tools: selectedSys } : {}),
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=system_tools], [name=tools], [name=delegate_ids]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -2962,6 +3378,12 @@ root.addEventListener("submit", async (e) => {
     }
     if (f.id === "compose") {
       if (root.dataset.view !== p) return;
+      const routeAtts = composerAttachments.get(p) || [];
+      if (routeAtts.some((it) => it.status === "uploading" || it.status === "error")) return;
+      const readyAttachmentItems = routeAtts.filter((it) => it.status === "ready" && it.uploadId);
+      const readyAttachmentIds = readyAttachmentItems.map((it) => it.uploadId);
+      const submittedLocalIds = new Set(readyAttachmentItems.map((it) => it.localId));
+      const submittedUploadIds = new Set(readyAttachmentIds);
       const choice = e.submitter?.closest("[data-question]");
       if (choice && choice.dataset.question !== detail?.question_id) return;
       const draft = $("#composer").value;
@@ -2976,20 +3398,42 @@ root.addEventListener("submit", async (e) => {
           : null;
       const effortSelect = f.elements.reasoning_effort;
       const turnEffort = effortSelect ? effortSelect.value : null;
+      const nonMcpAsk = isReply
+        ? (detail?.pending_questions || []).filter((q) => !q.mcp_server && q.kind !== "rename_thread")
+        : [];
+      const replyQid = choice
+        ? choice.dataset.question
+        : (isReply
+            ? (nonMcpAsk.length === 1
+                ? nonMcpAsk[0].question_id
+                : (!detail?.pending_questions?.length ? detail?.question_id : null))
+            : null);
       let submission = submissions.get(p);
+      const prevAttKey = (submission?.body?.attachment_ids || []).join(",");
       if (
         !submission ||
         submission.body.text !== text ||
         submission.body.agent_id !== mention?.id ||
         submission.body.reasoning_effort !== (turnEffort || undefined) ||
+        prevAttKey !== readyAttachmentIds.join(",") ||
         (choice && submission.body.question_id !== choice.dataset.question)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
-        if (isReply) body.question_id = detail.question_id;
+        if (replyQid) body.question_id = replyQid;
         if (mention) body.agent_id = mention.id;
         if (turnEffort) body.reasoning_effort = turnEffort;
+        if (readyAttachmentIds.length) body.attachment_ids = readyAttachmentIds;
         submission = {
           body,
+          ...(readyAttachmentItems.length
+            ? {
+                attachments: readyAttachmentItems.map((it) => ({
+                  uploadId: it.uploadId,
+                  name: it.name,
+                  size: it.size,
+                })),
+              }
+            : {}),
           ...(choice ? { choiceDraft: draft } : {}),
           mention: mention && {
             ...mention,
@@ -3018,6 +3462,14 @@ root.addEventListener("submit", async (e) => {
       if (!user || submissions.get(p) !== submission) return;
       submissions.delete(p);
       saveSubmissions();
+      const remainingAtts = (composerAttachments.get(p) || []).filter(
+        (it) =>
+          !submittedLocalIds.has(it.localId) &&
+          !(it.uploadId && submittedUploadIds.has(it.uploadId)),
+      );
+      if (remainingAtts.length) composerAttachments.set(p, remainingAtts);
+      else composerAttachments.delete(p);
+      refreshComposerAttachmentsDom(p);
       if (!choice) {
         if (drafts.get(p) !== draft) return;
         if (submission.choiceDraft) drafts.set(p, submission.choiceDraft);

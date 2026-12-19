@@ -369,3 +369,57 @@ async def test_budget_notice_appends_to_ephemeral_tail_only_preserving_prefix():
     # Persisted checkpoint messages contain zero dynamic budget strings.
     for msg in out["messages"]:
         assert "[Remaining budget:" not in str(msg.content)
+
+
+async def test_eight_mcp_tools_bind_directly_without_deferred_index_when_read_file_off():
+    mcp_plugins = {
+        f"mcp_op_{i}": {
+            "id": f"mcp_op_{i}",
+            "server": "srv-1",
+            "server_name": "Demo MCP",
+            "name": f"op_{i}",
+            "label": f"Demo MCP · op_{i}",
+            "description": f"Operation {i}",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+            "read_only": True,
+        }
+        for i in range(8)
+    }
+    dispatched = []
+
+    async def call_mcp(name, args, call_id, model_id):
+        dispatched.append((name, args))
+        return "X" * 20_000
+
+    model = ScriptModel(
+        responses=[
+            invoke_tool("ls", {"path": "/"}, "ls-root"),
+            invoke_tool("mcp_op_7", {"x": "direct"}, "call-direct"),
+            AIMessage(content="Direct MCP succeeded without read_file"),
+        ]
+    )
+    graph = build_graph(
+        model,
+        "No read_file.",
+        list(mcp_plugins),
+        mcp_plugins,
+        call_mcp,
+        InMemorySaver(),
+        ignore_framework_receipt,
+        system_tools=["ls"],
+    )
+    res = await graph.ainvoke({"messages": [("user", "Call op_7")]}, config("direct-mcp"))
+    # All 8 MCP tools bound directly on Turn 1; read_file, task and write_todos excluded!
+    assert set(mcp_plugins) <= model.exposures[0]
+    assert "read_file" not in model.exposures[0]
+    assert "task" not in model.exposures[0]
+    assert "write_todos" not in model.exposures[0]
+    assert dispatched == [("mcp_op_7", {"x": "direct"})]
+    tool_msgs = {m.tool_call_id: m for m in res["messages"] if isinstance(m, ToolMessage)}
+    assert "/mcp-tools" not in str(tool_msgs["ls-root"].content)
+    # Offloaded large tool result preview must NOT suggest disabled read_file or grep, nor leak raw content
+    preview_text = str(tool_msgs["call-direct"].content)
+    assert "read_file" not in preview_text
+    assert "grep" not in preview_text
+    assert "XXXXX" not in preview_text
+

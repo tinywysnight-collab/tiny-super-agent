@@ -1,7 +1,8 @@
 """Workspace model connections and immutable provider bindings for execution."""
 
-from collections.abc import Callable
-from typing import Annotated
+import json
+from collections.abc import Callable, Iterable
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -9,10 +10,29 @@ from cryptography.fernet import InvalidToken
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, Field, SecretStr
 
-from .db import TxConn
+from .db import TxConn, jsonb
 from .store import Row, Store
 
 DEFAULT_CONTEXT_WINDOW = 128000
+InputModality = Literal["image", "pdf"]
+VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf")
+
+
+def normalize_input_media(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw) if raw.strip().startswith("[") else []
+        except ValueError:
+            parsed = []
+        items: Iterable[Any] = parsed if isinstance(parsed, list) else ()
+    elif isinstance(raw, Iterable):
+        items = raw
+    else:
+        return []
+    found = {str(x) for x in items if str(x) in VALID_INPUT_MEDIA}
+    return [m for m in VALID_INPUT_MEDIA if m in found]
 
 
 class ConnectionInput(BaseModel):
@@ -21,6 +41,7 @@ class ConnectionInput(BaseModel):
     model: str = Field(min_length=1, max_length=180)
     api_key: SecretStr | None = None
     context_window: int | None = Field(default=None, ge=128, le=10_000_000)
+    input_media: list[InputModality] = Field(default_factory=list)
     default: bool = False
     input_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cached_rate: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -29,11 +50,12 @@ class ConnectionInput(BaseModel):
 
 def catalog(db: TxConn, ws: str) -> list[Row]:
     return [
-        dict(row)
+        dict(row) | {"input_media": normalize_input_media(row.get("input_media"))}
         for row in db.execute(
             """
         SELECT c.id, v.name, v.base_url, v.model,
                COALESCE(v.context_window, 128000) AS context_window,
+               COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                p.input_rate, p.cached_rate, p.output_rate,
                v.secret IS NOT NULL AS configured,
                EXISTS(
@@ -136,13 +158,20 @@ def bind(
 def binding(db: TxConn, run: str, stage: str) -> Row:
     row = db.execute(
         """SELECT b.model, b.revision, COALESCE(v.context_window, 128000) AS context_window,
+                  COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                   v.name AS connection_name, v.connection AS connection_id
         FROM run_model_bindings b
         LEFT JOIN model_connection_revisions v USING (revision)
         WHERE b.run = %s AND b.stage = %s""",
         (run, stage),
     ).fetchone()
-    return dict(row) if row else {}
+    if not row:
+        return {}
+    out = dict(row)
+    out["input_media"] = (
+        normalize_input_media(out.get("input_media")) if out.get("revision") is not None else []
+    )
+    return out
 
 
 def provider(store: Store, revision: int) -> tuple[str, str | None]:
@@ -207,6 +236,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 name: getattr(body, name)
                 for name in ("input_rate", "cached_rate", "output_rate")
             }
+            media_list = normalize_input_media(body.input_media)
             if cid is None:
                 cid = uuid4().hex
                 db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES (%s, %s, 0)", (cid, ws))
@@ -218,6 +248,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 old = one(
                     db,
                     """SELECT v.secret, v.base_url, COALESCE(v.context_window, 128000) AS context_window,
+                              COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                               p.input_rate, p.cached_rate, p.output_rate
                     FROM model_connections c
                     JOIN model_connection_revisions v ON v.revision = c.current_revision
@@ -227,16 +258,18 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 )
                 if "context_window" not in body.model_fields_set:
                     window = old["context_window"]
+                if "input_media" not in body.model_fields_set:
+                    media_list = normalize_input_media(old["input_media"])
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if body.api_key is None and old["base_url"] == base and old["secret"] is not None:
                     secret = bytes(old["secret"])
             rev_row = db.execute(
                 """INSERT INTO model_connection_revisions (
-                       connection, name, base_url, model, secret, context_window
-                   ) VALUES (%s, %s, %s, %s, %s, %s)
+                       connection, name, base_url, model, secret, context_window, input_media
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                    RETURNING revision""",
-                (cid, body.name, base, body.model, secret, window),
+                (cid, body.name, base, body.model, secret, window, jsonb(media_list)),
             ).fetchone()
             assert rev_row is not None
             rev = int(rev_row["revision"])

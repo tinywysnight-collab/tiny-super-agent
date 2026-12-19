@@ -328,7 +328,10 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                     )
                 else:
                     db.execute("DELETE FROM mcp_oauth_settings WHERE server = %s", (server_id,))
-                if url_changed or auth_changed or oauth_trust_changed or client_secret_changed:
+                identity_changed = bool(
+                    url_changed or auth_changed or oauth_trust_changed or client_secret_changed
+                )
+                if identity_changed:
                     now = time.time()
                     db.execute("DELETE FROM mcp_credentials WHERE server = %s", (server_id,))
                     db.execute(
@@ -344,12 +347,24 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                         "UPDATE mcp_waits SET invalidated = TRUE WHERE server = %s",
                         (server_id,),
                     )
+                    db.execute(
+                        """UPDATE mcp_servers
+                           SET supports_resources = FALSE,
+                               resource_identity_gen = COALESCE(resource_identity_gen, 1) + 1
+                           WHERE ws = %s AND id = %s AND NOT deleted""",
+                        (user["ws"], server_id),
+                    )
+                    db.execute(
+                        "UPDATE mcp_server_resources SET active = FALSE WHERE server = %s",
+                        (server_id,),
+                    )
                 if url_changed or auth_changed:
                     db.execute(
                         "UPDATE mcp_tools SET active = FALSE WHERE server = %s",
                         (server_id,),
                     )
                     db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
+                if identity_changed:
                     db.execute(
                         """INSERT INTO mcp_catalog_revision (id, revision) VALUES (1, 1)
                            ON CONFLICT (id) DO UPDATE
@@ -364,7 +379,8 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         with store.connection(True) as db:
             updated = db.execute(
                 """UPDATE mcp_servers
-                   SET deleted = TRUE, shared_secret = NULL, shared_revision = NULL, client_secret = NULL
+                   SET deleted = TRUE, supports_resources = FALSE,
+                       shared_secret = NULL, shared_revision = NULL, client_secret = NULL
                    WHERE ws = %s AND id = %s AND NOT deleted""",
                 (user["ws"], server_id),
             )
@@ -372,6 +388,10 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
                 raise Problem(404, "not_found")
             now = time.time()
             db.execute("UPDATE mcp_tools SET active = FALSE WHERE server = %s", (server_id,))
+            db.execute(
+                "UPDATE mcp_server_resources SET active = FALSE WHERE server = %s",
+                (server_id,),
+            )
             db.execute("UPDATE mcp_waits SET invalidated = TRUE WHERE server = %s", (server_id,))
             db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
             db.execute("DELETE FROM mcp_credentials WHERE server = %s", (server_id,))
@@ -416,10 +436,16 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     async def refresh_tools(server_id: str, user: Annotated[Row, Depends(admin)]) -> Row:
         srv = await asyncio.to_thread(mcp.server, store, user["ws"], server_id)
         snapshot = mcp.server_fingerprint(srv)
-        entries, guidance = await mcp.discover_for_server(
+        entries, guidance, supports_resources = await mcp.discover_server_capabilities(
             store, srv, user["id"], expected=snapshot
         )
         await asyncio.to_thread(
-            mcp.replace_catalog, store, server_id, entries, guidance, expected=snapshot
+            mcp.replace_catalog,
+            store,
+            server_id,
+            entries,
+            guidance,
+            expected=snapshot,
+            supports_resources=supports_resources,
         )
         return {"tools": len(entries)}

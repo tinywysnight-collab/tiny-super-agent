@@ -21,6 +21,12 @@ from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .general_tools import (
+    MCP_RESOURCE_TOOL_NAMES,
+    SYSTEM_TOOL_DEFINITIONS,
+    sanitize_tool_diagnostic_args,
+    sanitize_tool_diagnostic_result,
+)
 from .redaction import StreamRedactor, redact_text, redact_value, slice_utf8_frames
 from .watchdog import (
     SLOW_CALL_THRESHOLD_SECONDS,
@@ -160,6 +166,110 @@ def truncate_redacted_json(
     return {"_preview": serialized[:limit], "_truncated": True}, True
 
 
+def _sanitize_delta_content_blocks(blocks: Sequence[Any]) -> list[Any]:
+    out: list[Any] = []
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            out.append(block)
+            continue
+        btype = block.get("type")
+        if btype == "image_url":
+            out.append({"type": "image_url", "omitted_media": True})
+        elif btype == "file":
+            f_obj = block.get("file")
+            fname = f_obj.get("filename") if isinstance(f_obj, Mapping) else None
+            out.append({"type": "file", "filename": fname, "omitted_media": True})
+        elif btype in ("image", "input_image", "document"):
+            out.append({"type": str(btype), "omitted_media": True})
+        else:
+            cleaned_b = dict(block)
+            for k, v in list(cleaned_b.items()):
+                if isinstance(v, str) and v.startswith("data:") and ";base64," in v[:128]:
+                    cleaned_b[k] = f"<data_uri[{len(v)} chars]>"
+            out.append(cleaned_b)
+    return out
+
+
+def _sanitize_openai_delta_messages(
+    all_messages: Sequence[Mapping[str, Any]],
+    start: int,
+) -> list[dict[str, Any]]:
+    call_id_to_tool: dict[str, str] = {}
+    for msg in all_messages:
+        raw_tcs = msg.get("tool_calls")
+        if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes)):
+            for tc in raw_tcs:
+                if not isinstance(tc, Mapping):
+                    continue
+                cid = tc.get("id")
+                fn = tc.get("function")
+                fname = fn.get("name") if isinstance(fn, Mapping) else tc.get("name")
+                if isinstance(cid, str) and cid and isinstance(fname, str) and fname:
+                    call_id_to_tool[cid] = fname
+
+    sanitized_slice: list[dict[str, Any]] = []
+    for raw_msg in all_messages[start:]:
+        entry = dict(raw_msg)
+        role = entry.get("role")
+        content = entry.get("content")
+        if isinstance(content, list):
+            entry["content"] = _sanitize_delta_content_blocks(content)
+        elif isinstance(content, str) and content.startswith("data:") and ";base64," in content[:128]:
+            entry["content"] = f"<data_uri[{len(content)} chars]>"
+
+        raw_tcs = entry.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            clean_tcs: list[dict[str, Any]] = []
+            for tc in raw_tcs:
+                if not isinstance(tc, Mapping):
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, Mapping):
+                    fn_copy = dict(fn)
+                    fn_name = str(fn_copy.get("name") or "")
+                    raw_args = fn_copy.get("arguments")
+                    parsed_args: Any = raw_args
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError:
+                            parsed_args = {}
+                    is_fw = fn_name in SYSTEM_TOOL_DEFINITIONS or fn_name in MCP_RESOURCE_TOOL_NAMES
+                    safe_args = sanitize_tool_diagnostic_args(
+                        fn_name,
+                        parsed_args if isinstance(parsed_args, Mapping) else {},
+                        framework=is_fw,
+                    )
+                    fn_copy["arguments"] = json.dumps(safe_args, ensure_ascii=False)
+                    tc_copy["function"] = fn_copy
+                clean_tcs.append(tc_copy)
+            entry["tool_calls"] = clean_tcs
+
+        if role == "tool":
+            tc_id = entry.get("tool_call_id")
+            tool_name = (
+                call_id_to_tool.get(tc_id)
+                if isinstance(tc_id, str) and tc_id in call_id_to_tool
+                else (str(entry["name"]) if isinstance(entry.get("name"), str) else None)
+            )
+            if tool_name:
+                is_fw_res = (
+                    tool_name in SYSTEM_TOOL_DEFINITIONS or tool_name in MCP_RESOURCE_TOOL_NAMES
+                )
+                safe_res = sanitize_tool_diagnostic_result(
+                    tool_name, entry.get("content"), framework=is_fw_res
+                )
+                entry["content"] = (
+                    safe_res
+                    if isinstance(safe_res, str)
+                    else json.dumps(safe_res, ensure_ascii=False, default=str)
+                )
+
+        sanitized_slice.append(entry)
+    return sanitized_slice
+
+
 def compute_input_delta(
     messages: Sequence[Mapping[str, Any]],
     prev_count: int,
@@ -169,7 +279,7 @@ def compute_input_delta(
     """Extract only newly appended turn messages since `prev_count`, redacted and capped at `limit` serialized chars."""
     total = len(messages)
     start = prev_count if 0 <= prev_count <= total else 0
-    raw_slice = [dict(m) for m in messages[start:]]
+    raw_slice = _sanitize_openai_delta_messages(messages, start)
     scrubbed_list = redact_value(raw_slice)
     assert isinstance(scrubbed_list, list)
     if not scrubbed_list:

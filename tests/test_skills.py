@@ -300,3 +300,100 @@ async def test_filesystem_permissions_isolate_cross_agent_skills_and_readonly_mo
     assert status_by_id["ok-own"] == "completed"
     assert status_by_id["deny-read"] == "failed"
     assert status_by_id["deny-write-saved"] == "failed"
+
+
+async def test_pinned_skill_preserved_while_read_file_disabled_and_restored_when_reenabled(
+    workspace,
+):
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from test_deep_graph import ScriptModel, config, invoke_tool
+
+    from agentos.deep_graph import build_graph
+    from agentos.skill_backend import SkillBackend
+    from agentos.skills import bound
+
+    store, api = workspace
+    rel = publish(api, package("Secret skill body 771"))
+
+    agent_v1 = api.post(
+        "/api/agents",
+        json={
+            "name": "NoRead Skill Agent",
+            "instructions": "Work without file reads.",
+            "system_tools": ["ls", "glob", "grep"],
+            "tools": [],
+            "skill_ids": [rel["id"]],
+        },
+    ).raise_for_status().json()
+    assert agent_v1["skill_ids"] == [rel["id"]]
+    assert "read_file" not in agent_v1["system_tools"]
+
+    run_v1 = {"agent_id": agent_v1["id"], "version": agent_v1["version"], "ws": "workspace"}
+    mount_v1 = SkillBackend(store, run_v1, bound(store, run_v1))
+
+    async def no_business(*args):
+        raise AssertionError(args)
+
+    async def noop_receipt(*args):
+        return None
+
+    model_v1 = ScriptModel(
+        responses=[
+            invoke_tool("ls", {"path": "/skills/main"}, "ls-disabled"),
+            invoke_tool("grep", {"pattern": "771", "path": "/skills/main"}, "grep-disabled"),
+            AIMessage(content="Blocked as expected"),
+        ]
+    )
+    graph_v1 = build_graph(
+        model_v1,
+        "Check skills disabled",
+        [],
+        {},
+        no_business,
+        InMemorySaver(),
+        noop_receipt,
+        skill_mount=mount_v1,
+        system_tools=agent_v1["system_tools"],
+    )
+    res_v1 = await graph_v1.ainvoke({"messages": [("user", "Probe skill")]}, config("noread-skill"))
+    assert "read_file" not in model_v1.exposures[0]
+    msgs_v1 = {m.tool_call_id: m for m in res_v1["messages"] if isinstance(m, ToolMessage)}
+    assert "771" not in str(msgs_v1["ls-disabled"].content)
+    assert "771" not in str(msgs_v1["grep-disabled"].content)
+
+    # Re-enable read_file on v2 without re-specifying skill_ids -> preserved release works again!
+    agent_v2 = api.put(
+        f"/api/agents/{agent_v1['id']}",
+        json={
+            "name": "NoRead Skill Agent",
+            "instructions": "Work with file reads.",
+            "system_tools": ["ls", "read_file"],
+        },
+    ).raise_for_status().json()
+    assert agent_v2["version"] == 2
+    assert agent_v2["skill_ids"] == [rel["id"]]
+
+    run_v2 = {"agent_id": agent_v2["id"], "version": agent_v2["version"], "ws": "workspace"}
+    mount_v2 = SkillBackend(store, run_v2, bound(store, run_v2))
+    model_v2 = ScriptModel(
+        responses=[
+            invoke_tool("read_file", {"file_path": "/skills/main/demo-brief/references/closing.txt"}, "read-restored"),
+            AIMessage(content="Restored"),
+        ]
+    )
+    graph_v2 = build_graph(
+        model_v2,
+        "Read restored skill",
+        [],
+        {},
+        no_business,
+        InMemorySaver(),
+        noop_receipt,
+        skill_mount=mount_v2,
+        system_tools=agent_v2["system_tools"],
+    )
+    res_v2 = await graph_v2.ainvoke({"messages": [("user", "Read restored")]}, config("restored-skill"))
+    msgs_v2 = {m.tool_call_id: m for m in res_v2["messages"] if isinstance(m, ToolMessage)}
+    assert "Secret skill body 771" in str(msgs_v2["read-restored"].content)
+

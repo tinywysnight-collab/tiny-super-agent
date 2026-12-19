@@ -293,13 +293,11 @@ async def test_agent_version_controls_real_plugin_receipts(tmp_path, pg_dsn, mon
         ARGS,
         "2026-01-11 20:00",
     )
-    filesystem = {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
-    assert set(declared[-1]) == filesystem | {
-        "task",
-        "weather",
-        "ask_user",
-        "write_todos",
-    }
+    from agentos.general_tools import SYSTEM_TOOL_NAMES
+
+    assert set(declared[0]) == set(SYSTEM_TOOL_NAMES) | {"convert_timezone"}
+    assert set(declared[-1]) == set(SYSTEM_TOOL_NAMES) | {"weather"}
+    assert "convert_timezone" not in declared[-1]
     assert not store.thread(owner, old["thread_id"])["calls"]
 
 

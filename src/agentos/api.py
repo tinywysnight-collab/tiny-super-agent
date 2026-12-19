@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
+from .general_tools import SYSTEM_TOOL_DEFINITIONS, SYSTEM_TOOL_NAMES
 from .mcp_api import mount_mcp_routes
 from .metering import Usage
 from .observability_api import mount_observability_routes
@@ -17,6 +18,7 @@ from .plugin_api import mount_plugin_routes
 from .rollouts import Rollouts
 from .skills import mount_skills
 from .store import TOOL_NAMES, Problem, Row, Store
+from .thread_files import mount_thread_file_routes
 from .trace_explorer import mount_trace_explorer
 from .workspace_events import WorkspaceEvents
 
@@ -61,7 +63,8 @@ class Definition(AgentName):
     watchdog_mode: WatchdogMode = "inherit"
     harness_limits: HarnessLimits | None = None
     instructions: Text
-    tools: list[str]
+    system_tools: list[str] = Field(default_factory=lambda: list(SYSTEM_TOOL_NAMES))
+    tools: list[str] = Field(default_factory=list)
     model: str = Field(default="", max_length=180)
     skill_ids: list[Id] = Field(default_factory=list)
     delegate_ids: list[Id] = Field(default_factory=list)
@@ -71,6 +74,7 @@ class Message(Payload):
     text: Text
     request_id: Id
     reasoning_effort: ReasoningEffort | None = None
+    attachment_ids: list[Id] = Field(default_factory=list, max_length=10)
 
 
 class TaskInput(Message):
@@ -83,6 +87,13 @@ class Reply(Message):
 
 class RunRerun(Payload):
     request_id: Id
+
+
+class RenameConfirmation(Payload):
+    question_id: Id
+    decision: Literal["confirm", "cancel"]
+    request_id: Id
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class Invitation(Payload):
@@ -144,6 +155,7 @@ def create_app(store: Store) -> FastAPI:
     model_connections.mount(app, store, auth)
     mount_observability_routes(app, store, auth, permissions)
     mount_trace_explorer(app, store, auth)
+    mount_thread_file_routes(app, store, auth)
 
     @app.post("/api/login", dependencies=[Depends(guarded)])
     def login(body: Login, response: Response) -> Row:
@@ -180,9 +192,18 @@ def create_app(store: Store) -> FastAPI:
         with store.connection() as db:
             choices = model_connections.catalog(db, user["ws"])
             default = model_connections.resolve(db, user["ws"], store.cfg.default_model)
+        system_defs = [
+            {
+                **SYSTEM_TOOL_DEFINITIONS[name],
+                "depends_on": list(SYSTEM_TOOL_DEFINITIONS[name]["depends_on"]),
+            }
+            for name in SYSTEM_TOOL_NAMES
+        ]
         return {
             "model_connections": choices,
-            "tools": [*TOOL_NAMES, store.web_search_id, *(tool["id"] for tool in definitions)],
+            "system_tools": list(SYSTEM_TOOL_NAMES),
+            "system_definitions": system_defs,
+            "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
             "definitions": definitions,
             "default_model": default["model"],
         }
@@ -193,7 +214,9 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/agents")
     def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
-        return store.save_agent(user, body.model_dump())
+        omitted = {"system_tools", "tools"} - body.model_fields_set
+        payload = body.model_dump(exclude=omitted)
+        return store.save_agent(user, payload)
 
     @app.patch("/api/agents/{agent}")
     def rename(agent: str, body: AgentName, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
@@ -202,6 +225,8 @@ def create_app(store: Store) -> FastAPI:
     @app.put("/api/agents/{agent}")
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         omitted = {
+            "system_tools",
+            "tools",
             "delegate_ids",
             "skill_ids",
             "model",
@@ -234,6 +259,7 @@ def create_app(store: Store) -> FastAPI:
             body.request_id,
             agent=body.agent_id,
             reasoning_effort=body.reasoning_effort,
+            attachment_ids=body.attachment_ids,
         )
 
     @app.post("/api/tasks/{task_id}/rerun")
@@ -261,6 +287,22 @@ def create_app(store: Store) -> FastAPI:
             body.request_id,
             thread=thread,
             question=body.question_id,
+            reasoning_effort=body.reasoning_effort,
+            attachment_ids=body.attachment_ids,
+        )
+
+    @app.post("/api/threads/{thread}/rename-confirmation")
+    def confirm_rename(
+        thread: str,
+        body: RenameConfirmation,
+        user: Annotated[Row, Depends(auth)],
+    ) -> Row:
+        return store.confirm_thread_rename(
+            user,
+            thread,
+            body.question_id,
+            body.decision,
+            body.request_id,
             reasoning_effort=body.reasoning_effort,
         )
 

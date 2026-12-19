@@ -24,6 +24,7 @@ function serverCard(server, status, admin, t, esc, icon, linkedText) {
     <div class="connection-identity"><span class="connection-icon">${icon(server.github ? "pull" : "plug")}</span>
       <div><h3>${esc(name)}</h3><div class="connection-url">${linkedText(url)}</div></div>
       <div class="connection-badges"><span class="scope-badge scope-${esc(scope)}">${t(scope === "system" ? "scopeSystem" : "scopePersonal")}</span>
+      ${server.supports_resources ? `<span class="scope-badge">${esc(t("mcpResourcesSupported"))}</span>` : ""}
       <span class="connection-state ${connected ? "connected" : ""}">${t(state)}</span></div></div>
     <dl class="connection-meta">${field("tools", String(tool_count))}${field("credentialScope", t(scope === "system" ? "scopeSystem" : "scopePersonal"))}${field("authMode", authLabel(auth, t))}${account ? field("account", account) : ""}</dl>
     ${actions ? `<div class="connection-actions">${actions}</div>` : ""}
@@ -96,7 +97,7 @@ function connectionControls(s, t, esc, icon) {
 }
 
 export function threadConnections(d, t, esc, icon) {
-  return (d.mcp_servers || []).filter(s => s.github || s.pending_question).map(s => `<details class="row"
+  return (d.mcp_servers || []).map(s => `<details class="row"
     ${(!s.viewed && !s.connected) || s.pending_question ? "open" : ""}><summary>${esc(s.name)} · ${t(s.connected ? "syncConnected" : "syncMissing")} ${esc(s.account)}</summary>
     ${connectionControls(s, t, esc, icon)}
     ${(!s.viewed && !s.connected) || s.pending_question ? `<button data-mcp-action="view" data-server="${esc(s.id)}">${icon("eye")}${t("viewOnly")}</button>` : ""}</details>`).join("");

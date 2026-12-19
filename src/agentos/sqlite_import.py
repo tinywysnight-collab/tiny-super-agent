@@ -1006,10 +1006,11 @@ def import_sqlite_workspace(
                             "version": int(r["version"]),
                             "name": str(r["name"]),
                             "instructions": v_instr,
+                            "system_tools": None,
                             "tools": v_tools,
                             "model": str(r["model"]),
                         },
-                        jcols=frozenset({"tools"}),
+                        jcols=frozenset({"tools", "system_tools"}),
                     )
 
             if "version_delegates" in tables:

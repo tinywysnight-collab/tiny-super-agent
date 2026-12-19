@@ -579,6 +579,8 @@ class Worker:
                 return
             run.update(
                 instructions=agent["instructions"],
+                system_tools=list(agent.get("system_tools", ())),
+                system_tools_raw=agent.get("system_tools_raw"),
                 tools=list(agent["tools"])
                 if isinstance(agent["tools"], list)
                 else json.loads(str(agent["tools"])),

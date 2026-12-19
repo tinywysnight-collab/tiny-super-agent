@@ -41,10 +41,12 @@ CREATE TABLE IF NOT EXISTS versions (
     version INTEGER NOT NULL,
     name TEXT NOT NULL,
     instructions TEXT NOT NULL,
+    system_tools JSONB,
     tools JSONB NOT NULL DEFAULT '[]'::jsonb,
     model TEXT NOT NULL,
     PRIMARY KEY (agent, version)
 );
+ALTER TABLE versions ADD COLUMN IF NOT EXISTS system_tools JSONB;
 
 CREATE TABLE IF NOT EXISTS version_delegates (
     agent TEXT NOT NULL,
@@ -65,12 +67,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     version INTEGER NOT NULL,
     model TEXT NOT NULL,
     title TEXT NOT NULL,
+    title_revision INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     question_id TEXT,
     created DOUBLE PRECISION NOT NULL,
     rubric TEXT,
+    attachments_mount_prefix TEXT,
+    generated_mount_prefix TEXT,
     FOREIGN KEY (agent_id, version) REFERENCES versions(agent, version)
 );
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS title_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attachments_mount_prefix TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS generated_mount_prefix TEXT;
 
 CREATE TABLE IF NOT EXISTS task_members (
     member TEXT NOT NULL REFERENCES users(id),
@@ -111,10 +119,17 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS trace_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS committed_lease TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS queued_at DOUBLE PRECISION;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS watchdog_summary JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS attachment_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS included_in_run TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS active_checkpoint_ref JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS sleep_seconds_reserved INTEGER NOT NULL DEFAULT 0
+    CHECK (sleep_seconds_reserved >= 0 AND sleep_seconds_reserved <= 15);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_payload JSONB;
 
 CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
 CREATE INDEX IF NOT EXISTS idx_runs_ws_watchdog ON runs (ws, seq DESC) WHERE watchdog_summary IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_included_in_run ON runs (included_in_run) WHERE included_in_run IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS run_model_requests (
     run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -128,13 +143,18 @@ CREATE TABLE IF NOT EXISTS messages (
     task TEXT NOT NULL REFERENCES tasks(id),
     run TEXT NOT NULL REFERENCES runs(id),
     role TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'message' CHECK (kind IN ('message', 'progress')),
     text TEXT NOT NULL,
     created DOUBLE PRECISION,
     time_source TEXT NOT NULL DEFAULT 'sent',
     unverified BOOLEAN NOT NULL DEFAULT FALSE,
     failure_error TEXT,
-    rubric_result JSONB
+    rubric_result JSONB,
+    consumed_by_run TEXT REFERENCES runs(id)
 );
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'message'
+    CHECK (kind IN ('message', 'progress'));
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS consumed_by_run TEXT REFERENCES runs(id);
 
 CREATE INDEX IF NOT EXISTS idx_messages_task_seq ON messages (task, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_run ON messages (run);
@@ -175,8 +195,10 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
     base_url TEXT NOT NULL,
     model TEXT NOT NULL,
     secret BYTEA,
-    context_window INTEGER NOT NULL DEFAULT 128000
+    context_window INTEGER NOT NULL DEFAULT 128000,
+    input_media JSONB NOT NULL DEFAULT '[]'::jsonb
 );
+ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS input_media JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS workspace_model_defaults (
     ws TEXT PRIMARY KEY REFERENCES workspaces(id),
@@ -518,8 +540,22 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     callback TEXT,
     shared_secret BYTEA,
     shared_revision TEXT,
+    supports_resources BOOLEAN NOT NULL DEFAULT FALSE,
+    resource_identity_gen INTEGER NOT NULL DEFAULT 1,
     deleted BOOLEAN NOT NULL DEFAULT FALSE
 );
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS supports_resources BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_identity_gen INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS mcp_server_resources (
+    id TEXT PRIMARY KEY,
+    server TEXT NOT NULL REFERENCES mcp_servers(id),
+    identity_gen INTEGER NOT NULL CHECK (identity_gen >= 1),
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created DOUBLE PRECISION NOT NULL,
+    UNIQUE (server, identity_gen)
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_server_resources_server ON mcp_server_resources (server, active);
 
 CREATE UNIQUE INDEX IF NOT EXISTS mcp_servers_active_name
     ON mcp_servers (ws, name)
@@ -710,3 +746,53 @@ CREATE TABLE IF NOT EXISTS trace_payloads (
 ) PARTITION BY RANGE (created);
 
 CREATE INDEX IF NOT EXISTS idx_trace_payloads_run ON trace_payloads (run);
+
+CREATE TABLE IF NOT EXISTS thread_files (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    creator TEXT NOT NULL REFERENCES users(id),
+    task TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    run TEXT REFERENCES runs(id) ON DELETE CASCADE,
+    message_seq BIGINT REFERENCES messages(seq) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('upload', 'generated', 'export')),
+    scope TEXT NOT NULL DEFAULT 'main',
+    digest TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    suffix TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    page_count INTEGER,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 5242880),
+    created DOUBLE PRECISION NOT NULL,
+    expires_at DOUBLE PRECISION,
+    content BYTEA NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_files_owner_staged
+    ON thread_files (ws, creator, created)
+    WHERE task IS NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_files_unbound_expiry
+    ON thread_files (expires_at, id)
+    WHERE task IS NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_files_task_message
+    ON thread_files (task, message_seq, id)
+    WHERE task IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_files_task_scope
+    ON thread_files (task, scope, role, id)
+    WHERE task IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS tool_effects (
+    run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    effect_key TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    model_turn TEXT,
+    call_id TEXT,
+    result_json JSONB NOT NULL,
+    wake_at DOUBLE PRECISION,
+    created DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (run, effect_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_effects_run ON tool_effects (run, created);

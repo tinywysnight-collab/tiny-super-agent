@@ -199,18 +199,36 @@ async def test_catalog_pinning_and_worker_receipts(pg_dsn, monkeypatch):
     store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
-    old = store.enqueue(owner, "Original", "one", agent="general")
     with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as client:
         login(client)
         catalog = client.get("/api/tools").json()
-        assert catalog["tools"] == ["web_search"]
-        assert client.get("/api/agents").json()[0]["tools"] == []
+        assert catalog["tools"] == []
+        assert "web_search" in catalog["system_tools"]
+        assert "web_fetch" in catalog["system_tools"]
+        seeded_general = client.get("/api/agents").json()[0]
+        assert seeded_general["tools"] == []
+        assert "web_search" in seeded_general["system_tools"]
+        assert "web_fetch" in seeded_general["system_tools"]
+        # First pin General Agent without web_search or web_fetch
+        r0 = client.put(
+            "/api/agents/general",
+            json={
+                "name": "General Agent",
+                "instructions": "Answer questions",
+                "system_tools": ["ls", "read_file"],
+                "tools": [],
+            },
+        )
+        assert r0.status_code == 200
+        old = store.enqueue(owner, "Original", "one", agent="general")
+        # Next enable web_search independently without web_fetch
         res = client.put(
             "/api/agents/general",
             json={
                 "name": "General Agent",
                 "instructions": "Answer questions",
-                "tools": ["web_search"],
+                "system_tools": ["ls", "read_file", "web_search"],
+                "tools": [],
             },
         )
         assert res.status_code == 200
@@ -236,7 +254,8 @@ async def test_catalog_pinning_and_worker_receipts(pg_dsn, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as http:
         worker = Worker(store, ChatModel(http), Adapter(http).call)
         assert await worker.once() and await worker.once()
-    assert "web_search" not in requests[0] and "web_search" in requests[1]
+    assert "web_search" not in requests[0]
+    assert "web_search" in requests[1] and "web_fetch" not in requests[1]
     assert calls == ["mcp.exa.ai", "mcp.exa.ai"]
     assert store.thread(owner, old["thread_id"])["status"] == "completed"
     assert store.thread(owner, new["thread_id"])["status"] == "completed"
@@ -344,21 +363,29 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
         )
         if published:
             db.execute(
-                "UPDATE versions SET tools=%s WHERE agent='general'", (jsonb(["web_search"]),)
+                "UPDATE versions SET system_tools = NULL, tools = %s WHERE agent = 'general'",
+                (jsonb(["web_search"]),),
+            )
+        else:
+            db.execute(
+                "UPDATE versions SET system_tools = NULL, tools = '[]'::jsonb WHERE agent = 'general'"
             )
     st.initialize()
     with TestClient(create_app(st), headers={"X-Workspace-Request": "1"}) as client:
         login(client)
         data = client.get("/api/tools").json()
         assert data["tools"].count("web_search") == int(published)
-        assert data["tools"].count("builtin:web_search") == 1
-        assert client.get("/api/agents").json()[0]["tools"] == (["web_search"] if published else [])
+        assert "web_search" in data["system_tools"]
+        general_view = client.get("/api/agents").json()[0]
+        assert general_view["tools"] == (["web_search"] if published else [])
+        assert "web_search" not in general_view["system_tools"]
         result = client.post(
             "/api/agents",
             json={
                 "name": "Public search",
                 "instructions": "Search",
-                "tools": ["builtin:web_search"],
+                "system_tools": ["web_search"],
+                "tools": [],
             },
         )
         assert result.status_code in (200, 201)
@@ -379,7 +406,7 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
     # schemas, bindings and receipts stay distinct.
     owner = {"id": "owner", "ws": "workspace"}
 
-    async def run(agent_id, tool_id, args):
+    async def run(agent_id, tool_id, args, *, is_system=False):
         task = st.enqueue(owner, "Run the selected lookup", agent_id, agent=agent_id)
 
         def model(request):
@@ -387,10 +414,10 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
             if body["messages"][-1]["role"] == "tool":
                 return reply({"content": "Done"})
             offered = {f["function"]["name"]: f["function"] for f in body["tools"]}
-            name = wire_name(tool_id)
+            name = "web_search" if is_system else wire_name(tool_id)
             assert name in offered
             assert set(offered[name]["parameters"]["required"]) == (
-                {"query"} if tool_id == "builtin:web_search" else set(ARGS)
+                {"query"} if is_system else set(ARGS)
             )
             return reply(instruction(name, args, "lookup-" + agent_id))
 
@@ -400,12 +427,13 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
         detail = st.thread(owner, task["thread_id"])
         assert detail["status"] == "completed"
         (receipt,) = detail["calls"]
-        assert receipt["name"] == tool_id
+        assert receipt["name"] == "web_search"
+        assert receipt["framework"] is is_system
         return receipt["result"]
 
     if published:
-        assert (await run("general", "web_search", ARGS))["local_time"] == "2026-01-11 20:00"
-    current = await run(result.json()["id"], "builtin:web_search", {"kind": "time", "query": "UTC"})
+        assert (await run("general", "web_search", ARGS, is_system=False))["local_time"] == "2026-01-11 20:00"
+    current = await run(result.json()["id"], "web_search", {"kind": "time", "query": "UTC"}, is_system=True)
     assert current["timezone"] == "UTC"
     conflict = wheel(entry="web_search = agentos_timezone:tool", extra="\n")
 

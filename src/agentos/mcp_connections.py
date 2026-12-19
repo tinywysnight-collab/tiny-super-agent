@@ -1,15 +1,18 @@
 """Workspace-scoped remote tool discovery, run-scoped session pooling, and personal credentials."""
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,8 +24,11 @@ from mcp.client.streamable_http import streamable_http_client
 from .crypto import cipher as _cipher
 from .db import TxConn, jsonb
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
+from .thread_files import MAX_UPLOAD_BYTES, validate_file_bytes
 
 RPC_TIMEOUT = timedelta(seconds=30)
+MAX_MCP_IMAGE_BLOCKS = 2
+MAX_MCP_IMAGE_B64_CHARS = ((MAX_UPLOAD_BYTES * 4) // 3) + 128
 
 
 def _timed_out(error: BaseException) -> bool:
@@ -52,6 +58,8 @@ def _translate_mcp_error(exc: Exception) -> Problem:
             return error
         if _timed_out(error):
             return Problem(504, "mcp_request_timeout")
+        if isinstance(error, McpError) and getattr(error.error, "code", None) == -32601:
+            return Problem(501, "mcp_method_not_supported")
         if isinstance(error, BaseExceptionGroup):
             pending.extend(error.exceptions)
         if isinstance(error, httpx.HTTPStatusError):
@@ -66,7 +74,9 @@ def _translate_mcp_error(exc: Exception) -> Problem:
 
 
 @asynccontextmanager
-async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSession, str | None]]:
+async def session_with_capabilities(
+    url: str, token: str | None
+) -> AsyncIterator[tuple[ClientSession, str | None, bool, bool]]:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with (
@@ -75,9 +85,18 @@ async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSess
             ClientSession(read, write, read_timeout_seconds=RPC_TIMEOUT) as client,
         ):
             initialized = await client.initialize()
-            yield client, initialized.instructions
+            caps = initialized.capabilities
+            supports_res = bool(caps is not None and getattr(caps, "resources", None) is not None)
+            supports_tools = bool(caps is None or getattr(caps, "tools", None) is not None)
+            yield client, initialized.instructions, supports_res, supports_tools
     except Exception as exc:
         raise _translate_mcp_error(exc) from exc
+
+
+@asynccontextmanager
+async def session(url: str, token: str | None) -> AsyncIterator[tuple[ClientSession, str | None]]:
+    async with session_with_capabilities(url, token) as (client, instructions, _, _):
+        yield client, instructions
 
 
 @dataclass
@@ -225,12 +244,53 @@ async def discover(url: str, token: str | None) -> tuple[list[Row], str | None]:
     entries: list[Row] = []
     async with session(url, token) as (client, guidance):
         cursor = None
-        while True:
-            page = await client.list_tools(cursor=cursor)
-            entries.extend(tool.model_dump() for tool in page.tools)
-            cursor = page.nextCursor
-            if not cursor:
-                return entries, guidance
+        try:
+            while True:
+                page = await client.list_tools(cursor=cursor)
+                entries.extend(tool.model_dump() for tool in page.tools)
+                cursor = page.nextCursor
+                if not cursor:
+                    return entries, guidance
+        except Problem as exc:
+            if exc.code == "mcp_method_not_supported":
+                raise Problem(502, "mcp_request_failed") from exc
+            raise
+
+
+_DEFAULT_DISCOVER = discover
+
+
+async def discover_with_capabilities(
+    url: str, token: str | None
+) -> tuple[list[Row], str | None, bool]:
+    if discover is not _DEFAULT_DISCOVER:
+        patched_res: Any = await discover(url, token)
+        if isinstance(patched_res, tuple) and len(patched_res) == 3:
+            return list(patched_res[0]), patched_res[1], bool(patched_res[2])
+        return list(patched_res[0]), patched_res[1], False
+    entries: list[Row] = []
+    async with session_with_capabilities(url, token) as (
+        client,
+        guidance,
+        supports_res,
+        supports_tools,
+    ):
+        if supports_res and not supports_tools:
+            return [], guidance, True
+        cursor = None
+        try:
+            while True:
+                page = await client.list_tools(cursor=cursor)
+                entries.extend(tool.model_dump() for tool in page.tools)
+                cursor = page.nextCursor
+                if not cursor:
+                    return entries, guidance, supports_res
+        except Problem as exc:
+            if exc.code == "mcp_method_not_supported":
+                if supports_res:
+                    return [], guidance, True
+                raise Problem(502, "mcp_request_failed") from exc
+            raise
 
 
 def credential_scope(auth: str) -> str:
@@ -284,6 +344,8 @@ def list_servers(store: Store, user: Row) -> list[Row]:
     with store.connection() as db:
         rows = db.execute(
             """SELECT s.id, s.name, s.auth, s.github, s.url, s.client_id, s.callback,
+                      COALESCE(s.supports_resources, FALSE) AS supports_resources,
+                      COALESCE(s.resource_identity_gen, 1) AS resource_identity_gen,
                       s.client_secret IS NOT NULL AS has_client_secret,
                       s.shared_secret IS NOT NULL AS has_shared_token,
                       COALESCE(o.issuer, '') AS issuer,
@@ -301,6 +363,8 @@ def list_servers(store: Store, user: Row) -> list[Row]:
         for raw in rows:
             r = dict(raw)
             r["tool_count"] = int(r["tool_count"] or 0)
+            r["supports_resources"] = bool(r.get("supports_resources"))
+            r["resource_identity_gen"] = int(r.get("resource_identity_gen") or 1)
             has_shared = bool(r.pop("has_shared_token"))
             has_client_secret = bool(r.pop("has_client_secret"))
             client_id = r.pop("client_id") or ""
@@ -350,6 +414,8 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
             definitions.append(
                 item
                 | {
+                    "kind": "mcp",
+                    "credential_scope": credential_scope(str(row["auth"])),
                     "active": int(bool(item["active"] and not deleted)),
                     "label": label,
                     "description": row["description"],
@@ -358,6 +424,46 @@ def catalog(store: Store, ws: str, *, include_removed: bool = False) -> list[Row
                     "parameters": dict(raw_schema)
                     if isinstance(raw_schema, dict)
                     else json.loads(str(raw_schema)),
+                }
+            )
+        res_rows = db.execute(
+            """SELECT r.id, r.server, r.identity_gen, r.active,
+                      s.name AS server_name, s.url, s.auth, s.github, s.deleted,
+                      COALESCE(s.supports_resources, FALSE) AS supports_resources,
+                      g.instructions
+               FROM mcp_server_resources r
+               JOIN mcp_servers s ON s.id = r.server
+               LEFT JOIN mcp_server_guidance g ON g.server = s.id
+               WHERE s.ws = %s
+                 AND ((r.active AND NOT s.deleted AND COALESCE(s.supports_resources, FALSE)) OR %s)
+               ORDER BY s.name, r.identity_gen""",
+            (ws, bool(include_removed)),
+        ).fetchall()
+        for rrow in res_rows:
+            is_act = bool(
+                rrow["active"] and not rrow["deleted"] and rrow["supports_resources"]
+            )
+            definitions.append(
+                {
+                    "id": str(rrow["id"]),
+                    "server": str(rrow["server"]),
+                    "server_name": str(rrow["server_name"]),
+                    "identity_gen": int(rrow["identity_gen"]),
+                    "kind": "mcp_resource",
+                    "name": "resources",
+                    "remote_name": "resources",
+                    "url": str(rrow["url"]),
+                    "auth": str(rrow["auth"]),
+                    "credential_scope": credential_scope(str(rrow["auth"])),
+                    "github": bool(rrow["github"]),
+                    "active": int(is_act),
+                    "label": f"{rrow['server_name']} · Resources (list, templates & read)",
+                    "description": (
+                        f"List resources, inspect URI templates and read bounded text resources on {rrow['server_name']}."
+                    ),
+                    "mcp_usage": rrow["instructions"],
+                    "read_only": True,
+                    "parameters": {"type": "object", "properties": {}},
                 }
             )
         return definitions
@@ -370,14 +476,37 @@ def replace_catalog(
     guidance: str | None = None,
     *,
     expected: tuple[object, ...] | None = None,
+    supports_resources: bool = False,
 ) -> None:
     with store.connection(True) as db:
         if expected is not None:
             assert_server_unchanged(db, server_id, expected)
+        srv_row = db.execute(
+            "SELECT resource_identity_gen FROM mcp_servers WHERE id = %s FOR UPDATE",
+            (server_id,),
+        ).fetchone()
         db.execute(
             """INSERT INTO mcp_catalog_revision (id, revision) VALUES (1, 1)
                ON CONFLICT (id) DO UPDATE SET revision = mcp_catalog_revision.revision + 1"""
         )
+        if srv_row is not None:
+            ident_gen = int(srv_row["resource_identity_gen"] or 1)
+            db.execute(
+                "UPDATE mcp_servers SET supports_resources = %s WHERE id = %s",
+                (bool(supports_resources), server_id),
+            )
+            db.execute(
+                "UPDATE mcp_server_resources SET active = FALSE WHERE server = %s",
+                (server_id,),
+            )
+            if supports_resources:
+                grant_id = f"builtin:mcp_resources:{server_id}:{ident_gen}"
+                db.execute(
+                    """INSERT INTO mcp_server_resources (id, server, identity_gen, active, created)
+                       VALUES (%s, %s, %s, TRUE, %s)
+                       ON CONFLICT (id) DO UPDATE SET active = TRUE""",
+                    (grant_id, server_id, ident_gen, time.time()),
+                )
         db.execute("DELETE FROM mcp_server_guidance WHERE server = %s", (server_id,))
         if guidance:
             db.execute(
@@ -399,7 +528,7 @@ def replace_catalog(
                     "mcp_" + uid(),
                     server_id,
                     tool["name"],
-                    tool.get("description") or tool["name"],
+                    str(tool.get("description") or "").strip(),
                     jsonb(tool["inputSchema"]),
                     read_only,
                 ),
@@ -578,10 +707,23 @@ async def discover_for_server(
     *,
     expected: tuple[object, ...] | None = None,
 ) -> tuple[list[Row], str | None]:
+    entries, guidance, _ = await discover_server_capabilities(
+        store, srv, member, expected=expected
+    )
+    return entries, guidance
+
+
+async def discover_server_capabilities(
+    store: Store,
+    srv: Row,
+    member: str,
+    *,
+    expected: tuple[object, ...] | None = None,
+) -> tuple[list[Row], str | None, bool]:
     snapshot = expected if expected is not None else server_fingerprint(srv)
     token = await token_for(store, srv, member, expected=snapshot)
     try:
-        return await discover(srv["url"], token)
+        return await discover_with_capabilities(srv["url"], token)
     except Problem as exc:
         if srv["auth"] == "workspace_bearer" and exc.code == "mcp_connection_required":
             raise Problem(502, "mcp_shared_auth_failed", definite=True) from exc
@@ -613,6 +755,106 @@ def _live_invocation_server(store: Store, ws: str, entry: Row) -> Row:
     return srv
 
 
+def _decode_and_validate_mcp_images(
+    image_items: list[Any],
+) -> list[dict[str, Any]]:
+    if len(image_items) > MAX_MCP_IMAGE_BLOCKS:
+        raise Problem(422, "mcp_invalid_image_output")
+    validated_out: list[dict[str, Any]] = []
+    for idx, item in enumerate(image_items, start=1):
+        declared_mime = str(getattr(item, "mimeType", "") or "").strip().lower()
+        raw_b64 = getattr(item, "data", None)
+        if (
+            declared_mime not in ("image/png", "image/jpeg")
+            or not isinstance(raw_b64, str)
+            or not raw_b64
+            or len(raw_b64) > MAX_MCP_IMAGE_B64_CHARS
+        ):
+            raise Problem(422, "mcp_invalid_image_output")
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise Problem(422, "mcp_invalid_image_output") from exc
+        if not raw_bytes or len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise Problem(422, "mcp_invalid_image_output")
+        ext = "png" if declared_mime == "image/png" else "jpg"
+        try:
+            vf = validate_file_bytes(
+                f"generated_{idx}.{ext}",
+                raw_bytes,
+                declared_content_type=declared_mime,
+                allowed_suffixes=(".png", ".jpg", ".jpeg"),
+            )
+        except Problem as exc:
+            raise Problem(422, "mcp_invalid_image_output") from exc
+        if vf["mime_type"] != declared_mime:
+            raise Problem(422, "mcp_invalid_image_output")
+        validated_out.append(vf)
+    return validated_out
+
+
+def _persist_generated_mcp_images(
+    store: Store,
+    run: Row,
+    creator: str,
+    scope_name: str,
+    generated_root: str,
+    validated_images: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    task_id = run.get("task")
+    run_id = run.get("id")
+    if not task_id:
+        raise Problem(422, "mcp_invalid_image_output")
+    gen_clean = generated_root.rstrip("/") or "/generated"
+    now = time.time()
+    refs: list[dict[str, Any]] = []
+    with store.connection(True) as db:
+        for vf in validated_images:
+            file_id = uid()
+            suffix = str(vf["suffix"])
+            raw_bytes = bytes(vf["content"])
+            db.execute(
+                """INSERT INTO thread_files (
+                       id, ws, creator, task, run, message_seq, role, scope,
+                       digest, display_name, mime_type, suffix, width, height,
+                       page_count, size_bytes, created, expires_at, content
+                   ) VALUES (
+                       %s, %s, %s, %s, %s, NULL, 'generated', %s,
+                       %s, %s, %s, %s, %s, %s,
+                       NULL, %s, %s, NULL, %s
+                   )""",
+                (
+                    file_id,
+                    run["ws"],
+                    creator,
+                    str(task_id),
+                    str(run_id) if run_id else None,
+                    scope_name,
+                    vf["digest"],
+                    f"{file_id}{suffix}",
+                    vf["mime_type"],
+                    suffix,
+                    vf["width"],
+                    vf["height"],
+                    vf["size_bytes"],
+                    now,
+                    raw_bytes,
+                ),
+            )
+            refs.append(
+                {
+                    "file_id": file_id,
+                    "virtual_path": f"{gen_clean}/{scope_name}/{file_id}{suffix}",
+                    "mime_type": vf["mime_type"],
+                    "width": vf["width"],
+                    "height": vf["height"],
+                    "size_bytes": vf["size_bytes"],
+                    "sha256": vf["digest"],
+                }
+            )
+    return refs
+
+
 async def invoke(
     store: Store,
     run: Row,
@@ -621,6 +863,8 @@ async def invoke(
     *,
     idempotency_key: str | None = None,
     before_call: Callable[[], Awaitable[tuple[bool, object | None] | None]] | None = None,
+    scope_name: str = "main",
+    generated_root: str = "/generated",
 ) -> object:
     if entry["id"] not in run["tools"] or not entry["active"]:
         raise Problem(403, "invalid_tool", definite=True)
@@ -669,6 +913,35 @@ async def invoke(
         ):
             raise Problem(403, "mcp_access_denied", definite=bool(entry.get("read_only")))
         raise Problem(422, "mcp_tool_failed", definite=False)
+    image_items = [item for item in reply.content if getattr(item, "type", None) == "image"]
+    if image_items:
+        validated_imgs = await asyncio.to_thread(_decode_and_validate_mcp_images, image_items)
+        stored_refs = await asyncio.to_thread(
+            _persist_generated_mcp_images,
+            store,
+            run,
+            member,
+            scope_name,
+            generated_root,
+            validated_imgs,
+        )
+        out_img: dict[str, Any] = {"images": stored_refs}
+        if isinstance(reply.structuredContent, Mapping):
+            safe_meta = {
+                str(k): v
+                for k, v in reply.structuredContent.items()
+                if str(k) not in ("images", "data", "base64")
+            }
+            if safe_meta:
+                out_img["metadata"] = safe_meta
+        text_parts = [
+            str(getattr(item, "text", ""))
+            for item in reply.content
+            if getattr(item, "type", None) == "text" and getattr(item, "text", None)
+        ]
+        if text_parts:
+            out_img["text"] = "\n".join(text_parts)
+        return out_img
     return (
         reply.structuredContent
         if reply.structuredContent is not None

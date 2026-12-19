@@ -39,6 +39,31 @@ comments = {17: [], 18: []}
 heads = {17: "commit-17", 18: "commit-18"}
 commit_history = {n: [sha] for n, sha in heads.items()}
 extra_tools = []
+resource_control: dict[str, object] = {
+    "unsupported_methods": False,
+    "counts": {},
+    "image_effects": {"generate_icon": 0, "edit_icon": 0},
+    "assets": {},
+}
+
+
+def _bump_resource_stat(mode: str, method: str) -> None:
+    counts = resource_control.setdefault("counts", {})
+    assert isinstance(counts, dict)
+    bucket = counts.setdefault(mode, {})
+    assert isinstance(bucket, dict)
+    bucket[method] = int(bucket.get(method, 0)) + 1
+
+
+def _make_png_b64(rgb: tuple[int, int, int], size: tuple[int, int] = (16, 16)) -> str:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, rgb).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
 tokens = {
     f"{who}-{purpose}": who
     for who in ("alice", "bob", "sam")
@@ -648,6 +673,14 @@ def reset():
     grants["alice-sync-refresh"] = "alice"
     codes.clear()
     extra_tools.clear()
+    resource_control.update(
+        {
+            "unsupported_methods": False,
+            "counts": {},
+            "image_effects": {"generate_icon": 0, "edit_icon": 0},
+            "assets": {},
+        }
+    )
     writes.clear()
     merged.clear()
     channel_items.clear()
@@ -672,6 +705,37 @@ def reset():
 def revoke():
     revoked.update(grants)
     return RedirectResponse("/", status_code=303)
+
+
+@app.post("/fixture/resources/state")
+async def fixture_resources_state(request: Request):
+    data = await request.json()
+    if "unsupported_methods" in data:
+        resource_control["unsupported_methods"] = bool(data["unsupported_methods"])
+    if data.get("reset_counts"):
+        resource_control["counts"] = {}
+        resource_control["image_effects"] = {"generate_icon": 0, "edit_icon": 0}
+    return {
+        "ok": True,
+        "counts": resource_control["counts"],
+        "image_effects": resource_control["image_effects"],
+    }
+
+
+@app.get("/fixture/resources/state")
+def get_fixture_resources_state():
+    return {
+        "unsupported_methods": bool(resource_control.get("unsupported_methods")),
+        "counts": resource_control.get("counts", {}),
+        "image_effects": resource_control.get("image_effects", {}),
+        "assets": resource_control.get("assets", {}),
+    }
+
+
+@app.get("/.well-known/oauth-protected-resource/{subpath:path}")
+def protected_any(request: Request, subpath: str):
+    base = str(request.base_url).rstrip("/")
+    return {"resource": f"{base}/{subpath}", "authorization_servers": [base]}
 
 
 @app.get("/.well-known/oauth-protected-resource/oauth")
@@ -748,32 +812,297 @@ async def rpc(mode: str, request: Request):
     key = request.headers.get("authorization", "").removeprefix("Bearer ")
     who = (
         "anonymous"
-        if mode in {"anonymous", "large-catalog"} or mode in prefixes
+        if mode
+        in {
+            "anonymous",
+            "large-catalog",
+            "resources-system",
+            "resources-only",
+            "resources-b",
+            "resources-unsupported",
+            "image-provider",
+        }
+        or mode in prefixes
         else tokens.get(key)
-        if mode == "bearer"
+        if mode in {"bearer", "resources-bearer"}
+        else ("workspace" if key == "ws-shared-token" else None)
+        if mode == "resources-ws-bearer"
         else grants.get(key)
     )
     if not who or key in revoked:
         return Response(
             status_code=401,
             headers={
-                "WWW-Authenticate": f'Bearer resource_metadata="{root}/.well-known/oauth-protected-resource/oauth"'
+                "WWW-Authenticate": f'Bearer resource_metadata="{root}/.well-known/oauth-protected-resource/{mode}"'
             },
         )
     msg = await request.json()
     if "id" not in msg:
         return Response(status_code=202)
     method, params = msg["method"], msg.get("params", {})
+    _bump_resource_stat(mode, method)
+    is_res_mode = mode in {
+        "resources-oauth",
+        "resources-bearer",
+        "resources-ws-bearer",
+        "resources-system",
+        "resources-only",
+        "resources-b",
+        "resources-unsupported",
+    }
     if method == "initialize":
+        caps: dict[str, object] = {}
+        if mode != "resources-only":
+            caps["tools"] = {}
+        if is_res_mode:
+            caps["resources"] = {"listChanged": False}
         result = {
             "protocolVersion": params["protocolVersion"],
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "demo", "version": "1.0"},
+            "capabilities": caps,
+            "serverInfo": {"name": f"demo-{mode}", "version": "1.0"},
         }
         if prefixes.get(mode):
             result["instructions"] = f"For numeric product IDs use prefix {prefixes[mode]} on this server."
         elif mode == "large-catalog":
             result["instructions"] = "Always pass valid item_id strings on LargeCatalog."
+    elif is_res_mode and method in {"resources/list", "resources/templates/list", "resources/read"}:
+        if mode == "resources-unsupported" or bool(resource_control.get("unsupported_methods")):
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {"code": -32601, "message": f"Method {method} not supported"},
+                }
+            )
+        tag = "B" if mode == "resources-b" else "A"
+        all_res = [
+            {
+                "uri": "guide://intro",
+                "name": f"Guide Introduction ({tag})",
+                "description": f"Introduction document on {tag} for {who}",
+                "mimeType": "text/markdown",
+            },
+            *(
+                {
+                    "uri": f"guide://item-{idx:02d}",
+                    "name": f"Guide Item {idx:02d}",
+                    "description": f"Reference entry {idx:02d}",
+                    "mimeType": "text/plain",
+                }
+                for idx in range(1, 23)
+            ),
+            {
+                "uri": "guide://large",
+                "name": "Large Reference",
+                "description": "70 KiB text document",
+                "mimeType": "text/plain",
+            },
+            {
+                "uri": "guide://blob.bin",
+                "name": "Binary Blob",
+                "description": "Opaque binary resource",
+                "mimeType": "application/octet-stream",
+            },
+        ]
+        if method == "resources/list":
+            start_i = int(params.get("cursor") or 0)
+            slice_items = all_res[start_i : start_i + 15]
+            result = {"resources": slice_items}
+            if start_i + 15 < len(all_res):
+                result["nextCursor"] = str(start_i + 15)
+        elif method == "resources/templates/list":
+            result = {
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "guide://chapter/{id}",
+                        "name": "Chapter by ID",
+                        "description": "Read a specific guide chapter by scalar ID.",
+                        "mimeType": "text/markdown",
+                    }
+                ]
+            }
+        else:
+            uri = str(params.get("uri") or "")
+            if uri == "guide://intro":
+                text_body = f"# Intro ({tag})\nWelcome {who} to resource server {tag}."
+                result = {
+                    "contents": [
+                        {"uri": uri, "mimeType": "text/markdown", "text": text_body}
+                    ]
+                }
+            elif uri.startswith("guide://chapter/"):
+                chap = uri.removeprefix("guide://chapter/")
+                result = {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": f"## Chapter {chap} ({tag})\nAuthorized content for {who}.",
+                        }
+                    ]
+                }
+            elif uri.startswith("guide://item-"):
+                result = {
+                    "contents": [
+                        {"uri": uri, "mimeType": "text/plain", "text": f"Item {uri} ({tag})"}
+                    ]
+                }
+            elif uri == "guide://large":
+                result = {
+                    "contents": [
+                        {"uri": uri, "mimeType": "text/plain", "text": "L" * 70_000}
+                    ]
+                }
+            elif uri == "guide://blob.bin":
+                result = {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "application/octet-stream",
+                            "blob": base64.b64encode(b"\x00\x01\x02\x03").decode("ascii"),
+                        }
+                    ]
+                }
+            else:
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32002, "message": f"Resource not found: {uri}"},
+                    }
+                )
+    elif mode == "resources-only" and method in {"tools/list", "tools/call"}:
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32601, "message": "Tools not supported on resources-only server"},
+            }
+        )
+    elif is_res_mode and mode != "resources-only" and method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "ping_resource_server",
+                    "description": "Check ordinary tool execution on resource server",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }
+    elif is_res_mode and mode != "resources-only" and method == "tools/call":
+        result = {
+            "isError": False,
+            "content": [{"type": "text", "text": f"pong:{mode}:{who}"}],
+        }
+    elif mode == "image-provider" and method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "generate_icon",
+                    "description": "Generate a PNG icon asset",
+                    "annotations": {"readOnlyHint": False},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "color": {"type": "string"},
+                            "variant": {"type": "string"},
+                        },
+                        "required": ["color"],
+                    },
+                },
+                {
+                    "name": "edit_icon",
+                    "description": "Recolor a previously generated icon by asset_id",
+                    "annotations": {"readOnlyHint": False},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "string"},
+                            "color": {"type": "string"},
+                        },
+                        "required": ["asset_id", "color"],
+                    },
+                },
+            ]
+        }
+    elif mode == "image-provider" and method == "tools/call":
+        t_name = str(params.get("name") or "")
+        args = params.get("arguments") or {}
+        eff = resource_control.setdefault("image_effects", {"generate_icon": 0, "edit_icon": 0})
+        assert isinstance(eff, dict)
+        eff[t_name] = int(eff.get(t_name, 0)) + 1
+        assets = resource_control.setdefault("assets", {})
+        assert isinstance(assets, dict)
+        color_name = str(args.get("color") or "blue").lower()
+        rgb = (0, 170, 68) if color_name == "green" else (0, 85, 255)
+        variant = str(args.get("variant") or "valid")
+        if variant == "drop_after_dispatch":
+            raise RuntimeError("Simulated transport drop after remote write dispatch")
+        if t_name == "generate_icon":
+            aid = f"asset-{color_name}-{eff[t_name]}"
+            assets[aid] = color_name
+            if variant == "malformed":
+                bad_b64 = base64.b64encode(b"not-a-valid-png-payload").decode("ascii")
+                result = {
+                    "isError": False,
+                    "structuredContent": {"asset_id": aid},
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": bad_b64},
+                        {"type": "text", "text": json.dumps({"asset_id": aid})},
+                    ],
+                }
+            elif variant == "three_images":
+                valid_b64 = _make_png_b64(rgb)
+                result = {
+                    "isError": False,
+                    "structuredContent": {"asset_id": aid},
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": valid_b64},
+                        {"type": "image", "mimeType": "image/png", "data": valid_b64},
+                        {"type": "image", "mimeType": "image/png", "data": valid_b64},
+                    ],
+                }
+            elif variant == "oversized":
+                huge_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + (b"0" * (5 * 1024 * 1024 + 32))).decode("ascii")
+                result = {
+                    "isError": False,
+                    "structuredContent": {"asset_id": aid},
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": huge_b64},
+                    ],
+                }
+            else:
+                valid_b64 = _make_png_b64(rgb)
+                result = {
+                    "isError": False,
+                    "structuredContent": {"asset_id": aid, "color": color_name},
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": valid_b64},
+                        {"type": "text", "text": json.dumps({"asset_id": aid, "color": color_name})},
+                    ],
+                }
+        elif t_name == "edit_icon":
+            src_aid = str(args.get("asset_id") or "")
+            if src_aid not in assets:
+                result = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": f"Unknown asset_id: {src_aid}"}],
+                }
+            else:
+                new_aid = f"{src_aid}-{color_name}"
+                assets[new_aid] = color_name
+                valid_b64 = _make_png_b64(rgb)
+                result = {
+                    "isError": False,
+                    "structuredContent": {"asset_id": new_aid, "source_asset_id": src_aid, "color": color_name},
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": valid_b64},
+                        {"type": "text", "text": json.dumps({"asset_id": new_aid, "color": color_name})},
+                    ],
+                }
+        else:
+            result = {"isError": True, "content": [{"type": "text", "text": "Unknown tool"}]}
     elif method == "tools/list" and mode == "large-catalog":
         tools = []
         for idx in range(8):

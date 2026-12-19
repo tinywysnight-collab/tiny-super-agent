@@ -474,8 +474,16 @@ class InvocationWatchdog:
         return self._outcome_labels[digest]
 
     def normalize_operation(self, op: OperationFact) -> NormalizedOpRecord:
-        polling = op.is_polling_or_transient or _looks_like_polling(
-            op.tool_name, op.result, op.error_class
+        polling = (
+            op.is_polling_or_transient
+            or op.tool_name == "sleep"
+            or _looks_like_polling(op.tool_name, op.result, op.error_class)
+        )
+        immutable_ro = bool(
+            op.immutable_read
+            and not polling
+            and op.tool_name
+            not in {"current_time", "context_info", "read_todos", "sleep", "send_update"}
         )
         return NormalizedOpRecord(
             tool_name=op.tool_name,
@@ -484,10 +492,11 @@ class InvocationWatchdog:
             status="error" if (op.status != "ok" or op.scope_unavailable_root) else "ok",
             error_class=op.error_class or ("scope_unavailable" if op.scope_unavailable_root else None),
             span_id=op.span_id,
-            is_todo=op.is_todo or op.tool_name == "write_todos",
+            is_todo=op.is_todo or op.tool_name in {"write_todos", "send_update"},
             is_delegation=op.is_delegation or op.tool_name == "task",
-            is_file_mutation=op.is_file_mutation or op.tool_name in {"write_file", "edit_file", "delete"},
-            immutable_read=op.immutable_read,
+            is_file_mutation=op.is_file_mutation
+            or op.tool_name in {"write_file", "edit_file", "delete", "apply_patch"},
+            immutable_read=immutable_ro,
             scope_unavailable_root=op.scope_unavailable_root,
             is_polling_or_transient=polling,
         )
