@@ -10,8 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
-from .general_tools import SYSTEM_TOOL_DEFINITIONS, SYSTEM_TOOL_NAMES
+from .general_tools import SYSTEM_TOOL_DEFINITIONS, SYSTEM_TOOL_NAMES, VISIBLE_SYSTEM_TOOLS
 from .mcp_api import mount_mcp_routes
+from .media_policy import MediaProblem
 from .metering import Usage
 from .observability_api import mount_observability_routes
 from .plugin_api import mount_plugin_routes
@@ -63,6 +64,7 @@ class Definition(AgentName):
     watchdog_mode: WatchdogMode = "inherit"
     harness_limits: HarnessLimits | None = None
     instructions: Text
+    visible_system_tools: list[str] = Field(default_factory=list)
     system_tools: list[str] = Field(default_factory=lambda: list(SYSTEM_TOOL_NAMES))
     tools: list[str] = Field(default_factory=list)
     model: str = Field(default="", max_length=180)
@@ -121,7 +123,8 @@ def create_app(store: Store) -> FastAPI:
 
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem) -> JSONResponse:
-        return JSONResponse({"error": exc.code}, status_code=exc.status)
+        details = exc.details if isinstance(exc, MediaProblem) else {}
+        return JSONResponse({"error": exc.code, **details}, status_code=exc.status)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -195,6 +198,7 @@ def create_app(store: Store) -> FastAPI:
         system_defs = [
             {
                 **SYSTEM_TOOL_DEFINITIONS[name],
+                "show_in_agent_ui": name in VISIBLE_SYSTEM_TOOLS,
                 "depends_on": list(SYSTEM_TOOL_DEFINITIONS[name]["depends_on"]),
             }
             for name in SYSTEM_TOOL_NAMES
@@ -214,7 +218,7 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/agents")
     def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
-        omitted = {"system_tools", "tools"} - body.model_fields_set
+        omitted = {"system_tools", "visible_system_tools", "tools"} - body.model_fields_set
         payload = body.model_dump(exclude=omitted)
         return store.save_agent(user, payload)
 
@@ -226,6 +230,7 @@ def create_app(store: Store) -> FastAPI:
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         omitted = {
             "system_tools",
+            "visible_system_tools",
             "tools",
             "delegate_ids",
             "skill_ids",

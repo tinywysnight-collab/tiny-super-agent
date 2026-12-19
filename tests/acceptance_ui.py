@@ -937,7 +937,9 @@ def test_navigation_retires_previous_composer_before_router_loads(page, store):
 def test_builtin_search_localized_selection(page, store):
     login(page, "edit/general")
     sys_boxes = page.locator('#tool-choices input[name="system_tools"]')
-    expect(sys_boxes).to_have_count(23)
+    expect(sys_boxes).to_have_count(17)
+    for hidden in ["tool_search","context_info","write_todos","read_todos","compact_conversation","sleep"]:
+        expect(page.locator(f'[data-system-tool-row="{hidden}"]')).to_have_count(0)
     field = page.locator('#tool-choices input[name="system_tools"][value="web_search"]')
     fetch_field = page.locator('#tool-choices input[name="system_tools"][value="web_fetch"]')
     expect(field).to_have_count(1)
@@ -958,6 +960,9 @@ def test_builtin_search_localized_selection(page, store):
     assert "web_search" in saved_agent["system_tools"]
     assert "web_fetch" not in saved_agent["system_tools"]
     assert len(saved_agent["system_tools"]) == 22
+    expect(page.locator(".readonly-tool-list").first.locator("li")).to_have_count(17)
+    expect(page.locator('[data-system-tool-detail="web_fetch"]')).to_contain_text("已停用")
+    expect(page.locator('[data-system-tool-detail="web_search"]')).to_contain_text("已启用")
     assert saved_agent["tools"] == []
     page.reload()
     expect(page.locator("body")).to_contain_text("网络搜索")
@@ -3258,13 +3263,13 @@ def test_general_tools_grouped_editor_uploads_media_progress_and_rename_ui(
     mform.locator("[name=base_url]").fill("https://studio.model.local/v1")
     mform.locator("[name=model]").fill("studio-mm-1")
     mform.locator('input[name="input_media"][value="image"]').check()
-    mform.locator('input[name="input_media"][value="pdf"]').check()
+    mform.locator('select[name="pdf_mode"]').select_option("pdf")
     mform.locator("button.primary-action").click()
     expect(page.locator("details.model-card > summary").filter(has_text="Multimodal Studio")).to_be_visible()
 
-    # 2. Create Agent screen: 23 checked system tools, external/resource unchecked, inert markup, missing-desc fallback, 360px layout
+    # 2. Create Agent screen: 17 checked system tools, external/resource unchecked, inert markup, missing-desc fallback, 360px layout
     page.goto("/#new")
-    expect(page.locator('#tool-choices input[name="system_tools"]:checked')).to_have_count(23)
+    expect(page.locator('#tool-choices input[name="system_tools"]:checked')).to_have_count(17)
     expect(page.locator('#tool-choices input[name="tools"]:checked')).to_have_count(0)
     expect(page.locator("#tool-choices")).to_contain_text("<b>unsafe markup</b>")
     assert page.locator("#tool-choices b", has_text="unsafe markup").count() == 0
@@ -3377,7 +3382,7 @@ def test_general_tools_grouped_editor_uploads_media_progress_and_rename_ui(
     login(page, "models", "bea")
     page.get_by_role("link", name="Model connections").click()
     expect(page.locator(".model-readonly").filter(has_text="Multimodal Studio")).to_contain_text(
-        "Images (PNG, JPEG) · PDF documents"
+        "Images (PNG, JPEG) · Send original PDF"
     )
     page.get_by_role("link", name="Agents").click()
     page.get_by_role("link", name="Resource & Media Assistant").click()
@@ -3415,6 +3420,14 @@ def _fault_next_post(page_obj, url_pattern: str, *, forward_to_server: bool):
     return _finish_and_unroute
 
 
+def _enable_test_media(page):
+    response = page.request.post("/api/model-connections", headers={"X-Workspace-Request":"1"},
+        data={"name":"Media test", "base_url":"https://media.example/v1","model":"media",
+              "default":True,"input_media":["image","pdf"]})
+    assert response.ok
+    return response.json()["id"]
+
+
 def test_attachment_lost_response_retry_and_account_switch_isolation(page, store, tmp_path):
     import io
 
@@ -3443,6 +3456,7 @@ def test_attachment_lost_response_retry_and_account_switch_isolation(page, store
     # while fault injector is armed -> GET passes through, target POST reaches server and drops response -> reload & retry!
     login(page, "router")
     expect(page.locator("#composer")).to_be_visible()
+    _enable_test_media(page)
     page.locator("#composer").fill("Compare chart and spec")
     page.locator("#composer-file-input").set_input_files([str(png_file), str(pdf_file)])
     expect(page.locator('[data-attach-chip][data-status="ready"]')).to_have_count(2)
@@ -3467,6 +3481,10 @@ def test_attachment_lost_response_retry_and_account_switch_isolation(page, store
     with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/tasks")) as retried_task:
         page.locator("#send").click()
     assert retried_task.value.post_data_json == first_payload
+    # The accepted task already appeared before retry. Wait for the retry acknowledgement
+    # to clear its two chips before selecting a file for the next independent draft.
+    expect(page.locator("[data-attach-chip]")).to_have_count(0)
+    expect(page.locator("#composer")).to_have_value("")
     expect(page.locator(".timeline .task-card")).to_have_count(1)
     tasks_after_retry = store.tasks(owner)
     assert len(tasks_after_retry) == 1
@@ -3721,6 +3739,7 @@ def test_inflight_submission_preserves_later_draft_attachments_and_reasoning_eff
     baseline_task_count = len(store.tasks(owner))
 
     # (1) With PNG + PDF attachments:
+    _enable_test_media(page)
     page.goto("/#start/" + effort_agent["id"])
     expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
     page.locator("#turn-reasoning-effort").select_option("high")
@@ -3802,3 +3821,126 @@ def test_inflight_submission_preserves_later_draft_attachments_and_reasoning_eff
     assert len(store.tasks(owner)) == baseline_task_count + 3
 
 
+def test_media_composer_preflight_and_retry(page, store):
+    from test_thread_files_and_patch import _make_pdf_bytes
+
+    login(page, "start/general")
+    expect(page.locator("#composer")).to_be_visible()
+    page.locator("#composer").fill("@General Agent Check the invoice")
+    uploads = []
+    page.on("request", lambda req: uploads.append(req.url) if "/api/uploads?" in req.url else None)
+    page.locator("#composer-file-input").set_input_files(
+        {"name": "invoice.pdf", "mimeType": "application/pdf", "buffer": _make_pdf_bytes()}
+    )
+    chip = page.locator("[data-attach-chip]")
+    expect(chip).to_have_attribute("data-status", "error")
+    expect(chip).to_contain_text("PDF uploads")
+    expect(page.locator("#send")).to_be_disabled()
+    assert not uploads
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(chip).to_contain_text("PDF")
+    expect(page.locator("#composer")).to_have_value("@General Agent Check the invoice")
+    assert page.request.post(
+        "/api/model-connections",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "PDF reader",
+            "base_url": "https://reader.example/v1",
+            "model": "reader",
+            "default": True,
+            "input_media": ["pdf_text"],
+        },
+    ).ok
+    page.locator("[data-attach-retry]").click()
+    expect(chip).to_have_attribute("data-status", "ready")
+    assert len(uploads) == 1
+    expect(page.locator("#send")).to_be_enabled()
+    page.goto("/#models")
+    page.locator("details.model-card summary").first.click()
+    expect(page.locator("select[name=pdf_mode]").first).to_have_value("pdf_text")
+
+
+def test_clear_visible_system_tools(page, store):
+    login(page, "edit/general")
+    choices = page.locator('#tool-choices input[name="system_tools"]')
+    expect(choices).to_have_count(17)
+    for choice in choices.all():
+        choice.uncheck()
+    warning = page.locator("[data-clear-system]")
+    expect(warning).to_contain_text("internal operations")
+    expect(warning).to_be_visible()
+    choices.first.check()
+    expect(warning).to_be_hidden()
+    choices.first.uncheck()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("内部操作")
+    page.locator("#save-agent").click()
+    expect(page.locator('[data-system-tool-detail="ls"]')).to_contain_text("已停用")
+    assert store.agents({"id": "owner", "ws": "workspace"})[0]["system_tools"] == []
+    page.goto("/#edit/general")
+    expect(choices.first).not_to_be_checked()
+    expect(warning).to_be_hidden()
+    page.locator("#definition [name=instructions]").fill("Changed")
+    with page.expect_request(
+        lambda r: r.url.endswith("/api/agents/general") and r.method == "PUT"
+    ) as captured:
+        page.locator("#save-agent").click()
+    assert not {"system_tools", "visible_system_tools"}.intersection(captured.value.post_data_json)
+    expect(page.locator('[data-system-tool-detail="ls"]')).to_contain_text("已停用")
+    assert store.agents({"id": "owner", "ws": "workspace"})[0]["system_tools"] == []
+
+
+def test_media_setting_changes_and_language_switch(page):
+    from test_thread_files_and_patch import _make_pdf_bytes
+
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    cid = _enable_test_media(page)
+    page.locator("#composer").fill("Read the report")
+    page.locator("#composer-file-input").set_input_files(
+        {"name": "file.pdf", "mimeType": "application/pdf", "buffer": _make_pdf_bytes()}
+    )
+    chip = page.locator("[data-attach-chip]")
+    expect(chip).to_have_attribute("data-status", "ready")
+    response = page.request.put(
+        f"/api/model-connections/{cid}",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Media test",
+            "base_url": "https://media.example/v1",
+            "model": "media",
+            "default": True,
+            "input_media": [],
+        },
+    )
+    assert response.ok
+    expect(chip).to_have_attribute("data-status", "error")
+    expect(page.locator("#composer")).to_have_value("Read the report")
+    expect(page.locator("#send")).to_be_disabled()
+    response = page.request.put(
+        f"/api/model-connections/{cid}",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Media test",
+            "base_url": "https://media.example/v1",
+            "model": "media",
+            "default": True,
+            "input_media": ["pdf"],
+        },
+    )
+    assert response.ok
+    expect(chip).to_have_attribute("data-status", "ready")
+    page.goto("/#models")
+    form = page.locator(".model-connection").first
+    page.locator("details.model-card summary").first.click()
+    form.locator("[name=pdf_mode]").select_option("pdf_text")
+    form.locator("[name=input_media]").check()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("h1")).to_contain_text("模型")
+    expect(form.locator("[name=pdf_mode]")).to_be_visible()
+    expect(form.locator("[name=pdf_mode]")).to_have_value("pdf_text")
+    expect(form.locator("[name=input_media]")).to_be_checked()

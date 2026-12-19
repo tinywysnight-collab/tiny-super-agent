@@ -29,6 +29,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from .db import TxConn
+from .media_policy import UploadCheck, check_selection
 from .skill_backend import ReadOnlyMount
 from .store import Problem, Row, Store, one, uid
 
@@ -247,6 +248,7 @@ def validate_and_stage_upload(
     *,
     declared_content_type: str | None = None,
     now: float | None = None,
+    selection: UploadCheck | None = None,
 ) -> dict[str, Any]:
     """Validate upload bytes and persist an unbound `thread_files(role='upload')` row under per-uploader quota."""
     prune_expired_staged_uploads(store, now=now)
@@ -266,6 +268,7 @@ def validate_and_stage_upload(
             "SELECT id FROM users WHERE id = %s AND ws = %s FOR UPDATE",
             (uid_val, ws),
         )
+        check_selection(db, store, user, selection or UploadCheck(), verified["mime_type"])
         quota_row = db.execute(
             """SELECT COALESCE(SUM(size_bytes), 0) AS staged_bytes
                FROM thread_files
@@ -510,11 +513,20 @@ def mount_thread_file_routes(
 ) -> None:
     """Mount `/api/uploads` staging/delete and `/api/threads/{thread}/files/{file_id}` downloads."""
 
+    @app.post("/api/uploads/check")
+    def check_upload(selection: UploadCheck, user: Annotated[Row, Depends(auth)]) -> dict[str, bool]:
+        with store.connection() as db:
+            check_selection(db, store, user, selection)
+        return {"ok": True}
+
     @app.post("/api/uploads")
     async def stage_upload(
         request: Request,
         user: Annotated[Row, Depends(auth)],
         name: str = Query(..., min_length=1, max_length=200),
+        agent_id: str | None = Query(None, max_length=180),
+        thread_id: str | None = Query(None, max_length=180),
+        attachment_id: Annotated[list[str] | None, Query(max_length=1)] = None,
     ) -> dict[str, Any]:
         cl_hdr = request.headers.get("content-length")
         if cl_hdr is not None:
@@ -539,6 +551,7 @@ def mount_thread_file_routes(
             name,
             raw_bytes,
             declared_content_type=ct_hdr,
+            selection=UploadCheck(agent_id=agent_id, thread_id=thread_id, attachment_ids=attachment_id or []),
         )
 
     @app.delete("/api/uploads/{upload_id}")

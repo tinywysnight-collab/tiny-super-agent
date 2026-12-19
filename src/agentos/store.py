@@ -33,6 +33,7 @@ from .execution_log import execution_log, record
 from .general_tools import (
     SYSTEM_TOOL_DEFINITIONS,
     SYSTEM_TOOL_NAMES,
+    VISIBLE_SYSTEM_TOOLS,
     is_platform_search_id,
     normalize_version_tools,
     sanitize_tool_diagnostic_args,
@@ -1588,6 +1589,20 @@ class Store:
                     cur_parsed_sys, cur_raw_tools, legacy_search_digest=legacy_digest
                 )
 
+            if "visible_system_tools" in data:
+                visible = data.pop("visible_system_tools")
+                if (
+                    "system_tools" in data
+                    or not isinstance(visible, list)
+                    or any(not isinstance(x, str) or x not in VISIBLE_SYSTEM_TOOLS for x in visible)
+                    or len(set(visible)) != len(visible)
+                ):
+                    raise Problem(422, "invalid_tool")
+                # Merge with the locked version, never with a stale editor snapshot.
+                prior_grants = current_norm_sys if current is not None else SYSTEM_TOOL_NAMES
+                internal = [name for name in prior_grants if name not in VISIBLE_SYSTEM_TOOLS]
+                data["system_tools"] = [*visible, *internal] if visible else []
+
             sys_explicit = "system_tools" in data
             tools_explicit = "tools" in data
             if sys_explicit and (
@@ -2228,6 +2243,7 @@ class Store:
         reasoning_effort: str | None = None,
         attachment_ids: Sequence[str] | None = None,
     ) -> Row:
+        from . import media_policy
         from .model_connections import bind, resolve
         from .thread_files import MAX_ATTACHMENTS_PER_MESSAGE, bind_staged_attachments_locked
 
@@ -2300,6 +2316,7 @@ class Store:
             if len(set(att_ids)) != len(att_ids):
                 raise Problem(422, "duplicate_attachment_id")
 
+            kinds = media_policy.staged_media(db, user, att_ids)
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
             run = uid()
@@ -2434,10 +2451,12 @@ class Store:
                         if len(matches) != 1:
                             raise Problem(409, "ambiguous_agent")
                         agent = matches[0]["id"]
-                    elif len(available_agents) == 1:
+                    else:
+                        available_agents = media_policy.eligible(db, user["ws"], available_agents, kinds)
+                    if agent is None and len(available_agents) == 1:
                         mode = "sole_candidate"
                         agent = available_agents[0]["id"]
-                    else:
+                    elif agent is None:
                         mode = "automatic"
                         options = available_agents
                         agent = "general"
@@ -2514,7 +2533,7 @@ class Store:
             ).fetchone()
             assert msg_row is not None
             if att_ids:
-                bind_staged_attachments_locked(
+                bound_files = bind_staged_attachments_locked(
                     db,
                     ws=str(user["ws"]),
                     author_id=str(user["id"]),
@@ -2524,10 +2543,19 @@ class Store:
                     attachment_ids=att_ids,
                     now=queued_now,
                 )
+                kinds = media_policy.media_types(f["mime_type"] for f in bound_files)
+            if options and thread and any(kinds):
+                options = media_policy.eligible(
+                    db, user["ws"], options, kinds, pending=media_policy.pending_media(db, task["id"])
+                )
+                db.execute("UPDATE pending_routes SET candidates = %s WHERE task = %s",
+                           (jsonb(options), task["id"]))
             stage = "router" if options else "agent"
             setting = resolve(
                 db, user["ws"], self.cfg.default_model, None if options else task["agent_id"]
             )
+            if not options and kinds:
+                media_policy.require_destination(db, kinds, task["agent_id"], task["version"], setting)
             bind(
                 db,
                 run,
@@ -3194,14 +3222,29 @@ class Store:
             }
         )
 
+    def media_candidates(self, run: Row) -> list[Row]:
+        from .media_policy import eligible_pending, pending_media
+
+        with self.connection() as db:
+            return eligible_pending(db, run, pending_media(db, run["task"]))
+
     def bind_route(self, run: Row, agent: Row) -> bool:
+        from .media_policy import eligible_pending, pending_media, require_destination
         from .model_connections import bind, binding, resolve
 
         with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
             accepted, lease_until = self._lock_and_check_lease(db, run)
             if not accepted or lease_until is None:
                 return False
+            kinds = pending_media(db, run["task"])
+            if any(kinds):
+                choices = eligible_pending(db, run, kinds)
+                if not any(c["id"] == agent["id"] for c in choices):
+                    if len(choices) != 1:
+                        raise Problem(409, "media_route_changed")
+                    agent = choices[0]
             setting = resolve(db, run["ws"], self.cfg.default_model, agent["id"])
+            require_destination(db, kinds, agent["id"], agent["version"], setting)
             for waiting in db.execute(
                 """SELECT r.id
                    FROM runs r
@@ -3287,6 +3330,7 @@ class Store:
                 raise _ExpiredRunLeaseError
             run.update(
                 binding(db, run["id"], "agent"),
+                instructions=agent["instructions"],
                 agent_id=agent["id"],
                 version=agent["version"],
                 system_tools=norm_sys,

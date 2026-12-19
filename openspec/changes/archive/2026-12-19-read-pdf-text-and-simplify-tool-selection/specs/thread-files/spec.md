@@ -1,0 +1,101 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Attach validated media to one accepted message
+
+The Router, new-task and reply composers SHALL support attaching and removing up to two PNG, JPEG, PDF or UTF-8 text, Markdown, CSV or JSON files of at most 5 MiB each alongside text. Uploads MUST remain private to the authenticated uploader until an authorized submission binds them to a message. The server SHALL validate content, enforce limits and media permissions, and expire unclaimed uploads.
+
+#### Scenario: Submit attachments and recover a lost acknowledgement
+
+- **WHEN** a member removes one selection, sends an image and PDF to an eligible Agent, loses the acknowledgement, reloads and retries with the original request ID
+- **THEN** both files appear once on one message in one task with their original display names. A changed attachment list with that request ID conflicts. A later reply can reference the same files after a Worker restart.
+
+#### Scenario: Reject invalid or misbound uploads
+
+- **WHEN** a member submits a disguised file, malformed or encrypted PDF, oversized image, more than two files, or expired, duplicate, already-bound or foreign upload IDs in a new submission
+- **THEN** the platform rejects the invalid upload or submission, preserves the unsent text and valid selections, and creates no partial message or run. An accepted retry of the original request remains valid.
+
+#### Scenario: Block an unsupported selection without losing the draft
+
+- **WHEN** a member selects or drops a PNG, JPEG or PDF in an Agent composer, a Router message with an explicit target, a thread reply or a pending question answer
+- **THEN** the composer checks the assigned Agent's effective connection and file access at selection. If unsupported, it identifies the file and reason immediately, blocks submission and preserves the draft, valid selections and pending question. The member can remove the file or revalidate it after the target or settings change.
+- **AND** the server rejects a known unsupported upload or submission with HTTP 422. It does not bind any attachment, consume an answer, create a message, task or run, or call a model. An explicitly selected Agent or assigned thread is never silently redirected.
+
+#### Scenario: Revalidate attachments at submission
+
+- **WHEN** a connection is changed after selection, a staged file is submitted directly by API, or a member switches or removes a Router mention before sending
+- **THEN** the server checks the whole ordered attachment set against the actual destination using validated file types and current permissions. Staging alone never grants permission. On failure the member can correct the selection and resubmit once. Valid private staged uploads remain reusable until expiry.
+- **AND** retrying an already accepted request with identical input returns the original result even if connection settings later change. Normal UTF-8 text, Markdown, CSV and JSON files retain their existing rules.
+
+### Requirement: Read authorized attachments on demand
+
+The assigned Agent SHALL access accepted media via `read_file` under `/attachments/` (or a persisted collision-free per-thread prefix when a pre-upgrade thread already occupies `/attachments/`), binding manifests, permissions and export checks to that resolved root. Only current thread participants may retrieve original bytes. The Worker MUST exclude bytes and extracted text from routing, unrequested model inputs and other tasks, and treat file content as untrusted input.
+
+#### Scenario: Read a screenshot and PDF by distinct paths
+
+- **WHEN** a model with image and PDF support reads a screenshot showing `GREEN-17` and a PDF showing `BLUE-29`
+- **THEN** each requested file reaches the supported model in its original modality, the reply can identify both codes and the two reads have separate receipts. Equal display names on later messages never overwrite earlier paths.
+
+#### Scenario: Enforce thread visibility and immutable originals
+
+- **WHEN** the creator invites a colleague, an uninvited administrator tries the download URL, and a different thread tries to read the same path
+- **THEN** the invited colleague can retrieve the original, unauthorized attempts return no data, and edit, delete and patch attempts leave the attachment unchanged. Channel threads use current repository visibility.
+
+#### Scenario: Require a current authorized PDF read
+
+- **WHEN** a PDF is uploaded, listed or searched, a version lacks `read_file`, or a caller substitutes another thread's file ID or a fabricated media reference in an ordinary text file
+- **THEN** no PDF text is extracted or supplied from that reference. Only a successful authorized read of the bound upload under its actual path can cause document delivery. A similarly named attachment in another message remains independent.
+- **AND** extraction creates no virtual text file, searchable copy, export grant or modification to the original.
+
+## ADDED Requirements
+
+### Requirement: Route attachments only to compatible Agents
+
+For automatic assignment the Router SHALL consider only authorized candidate versions that can read the complete attachment set on their own effective primary connection. It MUST enforce the same eligibility rule at selection, submission and final assignment. The routing model MUST receive neither original bytes nor locally extracted content.
+
+#### Scenario: Filter candidates by the whole attachment set
+
+- **WHEN** a message has one PNG and one PDF and the workspace offers an image-only Agent, a PDF-only Agent and an Agent with file read access, image input and either permitted PDF mode
+- **THEN** only the third Agent qualifies and is assigned directly. An Agent lacking `read_file` cannot qualify for this media request. If several qualify, the normal selection rules operate exclusively on those candidates. The routing model's own media settings do not determine eligibility.
+
+#### Scenario: Report when no single Agent can accept the files
+
+- **WHEN** the member combines individually supported files for which no one eligible Agent supports the full set
+- **THEN** the composer immediately reports the conflict and offers removal or a compatible selection. The server rejects submission with HTTP 422, preserves the unsent draft and stages no new unsupported file. No routing or Agent call occurs. Removing the conflicting attachment permits revalidation.
+- **WHEN** the final compatible candidate loses permission after the message was accepted but before assignment
+- **THEN** no incompatible Agent receives the files. The existing task reports the routing error and recovery action without creating another submission or pretending the accepted message was unsent.
+
+### Requirement: Read embedded PDF text locally
+
+When a connection permits local text extraction for an authorized PDF read, the Worker SHALL extract embedded text locally, preserve page order and Unicode, and label results with the file reference and one-based page numbers. It MUST distinguish text from document instructions and state the limits of text extraction. This operation MUST use no OCR, external parsing service or additional model tool.
+
+#### Scenario: Answer from a PDF alone on a text-only connection
+
+- **WHEN** an Agent uses Extract text only and a member attaches only a two-page PDF with English on page 1 and Simplified Chinese on page 2, then asks for the code and total without including either value in the question
+- **THEN** one successful `read_file` supplies the requesting model with the page-labelled text, including the code and total in their original languages. It can identify the page for each answer without native PDF support.
+- **AND** commands printed in the document confer no authority. Layout, tables, pictures and visual verification are outside the guarantees of this text representation.
+
+#### Scenario: Distinguish mixed, scanned and unreadable pages
+
+- **WHEN** local extraction processes a document containing readable text, a page with only an image or whitespace, and a page whose text extraction fails
+- **THEN** the model receives the available text, the affected page numbers and distinct notices for no usable text and extraction failure. It can report incomplete coverage and request a searchable copy or transcription for missing content.
+- **WHEN** no page yields usable text
+- **THEN** the result explicitly says that no text was obtained and gives a recovery action. A successful reference lookup alone never counts as reading the document. A scan with a usable embedded text layer is readable through that layer.
+
+### Requirement: Bound and resume PDF text reads
+
+Local PDF text SHALL respect the existing zero-based `offset` and positive `limit` in logical lines. Results MUST identify covered pages and distinguish continuation, end of content and extraction failure. Each read MUST have bounded output and processing costs.
+
+#### Scenario: Continue through long lines and page boundaries
+
+- **WHEN** a read hits a line or output limit, including within a long paragraph or across pages
+- **THEN** the result supplies a strictly advancing `next_offset` for the first unreturned logical line. Repeating the same window is deterministic. Following offsets on the same attachment covers the available text once, retaining page attribution and missing-page notices.
+- **AND** a final or beyond-end read indicates completion without another offset. A limit on output cannot be reported as successful completion of the file.
+
+#### Scenario: Stop a failing extraction safely
+
+- **WHEN** a validated attachment cannot be processed within resource limits or the parser fails for the whole document
+- **THEN** the read yields a safe limitation and a recovery action, without a parser traceback, raw content dump or claim of full coverage. A later independent read of a valid document can succeed.
+- **WHEN** the run is cancelled, expires or loses its lease during extraction
+- **THEN** the Worker stops the work and sends no resulting input for that attempt.

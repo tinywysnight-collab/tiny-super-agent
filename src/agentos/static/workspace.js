@@ -1,7 +1,7 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=cae771a4e893";
-import { copy } from "./strings.js?v=dd44fc346831";
+import { copy } from "./strings.js?v=57ae64b6351d";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=495991b7f8a9";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=6d34a4786848";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
@@ -82,9 +82,11 @@ function composerAttachmentsHtml(route = path()) {
     const statusText = item.status === "uploading"
       ? t("attachUploading")
       : item.status === "error"
-        ? errorText(item.errorCode || "invalid_input")
+        ? [item.errorModel, errorText(item.errorCode || "invalid_input"),
+            mediaErrors.has(item.errorCode) && item.errorCode !== "no_compatible_agent"
+              ? t(route.startsWith("thread/") ? "mediaFixedThread" : "mediaFix") : ""].filter(Boolean).join(" ")
         : formatBytes(item.size);
-    const retryBtn = item.status === "error" && item.file
+    const retryBtn = item.status === "error" && (item.file || item.uploadId)
       ? '<button type="button" data-attach-retry="' + esc(item.localId) + '">' + icon("refresh") + esc(t("attachRetry")) + '</button>'
       : '';
     return '<span class="attachment-chip" data-attach-chip="' + esc(item.localId) + '" data-status="' + esc(item.status) + '">' +
@@ -95,7 +97,7 @@ function composerAttachmentsHtml(route = path()) {
   }).join("");
   return '<div class="composer-attach-area"><input type="file" id="composer-file-input" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>' +
     '<p class="composer-sharing-note">' + esc(t("attachSharingNote")) + '</p>' +
-    '<div class="composer-attachments" id="composer-attachments">' + chips + '</div></div>';
+    '<div class="composer-attachments" id="composer-attachments" aria-live="polite">' + chips + '</div></div>';
 }
 
 function refreshComposerAttachmentsDom(route = path()) {
@@ -109,35 +111,89 @@ function refreshComposerAttachmentsDom(route = path()) {
   }
 }
 
-async function uploadSingleComposerItem(route, item) {
-  const sessionEpoch = composerSessionEpoch;
-  const sessionUserId = user?.id;
-  item.status = "uploading";
-  item.errorCode = null;
-  refreshComposerAttachmentsDom(route);
-  try {
-    const res = await api("uploads?name=" + encodeURIComponent(item.name), "POST", item.file);
-    if (composerSessionEpoch !== sessionEpoch || !user || user.id !== sessionUserId) {
-      item.file = null;
-      return;
-    }
-    const list = composerAttachments.get(route) || [];
-    if (!list.includes(item)) {
-      if (res?.id) api("uploads/" + encodeURIComponent(res.id), "DELETE").catch(() => {});
-      return;
-    }
-    item.uploadId = res.id;
-    item.size = res.size_bytes ?? item.size;
-    item.status = "ready";
-  } catch (err) {
-    if (composerSessionEpoch !== sessionEpoch || !user || user.id !== sessionUserId) {
-      item.file = null;
-      return;
-    }
-    item.status = "error";
-    item.errorCode = err.message || "invalid_input";
+const mediaErrors = new Set(["image_upload_disabled", "pdf_upload_disabled", "attachment_read_disabled", "no_compatible_agent"]);
+function uploadTarget(route) {
+  if (route.startsWith("thread/")) return { thread_id: route.slice(7) };
+  const draft = drafts.get(route) || "";
+  const m = mentions.get(route);
+  if (m && hasSelectedMention(draft, m)) return { agent_id: m.id };
+  const tail = draft.match(/(?<![\w@])@(.*)/u)?.[1]?.toLowerCase();
+  if (tail) {
+    const matches = agents.filter(a => tail.startsWith(a.name.toLowerCase()) &&
+      (!tail[a.name.length] || /[\s,:，：。！？!?]/u.test(tail[a.name.length])))
+      .sort((a, b) => b.name.length - a.name.length);
+    if (matches.length && matches[0].name.length !== matches[1]?.name.length)
+      return { agent_id: matches[0].id };
+  }
+  return {};
+}
+function attachmentKind(item) {
+  if (/\.pdf$/i.test(item.name)) return "pdf";
+  return /\.jpe?g$|\.png$/i.test(item.name) ? "image" : "";
+}
+
+// Serialize the two selections so the second check includes the first staged ID.
+// A destination change invalidates pending checks, never an already accepted retry.
+function refreshStagedFiles(route) {
+  const items = composerAttachments.get(route);
+  if (!submissions.has(route) && items?.some(attachmentKind) &&
+      items.every(item => item.uploadId && item.status !== "uploading"))
+    checkComposerFiles(route, true);
+}
+async function checkComposerFiles(route, force = false) {
+  const items = composerAttachments.get(route);
+  if (!items?.length || (submissions.has(route) && !force)) return;
+  const target = uploadTarget(route);
+  const key = JSON.stringify(target);
+  if (!force && items.target === key) return;
+  items.target = key;
+  const generation = items.generation = (items.generation || 0) + 1;
+  const epoch = composerSessionEpoch;
+  const current = () => epoch === composerSessionEpoch && items.generation === generation &&
+    composerAttachments.get(route) === items;
+  const retained = [];
+  const submitted = new Set(submissions.get(route)?.body.attachment_ids || []);
+  const selection = items.filter(item => !submitted.has(item.uploadId));
+  for (const item of selection) {
+    if (item.status === "error" && !mediaErrors.has(item.errorCode) && !item.retry) continue;
+    item.status = "uploading";
   }
   refreshComposerAttachmentsDom(route);
+  for (const item of selection) {
+    if (!current()) return;
+    if (item.status !== "uploading") continue;
+    item.retry = false;
+    item.errorCode = item.errorModel = null;
+    const kind = attachmentKind(item);
+    try {
+      if (kind) {
+        await api("uploads/check", "POST", {
+          ...target, attachment_ids: retained, media: [kind],
+        });
+        if (!current()) return;
+      }
+      if (!item.uploadId) {
+        const query = new URLSearchParams({ name: item.name, ...target });
+        if (kind) for (const id of retained) query.append("attachment_id", id);
+        const res = await api("uploads?" + query, "POST", item.file);
+        if (!current()) {
+          if (epoch === composerSessionEpoch && res?.id)
+            api("uploads/" + encodeURIComponent(res.id), "DELETE").catch(() => {});
+          return;
+        }
+        item.uploadId = res.id;
+        item.size = res.size_bytes ?? item.size;
+      }
+      retained.push(item.uploadId);
+      item.status = "ready";
+    } catch (err) {
+      if (!current()) return;
+      item.status = "error";
+      item.errorCode = err.message || "invalid_input";
+      item.errorModel = err.model;
+    }
+    refreshComposerAttachmentsDom(route);
+  }
 }
 
 async function stageComposerFiles(route, fileList) {
@@ -148,38 +204,28 @@ async function stageComposerFiles(route, fileList) {
       report(Error("attachment_limit_exceeded"));
       break;
     }
-    const item = {
-      localId: "att-" + (++nextLocalAttachSeq),
-      file,
-      name: file.name,
-      size: file.size,
-      status: "uploading",
-      uploadId: null,
-      errorCode: null,
-    };
-    list.push(item);
-    uploadSingleComposerItem(route, item);
+    list.push({ localId: "att-" + (++nextLocalAttachSeq), file, name: file.name,
+      size: file.size, status: "uploading", uploadId: null, errorCode: null });
   }
-  refreshComposerAttachmentsDom(route);
+  await checkComposerFiles(route, true);
 }
 
 async function removeComposerAttachment(route, localId) {
   const list = composerAttachments.get(route);
-  if (!list) return;
-  const idx = list.findIndex((x) => x.localId === localId);
+  const idx = list?.findIndex(x => x.localId === localId) ?? -1;
   if (idx < 0) return;
   const [removed] = list.splice(idx, 1);
+  list.generation++;
   refreshComposerAttachmentsDom(route);
-  if (removed.uploadId) {
-    api("uploads/" + encodeURIComponent(removed.uploadId), "DELETE").catch(() => {});
-  }
+  if (removed.uploadId) api("uploads/" + encodeURIComponent(removed.uploadId), "DELETE").catch(() => {});
+  await checkComposerFiles(route, true);
 }
 
 async function retryComposerAttachment(route, localId) {
-  const list = composerAttachments.get(route);
-  const item = list?.find((x) => x.localId === localId);
-  if (!item || !item.file) return;
-  await uploadSingleComposerItem(route, item);
+  const item = composerAttachments.get(route)?.find(x => x.localId === localId);
+  if (!item) return;
+  item.retry = true;
+  await checkComposerFiles(route, true);
 }
 const iconPaths = {
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2",
@@ -481,6 +527,22 @@ function renderRenameProposals(d) {
       controls + '</aside>';
   }).join("");
 }
+function mediaNotices(d, runId) {
+  const events = d.execution_log?.find(r => r.run === runId)?.events || [];
+  const messages = new Set();
+  for (const { kind, data } of events) {
+    if (kind === "media_rejected") messages.add(t("media_rejected"));
+    if (kind !== "media_delivery") continue;
+    const notes = [];
+    if (data.mode === "pdf_text") {
+      if (data.rejected && ["complete", "partial"].includes(data.status)) notes.push(t("media_pdf_recovery"));
+      if (["partial", "unavailable", "failed"].includes(data.status)) notes.push(t("media_pdf_" + data.status));
+      if (data.next_offset != null) notes.push(t("media_pdf_next").replace("{offset}", data.next_offset));
+    } else if (data.status === "unavailable") notes.push(t("media_unavailable"));
+    if (notes.length) messages.add([data.path, ...notes].join(" "));
+  }
+  return Array.from(messages, line => '<p class="field-hint" role="status">' + esc(line) + '</p>').join("");
+}
 function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
   if (m.role === "external") return githubMessage(d, m);
   const assistant = m.role === "assistant";
@@ -503,6 +565,7 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
     messageByline(assistant ? agentName(d) : m.author_name, "", progressBadge, m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
     messageBody(text, "message-body-" + m.seq, assistant && !isProgress, m === d.messages.at(-1), assistant && !isErrorCode) +
     messageAttachmentsHtml(d, m.attachments) +
+    (m.role === "user" ? mediaNotices(d, m.run) : "") +
     unverifiedBanner + wdBanner +
     (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
@@ -785,7 +848,7 @@ async function api(url, method = "GET", body) {
     if (r.status === 401 && user && user === identity) {
       endSession();
     }
-    throw Object.assign(Error(data.error || "network"), { status: r.status });
+    throw Object.assign(Error(data.error || "network"), { status: r.status, model: data.model, fileIndices: data.file_indices });
   }
   return data;
 }
@@ -1582,11 +1645,17 @@ function toolLabel(id) {
 function domSafeId(prefix, raw) {
   return prefix + "-" + String(raw).replace(/[^A-Za-z0-9_-]/g, "_");
 }
+function visibleSystemTools() {
+  return (catalog.system_definitions || []).filter(d => d.show_in_agent_ui === true).map(d => d.id);
+}
+function systemSelectionChanged(form) {
+  return [...form.querySelectorAll('input[name="system_tools"]')].some(el => el.checked !== el.defaultChecked);
+}
 function systemToolCheckbox(name, checked, activeSysSet) {
   const sdef = catalog.system_definitions?.find((d) => d.id === name);
   const desc = systemToolDesc(name) || t("missingToolDesc");
-  const source = sdef?.source || "System";
-  const deps = Array.isArray(sdef?.depends_on) ? sdef.depends_on : [];
+  const source = sdef?.source || t("scopeSystem");
+  const deps = (sdef?.depends_on || []).filter(id => visibleSystemTools().includes(id));
   const missingDeps = deps.filter((d) => !activeSysSet.has(d));
   const descId = domSafeId("sys-tool-help", name);
   let depHtml = "";
@@ -1610,6 +1679,8 @@ function syncSystemToolDependencyHints(form) {
   const checkedSys = new Set(
     Array.from(form.querySelectorAll('input[name="system_tools"]:checked'), (el) => el.value)
   );
+  const warning = form.querySelector("[data-clear-system]");
+  if (warning) warning.hidden = checkedSys.size > 0 || !systemSelectionChanged(form);
   for (const noticeEl of form.querySelectorAll("[data-tool-deps]")) {
     const deps = String(noticeEl.dataset.toolDeps || "").split(",").filter(Boolean);
     if (!deps.length) continue;
@@ -1649,13 +1720,14 @@ function externalToolGroupInfo(id) {
 }
 function toolChoices(selected = [], selectedSystem = null) {
   const parts = [];
-  if (Array.isArray(catalog.system_tools) && catalog.system_tools.length) {
-    const activeSys = Array.isArray(selectedSystem) ? selectedSystem : catalog.system_tools;
-    const activeSet = new Set(activeSys);
-    const sysRows = catalog.system_tools.map((sname) =>
+  const visible = visibleSystemTools();
+  if (visible.length) {
+    const activeSet = new Set(selectedSystem ?? visible);
+    const sysRows = visible.map((sname) =>
       systemToolCheckbox(sname, activeSet.has(sname), activeSet)
     );
-    parts.push('<fieldset data-tool-group="system"><legend>' + esc(t("systemToolsGroup")) + '</legend>' + sysRows.join("") + '</fieldset>');
+    parts.push('<fieldset data-tool-group="system"><legend>' + esc(t("systemToolsGroup")) + '</legend>' +
+      sysRows.join("") + '<p role="alert" data-clear-system hidden>' + esc(t("clearSystemWarning")) + '</p></fieldset>');
   }
   const mcpGroups = new Map();
   const pluginGroups = new Map();
@@ -1679,18 +1751,18 @@ function toolChoices(selected = [], selectedSystem = null) {
   return parts.join("");
 }
 function readonlyToolGroups(a) {
-  const sysNames = Array.isArray(a.system_tools)
-    ? a.system_tools
-    : (Array.isArray(catalog.system_tools) ? catalog.system_tools : []);
+  const sysNames = visibleSystemTools();
+  const active = new Set(a.system_tools ?? sysNames);
   const extIds = Array.isArray(a.tools) ? a.tools : [];
   if (!sysNames.length && !extIds.length) return "<p>" + esc(t("noTools")) + "</p>";
   const sections = [];
   if (sysNames.length) {
     const items = sysNames.map((sname) => {
-      const sdef = catalog.system_definitions?.find((d) => d.id === sname);
       const desc = systemToolDesc(sname) || t("missingToolDesc");
-      return '<li><strong>' + esc(systemToolLabel(sname)) + '</strong>' +
-        '<div class="tool-option-meta"><span class="tool-source-badge">' + esc(sdef?.source || "System") + '</span>' +
+      const source = catalog.system_definitions.find(d => d.id === sname)?.source || t("scopeSystem");
+      const state = t(active.has(sname) ? "toolEnabled" : "toolDisabled");
+      return '<li data-system-tool-detail="' + esc(sname) + '"><strong>' + esc(systemToolLabel(sname)) + '</strong> · ' + esc(state) +
+        '<div class="tool-option-meta"><span class="tool-source-badge">' + esc(source) + '</span>' +
         '<span class="tool-option-desc">' + esc(desc) + '</span></div></li>';
     }).join("");
     sections.push('<div class="readonly-tool-group"><h3>' + esc(t("systemToolsGroup")) + '</h3><ul class="readonly-tool-list">' + items + '</ul></div>');
@@ -1848,7 +1920,7 @@ function body() {
       "</h2><p>" +
       esc(a.instructions) +
       "</p><h2>" +
-      t("enabled") +
+      t("tools") +
       "</h2>" +
       readonlyToolGroups(a) +
       "<h2>" + t("skills") + "</h2><p>" +
@@ -2421,6 +2493,7 @@ async function load() {
     if (dd && trData?.runs.some(run => run.trace_id === targetRun))
       rememberTraceOpenState(dd.thread_id, "turn-trace-inspector", true);
     draw();
+    refreshStagedFiles(p);
     if (dd && targetRun) {
       const targetDec = linkedDecision();
       const decEl = targetDec ? root.querySelector('[data-watchdog-decision="' + CSS.escape(targetDec) + '"]') : null;
@@ -2474,6 +2547,7 @@ root.addEventListener("input", (e) => {
   }
   if (e.target.id === "composer" && root.dataset.view === path()) {
     updateDraft(e.target);
+    checkComposerFiles(path());
     suggestions();
   }
 });
@@ -2541,6 +2615,11 @@ function selectWheel(input, files) {
 
 for (const type of ["dragover", "dragleave", "drop"]) {
   root.addEventListener(type, (event) => {
+    if (event.target.closest("#compose") && event.dataTransfer?.types.includes("Files")) {
+      event.preventDefault();
+      if (type === "drop") stageComposerFiles(path(), event.dataTransfer.files);
+      return;
+    }
     const zone = event.target.closest("#wheel-drop");
     if (!zone || !event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
@@ -2590,6 +2669,7 @@ root.addEventListener("change", async (e) => {
   const next = e.target.value,
     form = $("#definition"),
     saved = form ? new FormData(form) : null;
+  const modelForms = new Map([...root.querySelectorAll("form.model-connection")].map(el => [el.dataset.id, el]));
   try {
     if (user) await api("preferences", "POST", { locale: next });
     else explicit = true;
@@ -2598,6 +2678,18 @@ root.addEventListener("change", async (e) => {
     if ($("aside")) $("aside").hidden = true;
     if ($(".frame")?.dataset.phonePanel === "menu") setPhonePanel("");
     draw();
+    // Keep unsaved connection fields only in the form across the language redraw.
+    for (const nextForm of root.querySelectorAll("form.model-connection")) {
+      const previous = modelForms.get(nextForm.dataset.id);
+      if (!previous) continue;
+      nextForm.closest("details").open = previous.closest("details").open;
+      nextForm.querySelector("details").open = previous.querySelector("details").open;
+      for (const field of nextForm.querySelectorAll("[name]")) {
+        const old = previous.elements.namedItem(field.name);
+        if (field.type === "checkbox") field.checked = old.checked;
+        else field.value = old.value;
+      }
+    }
     if (saved) {
       for (const el of $("#definition").elements) {
         if (el.type === "checkbox")
@@ -2747,6 +2839,7 @@ root.addEventListener("click", async (e) => {
     mentions.set(path(), { id: agent.id, name: agent.name, start });
     input.focus();
     drafts.set(path(), input.value);
+    checkComposerFiles(path());
     syncReasoningPicker();
     suggestions();
     return;
@@ -3206,6 +3299,8 @@ root.addEventListener("submit", async (e) => {
       const id = f.dataset.id;
       v.default = f.elements.default.checked;
       v.input_media = new FormData(f).getAll("input_media");
+      if (v.pdf_mode) v.input_media.push(v.pdf_mode);
+      delete v.pdf_mode;
       v.context_window = v.context_window === "" || v.context_window == null ? 128000 : Number(v.context_window);
       for (const key of ["input_rate", "cached_rate", "output_rate"]) {
         v[key] = v[key] === "" ? null : Number(v[key]);
@@ -3337,8 +3432,6 @@ root.addEventListener("submit", async (e) => {
     if (f.id === "definition") {
       const fd = new FormData(f);
       v.tools = fd.getAll("tools");
-      const hasSystemInputs = Boolean(f.querySelector('input[name="system_tools"]'));
-      const selectedSys = hasSystemInputs ? fd.getAll("system_tools") : null;
       v.delegate_ids = fd.getAll("delegate_ids");
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
@@ -3359,7 +3452,7 @@ root.addEventListener("submit", async (e) => {
         ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         ...(supportsWatchdog || wdMode !== "inherit" ? { watchdog_mode: wdMode } : {}),
-        ...(hasSystemInputs ? { system_tools: selectedSys } : {}),
+        ...(systemSelectionChanged(f) ? { visible_system_tools: fd.getAll("system_tools") } : {}),
         tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
@@ -3456,19 +3549,29 @@ root.addEventListener("submit", async (e) => {
         ) {
           submissions.delete(p);
           saveSubmissions();
+          if (mediaErrors.has(err.message)) {
+            const affected = (err.fileIndices || []).map(i => readyAttachmentItems[i]).filter(Boolean);
+            if (affected.length) {
+              for (const item of affected)
+                Object.assign(item, { status: "error", errorCode: err.message, errorModel: err.model });
+              refreshComposerAttachmentsDom(p);
+              return;
+            }
+          }
         }
         throw err;
       }
       if (!user || submissions.get(p) !== submission) return;
       submissions.delete(p);
       saveSubmissions();
-      const remainingAtts = (composerAttachments.get(p) || []).filter(
-        (it) =>
-          !submittedLocalIds.has(it.localId) &&
-          !(it.uploadId && submittedUploadIds.has(it.uploadId)),
-      );
-      if (remainingAtts.length) composerAttachments.set(p, remainingAtts);
-      else composerAttachments.delete(p);
+      // A later draft may still be uploading into this list when the first send returns.
+      const remainingAtts = composerAttachments.get(p) || [];
+      for (let i = remainingAtts.length - 1; i >= 0; i--) {
+        const item = remainingAtts[i];
+        if (submittedLocalIds.has(item.localId) || submittedUploadIds.has(item.uploadId))
+          remainingAtts.splice(i, 1);
+      }
+      if (!remainingAtts.length) composerAttachments.delete(p);
       refreshComposerAttachmentsDom(p);
       if (!choice) {
         if (drafts.get(p) !== draft) return;
@@ -3561,15 +3664,20 @@ async function refreshShared() {
       needsRefresh = true;
       return;
     }
+    const agentsChanged = JSON.stringify(latestAgents) !== JSON.stringify(agents);
     if (
-      JSON.stringify(latestAgents) === JSON.stringify(agents) &&
+      !agentsChanged &&
       JSON.stringify(rows) === JSON.stringify(tasks) &&
       JSON.stringify(threadDetail) === JSON.stringify(detail) &&
       JSON.stringify(latestTraces) === JSON.stringify(threadTraces) &&
       JSON.stringify(meter) === JSON.stringify(summary)
-    )
+    ) {
+      // A media-only connection revision can leave the Agent's display fields unchanged.
+      refreshStagedFiles(p);
       return;
+    }
     agents = latestAgents;
+    if (agentsChanged) refreshStagedFiles(p);
     tasks = rows;
     detail = threadDetail;
     threadTraces = latestTraces;

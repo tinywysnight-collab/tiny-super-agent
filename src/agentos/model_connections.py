@@ -14,8 +14,8 @@ from .db import TxConn, jsonb
 from .store import Row, Store
 
 DEFAULT_CONTEXT_WINDOW = 128000
-InputModality = Literal["image", "pdf"]
-VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf")
+InputModality = Literal["image", "pdf", "pdf_text"]
+VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf", "pdf_text")
 
 
 def normalize_input_media(raw: Any) -> list[str]:
@@ -192,7 +192,7 @@ def provider(store: Store, revision: int) -> tuple[str, str | None]:
 
 
 def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
-    from .store import Problem, one
+    from .store import Problem, agent_catalog_changed, one
 
     def admin(user: Annotated[Row, Depends(auth)]) -> Row:
         if not user["admin"]:
@@ -208,6 +208,8 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
     def save(user: Row, body: ConnectionInput, cid: str | None) -> Row:
         from .crypto import cipher as _cipher
 
+        if {"pdf", "pdf_text"}.issubset(body.input_media):
+            raise Problem(422, "invalid_input")
         window = body.context_window if body.context_window is not None else DEFAULT_CONTEXT_WINDOW
         base = body.base_url.rstrip("/")
         try:
@@ -294,6 +296,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     "DELETE FROM workspace_model_defaults WHERE ws = %s AND connection = %s",
                     (ws, cid),
                 )
+            agent_catalog_changed(db, ws)
             return next(r for r in catalog(db, ws) if r["id"] == cid)
 
     @app.post("/api/model-connections")

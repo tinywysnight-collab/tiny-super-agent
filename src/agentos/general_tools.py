@@ -38,6 +38,13 @@ SYSTEM_TOOL_NAMES: tuple[str, ...] = (
     "rename_thread",
 )
 
+# Visibility is independent of discovery and execution permissions. New names opt in explicitly.
+VISIBLE_SYSTEM_TOOLS: frozenset[str] = frozenset({
+    "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep",
+    "task", "ask_user", "web_search", "web_fetch", "apply_patch", "export_file",
+    "current_time", "search_history", "send_update", "rename_thread",
+})
+
 LEGACY_DEFAULT_SYSTEM_TOOLS: tuple[str, ...] = (
     "ls",
     "read_file",

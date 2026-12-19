@@ -10,6 +10,7 @@ No active changes.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| read-pdf-text-and-simplify-tool-selection | [PDF reading and tool selection](read-pdf-text-and-simplify-tool-selection.md) | Model upload permissions, routing, PDF delivery and recovery, privacy and visible system tool grants |
 | improve-general-agent-tools | [General Agent tools](improve-general-agent-tools.md) | GT-01 through GT-22, 23-tool system catalog and version isolation, dial-pinned public web fetch and offline IANA time, message attachments and multimodal revision gating, atomic multi-file patches and immutable exports, scoped tool/context/history/compaction operations, interruptible waits and owner-confirmed renames, endpoint-bound MCP resources and validated image outputs, and lease-fenced crash recovery |
 | add-watchdog | [Watchdog V1](add-watchdog.md) | WD-01 through WD-16, rollout modes, per-Agent ceilings, virtual scope checks, repetition and cycle rules, safe pause and localized recovery, checkpoint rerun reconciliation, Worker supervision metrics, pruning-resilient Trace Explorer filters and read-only rule replay |
 | sync-github-task-status | [GitHub status and execution reports](sync-github-task-status.md) | GH-01 through GH-05, independent status, historical reconciliation, run comparison and model steps |

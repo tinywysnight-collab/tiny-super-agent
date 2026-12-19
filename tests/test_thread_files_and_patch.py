@@ -71,6 +71,10 @@ async def test_upload_staging_validation_binding_retry_conflict_and_download_vis
     bea_c = _login_client(store, "bea")
     chris_c = _login_client(store, "chris")
 
+    _login_client(store, "owner").post("/api/model-connections", json={
+        "name": "Media", "model": "media", "base_url": "https://media.example/v1",
+        "input_media": ["image", "pdf"], "default": True,
+    }).raise_for_status()
     png_bytes = _make_png_bytes()
     pdf_bytes = _make_pdf_bytes(pages=2)
     enc_pdf = _make_pdf_bytes(pages=1, encrypt_password="secret")

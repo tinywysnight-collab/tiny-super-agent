@@ -628,3 +628,84 @@ async def test_legacy_bare_wheel_checkpoint_resumes_plugin_while_new_turn_reject
     assert d_bare["status"] == "failed"
     assert d_bare["execution_log"][-1]["error"] == "invalid_tool"
 
+
+def test_visible_grants_follow_current_version(pg_dsn, monkeypatch):
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    visible = [
+        "ls",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete",
+        "glob",
+        "grep",
+        "task",
+        "ask_user",
+        "web_search",
+        "web_fetch",
+        "apply_patch",
+        "export_file",
+        "current_time",
+        "search_history",
+        "send_update",
+        "rename_thread",
+    ]
+    hidden = {
+        "tool_search",
+        "context_info",
+        "write_todos",
+        "read_todos",
+        "compact_conversation",
+        "sleep",
+    }
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+        _login(api)
+        catalog = api.get("/api/tools").json()
+        assert [d["id"] for d in catalog["system_definitions"] if d["show_in_agent_ui"]] == visible
+        assert set(catalog["system_tools"]) == hidden.union(visible)
+        base = {"name": "Tool tester", "instructions": "Help"}
+        response = (
+            api.post("/api/agents", json=dict(base, visible_system_tools=["ls"]))
+            .raise_for_status()
+            .json()
+        )
+        aid = response["id"]
+        url = "/api/agents/" + aid
+
+        def saved():
+            return next(a for a in api.get("/api/agents").json() if a["id"] == aid)
+
+        def edit(**fields):
+            api.put(url, json=base | fields).raise_for_status()
+            return set(saved()["system_tools"])
+
+        assert set(saved()["system_tools"]) == hidden | {"ls"}
+        for bad in [None, "ls", ["ls", "ls"], ["sleep"], ["external"], ["unknown"]]:
+            assert api.put(url, json=dict(base, visible_system_tools=bad)).status_code == 422
+        assert (
+            api.put(url, json=dict(base, system_tools=[], visible_system_tools=[])).status_code
+            == 422
+        )
+        assert saved()["version"] == 1
+        assert edit(system_tools=["sleep"]) == {"sleep"}
+        assert edit(instructions="Help again") == {"sleep"}
+        assert edit(visible_system_tools=["read_file"]) == {"sleep", "read_file"}
+        assert edit(visible_system_tools=[]) == set()
+        assert edit(instructions="No tools") == set()
+        assert edit(visible_system_tools=["ls"]) == {"ls"}
+        with store.connection() as db:
+            db.execute(
+                "UPDATE versions SET system_tools=NULL WHERE agent=%s AND version=%s",
+                (aid, saved()["version"]),
+            )
+        assert edit(visible_system_tools=["web_search"]) == {"web_search", "write_todos"}
+        assert edit(system_tools=[]) == set()
+        api.post(
+            "/api/agents", json=dict(base, name="Empty", visible_system_tools=[])
+        ).raise_for_status()
+        assert (
+            next(a for a in api.get("/api/agents").json() if a["name"] == "Empty")["system_tools"]
+            == []
+        )

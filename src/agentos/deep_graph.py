@@ -1209,7 +1209,14 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
             await self.telemetry.flush_live()
 
 
-def _extract_media_marker_from_tool_message(result: ToolMessage) -> dict[str, Any] | None:
+def _extract_media_marker_from_tool_message(
+    result: ToolMessage, path: object, attachments: str, generated: str
+) -> dict[str, Any] | None:
+    if not isinstance(path, str) or not path.startswith((attachments + "/", generated + "/")):
+        return None
+    # Text attachments can contain arbitrary JSON, including a copy of the marker.
+    if path.startswith(attachments + "/") and not path.endswith((".pdf", ".png", ".jpg")):
+        return None
     candidates: list[str] = []
     if isinstance(result.content, str):
         candidates.append(result.content)
@@ -1232,7 +1239,9 @@ def _extract_media_marker_from_tool_message(result: ToolMessage) -> dict[str, An
         except ValueError:
             continue
         if isinstance(parsed, Mapping) and isinstance(parsed.get(MEDIA_MARKER_KEY), Mapping):
-            return dict(parsed[MEDIA_MARKER_KEY])
+            marker = dict(parsed[MEDIA_MARKER_KEY])
+            if marker.get("virtual_path") == path:
+                return marker
     return None
 
 
@@ -1558,8 +1567,13 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
             and isinstance(result, ToolMessage)
             and result.status != "error"
         ):
-            marker = _extract_media_marker_from_tool_message(result)
+            marker = _extract_media_marker_from_tool_message(
+                result, path, self.attachments_root, self.generated_root
+            )
             if marker is not None:
+                marker["offset"] = evidence.get("offset", 0)
+                marker["limit"] = evidence.get("limit", 2000)
+                marker["call_id"] = call_id
                 dim_desc = (
                     f"{marker['width']}x{marker['height']} px"
                     if marker.get("width") and marker.get("height")

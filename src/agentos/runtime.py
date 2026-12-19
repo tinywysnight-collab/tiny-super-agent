@@ -267,7 +267,11 @@ def database_busy(error: BaseException) -> bool:
 
 
 def run_failure_code(error: Exception) -> str:
-    if isinstance(error, Problem) and error.code in {"credential_key_missing", "credential_key_invalid"}:
+    if isinstance(error, Problem) and error.code in {
+        "credential_key_missing", "credential_key_invalid", "no_compatible_agent",
+        "media_route_changed", "image_upload_disabled", "pdf_upload_disabled",
+        "attachment_read_disabled",
+    }:
         return error.code
     if isinstance(error, httpx.HTTPStatusError):
         return f"model_http_{error.response.status_code}"
@@ -483,6 +487,13 @@ class Worker:
             or root_run_span_id(str(run["id"]), str(run.get("lease") or "unleased"))
         )
         if run["candidates"]:
+            run["candidates"] = await asyncio.to_thread(self.store.media_candidates, run)
+            if len(run["candidates"]) == 1:
+                if not await asyncio.to_thread(self.store.bind_route, run, run["candidates"][0]):
+                    return
+                run["candidates"] = []
+                model = await self.turn_model(run)
+        if run["candidates"]:
             router_scope = (
                 model_recovery.binding_scope(run, model.base, model.key)
                 if isinstance(model, ChatModel)
@@ -575,16 +586,15 @@ class Worker:
             )
             if agent is None:
                 raise ValueError("invalid_router_choice")
-            if not await asyncio.to_thread(self.store.bind_route, run, agent):
+            try:
+                if not await asyncio.to_thread(self.store.bind_route, run, agent):
+                    return
+            except Problem as exc:
+                if exc.code != "media_route_changed" or run.get("media_reselected"):
+                    raise
+                run["media_reselected"] = True
+                await self.execute(run)
                 return
-            run.update(
-                instructions=agent["instructions"],
-                system_tools=list(agent.get("system_tools", ())),
-                system_tools_raw=agent.get("system_tools_raw"),
-                tools=list(agent["tools"])
-                if isinstance(agent["tools"], list)
-                else json.loads(str(agent["tools"])),
-            )
             model = await self.turn_model(run)
         if isinstance(model, ChatModel):
             from .deep_execution import execute_graph

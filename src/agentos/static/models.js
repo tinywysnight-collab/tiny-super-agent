@@ -42,6 +42,10 @@ export function modelPolicy(agent, catalog, t, esc) {
 
 export function modelPage(catalog, admin, t, esc, icon) {
   const connections = catalog.model_connections || [];
+  const pdfMode = media => media.includes("pdf_text") ? "pdf_text" : media.includes("pdf") ? "pdf" : "";
+  const pdfLabels = { "": "pdfDisabled", pdf_text: "pdfExtract", pdf: "pdfOriginal" };
+  const mediaSummary = (media = []) =>
+    [media.includes("image") ? t("inputMediaImage") : t("imagesDisabled"), t(pdfLabels[pdfMode(media)])].join(" · ");
   if (!admin) {
     const cards = connections.map(c => {
       const rates = [
@@ -49,9 +53,7 @@ export function modelPage(catalog, admin, t, esc, icon) {
         c.cached_rate != null ? t("cacheRate") + ": " + c.cached_rate : "",
         c.output_rate != null ? t("outputRate") + ": " + c.output_rate : "",
       ].filter(Boolean).join(" · ");
-      const mediaList = Array.isArray(c.input_media) && c.input_media.length
-        ? c.input_media.map(m => t(m === "image" ? "inputMediaImage" : "inputMediaPdf")).join(" · ")
-        : t("inputMediaTextOnly");
+      const mediaList = mediaSummary(c.input_media);
       return '<article class="panel model-card model-readonly"><div class="model-readonly-head">' +
         '<span class="model-symbol">' + icon("model") + '</span><span class="model-card-info"><strong>' +
         esc(c.name) + '</strong><small>' + esc(c.model) + '</small></span>' +
@@ -80,7 +82,10 @@ export function modelPage(catalog, admin, t, esc, icon) {
       esc(c.context_window ?? 128000) + '"></label>' +
       '<fieldset class="model-media-fieldset"><legend>' + t("inputMediaHeading") + '</legend>' +
       '<label class="check"><input type="checkbox" name="input_media" value="image"' + (media.includes("image") ? ' checked' : '') + '>' + t("inputMediaImage") + '</label>' +
-      '<label class="check"><input type="checkbox" name="input_media" value="pdf"' + (media.includes("pdf") ? ' checked' : '') + '>' + t("inputMediaPdf") + '</label>' +
+      '<label>' + t("inputMediaPdf") + '<select name="pdf_mode">' +
+      Object.entries(pdfLabels).map(([value, key]) => '<option value="' + value + '"' +
+        (pdfMode(media) === value ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
+      '</select></label><small class="field-hint">' + t("pdfModeHelp") + '</small>' +
       '</fieldset>' +
       '<details><summary>' + t("pricingOptional") + '</summary>' +
       field("input_rate", "ordinaryRate", c.input_rate ?? "", "number", false) +
@@ -92,7 +97,7 @@ export function modelPage(catalog, admin, t, esc, icon) {
   const cards = connections.map(c =>
     '<details class="panel model-card"><summary><span class="model-symbol">' + icon("model") +
     '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' + esc(c.model) +
-    '</small></span>' + (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
+    ' · ' + esc(mediaSummary(c.input_media)) + '</small></span>' + (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
     icon("chevron") + '</summary>' + form(c) + '</details>');
   return '<h1>' + t("models") + '</h1>' + cards.join("") +
     '<details class="panel model-card"' + (cards.length ? '' : ' open') + '><summary>' +
