@@ -1,0 +1,110 @@
+# Kubernetes deployment
+
+## Purpose
+
+Operators can install, verify, scale, upgrade and remove an AgentOS release on Kubernetes while preserving workspace data and the existing execution guarantees.
+
+## ADDED Requirements
+
+### Requirement: Deliver a runnable release
+
+The release SHALL provide one versioned Linux container image for initialization, the API with the live workspace UI, and the Worker. Operators MUST receive a loadable image archive, a packaged Helm chart, a source revision, target platform, image identifier and checksums. The release MUST use locked application dependencies and exclude local configuration, runtime data, credentials, test fixtures and development tools.
+
+#### Scenario: Build and import the release on minikube
+
+- **WHEN** an operator builds the documented revision for the cluster architecture and imports the resulting archive into a clean minikube profile without a registry
+- **THEN** the operator can verify the checksums, install the packaged chart and run all three commands with the same image. The application runs as a non-root user without the source checkout, a shared application disk or access to the container engine.
+
+#### Scenario: Detect an unusable release before rollout
+
+- **WHEN** the archive checksum differs, the platform is incompatible or the specified local image is absent
+- **THEN** the release check identifies the mismatch or missing image and reports failure. No successful rollout is reported and the local profile cannot silently pull another build.
+
+### Requirement: Separate test, development and acceptance environments
+
+The local deployment SHALL use exactly ten reusable test slots named `test-1` through `test-10` plus separate `dev` and `uat` namespaces. Provisioning MUST create only missing namespaces and leave existing namespaces intact. Releases SHALL use namespace-local configuration and Secrets. Tests MUST use disposable schemas in `agentos_test`. Development and UAT SHALL use `agentos_dev` and `agentos_uat` respectively. The release and test harness MUST NOT own or delete namespaces.
+
+#### Scenario: Allocate two test environments concurrently
+
+- **WHEN** two operators or worktrees start test sessions on the same cluster, including an attempt to reserve the same slot
+- **THEN** each successful session owns a different test namespace and schema until cleanup. A collision cannot overwrite resources. When all ten are busy allocation fails clearly without creating another namespace or falling back to development or UAT.
+
+#### Scenario: Protect long-lived environments and neighboring trials
+
+- **WHEN** an operator targets `dev`, `uat`, an unknown context, an unlisted namespace, a mismatched database or another session's test slot with test setup or cleanup
+- **THEN** the operation stops before changing application data or resources. Valid cleanup removes only the caller's trial resources, releases the reservation last and preserves all twelve namespaces, unrelated workloads and operator-owned data.
+
+### Requirement: Install a workspace from explicit configuration
+
+The chart SHALL deploy a separately scalable API and Worker tier using the same PostgreSQL database, non-public schema and stable credential key. It MUST use existing Secret references for sensitive values. The operator SHALL retain ownership of the database and Secrets. The default installation MUST expose only the API through an internal Service and require no Kubernetes API access from application Pods.
+
+#### Scenario: Initialize an empty workspace and restart it
+
+- **WHEN** an operator installs with an empty dedicated schema and a bootstrap account, then replaces both API and Worker Pods
+- **THEN** exactly one initial workspace and owner exist. The original login, Agent versions, encrypted connection, messages, shared files and pending question remain usable. Only the initial installation Job receives the bootstrap password. Runtime Pods and upgrade Jobs do not receive it. Removing its Secret after seeding does not invalidate the login or prevent a later upgrade or reinstall with bootstrap disabled.
+
+#### Scenario: Reject missing or unsafe configuration
+
+- **WHEN** a required Secret reference or key is missing, the database is unreachable during initialization or the configured schema is public
+- **THEN** installation fails visibly before new replicas can serve traffic or claim work. No default local database or generated replacement credential is used. After correction a retry can succeed without duplicate seed records. Rendered resources, release values, probe bodies and diagnostic logs exclude secret values.
+
+#### Scenario: Use the workspace through a supported endpoint
+
+- **WHEN** a member signs in through local port forwarding or an explicitly configured TLS ingress and submits a task
+- **THEN** the live UI, API, authenticated WebSocket and downloads work through the same origin. The member can see a completed reply, actual tool evidence for a tool-using task and reported usage. An unauthenticated client cannot read the thread or its stream. The Worker has no public endpoint.
+
+### Requirement: Operate independent workloads
+
+Operators SHALL be able to configure resource requests, limits, replica counts and shutdown grace by role. Health signals MUST distinguish availability for work from process liveness. Each Worker MUST identify its own instance. Replication SHALL retain the existing queue, permission, checkpoint and heartbeat semantics.
+
+#### Scenario: Scale Workers while the API continues serving
+
+- **WHEN** the operator scales standalone Workers from one to two, runs a parallel review with a dependent summary, then drains the pool to zero
+- **THEN** the reviews can overlap on separate Workers and the summary starts once after both complete. The API continues serving history. Newly submitted work remains queued until a Worker is available. Scaling Workers alone does not roll the API.
+
+#### Scenario: Distinguish a dependency outage from a stalled process
+
+- **WHEN** the test database becomes unavailable after startup and then recovers
+- **THEN** affected instances stop reporting readiness. A database outage alone does not cause liveness restart loops. Probes do not execute model requests or mutate the workspace. The service becomes available again after recovery.
+
+#### Scenario: Replace a managed plugin Worker
+
+- **WHEN** a managed Worker with a published test tool is replaced with an empty plugin directory
+- **THEN** the replacement registers with its assigned identity, reloads published tools before claiming eligible work and serves a successful tool call. No two configured replicas share one identity or writable plugin directory. Duplicate identities fail configuration validation.
+
+### Requirement: Preserve work through replacement
+
+The release SHALL deliver termination signals to the existing Worker drain path and preserve database-backed recovery after abrupt loss. Only an active lease MAY publish a result. Recovery MUST respect the existing prohibition on automatically retrying uncertain external writes.
+
+#### Scenario: Drain a Worker with an active task
+
+- **WHEN** normal termination begins during a short task with another task queued
+- **THEN** the draining Worker stops claiming new work, finishes the active task within the configured grace period and exits. A replacement processes the queued task.
+
+#### Scenario: Recover a lost Worker from a checkpoint
+
+- **WHEN** a Worker disappears after a confirmed tool effect and before publishing the final answer
+- **THEN** after lease expiry a different Worker resumes the same Run on a new attempt. The completed effect is retained once and only one final answer is published. An interrupted write with unknown outcome is surfaced for intervention without automatic replay.
+
+### Requirement: Upgrade and remove an application release safely
+
+Operators SHALL have a documented upgrade, compatibility check, recovery and removal procedure. Application release operations MUST preserve external database state and operator-managed credentials. Database restore decisions MUST be explicit.
+
+#### Scenario: Upgrade and roll back compatible revisions
+
+- **WHEN** an operator upgrades a workspace with an unanswered question to a compatible release and rolls the application back
+- **THEN** the previous image and settings can run against the retained schema. The original thread accepts its answer once and saved model access still works. An incompatible schema blocks the documented rollback path before starting older processes.
+
+#### Scenario: Reinstall after uninstall
+
+- **WHEN** an operator removes the application release and reinstalls using the same schema and Secrets
+- **THEN** application resources are removed, operator-owned dependencies survive, and the original workspace reopens with its history and no duplicate account.
+
+### Requirement: Assess sandbox runtime support independently
+
+The local acceptance procedure SHALL record a separate result for a disposable gVisor workload. Application installation and execution MUST remain independent of that runtime and require no privileges to create sandbox Pods.
+
+#### Scenario: Check the runtime without enabling Agent sandboxes
+
+- **WHEN** the operator runs the optional check with a working runtime, an unavailable runtime or an unsupported local profile
+- **THEN** the result reports success with runtime evidence, failure with diagnostics or a documented skip. The check leaves no test workload behind, exposes no workspace credentials and does not change the application's runtime or permissions.
