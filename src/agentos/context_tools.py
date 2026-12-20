@@ -147,6 +147,7 @@ def build_tool_search_tool(
     bound_skills: Sequence[Row],
     delegates: Sequence[Mapping[str, Any]],
     lazy_mcp_active: bool,
+    mention_agent_enabled: bool = False,
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
     read_ok = "read_file" in sys_set
@@ -310,6 +311,27 @@ def build_tool_search_tool(
                         "source": smeta["source"],
                         "description": sdesc,
                         "read_only": bool(smeta["read_only"]),
+                        "callable_now": True,
+                        "discovery_path": None,
+                    },
+                )
+            )
+        if mention_agent_enabled and scope_name == "main" and sys_set:
+            entries.append(
+                (
+                    1,
+                    "mention_agent",
+                    {
+                        "id": "mention_agent",
+                        "name": "mention_agent",
+                        "wire_name": "mention_agent",
+                        "kind": "system",
+                        "source": "AgentOS",
+                        "description": (
+                            "Hand off or request peer input from one or more active participating "
+                            "Agents in this multi-Agent thread (sequential or parallel), bounded by max_hops."
+                        ),
+                        "read_only": False,
                         "callable_now": True,
                         "discovery_path": None,
                     },
@@ -525,6 +547,9 @@ def build_context_info_tool(
     delegates: Sequence[Mapping[str, Any]],
     allowed_system_tools: Collection[str],
     budget: RunBudget,
+    peer_agents: Sequence[Mapping[str, Any]] = (),
+    hop_index: int = 0,
+    max_hops: int = 3,
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
     schema: dict[str, Any] = {
@@ -548,6 +573,19 @@ def build_context_info_tool(
         visible_delegates = (
             [dict(d) for d in delegates] if (not is_child and "task" in sys_set) else []
         )
+        visible_peers = (
+            [
+                {
+                    "agent_id": str(p["agent_id"]),
+                    "name": str(p["name"]),
+                    "handle": str(p["handle"]),
+                }
+                for p in peer_agents
+                if str(p.get("agent_id") or "") != agent_id
+            ]
+            if not is_child
+            else []
+        )
         payload: dict[str, Any] = {
             "agent": {
                 "id": agent_id,
@@ -565,6 +603,12 @@ def build_context_info_tool(
             },
             "virtual_roots": sorted(set(virtual_roots)),
             "delegates": visible_delegates,
+            "thread_peers": visible_peers,
+            "handoff": {
+                "hop_index": int(hop_index),
+                "max_hops": int(max_hops),
+                "remaining_hops": max(0, int(max_hops) - int(hop_index)),
+            },
             "budget": {
                 "remaining_model_calls": rem_calls,
                 "max_model_calls": budget.max_model_calls,
@@ -722,13 +766,23 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
             )
 
         needle_low = trimmed.lower()
+        snap_seq: int | None = (
+            int(run["snapshot_msg_seq"]) if run.get("snapshot_msg_seq") is not None else None
+        )
+        eff_agent_id = str(run["agent_id"]) if run.get("agent_id") else None
+        run_id_str = str(run["id"])
+        batch_id_str = str(run["batch_id"]) if run.get("batch_id") else None
         offset = 0
         if cursor:
             try:
                 offset = _decode_scoped_cursor(
                     cursor_seed,
                     cursor,
-                    expected_fields={"task": str(run["task"]), "q": needle_low},
+                    expected_fields={
+                        "task": str(run["task"]),
+                        "q": needle_low,
+                        "snap": snap_seq,
+                    },
                 )
             except Problem as exc:
                 await asyncio.to_thread(
@@ -756,29 +810,86 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
             with store.connection() as db:
                 rows = db.execute(
                     """SELECT m.seq, m.role, COALESCE(m.kind, 'message') AS kind,
-                              m.text, m.created
+                              m.text, m.created, m.speaker_agent, m.speaker_user,
+                              u.username AS speaker_username,
+                              a.display_name AS speaker_agent_name,
+                              ta.handle AS speaker_agent_handle
                        FROM messages m
+                       JOIN runs r ON r.id = m.run
+                       LEFT JOIN users u ON m.role = 'user' AND u.id = COALESCE(m.speaker_user, r.author)
+                       LEFT JOIN agents a ON m.role = 'assistant' AND a.id = m.speaker_agent
+                       LEFT JOIN task_agents ta
+                           ON m.role = 'assistant' AND ta.task = m.task AND ta.agent_id = m.speaker_agent
                        WHERE m.task = %s
                          AND m.role IN ('user', 'assistant')
+                         AND COALESCE(m.visibility_scope, 'public') = 'public'
                          AND NOT COALESCE(m.unverified, FALSE)
                          AND strpos(lower(m.text), %s) > 0
+                         AND (
+                             (
+                                 m.role = 'assistant'
+                                 AND (
+                                     %s::bigint IS NULL
+                                     OR m.seq <= %s
+                                     OR (%s::text IS NOT NULL AND m.speaker_agent = %s)
+                                 )
+                             )
+                             OR (
+                                 m.role = 'user'
+                                 AND (
+                                     m.run = %s
+                                     OR (%s::text IS NOT NULL AND m.run = %s)
+                                     OR r.included_in_run = %s
+                                     OR (
+                                         (%s::bigint IS NULL OR m.seq <= %s)
+                                         AND r.state IN ('completed', 'failed', 'waiting', 'included')
+                                     )
+                                 )
+                             )
+                         )
                        ORDER BY m.seq DESC
                        LIMIT %s OFFSET %s""",
-                    (run["task"], needle_low, MAX_SEARCH_PAGE_SIZE + 1, offset),
+                    (
+                        run["task"],
+                        needle_low,
+                        snap_seq,
+                        snap_seq,
+                        eff_agent_id,
+                        eff_agent_id,
+                        run_id_str,
+                        batch_id_str,
+                        batch_id_str,
+                        run_id_str,
+                        snap_seq,
+                        snap_seq,
+                        MAX_SEARCH_PAGE_SIZE + 1,
+                        offset,
+                    ),
                 ).fetchall()
             has_more = len(rows) > MAX_SEARCH_PAGE_SIZE
             items: list[dict[str, Any]] = []
             for r in rows[:MAX_SEARCH_PAGE_SIZE]:
-                items.append(
-                    {
-                        "message_seq": int(r["seq"]),
-                        "reference": f"message:{r['seq']}",
-                        "role": str(r["role"]),
-                        "kind": str(r["kind"]),
-                        "created": float(r["created"]),
-                        "excerpt": _build_history_excerpt(str(r["text"]), needle_low),
-                    }
-                )
+                role_str = str(r["role"])
+                if role_str == "user":
+                    speaker_label = str(r.get("speaker_username") or "member")
+                else:
+                    speaker_label = str(
+                        r.get("speaker_agent_name") or r.get("speaker_agent") or "Agent"
+                    )
+                item_dict: dict[str, Any] = {
+                    "message_seq": int(r["seq"]),
+                    "reference": f"message:{r['seq']}",
+                    "role": role_str,
+                    "speaker": speaker_label,
+                    "kind": str(r["kind"]),
+                    "created": float(r["created"]),
+                    "excerpt": _build_history_excerpt(str(r["text"]), needle_low),
+                }
+                if role_str == "assistant" and r.get("speaker_agent"):
+                    item_dict["speaker_agent"] = str(r["speaker_agent"])
+                    if r.get("speaker_agent_handle"):
+                        item_dict["speaker_handle"] = str(r["speaker_agent_handle"])
+                items.append(item_dict)
             return items, has_more
 
         matches, has_more = await asyncio.to_thread(_query_db)
@@ -789,6 +900,7 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
                 {
                     "task": str(run["task"]),
                     "q": needle_low,
+                    "snap": snap_seq,
                     "offset": offset + MAX_SEARCH_PAGE_SIZE,
                 },
             )
@@ -1466,6 +1578,198 @@ def build_rename_thread_tool(*, store: Store, run: Row) -> BaseTool:
         coroutine=invoke_rename_thread,
         name="rename_thread",
         description=SYSTEM_TOOL_DESCRIPTIONS["rename_thread"],
+        args_schema=schema,
+        infer_schema=False,
+        metadata={"read_only": False, "framework": True},
+    )
+
+
+def team_max_hops() -> int:
+    import os
+
+    raw = os.getenv("AGENTOS_TEAM_MAX_HOPS", "3").strip()
+    try:
+        return max(0, min(20, int(raw)))
+    except ValueError:
+        return 3
+
+
+def build_mention_agent_tool(
+    *,
+    store: Store,
+    run: Row,
+    staged_handoffs: list[dict[str, Any]],
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]],
+) -> BaseTool:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "handles": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": {"type": "string"},
+                "description": "Ordered list of active peer @handles (without @) to hand off to.",
+            },
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000,
+                "description": "Focused instruction or question for the target peer Agent(s).",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["sequential", "parallel"],
+                "description": "Execute target peers sequentially (default) or in parallel.",
+            },
+        },
+        "required": ["handles", "prompt"],
+        "additionalProperties": False,
+    }
+
+    async def invoke_mention_agent(
+        runtime: ToolRuntime[None, Any],
+        handles: list[str] | None = None,
+        prompt: str = "",
+        mode: str = "sequential",
+    ) -> str | ToolMessage:
+        call_id = runtime.tool_call_id or ""
+        model_id = _locate_owning_ai_id(runtime.state, call_id)
+        if not await asyncio.to_thread(store.renew, run):
+            raise BusinessToolError("superseded")
+
+        clean_mode = mode if mode in ("sequential", "parallel") else "sequential"
+        raw_handles = [str(h).strip().lstrip("@") for h in (handles or ()) if str(h).strip()]
+        clean_prompt = str(prompt or "").strip()
+        raw_args: dict[str, Any] = {
+            "handles": raw_handles,
+            "prompt": clean_prompt[:512],
+            "mode": clean_mode,
+        }
+
+        async def _fail(code: str, msg: str, extra: Mapping[str, Any] | None = None) -> ToolMessage:
+            detail: dict[str, Any] = {"error": code, "message": msg, **(dict(extra) if extra else {})}
+            await asyncio.to_thread(
+                store.tool_call,
+                run,
+                "mention_agent",
+                raw_args,
+                detail,
+                "failed",
+                model_id,
+                call_id,
+                framework=True,
+            )
+            return ToolMessage(
+                content=json.dumps(detail, ensure_ascii=False),
+                tool_call_id=call_id,
+                name="mention_agent",
+                status="error",
+            )
+
+        if not raw_handles or not clean_prompt:
+            return await _fail(
+                "invalid_input",
+                "mention_agent requires at least one peer handle and a non-empty prompt.",
+            )
+
+        max_h = team_max_hops()
+        cur_hop = int(run.get("hop_index") or 0)
+        if cur_hop >= max_h:
+            return await _fail(
+                "hop_limit_reached",
+                f"Autonomous Agent-to-Agent handoff limit reached (hop_index={cur_hop}, max_hops={max_h}). Ask the user to continue.",
+                {"hop_index": cur_hop, "max_hops": max_h},
+            )
+
+        self_aid = str(run.get("agent_id") or "")
+        self_handle = str(run.get("agent_handle") or "").lower()
+
+        def _validate_targets() -> tuple[list[str], list[str], str | None]:
+            with store.connection() as db:
+                active = db.execute(
+                    """SELECT ta.agent_id, ta.handle, a.display_name
+                       FROM task_agents ta
+                       JOIN agents a ON a.id = ta.agent_id
+                       WHERE ta.task = %s AND ta.active = TRUE""",
+                    (run["task"],),
+                ).fetchall()
+            by_handle = {str(r["handle"]).lower(): r for r in active}
+            by_id = {str(r["agent_id"]): r for r in active}
+            resolved_ids: list[str] = []
+            resolved_handles: list[str] = []
+            seen: set[str] = set()
+            for raw_h in raw_handles:
+                low = raw_h.lower()
+                if low == self_handle or raw_h == self_aid:
+                    return [], [], "self_mention_not_allowed"
+                match = by_handle.get(low) or by_id.get(raw_h)
+                if match is None:
+                    return [], [], "agent_not_in_thread"
+                aid = str(match["agent_id"])
+                if aid == self_aid:
+                    return [], [], "self_mention_not_allowed"
+                if aid not in seen:
+                    seen.add(aid)
+                    resolved_ids.append(aid)
+                    resolved_handles.append(str(match["handle"]))
+            return resolved_ids, resolved_handles, None
+
+        target_ids, target_handles, err_code = await asyncio.to_thread(_validate_targets)
+        if err_code == "self_mention_not_allowed":
+            return await _fail(
+                "self_mention_not_allowed",
+                "An Agent cannot hand off to itself via mention_agent.",
+            )
+        if err_code is not None or not target_ids:
+            return await _fail(
+                "agent_not_in_thread",
+                "One or more target handles are not active Agents in this thread.",
+            )
+
+        active_ref = await get_active_checkpoint_ref()
+        effect_key = f"mention_agent:{model_id or 'turn'}:{call_id or ','.join(target_ids)}"
+        handoff_spec: dict[str, Any] = {
+            "agent_ids": target_ids,
+            "handles": target_handles,
+            "prompt": clean_prompt,
+            "mode": clean_mode,
+            "next_hop_index": cur_hop + 1,
+            "max_hops": max_h,
+            "queued_on_finish": True,
+        }
+
+        try:
+            committed, _dedup = await asyncio.to_thread(
+                store.record_local_tool_effect,
+                run,
+                effect_key=effect_key,
+                tool_name="mention_agent",
+                scope="main",
+                model_turn=model_id or None,
+                call_id=call_id or None,
+                args=raw_args,
+                active_checkpoint_ref=active_ref,
+                mutate_fn=lambda _db: handoff_spec,
+            )
+        except Problem as exc:
+            if exc.code == "superseded":
+                raise BusinessToolError("superseded") from exc
+            return await _fail(exc.code, f"mention_agent failed ({exc.code}).")
+
+        if not any(
+            existing.get("_effect_key") == effect_key for existing in staged_handoffs
+        ):
+            staged_handoffs.append({**dict(committed), "_effect_key": effect_key})
+        return json.dumps(committed, ensure_ascii=False)
+
+    return StructuredTool.from_function(
+        coroutine=invoke_mention_agent,
+        name="mention_agent",
+        description=(
+            "Hand off work to one or more active peer Agents in this shared thread upon completing "
+            "your current turn. Raw @handle prose does not trigger Agents; use this tool explicitly."
+        ),
         args_schema=schema,
         infer_schema=False,
         metadata={"read_only": False, "framework": True},

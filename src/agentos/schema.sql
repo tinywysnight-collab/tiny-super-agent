@@ -74,11 +74,31 @@ CREATE TABLE IF NOT EXISTS tasks (
     rubric TEXT,
     attachments_mount_prefix TEXT,
     generated_mount_prefix TEXT,
+    shared_mount_prefix TEXT,
+    human_turn_epoch BIGINT NOT NULL DEFAULT 0,
     FOREIGN KEY (agent_id, version) REFERENCES versions(agent, version)
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS title_revision INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attachments_mount_prefix TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS generated_mount_prefix TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS shared_mount_prefix TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS human_turn_epoch BIGINT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS task_agents (
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL REFERENCES agents(id),
+    version INTEGER NOT NULL,
+    handle TEXT NOT NULL,
+    role_in_task TEXT NOT NULL DEFAULT 'peer'
+        CHECK (role_in_task IN ('peer', 'lead', 'teammate')),
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    added_by TEXT REFERENCES users(id),
+    created DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (task, agent_id),
+    UNIQUE (task, handle),
+    FOREIGN KEY (agent_id, version) REFERENCES versions(agent, version)
+);
+CREATE INDEX IF NOT EXISTS idx_task_agents_task_active ON task_agents (task, active, created);
 
 CREATE TABLE IF NOT EXISTS task_members (
     member TEXT NOT NULL REFERENCES users(id),
@@ -125,11 +145,27 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS active_checkpoint_ref JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS sleep_seconds_reserved INTEGER NOT NULL DEFAULT 0
     CHECK (sleep_seconds_reserved >= 0 AND sleep_seconds_reserved <= 15);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_payload JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS agent_id TEXT REFERENCES agents(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS version INTEGER;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiating_user TEXT REFERENCES users(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS trigger_kind TEXT NOT NULL DEFAULT 'direct';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS triggered_by_agent TEXT REFERENCES agents(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_run TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS hop_index INTEGER NOT NULL DEFAULT 0
+    CHECK (hop_index >= 0);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS human_turn_epoch BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS batch_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS stage_index INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS work_item_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS snapshot_msg_seq BIGINT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS target_agents JSONB;
 
 CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
 CREATE INDEX IF NOT EXISTS idx_runs_ws_watchdog ON runs (ws, seq DESC) WHERE watchdog_summary IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_runs_included_in_run ON runs (included_in_run) WHERE included_in_run IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_task_agent_state ON runs (task, agent_id, state, seq);
+CREATE INDEX IF NOT EXISTS idx_runs_batch_stage ON runs (batch_id, stage_index, seq) WHERE batch_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS run_model_requests (
     run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -155,6 +191,12 @@ CREATE TABLE IF NOT EXISTS messages (
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'message'
     CHECK (kind IN ('message', 'progress'));
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS consumed_by_run TEXT REFERENCES runs(id);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS speaker_agent TEXT REFERENCES agents(id);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS speaker_user TEXT REFERENCES users(id);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS visibility_scope TEXT NOT NULL DEFAULT 'public'
+    CHECK (visibility_scope IN ('public', 'direct', 'team_internal'));
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS recipient_agent TEXT REFERENCES agents(id);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS handoff_targets JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_messages_task_seq ON messages (task, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_run ON messages (run);
@@ -173,14 +215,47 @@ CREATE TRIGGER stamp_message BEFORE INSERT ON messages
     FOR EACH ROW EXECUTE FUNCTION stamp_message_created();
 
 CREATE TABLE IF NOT EXISTS thread_checkpoints (
-    task TEXT PRIMARY KEY REFERENCES tasks(id),
+    task TEXT NOT NULL REFERENCES tasks(id),
+    agent_id TEXT NOT NULL REFERENCES agents(id),
     checkpoint_ref JSONB NOT NULL,
     interrupt_id TEXT,
     input_seq BIGINT NOT NULL REFERENCES messages(seq),
     question_id TEXT,
     question_options JSONB,
-    pending_questions JSONB
+    pending_questions JSONB,
+    PRIMARY KEY (task, agent_id)
 );
+
+DO $$
+DECLARE
+    pk_name TEXT;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'thread_checkpoints'
+          AND column_name = 'agent_id'
+    ) THEN
+        ALTER TABLE thread_checkpoints ADD COLUMN agent_id TEXT REFERENCES agents(id);
+        UPDATE thread_checkpoints tc
+           SET agent_id = t.agent_id
+          FROM tasks t
+         WHERE t.id = tc.task AND tc.agent_id IS NULL;
+        ALTER TABLE thread_checkpoints ALTER COLUMN agent_id SET NOT NULL;
+        SELECT c.conname INTO pk_name
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'thread_checkpoints'
+           AND c.contype = 'p'
+         LIMIT 1;
+        IF pk_name IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE thread_checkpoints DROP CONSTRAINT %I', pk_name);
+        END IF;
+        ALTER TABLE thread_checkpoints ADD PRIMARY KEY (task, agent_id);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS model_connections (
     id TEXT PRIMARY KEY,
@@ -298,9 +373,40 @@ CREATE INDEX IF NOT EXISTS idx_model_calls_run_seq ON model_calls (run, seq);
 
 CREATE TABLE IF NOT EXISTS pending_routes (
     run TEXT PRIMARY KEY REFERENCES runs(id),
-    task TEXT UNIQUE NOT NULL REFERENCES tasks(id),
-    candidates JSONB NOT NULL
+    task TEXT NOT NULL REFERENCES tasks(id),
+    candidates JSONB NOT NULL,
+    route_scope TEXT NOT NULL DEFAULT 'task_assign'
+        CHECK (route_scope IN ('task_assign', 'thread_turn')),
+    message_seq BIGINT REFERENCES messages(seq)
 );
+ALTER TABLE pending_routes ADD COLUMN IF NOT EXISTS route_scope TEXT NOT NULL DEFAULT 'task_assign'
+    CHECK (route_scope IN ('task_assign', 'thread_turn'));
+ALTER TABLE pending_routes ADD COLUMN IF NOT EXISTS message_seq BIGINT REFERENCES messages(seq);
+
+DO $$
+DECLARE
+    con_name TEXT;
+BEGIN
+    FOR con_name IN
+        SELECT c.conname
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+          JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum = ANY(c.conkey)
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'pending_routes'
+           AND c.contype = 'u'
+           AND array_length(c.conkey, 1) = 1
+           AND a.attname = 'task'
+    LOOP
+        EXECUTE format('ALTER TABLE pending_routes DROP CONSTRAINT %I', con_name);
+    END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_pending_routes_task ON pending_routes (task);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_routes_task_assign
+    ON pending_routes (task)
+    WHERE route_scope = 'task_assign';
 
 CREATE SEQUENCE IF NOT EXISTS run_events_seq_seq;
 
@@ -624,8 +730,30 @@ CREATE TABLE IF NOT EXISTS mcp_waits (
     task TEXT NOT NULL REFERENCES tasks(id),
     server TEXT NOT NULL REFERENCES mcp_servers(id),
     member TEXT NOT NULL REFERENCES users(id),
-    invalidated BOOLEAN NOT NULL DEFAULT FALSE
+    invalidated BOOLEAN NOT NULL DEFAULT FALSE,
+    agent_id TEXT REFERENCES agents(id),
+    run TEXT REFERENCES runs(id)
 );
+ALTER TABLE mcp_waits ADD COLUMN IF NOT EXISTS agent_id TEXT REFERENCES agents(id);
+ALTER TABLE mcp_waits ADD COLUMN IF NOT EXISTS run TEXT REFERENCES runs(id);
+
+DO $$
+BEGIN
+    UPDATE mcp_waits w
+       SET agent_id = t.agent_id
+      FROM tasks t
+     WHERE t.id = w.task AND w.agent_id IS NULL;
+    UPDATE mcp_waits w
+       SET run = (
+           SELECT r.id
+             FROM runs r
+            WHERE r.task = w.task
+              AND (r.question_id = w.question OR r.state = 'waiting')
+            ORDER BY (r.question_id = w.question) DESC, r.seq DESC
+            LIMIT 1
+       )
+     WHERE w.run IS NULL;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_mcp_waits_task ON mcp_waits (task);
 
@@ -656,12 +784,44 @@ CREATE TABLE IF NOT EXISTS version_skills (
 
 CREATE TABLE IF NOT EXISTS task_delegate_versions (
     task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    parent_agent TEXT NOT NULL REFERENCES agents(id),
     delegate TEXT NOT NULL REFERENCES agents(id),
     version INTEGER NOT NULL,
     subagent_name TEXT,
-    PRIMARY KEY (task, delegate),
+    PRIMARY KEY (task, parent_agent, delegate),
     FOREIGN KEY (delegate, version) REFERENCES versions(agent, version)
 );
+
+DO $$
+DECLARE
+    pk_name TEXT;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'task_delegate_versions'
+          AND column_name = 'parent_agent'
+    ) THEN
+        ALTER TABLE task_delegate_versions ADD COLUMN parent_agent TEXT REFERENCES agents(id);
+        UPDATE task_delegate_versions tdv
+           SET parent_agent = t.agent_id
+          FROM tasks t
+         WHERE t.id = tdv.task AND tdv.parent_agent IS NULL;
+        ALTER TABLE task_delegate_versions ALTER COLUMN parent_agent SET NOT NULL;
+        SELECT c.conname INTO pk_name
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'task_delegate_versions'
+           AND c.contype = 'p'
+         LIMIT 1;
+        IF pk_name IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE task_delegate_versions DROP CONSTRAINT %I', pk_name);
+        END IF;
+        ALTER TABLE task_delegate_versions ADD PRIMARY KEY (task, parent_agent, delegate);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS pending_tool_writes (
     task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -796,3 +956,50 @@ CREATE TABLE IF NOT EXISTS tool_effects (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_effects_run ON tool_effects (run, created);
+
+CREATE TABLE IF NOT EXISTS task_work_items (
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    stage_index INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    assignee_agent TEXT REFERENCES agents(id),
+    bound_model_snapshot JSONB,
+    depends_on JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'planning', 'pending', 'queued', 'running', 'waiting',
+            'completed', 'failed', 'cancelled'
+        )
+    ),
+    cancel_reason TEXT,
+    trigger_kind TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    attachment_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reasoning_effort TEXT,
+    rubric TEXT,
+    initiating_user TEXT NOT NULL REFERENCES users(id),
+    created_by_agent TEXT REFERENCES agents(id),
+    hop_index INTEGER NOT NULL DEFAULT 0 CHECK (hop_index >= 0),
+    human_turn_epoch BIGINT NOT NULL DEFAULT 0,
+    snapshot_msg_seq BIGINT,
+    run_id TEXT REFERENCES runs(id),
+    created DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_work_items_task_batch
+    ON task_work_items (task, batch_id, stage_index, ordinal);
+CREATE INDEX IF NOT EXISTS idx_task_work_items_run
+    ON task_work_items (run_id)
+    WHERE run_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS store (
+    prefix TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value JSONB NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (prefix, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_store_prefix ON store USING btree (prefix text_pattern_ops);

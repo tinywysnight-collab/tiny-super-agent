@@ -675,9 +675,9 @@ class WatchdogController:
                     if status == "waiting" and question_id and last_p_qs:
                         db.execute(
                             """INSERT INTO thread_checkpoints (
-                                   task, checkpoint_ref, interrupt_id, input_seq,
+                                   task, agent_id, checkpoint_ref, interrupt_id, input_seq,
                                    question_id, question_options, pending_questions
-                               ) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                               ) VALUES (%s, 'general', %s, %s, %s, %s, %s, %s)""",
                             (
                                 t_id,
                                 jsonb({"lease": last_lease, "checkpoint_id": f"cp_{t_id}"}),

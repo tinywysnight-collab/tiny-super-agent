@@ -208,12 +208,17 @@ When updating an existing installation to the attempt-aware protocol, update the
 
 Publish a standard Python wheel with one or more entries in `[project.entry-points."agentos.tools"]`. Each entry name is a unique model tool ID. The entry points to a dictionary with `label`, `description`, `parameters` (an object JSON Schema), and `call` (an async function accepting one argument dictionary and returning a JSON-serializable result). The Worker verifies and loads the complete package before reporting readiness. See the [example implementation](examples/timezone_tool/src/agentos_timezone/__init__.py).
 
-## Share a thread
+## Share a thread and Multi-Agent War Room
 
 1. From the same project and database, run `uv run agentos add-member teammate`. Enter a password for the new account at the prompt.
 2. Sign in as the task creator and open a thread. Find its member list above **Task threads**, or at the top of the thread on a narrow screen. The list identifies the creator and includes invited members as soon as they join. Use **Invite a teammate** there and enter `teammate`. The invitation gives this member access to the full conversation and lets them reply. Other tasks stay private. Click a section heading to expand or collapse its members, tasks or conversation tree.
 3. In a separate browser profile or private window, sign in as `teammate`. Open the shared task from Router and send a reply. Both accounts see the author, reply and subsequent Agent response.
 4. To try two windows of the same account, open two regular windows in one browser profile. Published messages sync automatically. Unsent drafts stay in the window where they were typed.
+5. **Multi-Agent Shared Threads ("War Room")**: Select multiple Agents on **+ New Task** (`agent_ids`), type multiple `@mentions` (with offset-bound keyboard autocomplete), or invite and remove Agents in-thread via the **Thread Agents** roster panel (`GET/POST /api/threads/{thread}/agents`, `DELETE /api/threads/{thread}/agents/{agent_id}`).
+   - Each enrolled Agent keeps its own pinned version, immutable `@handle`, isolated LangGraph checkpoint, private `/` virtual filesystem, tool/skill grants, personal OAuth waits, and per-Agent **Rerun** controls.
+   - Multi-`@mention` turns run a durable `mode = 'stage_plan'` Router anchor Run (shown as **Router** in Trace Explorer and Execution log) that schedules independent peers in parallel across stateless Workers and gates dependent stages until every earlier-stage peer finishes.
+   - Every thread mounts a collision-free, single-transaction lease-fenced `/shared/` workspace backed by PostgreSQL (`<= 5 MiB` per file, `<= 20 MiB` per thread, tombstone-safe revision CAS, `tool_effects` crash-takeover deduplication, all-or-nothing mixed `apply_patch`, and `export_file`), requiring zero shared host or Kubernetes `ReadWriteMany` disks.
+   - In multi-Agent threads, Agents with enabled system tools receive `mention_agent(handles, prompt, mode)` bounded by `AGENTOS_TEAM_MAX_HOPS` (default `3`), inheriting `initiating_user` personal MCP credentials and preempting queued/pending autonomous handoffs atomically when a human posts a new message.
 
 If you deploy behind a reverse proxy, forward WebSocket upgrades on `/api/events` to the API.
 
@@ -234,15 +239,16 @@ uv run ruff check src/ tests/
 uv build
 ```
 
-With Chrome installed, run the isolated browser and general-tools acceptance suites:
+With Chrome installed, run the isolated browser, general-tools, and 3-Worker multi-Agent acceptance suites:
 
 ```sh
 uv run pytest tests/acceptance_ui.py
 uv run python tests/acceptance_retry.py
 uv run python tests/acceptance_general_tools.py
+AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run python tests/acceptance_multi_agent.py
 ```
 
-For interactive manual acceptance against the controlled fixture and local panel (strictly on `agentos_test`), run `uv run python tests/acceptance_general_tools.py serve`.
+For interactive manual acceptance against the controlled fixture and local panel (strictly on `agentos_test`), run `uv run python tests/acceptance_general_tools.py serve` or `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run python tests/acceptance_multi_agent.py serve`.
 
 They check partial token counts, live task cards, translated errors, failed routing, late tool receipts, and retrying a submission after its response is lost.
 

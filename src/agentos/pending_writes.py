@@ -58,11 +58,31 @@ def write_keys(
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    call_key = hashlib.sha256(encoded.encode()).hexdigest()
-    return call_key, f"superagent-{call_key[:32]}"
+    raw_key = hashlib.sha256(encoded.encode()).hexdigest()
+    agent_id = str(run.get("agent_id") or "").strip()
+    call_key = f"{agent_id}:{raw_key}" if agent_id else raw_key
+    return call_key, f"superagent-{raw_key[:32]}"
 
 
-def has_uncertain_writes(db: TxConn, task_id: str) -> bool:
+def has_uncertain_writes(db: TxConn, task_id: str, *, agent_id: str | None = None) -> bool:
+    if agent_id:
+        return (
+            db.execute(
+                """SELECT 1
+                   FROM pending_tool_writes ptw
+                   LEFT JOIN runs r ON r.id = ptw.run
+                   WHERE ptw.task = %s
+                     AND ptw.state IN ('pending', 'uncertain')
+                     AND (
+                         ptw.call_key LIKE %s
+                         OR r.agent_id = %s
+                         OR (r.agent_id IS NULL AND position(':' in ptw.call_key) = 0)
+                     )
+                   LIMIT 1""",
+                (task_id, f"{agent_id}:%", agent_id),
+            ).fetchone()
+            is not None
+        )
     return (
         db.execute(
             "SELECT 1 FROM pending_tool_writes WHERE task = %s AND state IN ('pending', 'uncertain') LIMIT 1",
@@ -73,17 +93,26 @@ def has_uncertain_writes(db: TxConn, task_id: str) -> bool:
 
 
 def fail_orphaned_writes(store: Store, run: Row) -> bool:
-    """Promote leftover pending reservations and block takeover if this run already has uncertain writes."""
+    """Promote leftover pending reservations for this Agent and block takeover if this run has uncertain writes."""
+    agent_id = str(run.get("agent_id") or "").strip()
     with store.connection(True) as db:
         accepted, lease_until = store._lock_and_check_lease(db, run)
         if not accepted or lease_until is None:
             raise BusinessToolError("superseded")
         now = time.time()
-        promoted = db.execute(
-            """UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s
-               WHERE task = %s AND state = 'pending'""",
-            (now, run["task"]),
-        ).rowcount
+        if agent_id:
+            promoted = db.execute(
+                """UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s
+                   WHERE task = %s AND state = 'pending'
+                     AND (run = %s OR call_key LIKE %s)""",
+                (now, run["task"], run["id"], f"{agent_id}:%"),
+            ).rowcount
+        else:
+            promoted = db.execute(
+                """UPDATE pending_tool_writes SET state = 'uncertain', updated_at = %s
+                   WHERE task = %s AND state = 'pending'""",
+                (now, run["task"]),
+            ).rowcount
         run_uncertain = (
             db.execute(
                 """SELECT 1 FROM pending_tool_writes
@@ -186,10 +215,19 @@ def check_existing_write_across_rerun_chain(
                 else ""
             )
     for anc_id in ancestor_ids:
-        anc_key, _ = write_keys({"id": anc_id}, tool_name, call_id, model_turn, args)
-        anc_found, anc_res = check_existing_write(store, run, anc_key)
-        if anc_found:
-            return True, anc_res
+        candidate_keys: list[str] = []
+        if run.get("agent_id"):
+            ak_scoped, _ = write_keys(
+                {"id": anc_id, "agent_id": run["agent_id"]}, tool_name, call_id, model_turn, args
+            )
+            candidate_keys.append(ak_scoped)
+        ak_bare, _ = write_keys({"id": anc_id}, tool_name, call_id, model_turn, args)
+        if ak_bare not in candidate_keys:
+            candidate_keys.append(ak_bare)
+        for anc_key in candidate_keys:
+            anc_found, anc_res = check_existing_write(store, run, anc_key)
+            if anc_found:
+                return True, anc_res
     return False, None
 
 

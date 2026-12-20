@@ -64,6 +64,7 @@ from .general_tools import (
 )
 from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import RecoverableToolError
+from .shared_store import shared_tool_call_context
 from .skill_backend import OperationIndex, operation_slug
 from .store import Row, Store
 from .telemetry import (
@@ -1273,6 +1274,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         self.attachments_root = "/attachments"
         self.generated_root = "/generated"
         self.file_coordinator: ScopeFileCoordinator | None = None
+        self.get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None
 
     def configure_watchdog(
         self,
@@ -1287,6 +1289,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         attachments_root: str = "/attachments",
         generated_root: str = "/generated",
         file_coordinator: ScopeFileCoordinator | None = None,
+        get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
     ) -> None:
         self.telemetry = telemetry
         self.stage = stage
@@ -1299,6 +1302,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         self.attachments_root = attachments_root.rstrip("/") or "/attachments"
         self.generated_root = generated_root.rstrip("/") or "/generated"
         self.file_coordinator = file_coordinator
+        self.get_active_checkpoint_ref = get_active_checkpoint_ref
 
     async def _aprocess_large_message(
         self,
@@ -1539,21 +1543,35 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                                 corrected_text,
                             )
         is_fs_mut = name in {"write_file", "edit_file", "delete"}
+        shared_eff_key = f"shared:{name}:{message.id}:{call_id}" if is_fs_mut else None
+        allow_shared_overwrite = "edit_file" in self.allowed_system_tools
+        active_cp_ref = (
+            await self.get_active_checkpoint_ref()
+            if (is_fs_mut and self.get_active_checkpoint_ref is not None)
+            else None
+        )
         try:
-            if is_fs_mut and self.file_coordinator is not None:
-                async with self.file_coordinator.lock:
-                    self.file_coordinator.ensure_turn(message.id)
+            with shared_tool_call_context(
+                model_turn=message.id,
+                call_id=call_id,
+                effect_key=shared_eff_key,
+                allow_overwrite=allow_shared_overwrite,
+                active_checkpoint_ref=active_cp_ref,
+            ):
+                if is_fs_mut and self.file_coordinator is not None:
+                    async with self.file_coordinator.lock:
+                        self.file_coordinator.ensure_turn(message.id)
+                        result = await super().awrap_tool_call(request, handler)
+                        if (
+                            isinstance(result, Command)
+                            and isinstance(result.update, Mapping)
+                            and isinstance(result.update.get("files"), Mapping)
+                        ):
+                            self.file_coordinator.apply_delta(
+                                result.update["files"], turn_id=message.id
+                            )
+                else:
                     result = await super().awrap_tool_call(request, handler)
-                    if (
-                        isinstance(result, Command)
-                        and isinstance(result.update, Mapping)
-                        and isinstance(result.update.get("files"), Mapping)
-                    ):
-                        self.file_coordinator.apply_delta(
-                            result.update["files"], turn_id=message.id
-                        )
-            else:
-                result = await super().awrap_tool_call(request, handler)
         except GraphBubbleUp:
             raise
         except Exception:
@@ -1613,6 +1631,7 @@ def _make_metered_fs_middleware(
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
     file_coordinator: ScopeFileCoordinator | None = None,
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> FilesystemMiddleware[Any, Any]:
     mw = MeteredFilesystemMiddleware(backend, receipt, saved)
     configure = getattr(mw, "configure_watchdog", None)
@@ -1628,6 +1647,7 @@ def _make_metered_fs_middleware(
             attachments_root=attachments_root,
             generated_root=generated_root,
             file_coordinator=file_coordinator,
+            get_active_checkpoint_ref=get_active_checkpoint_ref,
         )
     return mw
 
@@ -1873,6 +1893,8 @@ def configure_agent_scope(
     system_tools_raw: Sequence[str] | None = SYSTEM_TOOL_NAMES,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
+    shared_root: str = "/shared",
+    main_gen_scope: str = "main",
 ) -> tuple[
     list[BaseTool],
     list[FilesystemPermission],
@@ -1985,13 +2007,20 @@ def configure_agent_scope(
 
     att_root = attachments_root.rstrip("/") or "/attachments"
     gen_root = generated_root.rstrip("/") or "/generated"
-    gen_scope = f"{gen_root}/{scope}"
+    shared_clean = shared_root.rstrip("/") or "/shared"
+    gen_scope_name = main_gen_scope if scope == "main" else scope
+    gen_allowed_paths = [
+        f"{gen_root}/{gen_scope_name}",
+        f"{gen_root}/{gen_scope_name}/**",
+    ]
+    if scope == "main" and gen_scope_name != "main":
+        gen_allowed_paths.extend([f"{gen_root}/main", f"{gen_root}/main/**"])
     media_rules: list[FilesystemPermission] = []
     if read_enabled:
         media_rules.append(
             FilesystemPermission(
                 operations=["read"],
-                paths=[att_root, f"{att_root}/**", gen_scope, f"{gen_scope}/**"],
+                paths=[att_root, f"{att_root}/**", *gen_allowed_paths],
                 mode="allow",
             )
         )
@@ -2018,8 +2047,60 @@ def configure_agent_scope(
             )
         )
 
+    shared_read_ok = bool(sys_set & {"read_file", "ls", "glob", "grep"})
+    shared_write_ok = bool(sys_set & {"write_file", "edit_file", "delete"})
+    shared_rules: list[FilesystemPermission] = []
+    if f"{shared_clean}/" in routes:
+        if shared_read_ok and shared_write_ok:
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["read", "write"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="allow",
+                )
+            )
+        elif shared_read_ok:
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["read"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="allow",
+                )
+            )
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["write"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="deny",
+                )
+            )
+        elif shared_write_ok:
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["write"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="allow",
+                )
+            )
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["read"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="deny",
+                )
+            )
+        else:
+            shared_rules.append(
+                FilesystemPermission(
+                    operations=["read", "write"],
+                    paths=[shared_clean, f"{shared_clean}/**"],
+                    mode="deny",
+                )
+            )
+
     permissions: list[FilesystemPermission] = [
         *allow_rules,
+        *shared_rules,
         *media_rules,
         FilesystemPermission(
             operations=["read", "write"],
@@ -2067,10 +2148,13 @@ def build_graph(
     gp_extra_system_tools: Sequence[BaseTool] | None = None,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
+    shared_root: str = "/shared",
+    main_gen_scope: str = "main",
     legacy_checkpoint_ai_ids: set[str] | None = None,
     main_file_coordinator: ScopeFileCoordinator | None = None,
     gp_file_coordinator: ScopeFileCoordinator | None = None,
     compact_context: tuple[Store, Row] | None = None,
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     main_sys = frozenset(SYSTEM_TOOL_NAMES if system_tools is None else system_tools)
     gp_sys = frozenset(effective_scope_system_tools(list(main_sys), is_child=True))
@@ -2092,6 +2176,8 @@ def build_graph(
         system_tools_raw=system_tools_raw,
         attachments_root=attachments_root,
         generated_root=generated_root,
+        shared_root=shared_root,
+        main_gen_scope=main_gen_scope,
     )
     if isinstance(model, MeteredChatModel):
         model.run["deferred_mcp_wires"] = [t.name for t in deferred_mcp]
@@ -2124,6 +2210,8 @@ def build_graph(
             system_tools_raw=spec.system_tools_raw,
             attachments_root=attachments_root,
             generated_root=generated_root,
+            shared_root=shared_root,
+            main_gen_scope=main_gen_scope,
         )
         if isinstance(spec.model, MeteredChatModel):
             spec.model.run["deferred_mcp_wires"] = [t.name for t in sub_deferred]
@@ -2139,6 +2227,7 @@ def build_graph(
         name: (name in READ_ONLY_SYSTEM_TOOLS or name == "task")
         for name in SYSTEM_TOOL_NAMES
     }
+    read_only_wires["mention_agent"] = False
     for res_tool_name in MCP_RESOURCE_TOOL_NAMES:
         read_only_wires[res_tool_name] = True
     for tool_id, tool_def in plugins.items():
@@ -2169,6 +2258,7 @@ def build_graph(
     conv = conversation or ConversationMiddleware(())
     att_clean = attachments_root.rstrip("/") or "/attachments"
     gen_clean = generated_root.rstrip("/") or "/generated"
+    shared_clean = shared_root.rstrip("/") or "/shared"
 
     def _scope_mounts_and_alts(
         scope_name: str,
@@ -2179,16 +2269,22 @@ def build_graph(
     ) -> tuple[set[str], list[str], set[str], list[str]]:
         mounts: set[str] = set()
         read_ok = "read_file" in scope_sys
+        shared_read_ok = bool(scope_sys & {"read_file", "ls", "glob", "grep"})
         if has_skill and read_ok:
             mounts.add(f"/skills/{scope_name}/")
         if has_deferred_mcp and read_ok:
             mounts.add(f"/mcp-tools/{scope_name}/")
         if read_ok:
             mounts.add(f"{att_clean}/")
-            mounts.add(f"{gen_clean}/{scope_name}/")
+            eff_gen_sc = main_gen_scope if scope_name == "main" else scope_name
+            mounts.add(f"{gen_clean}/{eff_gen_sc}/")
+            if scope_name == "main" and eff_gen_sc != "main":
+                mounts.add(f"{gen_clean}/main/")
         for extra_k in (extra_routes or ()):
             ek = str(extra_k)
             if ek.startswith((f"{att_clean}/", f"{gen_clean}/")) and not read_ok:
+                continue
+            if ek == f"{shared_clean}/" and not shared_read_ok:
                 continue
             mounts.add(ek)
         ro_logical: set[str] = {s for s in scope_sys if read_only_wires.get(s, False)}
@@ -2199,6 +2295,8 @@ def build_graph(
         denied = ["/skills/**", "/mcp-tools/**", f"{gen_clean}/**"]
         if not read_ok:
             denied.append(f"{att_clean}/**")
+        if f"{shared_clean}/" in (extra_routes or ()) and not shared_read_ok:
+            denied.append(f"{shared_clean}/**")
         return mounts, denied, ro_logical, sorted(ro_logical)[:4]
 
     main_mounts, main_denied, main_ro_set, main_alts = _scope_mounts_and_alts(
@@ -2241,6 +2339,7 @@ def build_graph(
             attachments_root=att_clean,
             generated_root=gen_clean,
             file_coordinator=main_file_coordinator,
+            get_active_checkpoint_ref=get_active_checkpoint_ref,
         ),
         *(
             [
@@ -2255,7 +2354,7 @@ def build_graph(
                     budget=budget,
                     is_child=False,
                     is_rerun=is_rerun,
-                    supplements=conv.supplements,
+                    supplements=tuple(getattr(conv, "supplements", ())),
                     suggested_alternatives=main_alts,
                 ),
             ]
@@ -2393,7 +2492,7 @@ def build_graph(
     gp_tools = [
         gp_overrides.get(t.name, t)
         for t in tools
-        if t.name not in MAIN_ONLY_SYSTEM_TOOLS
+        if t.name not in MAIN_ONLY_SYSTEM_TOOLS and t.name != "mention_agent"
     ]
     gp_middleware: list[AgentMiddleware[Any, Any, Any]] = [
         *(

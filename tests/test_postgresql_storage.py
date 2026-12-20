@@ -297,8 +297,8 @@ def test_run_events_partition_routing_online_detach_and_historical_waiting_guard
                 ).fetchone()
                 assert msg_row is not None and msg_row["created"] is not None
                 db.execute(
-                    "INSERT INTO thread_checkpoints (task, checkpoint_ref, interrupt_id, input_seq, question_id) "
-                    "VALUES ('tw', %s, 'intr_1', %s, 'q_live')",
+                    "INSERT INTO thread_checkpoints (task, agent_id, checkpoint_ref, interrupt_id, input_seq, question_id) "
+                    "VALUES ('tw', 'general', %s, 'intr_1', %s, 'q_live')",
                     (jsonb({"lease": "l1"}), msg_row["seq"]),
                 )
                 db.execute(

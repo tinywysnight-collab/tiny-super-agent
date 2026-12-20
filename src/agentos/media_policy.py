@@ -13,21 +13,38 @@ from .store import CURRENT_AGENTS, Problem, Row, Store, one
 
 class UploadCheck(BaseModel):
     agent_id: str | None = Field(default=None, max_length=180)
+    agent_ids: list[str] = Field(default_factory=list, max_length=20)
     thread_id: str | None = Field(default=None, max_length=180)
     attachment_ids: list[str] = Field(default_factory=list, max_length=2)
     media: list[Literal["image", "pdf"]] = Field(default_factory=list, max_length=2)
 
 
 class MediaProblem(Problem):
-    def __init__(self, code: str, kinds: Sequence[str], model: str = "", media: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        kinds: Sequence[str],
+        model: str = "",
+        media: str = "",
+        *,
+        agent_id: str | None = None,
+        agent_name: str | None = None,
+        handle: str | None = None,
+    ) -> None:
         super().__init__(422, code)
-        self.details = {
+        self.details: dict[str, object] = {
             "model": model,
             "media": media,
             "file_indices": [
                 i for i, kind in enumerate(kinds) if kind and (not media or media == kind)
             ],
         }
+        if agent_id is not None:
+            self.details["agent_id"] = agent_id
+        if agent_name is not None:
+            self.details["agent_name"] = agent_name
+        if handle is not None:
+            self.details["handle"] = handle
 
 
 def media_types(mimes: Iterable[str]) -> list[str]:
@@ -57,12 +74,19 @@ def staged_media(db: TxConn, user: Row, ids: Sequence[str]) -> list[str]:
     return media_types(by_id[fid] for fid in ids)
 
 
-def pending_media(db: TxConn, task: str) -> list[str]:
-    rows = db.execute(
-        """SELECT DISTINCT mime_type FROM thread_files
-           WHERE task = %s AND role = 'upload'""",
-        (task,),
-    ).fetchall()
+def pending_media(db: TxConn, task: str, *, message_seq: int | None = None) -> list[str]:
+    if message_seq is not None:
+        rows = db.execute(
+            """SELECT DISTINCT mime_type FROM thread_files
+               WHERE task = %s AND role = 'upload' AND message_seq = %s""",
+            (task, message_seq),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """SELECT DISTINCT mime_type FROM thread_files
+               WHERE task = %s AND role = 'upload'""",
+            (task,),
+        ).fetchall()
     return media_types(row["mime_type"] for row in rows)
 
 
@@ -76,7 +100,14 @@ def missing(kinds: Sequence[str], flags: object) -> str:
 
 
 def require_destination(
-    db: TxConn, kinds: Sequence[str], agent: str, version: int, setting: Row
+    db: TxConn,
+    kinds: Sequence[str],
+    agent: str,
+    version: int,
+    setting: Row,
+    *,
+    agent_name: str | None = None,
+    handle: str | None = None,
 ) -> None:
     if not any(kinds):
         return
@@ -84,7 +115,14 @@ def require_destination(
         db, "SELECT system_tools FROM versions WHERE agent = %s AND version = %s", (agent, version)
     )["system_tools"]
     if grants is not None and "read_file" not in grants:
-        raise MediaProblem("attachment_read_disabled", kinds, setting["model"])
+        raise MediaProblem(
+            "attachment_read_disabled",
+            kinds,
+            setting["model"],
+            agent_id=agent,
+            agent_name=agent_name,
+            handle=handle,
+        )
     revision = setting.get("revision")
     flags = (
         one(
@@ -96,7 +134,15 @@ def require_destination(
         else []
     )
     if kind := missing(kinds, flags):
-        raise MediaProblem(f"{kind}_upload_disabled", kinds, setting["model"], kind)
+        raise MediaProblem(
+            f"{kind}_upload_disabled",
+            kinds,
+            setting["model"],
+            kind,
+            agent_id=agent,
+            agent_name=agent_name,
+            handle=handle,
+        )
 
 
 def eligible(
@@ -132,12 +178,33 @@ def eligible(
 
 def eligible_pending(db: TxConn, run: Row, kinds: Sequence[str]) -> list[Row]:
     candidates = list(run["candidates"])
+    route_scope = str(run.get("route_scope") or "task_assign")
+    if route_scope == "thread_turn":
+        active_ids = {
+            str(r["agent_id"])
+            for r in db.execute(
+                "SELECT agent_id FROM task_agents WHERE task = %s AND active = TRUE",
+                (run["task"],),
+            ).fetchall()
+        }
+        candidates = [c for c in candidates if str(c["id"]) in active_ids]
+        if not candidates:
+            raise MediaProblem("no_compatible_agent", kinds)
+        if not any(kinds):
+            return candidates
+        return eligible(db, run["ws"], candidates, kinds)
     if not any(kinds):
         return candidates
     # A reply can narrow the persisted selection while the Router is running.
-    saved = one(db, "SELECT candidates FROM pending_routes WHERE task = %s", (run["task"],))[
-        "candidates"
-    ]
+    saved_row = db.execute(
+        """SELECT candidates FROM pending_routes
+           WHERE run = %s OR (task = %s AND route_scope = 'task_assign')
+           ORDER BY (run = %s) DESC LIMIT 1""",
+        (run["id"], run["task"], run["id"]),
+    ).fetchone()
+    if saved_row is None:
+        raise Problem(404, "not_found")
+    saved = saved_row["candidates"]
     remaining = {(c["id"], c["version"]) for c in saved}
     retained = [c for c in candidates if (c["id"], c["version"]) in remaining]
     return eligible(db, run["ws"], retained, kinds)
@@ -146,7 +213,7 @@ def eligible_pending(db: TxConn, run: Row, kinds: Sequence[str]) -> list[Row]:
 def check_selection(
     db: TxConn, store: Store, user: Row, selection: UploadCheck, mime: str = ""
 ) -> None:
-    if selection.agent_id and selection.thread_id:
+    if (selection.agent_id or selection.agent_ids) and selection.thread_id and not selection.agent_ids:
         raise Problem(422, "invalid_input")
     if len(selection.attachment_ids) + len(selection.media) + bool(mime) > 2:
         raise Problem(422, "too_many_attachments")
@@ -161,8 +228,9 @@ def check_selection(
         task = one(
             db,
             """SELECT t.id, t.owner, t.agent_id, t.version, p.candidates
-                          FROM tasks t LEFT JOIN pending_routes p ON p.task=t.id
-                          WHERE t.ws=%s AND t.thread_id=%s""",
+               FROM tasks t
+               LEFT JOIN pending_routes p ON p.task = t.id AND p.route_scope = 'task_assign'
+               WHERE t.ws = %s AND t.thread_id = %s""",
             (ws, selection.thread_id),
         )
         if not store._can_access_task_row(db, user, task["id"], ws, task["owner"]):
@@ -170,13 +238,53 @@ def check_selection(
         if task["candidates"] is not None:
             eligible(db, ws, task["candidates"], kinds, pending=pending_media(db, task["id"]))
             return
-        agent, version = task["agent_id"], task["version"]
+        roster = store._task_roster_rows(db, str(task["id"]), ws, active_only=True)
+        if selection.agent_ids:
+            by_id = {str(r["agent_id"]): r for r in roster}
+            for target_id in selection.agent_ids:
+                entry = by_id.get(target_id)
+                if entry is None:
+                    raise Problem(422, "agent_not_in_thread")
+                require_destination(
+                    db,
+                    kinds,
+                    target_id,
+                    int(entry["version"]),
+                    resolve(db, ws, store.cfg.default_model, target_id),
+                    agent_name=str(entry["name"]),
+                    handle=str(entry["handle"]),
+                )
+            return
+        if len(roster) >= 2:
+            eligible(db, ws, roster, kinds)
+            return
+        agent = str(roster[0]["agent_id"]) if roster else str(task["agent_id"])
+        version = int(roster[0]["version"]) if roster else int(task["version"])
+    elif selection.agent_ids:
+        for target_id in selection.agent_ids:
+            ver = one(
+                db,
+                """SELECT v.version, a.display_name
+                   FROM versions v JOIN agents a ON v.agent = a.id
+                   WHERE a.ws = %s AND a.id = %s
+                   ORDER BY v.version DESC LIMIT 1""",
+                (ws, target_id),
+            )
+            require_destination(
+                db,
+                kinds,
+                target_id,
+                int(ver["version"]),
+                resolve(db, ws, store.cfg.default_model, target_id),
+                agent_name=str(ver["display_name"]),
+            )
+        return
     elif selection.agent_id:
         agent = selection.agent_id
         version = one(
             db,
             """SELECT v.version FROM versions v JOIN agents a ON v.agent=a.id
-                              WHERE a.ws=%s AND a.id=%s ORDER BY v.version DESC LIMIT 1""",
+               WHERE a.ws=%s AND a.id=%s ORDER BY v.version DESC LIMIT 1""",
             (ws, agent),
         )["version"]
     else:

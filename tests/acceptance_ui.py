@@ -3944,3 +3944,179 @@ def test_media_setting_changes_and_language_switch(page):
     expect(form.locator("[name=pdf_mode]")).to_be_visible()
     expect(form.locator("[name=pdf_mode]")).to_have_value("pdf_text")
     expect(form.locator("[name=input_media]")).to_be_checked()
+
+
+def test_multi_agent_war_room_roster_autocomplete_and_bilingual_switch(page, store):
+    login(page, "new-task")
+    expect(page.locator("#composer")).to_be_visible()
+    # Create two additional workspace Agents so + New Task shows multi-Agent selection chips
+    a_arch = page.request.post(
+        "/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Architect", "instructions": "Design APIs.", "tools": []},
+    ).json()
+    a_sec = page.request.post(
+        "/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Security Reviewer", "instructions": "Audit security.", "tools": []},
+    ).json()
+    page.reload()
+    expect(page.locator("[data-task-agent-picker]")).to_be_visible()
+    page.locator(f'[data-pick-agent="{a_arch["id"]}"]').click()
+    page.locator(f'[data-pick-agent="{a_sec["id"]}"]').click()
+    expect(page.locator(f'[data-pick-agent="{a_arch["id"]}"]')).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(f'[data-pick-agent="{a_sec["id"]}"]')).to_have_attribute("aria-pressed", "true")
+
+    # Submit a multi-Agent task -> redirects to the shared thread showing roster in #thread-agents
+    page.locator("#composer").fill("Design and audit the auth flow")
+    page.locator("#send").click()
+    expect(page.locator("#thread-agents")).to_be_visible()
+    expect(page.locator(f'[data-roster-agent="{a_arch["id"]}"]')).to_be_visible()
+    expect(page.locator(f'[data-roster-agent="{a_sec["id"]}"]')).to_be_visible()
+    expect(page.locator("#thread-agent")).to_contain_text("Architect")
+    expect(page.locator("#thread-agent")).to_contain_text("Security Reviewer")
+
+    # Invite General Agent into the thread roster via #invite-agent-form, then remove it
+    expect(page.locator("#invite-agent-select")).to_be_visible()
+    page.locator("#invite-agent-select").select_option("general")
+    page.locator("#invite-agent-btn").click()
+    expect(page.locator('[data-roster-agent="general"]')).to_be_visible()
+    page.locator('[data-remove-agent="general"]').click()
+    expect(page.locator('[data-roster-agent="general"]')).to_have_count(0)
+
+    # Test offset-tracking @handle autocomplete inside the thread composer + EN <-> ZH-CN in-place switch!
+    composer = page.locator("#composer")
+    composer.click()
+    composer.type("@arch")
+    expect(page.locator("#suggestions")).to_be_visible()
+    page.locator(f'#suggestions [data-mention="{a_arch["id"]}"]').click()
+    expect(composer).to_have_value("@architect ")
+    composer.type("draft stays intact")
+    expect(composer).to_have_value("@architect draft stays intact")
+
+    # Switch UI language EN -> ZH-CN in place: chrome translates, draft + Agent names stay intact!
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#thread-agents summary")).to_contain_text("会话 Agent")
+    expect(composer).to_have_value("@architect draft stays intact")
+    expect(page.locator("#thread-agent")).to_contain_text("Architect")
+    expect(page.locator("#thread-agent")).to_contain_text("Security Reviewer")
+
+    # Verify Trace Explorer attributes the stage_plan run to Router (not Architect!)
+    page.goto("/#observability")
+    expect(page.locator("#trace-explorer")).to_be_visible()
+    page.locator("#trace-search").fill("Architect")
+    page.locator('#trace-filters button[type="submit"]').click()
+    expect(page.locator("#trace-explorer")).not_to_contain_text("Design and audit the auth flow")
+
+
+def test_multi_agent_mixed_mentions_emoji_offsets_and_execution_log_ui(page, store):
+    """Regression UI test for MAT-C05 (mixed manual+menu mentions), MAT-C15 (emoji offsets), MAT-C16 (execution log)."""
+    login(page, "router")
+    expect(page.locator("#composer")).to_be_visible()
+    headers = {"X-Workspace-Request": "1"}
+    a_rev = page.request.post(
+        "/api/agents",
+        headers=headers,
+        data={"name": "Reviewer", "instructions": "Review.", "tools": []},
+    ).json()
+    a_synth = page.request.post(
+        "/api/agents",
+        headers=headers,
+        data={"name": "Synth", "instructions": "Synthesize.", "tools": []},
+    ).json()
+    a_arch = page.request.post(
+        "/api/agents",
+        headers=headers,
+        data={"name": "Architect", "instructions": "Design.", "tools": []},
+    ).json()
+    page.reload()
+
+    # MAT-C05: Manually type @Reviewer @Synth, select Architect from @ menu, plus fenced-code @General Agent!
+    composer = page.locator("#composer")
+    composer.click()
+    composer.type("@Reviewer @Synth @Arch")
+    expect(page.locator("#suggestions")).to_be_visible()
+    page.locator(f'#suggestions [data-mention="{a_arch["id"]}"]').click()
+    composer.type("Audit plan\n```\n@General Agent\n```")
+
+    def is_create_task(resp):
+        return resp.url.endswith("/api/tasks") and resp.request.method == "POST"
+
+    with page.expect_response(is_create_task) as resp_c05:
+        page.locator("#send").click()
+    assert resp_c05.value.status == 200
+    body_c05 = resp_c05.value.request.post_data_json
+    assert "agent_id" not in body_c05
+    created_c05 = resp_c05.value.json()
+    # Verify 3 ordered targets created a stage_plan run (not a single-agent task)
+    det_c05 = page.request.get(
+        f"/api/threads/{created_c05['thread_id']}", headers=headers
+    ).json()
+    assert [a["agent_id"] for a in det_c05["agents"]] == [
+        a_rev["id"],
+        a_synth["id"],
+        a_arch["id"],
+    ]
+    assert det_c05["execution_log"][0]["mode"] == "stage_plan"
+    assert det_c05["execution_log"][0]["executor_kind"] == "router"
+
+    # MAT-C16: Open thread and verify Execution Log shows Conductor + Stage planning in EN and ZH-CN
+    page.goto(f"/#thread/{created_c05['thread_id']}")
+    expect(page.locator("#execution-log")).to_be_visible()
+    page.locator("#execution-log summary").first.click()
+    expect(page.locator('#execution-log .trace-run[data-exec-kind="router"]')).to_contain_text(
+        "Conductor"
+    )
+    expect(page.locator('#execution-log .trace-run[data-exec-kind="router"]')).to_contain_text(
+        "Stage planning"
+    )
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator('#execution-log .trace-run[data-exec-kind="router"]')).to_contain_text(
+        "协调助手"
+    )
+    expect(page.locator('#execution-log .trace-run[data-exec-kind="router"]')).to_contain_text(
+        "阶段规划"
+    )
+
+    # MAT-C15: Leading spaces + emoji + menu-selected @architect + repeated mention + language switch
+    # First complete the stage_plan so thread accepts replies cleanly
+    plan_run = store.claim()
+    assert plan_run is not None
+    assert store.publish_stage_plan(plan_run, [[a_rev["id"]], [a_synth["id"]], [a_arch["id"]]])
+    for _ in range(3):
+        rr = store.claim()
+        assert rr is not None
+        store.finish(rr, "completed", "Done.")
+    page.reload()
+    expect(page.locator("#execution-log")).to_be_visible()
+    page.locator("#execution-log summary").first.click()
+    expect(page.locator('#execution-log .trace-run[data-exec-kind="agent"]').first).to_contain_text(
+        "Reviewer (@reviewer)"
+    )
+
+    t_composer = page.locator("#composer")
+    t_composer.click()
+    t_composer.type("  🎯 @arch")
+    expect(page.locator("#suggestions")).to_be_visible()
+    page.locator(f'#suggestions [data-mention="{a_arch["id"]}"]').click()
+    t_composer.type("check 🚀 @arch")
+    expect(page.locator("#suggestions")).to_be_visible()
+    page.locator(f'#suggestions [data-mention="{a_arch["id"]}"]').click()
+    t_composer.type("done  ")
+    # Switch language ZH-CN -> EN while draft contains emoji + menu tokens!
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+
+    def is_reply_msg(resp):
+        return f"/api/threads/{created_c05['thread_id']}/messages" in resp.url and resp.request.method == "POST"
+
+    with page.expect_response(is_reply_msg) as resp_c15:
+        page.locator("#send").click()
+    assert resp_c15.value.status == 200, resp_c15.value.text()
+    sent_c15 = resp_c15.value.request.post_data_json
+    # Trimmed text starts with '🎯 @architect ...' so first @architect MUST start at codepoint index 2!
+    assert sent_c15["mention_tokens"][0]["start"] == 2
+    assert sent_c15["text"][2 : sent_c15["mention_tokens"][0]["end"]] == "@architect"
+    assert len(sent_c15["mention_tokens"]) == 2

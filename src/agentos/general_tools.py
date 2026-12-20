@@ -85,6 +85,7 @@ RESERVED_MODEL_NAMES: frozenset[str] = frozenset(
     {
         *SYSTEM_TOOL_NAMES,
         *MCP_RESOURCE_TOOL_NAMES,
+        "mention_agent",
         "read_skill",
         "execute",
         "delegate_to_agents",

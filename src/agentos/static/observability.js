@@ -443,6 +443,10 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
     );
     if (!activeTurns.length && !activeTools.length) continue;
     const attemptBadge = `<span class="scope-badge scope-system">${esc(t("traceAttemptLabel").replace("{attempt}", String(live.attempt || 1)))}</span>`;
+    const liveAgentLabel = live.agent_id
+      ? live.agent_name + (live.handle ? ` (@${live.handle})` : "")
+      : t("router");
+    const agentBadge = `<span class="scope-badge scope-personal" data-live-agent-badge="${esc(live.agent_id || "router")}">${esc(liveAgentLabel)}</span>`;
     const toolChips = activeTools
       .map(
         (tl) =>
@@ -461,10 +465,11 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
         </div>`,
       )
       .join("");
-    blocks.push(`<div class="trace-live-card" data-live-run="${esc(live.run)}" data-live-attempt="${esc(live.attempt || 1)}">
+    blocks.push(`<div class="trace-live-card" data-live-run="${esc(live.run)}" data-live-agent="${esc(live.agent_id || "")}" data-live-attempt="${esc(live.attempt || 1)}">
       <div class="trace-live-header">
         ${progressDots}
         <strong>${esc(t("traceLiveStreaming"))}</strong>
+        ${agentBadge}
         ${attemptBadge}
         ${toolChips}
       </div>
@@ -693,9 +698,13 @@ export function traceInspector({
                   .join("")}</div>`
               : "";
           const replayBtn = `<button type="button" class="trace-superseded-toggle" data-watchdog-replay="${esc(r.run_id)}">${esc(t("wdReplayButton"))}</button>`;
-          return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}"${r.trace_id === linkedRun ? ' data-linked-run tabindex="-1"' : ""}>
+          const execKind = r.executor_kind || (r.agent_id ? "agent" : "router");
+          const execLabel = execKind === "router"
+            ? t("router")
+            : (r.agent_name || r.agent_id || t("agent")) + (r.handle ? ` (@${r.handle})` : "");
+          return `<div class="trace-run-card" data-trace-run="${esc(r.run_id)}" data-trace-executor="${esc(execKind)}" data-trace-agent="${esc(r.agent_id || "")}"${r.trace_id === linkedRun ? ' data-linked-run tabindex="-1"' : ""}>
             <div class="trace-run-header">
-              <h3>Run ${idx + 1} <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
+              <h3>Run ${idx + 1} <span class="scope-badge ${execKind === "router" ? "scope-system" : "scope-personal"}">${esc(execLabel)}</span> <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
               <code class="trace-id-badge" title="W3C Trace ID">${esc(r.trace_id)}</code>
               ${replayBtn}
               ${supToggle}

@@ -28,12 +28,14 @@ from .apply_patch_tool import (
 )
 from .context_tools import (
     build_context_info_tool,
+    build_mention_agent_tool,
     build_read_todos_tool,
     build_rename_thread_tool,
     build_search_history_tool,
     build_send_update_tool,
     build_sleep_tool,
     build_tool_search_tool,
+    team_max_hops,
 )
 from .deep_graph import (
     LAZY_MCP_THRESHOLD,
@@ -70,6 +72,7 @@ from .runtime import (
     execution_instructions,
     run_failure_code,
 )
+from .shared_store import SharedThreadBackend, resolve_shared_mount_prefix
 from .skill_backend import SkillBackend
 from .store import Problem, Row, Store, uid
 from .telemetry import RunTelemetry, bind_span_context
@@ -102,13 +105,29 @@ _DEFINITE_REJECTION_CODES = {
 _DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
 
 
+def _branch_thread_id(run: Row) -> str:
+    agent_id = run.get("agent_id")
+    roster = run.get("active_roster") or ()
+    previous = run.get("checkpoint_ref")
+    prev_btid = previous.get("branch_thread_id") if isinstance(previous, Mapping) else None
+    is_per_agent_prev = isinstance(prev_btid, str) and prev_btid.count(":") >= 2
+    if agent_id and (len(roster) >= 2 or is_per_agent_prev):
+        return f"{run['thread_id']}:{agent_id}:{run['lease']}"
+    return f"{run['thread_id']}:{run['lease']}"
+
+
 def clone_checkpoint_branch(store: Store, run: Row) -> str:
     """Clone prior lease's checkpoint branch into this lease's isolated PostgreSQL branch."""
-    dst_tid = f"{run['thread_id']}:{run['lease']}"
+    dst_tid = _branch_thread_id(run)
     previous = run.get("checkpoint_ref")
     if not previous or not isinstance(previous, dict) or not previous.get("lease"):
         return dst_tid
-    src_tid = f"{run['thread_id']}:{previous['lease']}"
+    prev_btid = previous.get("branch_thread_id")
+    src_tid = (
+        str(prev_btid)
+        if isinstance(prev_btid, str) and prev_btid
+        else f"{run['thread_id']}:{previous['lease']}"
+    )
     if src_tid == dst_tid:
         return dst_tid
     with store.connection(True) as db:
@@ -149,9 +168,34 @@ def clone_checkpoint_branch(store: Store, run: Row) -> str:
     return dst_tid
 
 
+def _peer_update_message(item: Mapping[str, Any]) -> HumanMessage:
+    role = str(item.get("role") or "assistant")
+    text = str(item.get("text") or "")
+    seq = item.get("seq")
+    msg_id = f"peer-{seq}" if seq is not None else None
+    if role == "assistant":
+        name = str(item.get("speaker_name") or item.get("speaker_agent") or "Agent")
+        handle = item.get("speaker_handle")
+        prefix = f"[Agent {name} (@{handle})]: " if handle else f"[Agent {name}]: "
+        return HumanMessage(content=prefix + text, id=msg_id)
+    uname = str(item.get("speaker_username") or item.get("speaker_user") or "member")
+    return HumanMessage(content=f"[Member {uname}]: {text}", id=msg_id)
+
+
+def _format_handoff_text(item: Mapping[str, Any]) -> str:
+    text = str(item.get("text") or "")
+    if item.get("trigger_kind") == "agent_handoff" and item.get("triggered_by_agent"):
+        name = str(item.get("triggered_by_name") or item["triggered_by_agent"])
+        handle = item.get("triggered_by_handle")
+        prefix = f"[Handoff from Agent {name} (@{handle})]: " if handle else f"[Handoff from Agent {name}]: "
+        return prefix + text
+    return text
+
+
 def seed_messages(
     history: list[Row],
     *,
+    current_agent_id: str | None = None,
     attachments_root: str = "/attachments",
     read_file_enabled: bool = True,
 ) -> list[BaseMessage]:
@@ -165,7 +209,11 @@ def seed_messages(
             )
             messages.append(HumanMessage(content=str(event["text"]) + manifest))
         elif event["role"] == "assistant":
-            messages.append(AIMessage(content=event["text"]))
+            sp_agent = event.get("speaker_agent")
+            if current_agent_id and sp_agent and str(sp_agent) != str(current_agent_id):
+                messages.append(_peer_update_message(event))
+            else:
+                messages.append(AIMessage(content=event["text"]))
         else:
             results = event["results"] if event["role"] == "tool_batch" else [event]
             messages.append(
@@ -193,12 +241,28 @@ def graph_input(
 ) -> dict[str, Any] | Command[str]:
     rubric_field: dict[str, Any] = {"rubric": run["rubric"]} if run.get("rubric") else {}
     if not run["checkpoint_ref"]:
+        seeded = seed_messages(
+            run["history"],
+            current_agent_id=str(run["agent_id"]) if run.get("agent_id") else None,
+            attachments_root=attachments_root,
+            read_file_enabled=main_read_file,
+        )
+        if run.get("trigger_kind") == "agent_handoff":
+            for item in run.get("engine_inputs", ()):
+                if item.get("from_work_item"):
+                    manifest = format_attachment_manifest(
+                        item.get("attachments", ()),
+                        attachments_root=attachments_root,
+                        read_file_enabled=main_read_file,
+                    )
+                    seeded.append(
+                        HumanMessage(
+                            content=_format_handoff_text(item) + manifest,
+                            id=f"handoff-{run['id']}",
+                        )
+                    )
         return {
-            "messages": seed_messages(
-                run["history"],
-                attachments_root=attachments_root,
-                read_file_enabled=main_read_file,
-            ),
+            "messages": seeded,
             **rubric_field,
         }
     resume_map = run.get("resume_payload")
@@ -250,19 +314,29 @@ def graph_input(
             read_file_enabled=scope_read_ok,
         )
         return Command(resume={target_iid: str(answer["text"]) + manifest})
-    return {
-        "messages": [
+    peer_msgs: list[BaseMessage] = [
+        _peer_update_message(u) for u in run.get("peer_updates", ())
+    ]
+    input_msgs: list[BaseMessage] = []
+    for item in inputs:
+        msg_id = (
+            f"handoff-{run['id']}"
+            if item.get("from_work_item") and item.get("trigger_kind") == "agent_handoff"
+            else f"input-{item['seq']}"
+        )
+        input_msgs.append(
             HumanMessage(
-                content=str(item["text"])
+                content=_format_handoff_text(item)
                 + format_attachment_manifest(
                     item.get("attachments", ()),
                     attachments_root=attachments_root,
                     read_file_enabled=main_read_file,
                 ),
-                id=f"input-{item['seq']}",
+                id=msg_id,
             )
-            for item in inputs
-        ],
+        )
+    return {
+        "messages": [*peer_msgs, *input_msgs],
         **rubric_field,
     }
 
@@ -556,13 +630,20 @@ def _compute_scope_virtual_roots(
     lazy_mcp_active: bool,
     attachments_root: str,
     generated_root: str,
+    shared_root: str = "/shared",
+    main_gen_scope: str = "main",
 ) -> list[str]:
     roots = ["/", "/large_tool_results/", "/conversation_history/"]
-    if "read_file" in allowed_system_tools:
+    allowed_set = set(allowed_system_tools)
+    if allowed_set & {"read_file", "ls", "glob", "grep"}:
+        shared_clean = shared_root.rstrip("/") or "/shared"
+        roots.append(f"{shared_clean}/")
+    if "read_file" in allowed_set:
         att_clean = attachments_root.rstrip("/") or "/attachments"
         gen_clean = generated_root.rstrip("/") or "/generated"
         roots.append(f"{att_clean}/")
-        roots.append(f"{gen_clean}/{scope_name}/")
+        eff_gen_sc = main_gen_scope if scope_name == "main" else scope_name
+        roots.append(f"{gen_clean}/{eff_gen_sc}/")
         if has_skills:
             roots.append(f"/skills/{scope_name}/")
         if lazy_mcp_active:
@@ -598,6 +679,14 @@ def _build_scope_extra_system_tools(
     completed_calls: Collection[tuple[str, str]] = (),
     raw_version_tools: Sequence[str] = (),
     delivered_input_seqs: Collection[int] | None = None,
+    shared_backend: SharedThreadBackend | None = None,
+    shared_root: str = "/shared",
+    main_gen_scope: str = "main",
+    mention_agent_enabled: bool = False,
+    peer_agents: Sequence[Mapping[str, Any]] = (),
+    hop_index: int = 0,
+    max_hops: int = 3,
+    staged_handoffs: list[dict[str, Any]] | None = None,
 ) -> list[BaseTool]:
     chosen = set(system_tools)
     mcp_tool_count = sum(
@@ -615,6 +704,8 @@ def _build_scope_extra_system_tools(
         lazy_mcp_active=lazy_mcp_active,
         attachments_root=attachments_root,
         generated_root=generated_root,
+        shared_root=shared_root,
+        main_gen_scope=main_gen_scope,
     )
     built: list[BaseTool] = []
     if "web_search" in chosen:
@@ -632,6 +723,9 @@ def _build_scope_extra_system_tools(
                 coordinator=coordinator,
                 attachments_root=attachments_root,
                 generated_root=generated_root,
+                shared_backend=shared_backend,
+                shared_root=shared_root,
+                get_active_checkpoint_ref=get_active_checkpoint_ref,
             )
         )
     if "tool_search" in chosen:
@@ -646,6 +740,7 @@ def _build_scope_extra_system_tools(
                 bound_skills=bound_skills,
                 delegates=delegates if not is_child else (),
                 lazy_mcp_active=lazy_mcp_active,
+                mention_agent_enabled=bool(is_main and mention_agent_enabled),
             )
         )
     if "context_info" in chosen:
@@ -667,6 +762,9 @@ def _build_scope_extra_system_tools(
                 delegates=delegates,
                 allowed_system_tools=chosen,
                 budget=budget,
+                peer_agents=peer_agents,
+                hop_index=hop_index,
+                max_hops=max_hops,
             )
         )
     if "read_todos" in chosen:
@@ -696,6 +794,9 @@ def _build_scope_extra_system_tools(
                     budget=budget,
                     attachments_root=attachments_root,
                     generated_root=generated_root,
+                    shared_backend=shared_backend,
+                    shared_root=shared_root,
+                    main_gen_scope=main_gen_scope,
                 )
             )
         if "search_history" in chosen:
@@ -710,6 +811,15 @@ def _build_scope_extra_system_tools(
             )
         if "rename_thread" in chosen:
             built.append(build_rename_thread_tool(store=store, run=run))
+        if mention_agent_enabled and staged_handoffs is not None:
+            built.append(
+                build_mention_agent_tool(
+                    store=store,
+                    run=run,
+                    staged_handoffs=staged_handoffs,
+                    get_active_checkpoint_ref=get_active_checkpoint_ref,
+                )
+            )
     built.extend(
         build_mcp_resource_tools(
             store=store,
@@ -1100,7 +1210,7 @@ async def execute_graph(
 
         return business_call
 
-    branch_tid = f"{run['thread_id']}:{run['lease']}"
+    branch_tid = _branch_thread_id(run)
     config: RunnableConfig = {"configurable": {"thread_id": branch_tid}}
     telemetry = RunTelemetry.from_run(store, run)
     if telemetry.watchdog is not None:
@@ -1185,6 +1295,45 @@ async def execute_graph(
                 str(run["task"]),
                 existing_state_paths=existing_state_paths,
             )
+            shared_root = await asyncio.to_thread(
+                resolve_shared_mount_prefix,
+                store,
+                str(run["task"]),
+                existing_state_paths=existing_state_paths,
+            )
+            shared_backend = SharedThreadBackend(
+                store=store,
+                run=run,
+                mount_prefix=shared_root,
+            )
+            active_roster = list(run.get("active_roster") or ())
+            is_multi_agent = len(active_roster) >= 2
+            main_gen_scope = (
+                f"main-{run['agent_id']}"
+                if (is_multi_agent and run.get("agent_id"))
+                else "main"
+            )
+            mention_agent_enabled = bool(is_multi_agent and main_system_tools)
+            max_hops = team_max_hops()
+            hop_index = int(run.get("hop_index") or 0)
+            staged_handoffs: list[dict[str, Any]] = []
+            if is_multi_agent:
+                peer_desc = ", ".join(
+                    f"{p.get('name', p.get('agent_id'))} (@{p['handle']})"
+                    for p in active_roster
+                    if str(p.get("agent_id") or p.get("id")) != str(run.get("agent_id") or "")
+                )
+                instructions += (
+                    f"\nShared thread roster peers: {peer_desc}. "
+                    f"Thread-shared files live under `{shared_root}/`. "
+                    + (
+                        f"Use `mention_agent` (remaining hops: {max(0, max_hops - hop_index)}/{max_hops}) "
+                        "to hand off or request peer follow-up; writing `@handle` in plain reply prose "
+                        "does not trigger another Agent."
+                        if mention_agent_enabled
+                        else "Writing `@handle` in plain reply prose does not trigger another Agent."
+                    )
+                )
 
             async def get_active_checkpoint_ref() -> dict[str, Any] | None:
                 cur_snap = await saver.aget_tuple(config)
@@ -1193,9 +1342,21 @@ async def execute_graph(
                 cp_id = cur_snap.checkpoint.get("id")
                 if not cp_id:
                     return None
-                return {"lease": str(run["lease"]), "checkpoint_id": str(cp_id)}
+                ref_out: dict[str, Any] = {
+                    "lease": str(run["lease"]),
+                    "checkpoint_id": str(cp_id),
+                    "branch_thread_id": branch_tid,
+                }
+                if shared_backend.last_seen_revisions:
+                    ref_out["shared_revisions"] = dict(shared_backend.last_seen_revisions)
+                return ref_out
 
-            supplements = tuple(
+            peer_supplements = (
+                tuple(_peer_update_message(u) for u in run.get("peer_updates", ()))
+                if (run["interrupt_id"] or run.get("resume_payload"))
+                else ()
+            )
+            supplements = peer_supplements + tuple(
                 HumanMessage(
                     content=str(item["text"])
                     + format_attachment_manifest(
@@ -1363,6 +1524,13 @@ async def execute_graph(
                         is_main=False,
                         raw_version_tools=list(candidate["tools"]),
                         delivered_input_seqs=live_delivered_seqs,
+                        shared_backend=shared_backend,
+                        shared_root=shared_root,
+                        main_gen_scope=main_gen_scope,
+                        mention_agent_enabled=False,
+                        peer_agents=active_roster,
+                        hop_index=hop_index,
+                        max_hops=max_hops,
                     )
                 )
                 summary = str(candidate["instructions"]).strip().splitlines()[0][:240]
@@ -1424,6 +1592,14 @@ async def execute_graph(
                 completed_calls=prior_completed_calls,
                 raw_version_tools=list(run["tools"]),
                 delivered_input_seqs=live_delivered_seqs,
+                shared_backend=shared_backend,
+                shared_root=shared_root,
+                main_gen_scope=main_gen_scope,
+                mention_agent_enabled=mention_agent_enabled,
+                peer_agents=active_roster,
+                hop_index=hop_index,
+                max_hops=max_hops,
+                staged_handoffs=staged_handoffs,
             )
             gp_extra_sys = _build_scope_extra_system_tools(
                 store,
@@ -1453,6 +1629,13 @@ async def execute_graph(
                 is_main=False,
                 raw_version_tools=list(run["tools"]),
                 delivered_input_seqs=live_delivered_seqs,
+                shared_backend=shared_backend,
+                shared_root=shared_root,
+                main_gen_scope=main_gen_scope,
+                mention_agent_enabled=False,
+                peer_agents=active_roster,
+                hop_index=hop_index,
+                max_hops=max_hops,
             )
             extra_routes = {
                 f"{attachments_root}/": ThreadAttachmentsBackend(
@@ -1461,6 +1644,7 @@ async def execute_graph(
                 f"{generated_root}/": ThreadGeneratedBackend(
                     store, str(run["task"]), generated_root
                 ),
+                f"{shared_root}/": shared_backend,
             }
             graph = build_graph(
                 model,
@@ -1469,7 +1653,7 @@ async def execute_graph(
                 plugins,
                 make_business_call(
                     set(enabled),
-                    scope_name="main",
+                    scope_name=main_gen_scope,
                     gen_root_fn=lambda: generated_root,
                 ),
                 saver,
@@ -1492,10 +1676,13 @@ async def execute_graph(
                 gp_extra_system_tools=gp_extra_sys,
                 attachments_root=attachments_root,
                 generated_root=generated_root,
+                shared_root=shared_root,
+                main_gen_scope=main_gen_scope,
                 legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
                 main_file_coordinator=main_file_coordinator,
                 gp_file_coordinator=gp_file_coordinator,
                 compact_context=(store, run),
+                get_active_checkpoint_ref=get_active_checkpoint_ref,
             )
             prior_state = await graph.aget_state(config)
             last_prior_ai_id: str | None = None
@@ -1552,6 +1739,12 @@ async def execute_graph(
                         failed_ref = {
                             "lease": run["lease"],
                             "checkpoint_id": snap.checkpoint["id"],
+                            "branch_thread_id": branch_tid,
+                            **(
+                                {"shared_revisions": dict(shared_backend.last_seen_revisions)}
+                                if shared_backend.last_seen_revisions
+                                else {}
+                            ),
                         }
                     candidate_draft = _extract_candidate_draft(
                         list(st.values.get("messages", ())),
@@ -1562,7 +1755,16 @@ async def execute_graph(
             checkpoint = await saver.aget_tuple(config)
             if checkpoint is None:
                 raise RuntimeError("Deep Agents did not persist the executed thread")
-            ref = {"lease": run["lease"], "checkpoint_id": checkpoint.checkpoint["id"]}
+            ref = {
+                "lease": run["lease"],
+                "checkpoint_id": checkpoint.checkpoint["id"],
+                "branch_thread_id": branch_tid,
+                **(
+                    {"shared_revisions": dict(shared_backend.last_seen_revisions)}
+                    if shared_backend.last_seen_revisions
+                    else {}
+                ),
+            }
             pending = result.get("__interrupt__", ())
             input_seq = None
             delivered = {item.id for item in result["messages"]}
@@ -1665,6 +1867,7 @@ async def execute_graph(
             else None,
             delivered_input_seqs=delivered_seqs,
             suppress_message=suppress_msg,
+            staged_handoffs=staged_handoffs if state == "completed" else None,
         )
     except Exception as exc:
         if isinstance(exc, BusinessToolError):

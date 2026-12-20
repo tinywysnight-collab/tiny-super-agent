@@ -115,8 +115,11 @@ const mediaErrors = new Set(["image_upload_disabled", "pdf_upload_disabled", "at
 function uploadTarget(route) {
   if (route.startsWith("thread/")) return { thread_id: route.slice(7) };
   const draft = drafts.get(route) || "";
-  const m = mentions.get(route);
-  if (m && hasSelectedMention(draft, m)) return { agent_id: m.id };
+  const picked = [...(selectedTaskAgents.get(route) || [])];
+  const validChips = getRouteMentions(route).filter((m) => hasSelectedMention(draft, m));
+  const combined = [...new Set([...picked, ...validChips.map((m) => m.agent_id)])];
+  if (combined.length > 1) return { agent_ids: combined };
+  if (combined.length === 1) return { agent_id: combined[0] };
   const tail = draft.match(/(?<![\w@])@(.*)/u)?.[1]?.toLowerCase();
   if (tail) {
     const matches = agents.filter(a => tail.startsWith(a.name.toLowerCase()) &&
@@ -295,6 +298,25 @@ const drafts = new Map();
 const reasoningEfforts = new Map();
 const rerunRequests = new Map();
 const mentions = new Map();
+const selectedTaskAgents = new Map();
+function utf16OffsetToCodePointOffset(str, utf16Index) {
+  return Array.from(str.slice(0, Math.max(0, utf16Index))).length;
+}
+function getRouteMentions(route) {
+  const raw = mentions.get(route);
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  const text = raw.text || "@" + (raw.handle || raw.name || "");
+  const start = raw.start ?? 0;
+  return [{
+    agent_id: raw.agent_id || raw.id,
+    text,
+    start,
+    end: raw.end ?? (start + text.length),
+    name: raw.name || "",
+    handle: raw.handle || null,
+  }];
+}
 // Keep uncertain submissions for this signed-in user's tab until acknowledged.
 const submissions = new Map();
 const submissionKey = () =>
@@ -340,13 +362,25 @@ function restoreSubmissions() {
         })),
       );
     }
-    if (submission.mention) {
+    if (Array.isArray(submission.mention_tokens) && submission.mention_tokens.length) {
+      mentions.set(route, submission.mention_tokens.map((mt) => ({ ...mt })));
+    } else if (submission.mention) {
       const mention = submission.mention;
-      // Older saved submissions retained the ID and name but omitted the text offset.
-      mentions.set(route, {
-        ...mention,
-        start: mention.start ?? submission.body.text.indexOf("@" + mention.name),
-      });
+      const mText = mention.text || ("@" + mention.name);
+      const mStart = mention.start ?? submission.body.text.indexOf(mText);
+      if (mStart >= 0) {
+        mentions.set(route, [{
+          agent_id: mention.agent_id || mention.id,
+          name: mention.name,
+          handle: mention.handle || null,
+          text: mText,
+          start: mStart,
+          end: mStart + mText.length,
+        }]);
+      }
+    }
+    if (Array.isArray(submission.body?.agent_ids) && submission.body.agent_ids.length) {
+      selectedTaskAgents.set(route, new Set(submission.body.agent_ids));
     }
   }
 }
@@ -357,6 +391,7 @@ function clearComposerSession() {
   reasoningEfforts.clear();
   rerunRequests.clear();
   mentions.clear();
+  selectedTaskAgents.clear();
   clearStagedComposerAttachments();
 }
 let panelFilter = "all";
@@ -561,12 +596,29 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
     ? watchdogWaitBanner(d, activePendingQ, m.run)
     : "";
   const progressBadge = isProgress ? '<span class="pill progress-pill">' + esc(t("progressBadge")) + '</span>' : "";
-  return '<article class="' + esc(m.role) + authorStyle + (isProgress ? " progress-note" : "") + (m.unverified ? " unverified-draft" : "") + '">' +
-    messageByline(assistant ? agentName(d) : m.author_name, "", progressBadge, m.created, m.time_source, assistant ? d.agent_id : m.author_agent_id) +
+  const isMulti = activeThreadAgents(d).length >= 2;
+  const speakerName = assistant ? (m.speaker_name || agentName(d)) : m.author_name;
+  const speakerAgentId = assistant ? (m.speaker_agent || d.agent_id) : m.author_agent_id;
+  const speakerBadges = [
+    progressBadge,
+    assistant && isMulti && m.speaker_handle
+      ? '<span class="pill speaker-handle-pill">@' + esc(m.speaker_handle) + '</span>'
+      : "",
+    assistant && m.run_trigger_kind === "agent_handoff"
+      ? '<span class="pill handoff-pill">' + esc(t("handoffFrom")) + '</span>'
+      : "",
+  ].filter(Boolean).join(" ");
+  const handoffBar = assistant && Array.isArray(m.handoff_targets) && m.handoff_targets.length
+    ? '<div class="handoff-targets" data-handoff-targets>' + esc(t("handoffTo")) + ": " +
+      m.handoff_targets.map((h) => '<span class="pill handoff-target-chip">@' + esc(h) + '</span>').join(" ") + '</div>'
+    : "";
+  return '<article class="' + esc(m.role) + authorStyle + (isProgress ? " progress-note" : "") + (m.unverified ? " unverified-draft" : "") + '"' +
+    (assistant && speakerAgentId ? ' data-speaker-agent="' + esc(speakerAgentId) + '"' : "") + '>' +
+    messageByline(speakerName, "", speakerBadges, m.created, m.time_source, speakerAgentId) +
     messageBody(text, "message-body-" + m.seq, assistant && !isProgress, m === d.messages.at(-1), assistant && !isErrorCode) +
     messageAttachmentsHtml(d, m.attachments) +
     (m.role === "user" ? mediaNotices(d, m.run) : "") +
-    unverifiedBanner + wdBanner +
+    handoffBar + unverifiedBanner + wdBanner +
     (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
 
@@ -612,6 +664,44 @@ function card(a, compact = false) {
     "</footer></a>"
   );
 }
+function activeThreadAgents(d) {
+  return (d?.agents || []).filter((a) => a.active !== false);
+}
+function threadRoster(thread) {
+  const roster = activeThreadAgents(thread);
+  const activeIds = new Set(roster.map((a) => a.agent_id));
+  const invitable = agents.filter((a) => !activeIds.has(a.id));
+  const canManage = !thread.assignment_closed && !thread.routing && !thread.routing_failed;
+  const rows = roster.map((ag) => {
+    const canRemove = canManage && roster.length > 1;
+    const stateTag = ag.has_pending_question
+      ? '<span class="pill">' + esc(t("waiting")) + '</span>'
+      : ag.latest_run_state === "running"
+        ? '<span class="pill">' + esc(t("running")) + '</span>'
+        : ag.latest_run_state === "failed"
+          ? '<span class="pill">' + esc(t("failed")) + '</span>'
+          : "";
+    return '<li data-roster-agent="' + esc(ag.agent_id) + '" data-roster-handle="' + esc(ag.handle) + '">' +
+      agentAvatar(ag.agent_id, ag.display_name || ag.name) +
+      '<div class="roster-identity"><span class="member-name">' + esc(ag.display_name || ag.name) +
+      '</span><small class="roster-handle">@' + esc(ag.handle) + ' · v' + esc(ag.version) + '</small></div>' +
+      stateTag +
+      (canRemove
+        ? '<button type="button" class="remove-agent-btn" data-remove-agent="' + esc(ag.agent_id) +
+          '" title="' + esc(t("removeAgent")) + '" aria-label="' + esc(t("removeAgent") + " " + (ag.display_name || ag.name)) + '">' +
+          icon("close") + '</button>'
+        : "") +
+      '</li>';
+  });
+  const inviteForm = canManage && invitable.length
+    ? '<form id="invite-agent-form"><select id="invite-agent-select" name="agent_id" aria-label="' + esc(t("inviteAgent")) + '">' +
+      invitable.map((a) => '<option value="' + esc(a.id) + '">' + esc(a.name) + '</option>').join("") +
+      '</select><button type="submit" id="invite-agent-btn">' + icon("plus") + esc(t("inviteAgent")) + '</button></form>'
+    : (canManage ? '<p class="roster-empty-hint">' + esc(t("noInvitableAgents")) + '</p>' : "");
+  return '<details id="thread-agents" class="panel-group" open><summary>' +
+    icon("agent") + esc(t("threadAgents")) + ' <small>' + rows.length +
+    '</small></summary><div class="members-body"><ul>' + rows.join("") + '</ul>' + inviteForm + '</div></details>';
+}
 function threadMembers(thread) {
   const rows = thread.members.map(({ id, username }) => {
     const creator = id === thread.owner ? '<small class="member-role">' + t("creator") + "</small>" : "";
@@ -619,7 +709,8 @@ function threadMembers(thread) {
       esc([...username][0].toUpperCase()) + '</span><span class="member-name">' +
       esc(username) + "</span>" + creator + "</li>";
   });
-  return '<details id="thread-members" class="panel-group" open><summary>' +
+  return threadRoster(thread) +
+    '<details id="thread-members" class="panel-group" open><summary>' +
     icon("people") + t("threadMembers") + ' <small>' + rows.length +
     '</small></summary><div class="members-body"><ul>' + rows.join("") + "</ul>" +
     (thread.can_invite
@@ -695,9 +786,21 @@ function renderPanel() {
 function routerBody(a) {
   const direct = path().startsWith("start/") && a;
   if (direct && !drafts.has(path())) {
-    drafts.set(path(), "@" + a.name + " ");
-    mentions.set(path(), { id: a.id, name: a.name, start: 0 });
+    const tok = "@" + a.name;
+    drafts.set(path(), tok + " ");
+    mentions.set(path(), [{ agent_id: a.id, name: a.name, handle: null, text: tok, start: 0, end: tok.length }]);
   }
+  const pickedSet = selectedTaskAgents.get(path()) || new Set();
+  const agentPicker = (path() === "new-task" || path() === "router") && agents.length >= 2
+    ? '<div class="task-agent-picker" data-task-agent-picker><span class="picker-label">' +
+      esc(t("selectAgentsHint")) + '</span>' +
+      agents.map((ag) => {
+        const active = pickedSet.has(ag.id);
+        return '<button type="button" class="agent-chip' + (active ? ' is-selected' : '') +
+          '" data-pick-agent="' + esc(ag.id) + '" aria-pressed="' + String(active) + '">' +
+          esc(ag.name) + '</button>';
+      }).join("") + '</div>'
+    : "";
   const day = (stamp) =>
     new Date(stamp * 1000).toLocaleDateString(locale, {
       year: "numeric",
@@ -742,7 +845,7 @@ function routerBody(a) {
         "</h2><p>" +
         t("mentionHint") +
         "</p></div>") +
-    '</div></div><div class="compose-dock"><form id="compose" class="router-compose"><textarea id="composer" aria-label="' +
+    '</div></div><div class="compose-dock"><form id="compose" class="router-compose">' + agentPicker + '<textarea id="composer" aria-label="' +
     t("taskPrompt") +
     '" maxlength="10000" required placeholder="' +
     t("routerPrompt") +
@@ -760,50 +863,89 @@ function routerBody(a) {
   );
 }
 function hasSelectedMention(text, mention) {
-  const token = "@" + mention.name;
-  return mention.start >= 0 && text.startsWith(token, mention.start) &&
-    !/^[\p{L}\p{N}_@]/u.test(text.slice(mention.start + token.length));
+  const token = mention.text || ("@" + (mention.handle || mention.name || ""));
+  const end = mention.end ?? (mention.start + token.length);
+  return mention.start >= 0 && end === mention.start + token.length &&
+    text.slice(mention.start, end) === token &&
+    !/^[\p{L}\p{N}_@-]/u.test(text.slice(end));
+}
+function mentionCandidates(route) {
+  const activeRoster = route.startsWith("thread/") && detail ? activeThreadAgents(detail) : [];
+  if (activeRoster.length) {
+    return activeRoster.map((ag) => ({
+      id: ag.agent_id,
+      name: ag.display_name || ag.name || ag.agent_id,
+      handle: ag.handle || null,
+      effective_model: ag.effective_model || detail.model || "",
+    }));
+  }
+  return agents.map((a) => ({
+    id: a.id,
+    name: a.name,
+    handle: null,
+    effective_model: a.effective_model || "",
+  }));
 }
 function updateDraft(input) {
   const route = path();
   const previous = drafts.get(route) || "";
-  const mention = mentions.get(route);
-  if (mention && input.value !== previous) {
-    // An edit before the selected token moves it along with the untouched suffix.
-    const shifted = mention.start + input.value.length - previous.length;
-    if (input.selectionEnd <= shifted &&
-        input.value.slice(shifted) === previous.slice(mention.start)) {
-      mention.start = shifted;
+  const nextVal = input.value;
+  const list = getRouteMentions(route);
+  if (list.length && nextVal !== previous) {
+    // Compute minimal changed interval [editStart, editOldEnd) in `previous`
+    let prefix = 0;
+    const minLen = Math.min(previous.length, nextVal.length);
+    while (prefix < minLen && previous[prefix] === nextVal[prefix]) prefix++;
+    let oldEnd = previous.length;
+    let newEnd = nextVal.length;
+    while (oldEnd > prefix && newEnd > prefix && previous[oldEnd - 1] === nextVal[newEnd - 1]) {
+      oldEnd--;
+      newEnd--;
     }
-    if (!hasSelectedMention(input.value, mention)) {
-      mentions.delete(route);
-      syncReasoningPicker();
+    const delta = nextVal.length - previous.length;
+    const updated = [];
+    for (const chip of list) {
+      const c = { ...chip };
+      if (c.end <= prefix) {
+        if (hasSelectedMention(nextVal, c)) updated.push(c);
+      } else if (c.start >= oldEnd) {
+        c.start += delta;
+        c.end += delta;
+        if (hasSelectedMention(nextVal, c)) updated.push(c);
+      }
+      // Chips overlapping [prefix, oldEnd) detach cleanly into plain text.
     }
+    if (updated.length) mentions.set(route, updated);
+    else mentions.delete(route);
+    syncReasoningPicker();
   }
-  drafts.set(route, input.value);
+  drafts.set(route, nextVal);
 }
 function suggestions() {
   const input = $("#composer"),
     menu = $("#suggestions");
-  if (!menu) return;
+  if (!input || !menu) return;
   const m = input.value
     .slice(0, input.selectionStart)
-    .match(/(?<![\p{L}\p{N}_@])@([^@\n]*)$/u);
+    .match(/(?<![\p{L}\p{N}_@-])@([^@\n]*)$/u);
   if (!m || m[1].endsWith(" ")) {
     menu.hidden = true;
     return;
   }
-  const found = agents.filter((a) =>
-    a.name.toLowerCase().includes(m[1].toLowerCase()),
+  const q = m[1].toLowerCase();
+  const cands = mentionCandidates(path());
+  const found = cands.filter((a) =>
+    a.name.toLowerCase().includes(q) || (a.handle && a.handle.toLowerCase().includes(q)),
   );
   menu.innerHTML = found
     .map(
       (a) =>
         '<button type="button" data-mention="' +
         esc(a.id) +
-        '" aria-label="' + esc(a.name) + '">' + agentAvatar(a.id, a.name) +
+        '"' + (a.handle ? ' data-mention-handle="' + esc(a.handle) + '"' : "") +
+        ' aria-label="' + esc(a.name) + '">' + agentAvatar(a.id, a.name) +
         '<span class="mention-identity"><b title="' + esc(a.name) + '">' + esc(a.name) +
-        '</b><small>' + esc(a.effective_model) + '</small></span><span class="mention-tick">' +
+        '</b><small>' + (a.handle ? '@' + esc(a.handle) + ' · ' : '') + esc(a.effective_model) + '</small></span><span class="mention-tick">' +
         icon("check") + '</span></button>',
     )
     .join("");
@@ -1180,8 +1322,10 @@ function activeComposerAgent() {
   const p = path();
   if (p.startsWith("thread/") && detail) return agents.find(x => x.id === detail.agent_id) || null;
   if (p.startsWith("start/")) return agents.find(x => x.id === p.split("/")[1]) || null;
-  const m = mentions.get(p);
-  if (m) return agents.find(x => x.id === m.id) || null;
+  const chips = getRouteMentions(p);
+  if (chips.length) return agents.find(x => x.id === chips[0].agent_id) || null;
+  const picked = [...(selectedTaskAgents.get(p) || [])];
+  if (picked.length) return agents.find(x => x.id === picked[0]) || null;
   return agents.length === 1 ? agents[0] : null;
 }
 function reasoningPicker(agent) {
@@ -1194,19 +1338,22 @@ function reasoningPicker(agent) {
     '</select></label>';
 }
 function compose(key) {
+  const hasRoster = activeThreadAgents(detail).length > 0;
   return (
     '<form id="compose"><textarea id="composer" required maxlength="10000" placeholder="' +
     t(key) +
     '">' +
     esc(drafts.get(path()) || "") +
-    '</textarea>' + composerAttachmentsHtml(path()) + '<div class="toolbar"><small>' +
-    t("sendHint") +
-    '</small><button type="button" id="attach-file-btn" class="attach-btn">' +
+    '</textarea>' + composerAttachmentsHtml(path()) + '<div class="toolbar">' +
+    (hasRoster
+      ? '<button type="button" id="mention" aria-label="' + esc(t("mentionAgent")) + '">@ <span>' + esc(t("agent")) + '</span></button>'
+      : '<small>' + t("sendHint") + '</small>') +
+    '<button type="button" id="attach-file-btn" class="attach-btn">' +
     icon("upload") + '<span>' + esc(t("attachFiles")) + '</span></button>' +
     (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
     reasoningPicker(activeComposerAgent()) +
     sendButton() +
-    "</div></form>"
+    '</div><div id="suggestions" role="group" aria-label="' + esc(t("agents")) + '" hidden></div></form>'
   );
 }
 function replyChoices(questionId, options, q = null) {
@@ -1265,14 +1412,63 @@ function startProgressClock() {
 function pendingQuestionKey(threadId, questionId) {
   return "pending/" + threadId + "/" + questionId;
 }
+function stageProgressBanner(d) {
+  const banners = [];
+  const items = d.work_items || [];
+  if (items.length) {
+    const planning = items.filter((w) => w.status === "planning");
+    const active = items.filter((w) => ["running", "queued", "waiting"].includes(w.status));
+    const maxStage = Math.max(...items.map((w) => Number(w.stage_index || 0)));
+    if (planning.length) {
+      banners.push('<div class="stage-banner" data-stage-banner="planning" role="status">' + esc(t("stagePlanning")) + '</div>');
+    } else if (active.length) {
+      const curStage = Math.min(...active.map((w) => Number(w.stage_index || 0)));
+      const inCurStage = active.filter((w) => Number(w.stage_index || 0) === curStage);
+      if (inCurStage.length >= 2) {
+        banners.push(
+          '<div class="stage-banner" data-stage-banner="parallel" role="status">' +
+          esc(t("stageBannerRunning").replace("{count}", String(inCurStage.length)).replace("{stage}", String(curStage + 1))) +
+          '</div>',
+        );
+      } else if (maxStage > 0) {
+        banners.push(
+          '<div class="stage-banner" data-stage-banner="sequential" role="status">' +
+          esc(t("stageBannerSequential").replace("{stage}", String(curStage + 1)).replace("{total}", String(maxStage + 1))) +
+          '</div>',
+        );
+      }
+    }
+  }
+  const hitHopLimit = (d.calls || []).some(
+    (c) => c.name === "mention_agent" && c.result && c.result.error === "hop_limit_reached",
+  );
+  if (hitHopLimit) {
+    const lastHopCall = (d.calls || []).findLast(
+      (c) => c.name === "mention_agent" && c.result && c.result.error === "hop_limit_reached",
+    );
+    const maxH = lastHopCall?.result?.max_hops ?? 3;
+    banners.push(
+      '<div class="hop-limit-banner" data-hop-limit-banner role="status">' +
+      esc(t("hopLimitReachedBanner").replace("{max}", String(maxH))) +
+      '</div>',
+    );
+  }
+  return banners.join("");
+}
 function pendingQuestionsCards(d) {
   const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread" && q.question_id);
-  if (d.status !== "waiting" || items.length <= 1) return "";
+  const isMulti = activeThreadAgents(d).length >= 2;
+  if (!items.length) return "";
+  if (!isMulti && (d.status !== "waiting" || items.length <= 1)) return "";
   const cards = items.map((q) => {
     const key = pendingQuestionKey(d.thread_id, q.question_id);
-    return '<article class="child-assignment" data-pending-question="' + esc(q.question_id) + '">' +
+    const qAgentName = q.agent_name || agentName(d);
+    const qAgentId = q.agent_id || d.agent_id;
+    const qHandleBadge = q.handle ? '<span class="pill speaker-handle-pill">@' + esc(q.handle) + '</span>' : "";
+    return '<article class="child-assignment" data-pending-question="' + esc(q.question_id) + '"' +
+      (q.agent_id ? ' data-pending-agent="' + esc(q.agent_id) + '"' : "") + '>' +
       '<div class="child-result assistant">' +
-      messageByline(agentName(d), "", "", null, null, d.agent_id) +
+      messageByline(qAgentName, "", qHandleBadge, null, null, qAgentId) +
       messageBody(q.text, "pending-q-" + q.question_id, true, true) +
       watchdogWaitBanner(d, q) +
       '</div><form class="pending-question-reply" data-question-id="' + esc(q.question_id) + '"><label>' +
@@ -1287,13 +1483,36 @@ function pendingQuestionsCards(d) {
     t("pendingQuestions") + ' <small>' + items.length + '</small></summary>' + cards.join("") + '</details>';
 }
 function rerunBanner(d) {
-  if (d.status !== "failed") return "";
-  if (d.can_rerun) {
+  const failedAgents = d.failed_agents || [];
+  if (d.status !== "failed" && !failedAgents.length) return "";
+  if (failedAgents.length >= 2) {
+    const rows = failedAgents.map((fa) => {
+      if (fa.can_rerun) {
+        const label = t("rerunAgent").replace("{name}", () => fa.agent_name + (fa.handle ? " (@" + fa.handle + ")" : ""));
+        return '<button type="button" data-rerun-task="' + esc(d.id) + '" data-rerun-agent="' + esc(fa.agent_id || "") + '">' +
+          icon("refresh") + esc(label) + '</button>';
+      }
+      if (fa.rerun_blocked_reason) {
+        return '<p class="rerun-blocked" role="alert">' + esc(fa.agent_name) + ': ' + esc(t(fa.rerun_blocked_reason)) + '</p>';
+      }
+      return "";
+    }).filter(Boolean);
+    if (!rows.length) return "";
+    return '<div class="rerun-bar rerun-agent-list" data-rerun-bar>' + rows.join("") +
+      '<small>' + esc(t("rerunHint")) + '</small></div>';
+  }
+  const singleFa = failedAgents.length === 1 ? failedAgents[0] : null;
+  if (d.can_rerun || singleFa?.can_rerun) {
+    const agentAttr = singleFa?.agent_id ? ' data-rerun-agent="' + esc(singleFa.agent_id) + '"' : "";
+    const btnLabel = singleFa && (d.agents?.length || 0) >= 2
+      ? t("rerunAgent").replace("{name}", () => singleFa.agent_name)
+      : t("rerunTask");
     return '<div class="rerun-bar" data-rerun-bar><button type="button" id="rerun-task" data-rerun-task="' +
-      esc(d.id) + '">' + icon("refresh") + esc(t("rerunTask")) + '</button><small>' +
+      esc(d.id) + '"' + agentAttr + '>' + icon("refresh") + esc(btnLabel) + '</button><small>' +
       esc(t("rerunHint")) + '</small></div>';
   }
-  if (d.rerun_blocked_reason === "rerun_write_outcome_unknown") {
+  const blockedReason = d.rerun_blocked_reason || singleFa?.rerun_blocked_reason;
+  if (blockedReason === "rerun_write_outcome_unknown") {
     return '<div class="rerun-bar" data-rerun-bar><p class="rerun-blocked" role="alert">' +
       esc(t("rerun_write_outcome_unknown")) + '</p></div>';
   }
@@ -1385,6 +1604,10 @@ function executionLog(d) {
           sole_candidate: "工作区只有一个候选",
           resumed: "沿用子会话绑定的 Agent",
           rerun: "从检查点重新运行",
+          stage_plan: "阶段规划",
+          stage_plan_published: "已发布阶段计划",
+          handoff_targets_skipped: "跳过已移除的交接目标",
+          cancelled: "已取消",
           delegated: "已委派",
           synthesis: "汇总结果",
           router: "协调助手",
@@ -1436,6 +1659,10 @@ function executionLog(d) {
           sole_candidate: "Only available agent",
           resumed: "Continue with the bound agent",
           rerun: "Rerun from checkpoint",
+          stage_plan: "Stage planning",
+          stage_plan_published: "Stage plan published",
+          handoff_targets_skipped: "Skipped removed handoff targets",
+          cancelled: "Cancelled",
           delegated: "Delegated",
           synthesis: "Consolidate results",
           router: "Conductor",
@@ -1535,34 +1762,49 @@ function executionLog(d) {
     "</summary>" +
     d.execution_log
       .map(
-        (r, i) =>
-          '<div class="trace-run"><h3>' +
-          labels.run +
-          " " +
-          (i + 1) +
-          " <small>" +
-          esc(t(r.state)) +
-          " · " +
-          esc(r.run.slice(0, 8)) +
-          "</small></h3>" +
-          (r.legacy
-            ? "<p>" +
-              labels.legacy +
-              "</p>" +
-              r.model_receipts
-                .map(
-                  (m) => "<div>" + esc(m.model) + " · " + esc(m.id) + "</div>",
-                )
-                .join("") +
-              d.calls
-                .filter((c) => c.run === r.run)
-                .map((c) => esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) + " " + receipt(c.seq))
-                .join(" ") +
-              (r.error ? "<p><code>" + esc(r.error) + "</code></p>" : "")
-            : "") +
-          "<ol>" +
-          r.events.map((e, i) => eventRow(e, r.run + "-" + i, r)).join("") +
-          "</ol></div>",
+        (r, i) => {
+          const execKind = r.executor_kind || (r.agent_id ? "agent" : "router");
+          const execLabel = execKind === "router"
+            ? t("router")
+            : (r.agent || r.agent_id || t("agent")) + (r.agent_handle ? " (@" + r.agent_handle + ")" : "");
+          const modeSuffix = r.mode === "stage_plan" ? " · " + labels.stage_plan : "";
+          return (
+            '<div class="trace-run" data-exec-kind="' +
+            esc(execKind) +
+            '" data-exec-agent="' +
+            esc(r.agent_id || "") +
+            '"><h3>' +
+            labels.run +
+            " " +
+            (i + 1) +
+            " <small>" +
+            esc(execLabel) +
+            esc(modeSuffix) +
+            " · " +
+            esc(t(r.state)) +
+            " · " +
+            esc(r.run.slice(0, 8)) +
+            "</small></h3>" +
+            (r.legacy
+              ? "<p>" +
+                labels.legacy +
+                "</p>" +
+                r.model_receipts
+                  .map(
+                    (m) => "<div>" + esc(m.model) + " · " + esc(m.id) + "</div>",
+                  )
+                  .join("") +
+                d.calls
+                  .filter((c) => c.run === r.run)
+                  .map((c) => esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) + " " + receipt(c.seq))
+                  .join(" ") +
+                (r.error ? "<p><code>" + esc(r.error) + "</code></p>" : "")
+              : "") +
+            "<ol>" +
+            r.events.map((e, i) => eventRow(e, r.run + "-" + i, r)).join("") +
+            "</ol></div>"
+          );
+        },
       )
       .join("") +
     "</details>"
@@ -1975,13 +2217,17 @@ function body() {
     const failedReasons = new Map((d.execution_log || [])
       .filter(run => run.error).map(run => [run.run, run.error]));
     const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread");
-    const multiPending = d.status === "waiting" && nonMcpPending.length > 1;
+    const isMultiAgent = activeThreadAgents(d).length >= 2;
+    const multiPending = isMultiAgent ? nonMcpPending.length >= 1 : (d.status === "waiting" && nonMcpPending.length > 1);
     const activePendingQ = !multiPending && d.status === "waiting"
       ? (nonMcpPending.find(q => q.question_id === d.question_id) || nonMcpPending[0] || null)
       : null;
     const question = !multiPending && activePendingQ && (d.question_options?.length || activePendingQ?.kind === "watchdog")
       ? d.messages.findLast((m) => m.role === "assistant" && m.kind !== "progress")
       : null;
+    const headerAgentsHtml = isMultiAgent
+      ? activeThreadAgents(d).map((ag) => esc(ag.display_name || ag.name) + ' (@' + esc(ag.handle) + ' · v' + esc(ag.version) + ')').join(" · ")
+      : esc(agentName(d)) + (d.routing || d.routing_failed ? "" : " · v" + d.version);
     return (
       '<div class="thread-scroll"><div class="thread-content">' +
       (d.parent_thread_id
@@ -1989,8 +2235,7 @@ function body() {
         : '<a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>') +
       title(d.title) + threadConnections(d, t, esc, icon) +
       '<p><strong id="thread-agent">' +
-      (esc(agentName(d)) +
-        (d.routing || d.routing_failed ? "" : " · v" + d.version)) +
+      headerAgentsHtml +
       '</strong> · <span data-thread-status="' +
       esc(d.status) +
       '">' +
@@ -1999,7 +2244,7 @@ function body() {
       t("turnTraceInspector") +
       '</button> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
-      '</button></p><section id="messages">' +
+      '</button></p>' + stageProgressBanner(d) + '<section id="messages">' +
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
@@ -2357,6 +2602,9 @@ function handleLiveTraceFrame(frame) {
   if (!liveRun || kind === "attempt_reset" || attempt > liveRun.attempt) {
     liveRun = {
       run: runId,
+      agent_id: frame.agent_id ? String(frame.agent_id) : null,
+      agent_name: frame.agent_name ? String(frame.agent_name) : null,
+      handle: frame.handle ? String(frame.handle) : null,
       trace_id: String(frame.trace_id || ""),
       attempt,
       turns: new Map(),
@@ -2364,6 +2612,10 @@ function handleLiveTraceFrame(frame) {
       watchdogEvents: new Map(),
     };
     mapForTask.set(runId, liveRun);
+  } else {
+    if (frame.agent_id && !liveRun.agent_id) liveRun.agent_id = String(frame.agent_id);
+    if (frame.agent_name && !liveRun.agent_name) liveRun.agent_name = String(frame.agent_name);
+    if (frame.handle && !liveRun.handle) liveRun.handle = String(frame.handle);
   }
 
   const spanId = String(frame.span_id || "");
@@ -2528,11 +2780,13 @@ root.addEventListener("compositionend", () => {
 });
 root.addEventListener("beforeinput", ({ target }) => {
   if (target.id !== "composer" || root.dataset.view !== path()) return;
-  const mention = mentions.get(path());
-  if (mention && target.selectionStart !== target.selectionEnd &&
-      target.selectionStart < mention.start + mention.name.length + 1 &&
-      target.selectionEnd > mention.start) {
-    mentions.delete(path());
+  const list = getRouteMentions(path());
+  if (list.length && target.selectionStart !== target.selectionEnd) {
+    const remaining = list.filter((m) => !(target.selectionStart < m.end && target.selectionEnd > m.start));
+    if (remaining.length !== list.length) {
+      if (remaining.length) mentions.set(path(), remaining);
+      else mentions.delete(path());
+    }
   }
 });
 root.addEventListener("input", (e) => {
@@ -2562,6 +2816,11 @@ root.addEventListener("keydown", (e) => {
         ? option?.nextElementSibling || menu.firstElementChild
         : option?.previousElementSibling || menu.lastElementChild;
       next.focus();
+      return;
+    }
+    if (e.key === "Tab" && e.target.id === "composer" && menu.firstElementChild) {
+      e.preventDefault();
+      menu.firstElementChild.click();
       return;
     }
     if (e.key === "Escape") {
@@ -2825,21 +3084,76 @@ root.addEventListener("click", async (e) => {
     suggestions();
     return;
   }
+  const pickAgentBtn = e.target.closest("[data-pick-agent]");
+  if (pickAgentBtn) {
+    const route = path();
+    const aid = pickAgentBtn.dataset.pickAgent;
+    let set = selectedTaskAgents.get(route);
+    if (!set) {
+      set = new Set();
+      selectedTaskAgents.set(route, set);
+    }
+    if (set.has(aid)) set.delete(aid);
+    else set.add(aid);
+    if (!set.size) selectedTaskAgents.delete(route);
+    pickAgentBtn.classList.toggle("is-selected", set.has(aid));
+    pickAgentBtn.setAttribute("aria-pressed", String(set.has(aid)));
+    checkComposerFiles(route, true);
+    syncReasoningPicker();
+    return;
+  }
+  const removeAgentBtn = e.target.closest("[data-remove-agent]");
+  if (removeAgentBtn && detail && path() === "thread/" + detail.thread_id) {
+    const aid = removeAgentBtn.dataset.removeAgent;
+    removeAgentBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      await api(
+        "threads/" + encodeURIComponent(detail.thread_id) + "/agents/" + encodeURIComponent(aid),
+        "DELETE",
+      );
+      await load();
+    } catch (err) {
+      report(err);
+    } finally {
+      if (removeAgentBtn.isConnected) removeAgentBtn.disabled = false;
+    }
+    return;
+  }
   const item = e.target.closest("[data-mention]");
   if (item) {
-    const agent = agents.find((a) => a.id === item.dataset.mention);
+    const route = path();
+    const cands = mentionCandidates(route);
+    const agent = cands.find((a) => a.id === item.dataset.mention);
+    if (!agent) return;
     const end = input.selectionStart;
     const start = input.value.lastIndexOf("@", end - 1);
-    input.setRangeText(
-      "@" + agent.name + " ",
+    const token = "@" + (agent.handle || agent.name);
+    const replacement = token + " ";
+    const delta = replacement.length - (end - start);
+    input.setRangeText(replacement, start, end, "end");
+    const existing = getRouteMentions(route).map((c) => ({ ...c })).filter((c) => {
+      if (c.end <= start) return true;
+      if (c.start >= end) {
+        c.start += delta;
+        c.end += delta;
+        return true;
+      }
+      return false;
+    });
+    existing.push({
+      agent_id: agent.id,
+      name: agent.name,
+      handle: agent.handle || null,
+      text: token,
       start,
-      end,
-      "end",
-    );
-    mentions.set(path(), { id: agent.id, name: agent.name, start });
+      end: start + token.length,
+    });
+    existing.sort((a, b) => a.start - b.start);
+    mentions.set(route, existing);
     input.focus();
-    drafts.set(path(), input.value);
-    checkComposerFiles(path());
+    drafts.set(route, input.value);
+    checkComposerFiles(route);
     syncReasoningPicker();
     suggestions();
     return;
@@ -2922,20 +3236,24 @@ root.addEventListener("click", async (e) => {
   const rerunBtn = e.target.closest("[data-rerun-task]");
   if (rerunBtn && detail) {
     const taskId = rerunBtn.dataset.rerunTask;
+    const rerunAgentId = rerunBtn.dataset.rerunAgent || "";
+    const reqKey = rerunAgentId ? taskId + ":" + rerunAgentId : taskId;
     rerunBtn.disabled = true;
     notice.hidden = true;
-    let reqId = rerunRequests.get(taskId);
+    let reqId = rerunRequests.get(reqKey);
     if (!reqId) {
       reqId = crypto.randomUUID();
-      rerunRequests.set(taskId, reqId);
+      rerunRequests.set(reqKey, reqId);
     }
     try {
-      await api("tasks/" + encodeURIComponent(taskId) + "/rerun", "POST", { request_id: reqId });
-      rerunRequests.delete(taskId);
+      const payload = { request_id: reqId };
+      if (rerunAgentId) payload.agent_id = rerunAgentId;
+      await api("tasks/" + encodeURIComponent(taskId) + "/rerun", "POST", payload);
+      rerunRequests.delete(reqKey);
       await load();
     } catch (err) {
       if (err.status >= 400 && err.status < 500 && err.status !== 408) {
-        rerunRequests.delete(taskId);
+        rerunRequests.delete(reqKey);
         await load();
       }
       report(err);
@@ -3295,6 +3613,13 @@ root.addEventListener("submit", async (e) => {
   pending = true;
   notice.hidden = true;
   try {
+    if (f.id === "invite-agent-form" && detail && p === "thread/" + detail.thread_id) {
+      const aid = String(v.agent_id || "").trim();
+      if (!aid) return;
+      await api("threads/" + encodeURIComponent(detail.thread_id) + "/agents", "POST", { agent_id: aid });
+      await load();
+      return;
+    }
     if (f.matches(".model-connection")) {
       const id = f.dataset.id;
       v.default = f.elements.default.checked;
@@ -3407,6 +3732,7 @@ root.addEventListener("submit", async (e) => {
       reasoningEfforts.clear();
       rerunRequests.clear();
       mentions.clear();
+      selectedTaskAgents.clear();
       clearStagedComposerAttachments();
       restoreSubmissions();
       locale = user.locale;
@@ -3484,36 +3810,63 @@ root.addEventListener("submit", async (e) => {
       if (!text) return;
       const isReply = p.startsWith("thread/");
       const url = isReply ? "threads/" + p.slice(7) + "/messages" : "tasks";
-      const selected = mentions.get(p);
-      const mention =
-        !isReply && selected && hasSelectedMention(draft, selected)
-          ? selected
-          : null;
+      const leadTrim = draft.length - draft.trimStart().length;
+      const draftTokens = choice
+        ? []
+        : getRouteMentions(p)
+            .filter((m) => hasSelectedMention(draft, m))
+            .map((m) => ({
+              ...m,
+              start: m.start - leadTrim,
+              end: m.end - leadTrim,
+            }))
+            .filter((m) => m.start >= 0 && m.end <= text.length && text.slice(m.start, m.end) === m.text);
+      const validTokens = draftTokens.map((m) => ({
+        agent_id: m.agent_id,
+        start: utf16OffsetToCodePointOffset(text, m.start),
+        end: utf16OffsetToCodePointOffset(text, m.end),
+        text: m.text,
+      }));
+      const pickedAgentIds = !isReply ? [...(selectedTaskAgents.get(p) || [])] : [];
+      const singleMentionId = (() => {
+        if (isReply || pickedAgentIds.length || draftTokens.length !== 1) return undefined;
+        const tok = draftTokens[0];
+        const outside = text.slice(0, tok.start) + " " + text.slice(tok.end);
+        if (/@\S/u.test(outside)) return undefined;
+        return tok.agent_id;
+      })();
       const effortSelect = f.elements.reasoning_effort;
       const turnEffort = effortSelect ? effortSelect.value : null;
       const nonMcpAsk = isReply
         ? (detail?.pending_questions || []).filter((q) => !q.mcp_server && q.kind !== "rename_thread")
         : [];
+      const isMultiReply = isReply && activeThreadAgents(detail).length >= 2;
       const replyQid = choice
         ? choice.dataset.question
-        : (isReply
+        : (isReply && !isMultiReply
             ? (nonMcpAsk.length === 1
                 ? nonMcpAsk[0].question_id
                 : (!detail?.pending_questions?.length ? detail?.question_id : null))
             : null);
       let submission = submissions.get(p);
       const prevAttKey = (submission?.body?.attachment_ids || []).join(",");
+      const prevTokKey = JSON.stringify(submission?.body?.mention_tokens || []);
+      const prevPickedKey = JSON.stringify(submission?.body?.agent_ids || []);
       if (
         !submission ||
         submission.body.text !== text ||
-        submission.body.agent_id !== mention?.id ||
+        submission.body.agent_id !== singleMentionId ||
+        prevPickedKey !== JSON.stringify(pickedAgentIds) ||
+        prevTokKey !== JSON.stringify(validTokens) ||
         submission.body.reasoning_effort !== (turnEffort || undefined) ||
         prevAttKey !== readyAttachmentIds.join(",") ||
         (choice && submission.body.question_id !== choice.dataset.question)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
         if (replyQid) body.question_id = replyQid;
-        if (mention) body.agent_id = mention.id;
+        if (pickedAgentIds.length) body.agent_ids = pickedAgentIds;
+        else if (singleMentionId) body.agent_id = singleMentionId;
+        if (validTokens.length) body.mention_tokens = validTokens;
         if (turnEffort) body.reasoning_effort = turnEffort;
         if (readyAttachmentIds.length) body.attachment_ids = readyAttachmentIds;
         submission = {
@@ -3528,10 +3881,7 @@ root.addEventListener("submit", async (e) => {
               }
             : {}),
           ...(choice ? { choiceDraft: draft } : {}),
-          mention: mention && {
-            ...mention,
-            start: mention.start - (draft.length - draft.trimStart().length),
-          },
+          ...(draftTokens.length ? { mention_tokens: draftTokens } : {}),
         };
         submissions.set(p, submission);
         saveSubmissions();
@@ -3578,6 +3928,7 @@ root.addEventListener("submit", async (e) => {
         if (submission.choiceDraft) drafts.set(p, submission.choiceDraft);
         else drafts.delete(p);
         mentions.delete(p);
+        selectedTaskAgents.delete(p);
       }
       if (path() !== p) return;
       if (p === "router" || isReply) await load();

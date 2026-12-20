@@ -565,45 +565,54 @@ def reconcile_revoked_channel_waits(
         if conn.execute("SELECT 1 FROM channel_threads LIMIT 1").fetchone() is None:
             return 0
         waits = conn.execute(
-            """SELECT w.question, w.task, w.server, w.member, t.ws, t.thread_id, t.question_id
+            """SELECT w.question, w.task, w.server, w.member, w.run AS wait_run,
+                      COALESCE(w.agent_id, t.agent_id) AS eff_agent,
+                      t.ws, t.thread_id, t.question_id, t.status,
+                      tc.interrupt_id AS cp_interrupt_id
                FROM mcp_waits w
                JOIN tasks t ON t.id = w.task
                JOIN channel_threads ct ON ct.task = t.id
-               WHERE t.status = 'waiting'
+               LEFT JOIN thread_checkpoints tc
+                   ON tc.task = w.task AND tc.agent_id = COALESCE(w.agent_id, t.agent_id)
+               WHERE tc.interrupt_id IS NOT NULL OR t.status = 'waiting'
                ORDER BY w.task, w.seq"""
         ).fetchall()
         if not waits:
             return 0
         reconciled = 0
-        handled_tasks: set[str] = set()
+        handled_pairs: set[tuple[str, str]] = set()
         for w in waits:
             task_id = str(w["task"])
-            if task_id in handled_tasks:
+            eff_agent = str(w["eff_agent"])
+            if (task_id, eff_agent) in handled_pairs:
                 continue
             ws = str(w["ws"])
             member = str(w["member"])
             if store.can_access_task(ws, member, task_id, db=conn):
                 continue
             locked = conn.execute(
-                "SELECT id, status, question_id FROM tasks WHERE id = %s FOR UPDATE SKIP LOCKED",
+                "SELECT id, status, question_id, agent_id FROM tasks WHERE id = %s FOR UPDATE SKIP LOCKED",
                 (task_id,),
             ).fetchone()
-            if locked is None or locked["status"] != "waiting":
+            if locked is None:
                 continue
             active_qs = {
                 str(q["question_id"])
-                for q in store._active_pending_questions(conn, task_id)
+                for q in store._active_pending_questions(conn, task_id, agent_id=eff_agent)
                 if q.get("question_id")
             }
-            if locked["question_id"]:
+            if locked["question_id"] and str(locked["agent_id"]) == eff_agent:
                 active_qs.add(str(locked["question_id"]))
             if str(w["question"]) not in active_qs:
                 continue
 
-            handled_tasks.add(task_id)
+            handled_pairs.add((task_id, eff_agent))
             conn.execute(
-                "UPDATE mcp_waits SET invalidated = TRUE WHERE task = %s AND member = %s",
-                (task_id, member),
+                """UPDATE mcp_waits
+                   SET invalidated = TRUE
+                   WHERE task = %s AND member = %s
+                     AND COALESCE(agent_id, %s) = %s""",
+                (task_id, member, str(locked["agent_id"]), eff_agent),
             )
             conn.execute(
                 """UPDATE mcp_consents
@@ -611,11 +620,25 @@ def reconcile_revoked_channel_waits(
                    WHERE member = %s AND (thread = %s OR question = %s)""",
                 (b"", member, str(w["thread_id"]), str(w["question"])),
             )
-            conn.execute("DELETE FROM thread_checkpoints WHERE task = %s", (task_id,))
-            waiting_run = conn.execute(
-                "SELECT * FROM runs WHERE task = %s AND state = 'waiting' ORDER BY seq DESC LIMIT 1 FOR UPDATE",
-                (task_id,),
-            ).fetchone()
+            conn.execute(
+                "DELETE FROM thread_checkpoints WHERE task = %s AND agent_id = %s",
+                (task_id, eff_agent),
+            )
+            waiting_run = (
+                conn.execute(
+                    "SELECT * FROM runs WHERE id = %s AND state = 'waiting' FOR UPDATE",
+                    (w["wait_run"],),
+                ).fetchone()
+                if w.get("wait_run")
+                else None
+            )
+            if waiting_run is None:
+                waiting_run = conn.execute(
+                    """SELECT * FROM runs
+                       WHERE task = %s AND COALESCE(agent_id, %s) = %s AND state = 'waiting'
+                       ORDER BY seq DESC LIMIT 1 FOR UPDATE""",
+                    (task_id, str(locked["agent_id"]), eff_agent),
+                ).fetchone()
             if waiting_run is not None:
                 conn.execute(
                     """UPDATE runs
@@ -626,6 +649,19 @@ def reconcile_revoked_channel_waits(
                        WHERE id = %s""",
                     (waiting_run["id"],),
                 )
+                if waiting_run.get("work_item_id"):
+                    conn.execute(
+                        "UPDATE task_work_items SET status = 'failed' WHERE id = %s AND run_id = %s",
+                        (waiting_run["work_item_id"], waiting_run["id"]),
+                    )
+                    if waiting_run.get("batch_id"):
+                        conn.execute(
+                            """UPDATE task_work_items
+                               SET status = 'cancelled', cancel_reason = 'dependency_failed'
+                               WHERE batch_id = %s AND stage_index > %s
+                                 AND status IN ('planning', 'pending', 'queued')""",
+                            (waiting_run["batch_id"], int(waiting_run.get("stage_index") or 0)),
+                        )
                 store._publish_outcome(
                     conn,
                     dict(waiting_run),
@@ -633,10 +669,7 @@ def reconcile_revoked_channel_waits(
                     "mcp_connection_required",
                 )
             else:
-                conn.execute(
-                    "UPDATE tasks SET status = 'failed', question_id = NULL WHERE id = %s",
-                    (task_id,),
-                )
+                store._recompute_task_status(conn, task_id)
             store.promote_next_deferred_channel_event(conn, task_id)
             reconciled += 1
         return reconciled

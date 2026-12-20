@@ -34,9 +34,42 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         raise Problem(422, "invalid_auth_mode")
     snapshot = server_fingerprint(srv)
     if thread:
-        detail = await asyncio.to_thread(store.thread, user, thread)
-        if question and detail["question_id"] != question:
-            raise Problem(409, "stale_question")
+        def _validate_thread_wait() -> None:
+            with store.connection() as db:
+                t_row = one(
+                    db,
+                    "SELECT id, ws, owner, agent_id, question_id FROM tasks WHERE thread_id = %s AND ws = %s",
+                    (thread, user["ws"]),
+                )
+                if not store._can_access_task_row(
+                    db, user, str(t_row["id"]), str(t_row["ws"]), str(t_row["owner"])
+                ):
+                    raise Problem(404, "not_found")
+                if not question:
+                    return
+                wait_row = db.execute(
+                    """SELECT w.question, w.task, COALESCE(w.agent_id, t.agent_id) AS eff_agent
+                       FROM mcp_waits w
+                       JOIN tasks t ON t.id = w.task
+                       WHERE w.member = %s AND w.server = %s AND t.id = %s
+                         AND w.question = %s AND NOT w.invalidated""",
+                    (user["id"], srv["id"], t_row["id"], question),
+                ).fetchone()
+                if wait_row is None:
+                    raise Problem(409, "stale_question")
+                active_qs = {
+                    str(q["question_id"])
+                    for q in store._active_pending_questions(
+                        db, str(wait_row["task"]), agent_id=str(wait_row["eff_agent"])
+                    )
+                    if q.get("question_id")
+                }
+                if t_row.get("question_id"):
+                    active_qs.add(str(t_row["question_id"]))
+                if question not in active_qs:
+                    raise Problem(409, "stale_question")
+
+        await asyncio.to_thread(_validate_thread_wait)
     root = srv["url"]
     origin = urlsplit(root)
     async with httpx.AsyncClient(timeout=15) as client:
@@ -79,15 +112,31 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
             now = time.time()
             db.execute("DELETE FROM mcp_consents WHERE expires <= %s", (now,))
             if question:
-                one(
+                wait_row = one(
                     db,
-                    """SELECT w.question
+                    """SELECT w.question, w.task, t.ws, t.owner, t.question_id,
+                              COALESCE(w.agent_id, t.agent_id) AS eff_agent
                        FROM mcp_waits w
                        JOIN tasks t ON t.id = w.task
                        WHERE w.member = %s AND w.server = %s AND t.thread_id = %s
-                         AND t.status = 'waiting' AND w.question = %s AND NOT w.invalidated""",
+                         AND w.question = %s AND NOT w.invalidated""",
                     (user["id"], srv["id"], thread, question),
                 )
+                if not store._can_access_task_row(
+                    db, user, str(wait_row["task"]), str(wait_row["ws"]), str(wait_row["owner"])
+                ):
+                    raise Problem(404, "not_found")
+                active_qs = {
+                    str(q["question_id"])
+                    for q in store._active_pending_questions(
+                        db, str(wait_row["task"]), agent_id=str(wait_row["eff_agent"])
+                    )
+                    if q.get("question_id")
+                }
+                if wait_row.get("question_id"):
+                    active_qs.add(str(wait_row["question_id"]))
+                if question not in active_qs:
+                    raise Problem(404, "not_found")
             db.execute(
                 """INSERT INTO mcp_consents (
                        state, server, member, verifier, token_url, resource, thread, question, expires

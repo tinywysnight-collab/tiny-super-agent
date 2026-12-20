@@ -2925,3 +2925,108 @@ article.progress-note {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* Multi-Agent shared thread controls, roster, and banners */
+.task-agent-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 4px;
+  border-bottom: 1px solid var(--color-line);
+}
+.task-agent-picker .picker-label {
+  font-size: 0.78rem;
+  color: var(--color-muted);
+  margin-inline-end: 4px;
+}
+.agent-chip {
+  appearance: none;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.agent-chip.is-selected {
+  border-color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  color: var(--color-primary-strong);
+  font-weight: 600;
+}
+#thread-agents .members-body li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.roster-identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.roster-handle {
+  font-size: 0.75rem;
+  color: var(--color-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.remove-agent-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 4px;
+}
+.remove-agent-btn:hover {
+  color: var(--color-danger, #c62828);
+  background: color-mix(in srgb, var(--color-danger, #c62828) 10%, transparent);
+}
+#invite-agent-form {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+#invite-agent-select {
+  flex: 1;
+  min-width: 0;
+}
+.roster-empty-hint {
+  margin: 6px 0 0;
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}
+.stage-banner, .hop-limit-banner {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-primary) 8%, var(--color-surface));
+}
+.hop-limit-banner {
+  border-color: color-mix(in srgb, var(--color-warn, #d97706) 45%, var(--color-line));
+  background: color-mix(in srgb, var(--color-warn, #d97706) 10%, var(--color-surface));
+}
+.handoff-targets {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--color-muted);
+}
+.speaker-handle-pill, .handoff-pill, .handoff-target-chip {
+  font-size: 0.75rem;
+}
+.rerun-agent-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}

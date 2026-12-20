@@ -72,15 +72,24 @@ class Definition(AgentName):
     delegate_ids: list[Id] = Field(default_factory=list)
 
 
+class MentionToken(Payload):
+    agent_id: Id
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+    text: str = Field(min_length=2, max_length=200)
+
+
 class Message(Payload):
     text: Text
     request_id: Id
     reasoning_effort: ReasoningEffort | None = None
     attachment_ids: list[Id] = Field(default_factory=list, max_length=10)
+    mention_tokens: list[MentionToken] = Field(default_factory=list, max_length=50)
 
 
 class TaskInput(Message):
     agent_id: Id | None = None
+    agent_ids: list[Id] = Field(default_factory=list, max_length=20)
 
 
 class Reply(Message):
@@ -89,6 +98,11 @@ class Reply(Message):
 
 class RunRerun(Payload):
     request_id: Id
+    agent_id: Id | None = None
+
+
+class ThreadAgentInvite(Payload):
+    agent_id: Id
 
 
 class RenameConfirmation(Payload):
@@ -263,17 +277,35 @@ def create_app(store: Store) -> FastAPI:
             body.text,
             body.request_id,
             agent=body.agent_id,
+            agent_ids=body.agent_ids,
+            mention_tokens=[t.model_dump() for t in body.mention_tokens],
             reasoning_effort=body.reasoning_effort,
             attachment_ids=body.attachment_ids,
         )
 
     @app.post("/api/tasks/{task_id}/rerun")
     def rerun_task(task_id: str, body: RunRerun, user: Annotated[Row, Depends(auth)]) -> Row:
-        return store.rerun(user, task_id, body.request_id)
+        return store.rerun(user, task_id, body.request_id, agent_id=body.agent_id)
 
     @app.get("/api/threads/{thread}")
     def detail(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
         return store.thread(user, thread)
+
+    @app.get("/api/threads/{thread}/agents")
+    def list_thread_agents(thread: str, user: Annotated[Row, Depends(auth)]) -> list[Row]:
+        return store.thread_agents(user, thread)
+
+    @app.post("/api/threads/{thread}/agents")
+    def invite_thread_agent(
+        thread: str, body: ThreadAgentInvite, user: Annotated[Row, Depends(auth)]
+    ) -> Row:
+        return store.invite_thread_agent(user, thread, body.agent_id)
+
+    @app.delete("/api/threads/{thread}/agents/{agent_id}")
+    def remove_thread_agent(
+        thread: str, agent_id: str, user: Annotated[Row, Depends(auth)]
+    ) -> Row:
+        return store.remove_thread_agent(user, thread, agent_id)
 
     @app.get("/api/threads/{thread}/traces")
     def thread_traces(thread: str, user: Annotated[Row, Depends(auth)]) -> Row:
@@ -292,6 +324,7 @@ def create_app(store: Store) -> FastAPI:
             body.request_id,
             thread=thread,
             question=body.question_id,
+            mention_tokens=[t.model_dump() for t in body.mention_tokens],
             reasoning_effort=body.reasoning_effort,
             attachment_ids=body.attachment_ids,
         )

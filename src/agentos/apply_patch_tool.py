@@ -17,6 +17,7 @@ from langgraph.types import Command
 
 from .db import TxConn
 from .deep_model import BusinessToolError, RunBudget
+from .shared_store import SharedThreadBackend, apply_exact_hunks, normalize_shared_key
 from .store import Problem, Row, Store, uid
 from .thread_files import MAX_UPLOAD_BYTES, validate_file_bytes
 
@@ -244,6 +245,7 @@ def validate_strict_virtual_file_path(
     attachments_root: str,
     generated_root: str,
     allow_generated_main: bool = False,
+    main_gen_scope: str = "main",
 ) -> str:
     """Validate a strict canonical virtual file path, rejecting traversal, aliases, directories and protected roots."""
     if not isinstance(raw_path, str):
@@ -267,9 +269,10 @@ def validate_strict_virtual_file_path(
         raise Problem(403, "protected_path")
 
     gen_clean = generated_root.rstrip("/") or "/generated"
-    if allow_generated_main and norm.startswith(gen_clean + "/main/"):
+    allowed_gen_scopes = {"main", main_gen_scope}
+    if allow_generated_main and norm.startswith(gen_clean + "/"):
         sub_parts = [s for s in norm[len(gen_clean) :].split("/") if s]
-        if len(sub_parts) == 2 and sub_parts[0] == "main":
+        if len(sub_parts) == 2 and sub_parts[0] in allowed_gen_scopes:
             return norm
         raise Problem(403, "protected_path")
 
@@ -325,43 +328,7 @@ def _extract_call_target_paths(tool_name: str, args: Mapping[str, Any]) -> list[
 
 
 def _apply_exact_hunks(original: str, raw_hunks: Any) -> str:
-    if not isinstance(raw_hunks, list) or not raw_hunks:
-        raise Problem(422, "invalid_patch_hunks")
-    spans: list[tuple[int, int, str]] = []
-    for hunk in raw_hunks:
-        if not isinstance(hunk, Mapping):
-            raise Problem(422, "invalid_patch_hunks")
-        old_val = hunk.get("old_text") if "old_text" in hunk else hunk.get("old_string")
-        new_val = hunk.get("new_text") if "new_text" in hunk else hunk.get("new_string")
-        if (
-            not isinstance(old_val, str)
-            or not old_val
-            or not isinstance(new_val, str)
-            or "\x00" in old_val
-            or "\x00" in new_val
-        ):
-            raise Problem(422, "invalid_patch_hunks")
-        first_idx = original.find(old_val)
-        if first_idx < 0:
-            raise Problem(409, "patch_hunk_not_found")
-        second_idx = original.find(old_val, first_idx + 1)
-        if second_idx >= 0:
-            raise Problem(409, "patch_hunk_ambiguous")
-        spans.append((first_idx, first_idx + len(old_val), new_val))
-
-    spans.sort(key=lambda t: (t[0], t[1]))
-    for idx in range(1, len(spans)):
-        if spans[idx][0] < spans[idx - 1][1]:
-            raise Problem(409, "patch_hunk_overlap")
-
-    out_parts: list[str] = []
-    cursor = 0
-    for start, end, replacement in spans:
-        out_parts.append(original[cursor:start])
-        out_parts.append(replacement)
-        cursor = end
-    out_parts.append(original[cursor:])
-    return "".join(out_parts)
+    return apply_exact_hunks(original, raw_hunks)
 
 
 def _locate_owning_ai(
@@ -386,8 +353,22 @@ def build_apply_patch_tool(
     coordinator: ScopeFileCoordinator,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
+    shared_backend: SharedThreadBackend | None = None,
+    shared_root: str = "/shared",
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> BaseTool:
     allowed = frozenset(allowed_system_tools)
+    shared_clean = shared_root.rstrip("/") or "/shared"
+
+    def _is_shared_path(norm_p: str) -> bool:
+        return shared_backend is not None and (
+            norm_p == shared_clean or norm_p.startswith(shared_clean + "/")
+        )
+
+    def _shared_rel(norm_p: str) -> str:
+        if norm_p == shared_clean:
+            raise Problem(422, "invalid_path")
+        return normalize_shared_key(norm_p[len(shared_clean) :])
 
     async def invoke_apply_patch(
         runtime: ToolRuntime[None, Any],
@@ -555,13 +536,14 @@ def build_apply_patch_tool(
                             if any(_paths_overlap(tp, sib_path) for tp in unique_touched):
                                 raise Problem(409, "batch_conflict")
 
-                # 3. Validate against pre-patch working snapshot and stage all-or-nothing delta
+                # 3. Validate private operations in memory first and stage `/shared/` operations
                 raw_state_files = state_map.get("files")
                 current_files = overlay_files(
                     raw_state_files if isinstance(raw_state_files, Mapping) else None,
                     coordinator.turn_overlay,
                 )
                 delta: dict[str, Any] = {}
+                shared_batch_ops: list[dict[str, Any]] = []
                 added_cnt = 0
                 updated_cnt = 0
                 moved_cnt = 0
@@ -575,6 +557,12 @@ def build_apply_patch_tool(
                     kind = op["op"]
                     if kind == "add":
                         p = op["path"]
+                        if _is_shared_path(p):
+                            shared_batch_ops.append(
+                                {"op": "add", "rel_path": _shared_rel(p), "content": op["content"]}
+                            )
+                            added_cnt += 1
+                            continue
                         if p in current_files or _has_dir_children(p):
                             raise Problem(409, "destination_already_exists")
                         for existing_p in current_files:
@@ -585,6 +573,12 @@ def build_apply_patch_tool(
 
                     elif kind == "update":
                         p = op["path"]
+                        if _is_shared_path(p):
+                            shared_batch_ops.append(
+                                {"op": "update", "rel_path": _shared_rel(p), "hunks": op["hunks"]}
+                            )
+                            updated_cnt += 1
+                            continue
                         if p not in current_files:
                             if _has_dir_children(p):
                                 raise Problem(422, "directory_operation_not_supported")
@@ -601,6 +595,21 @@ def build_apply_patch_tool(
                     elif kind == "move":
                         src = op["source"]
                         dst = op["destination"]
+                        src_shared = _is_shared_path(src)
+                        dst_shared = _is_shared_path(dst)
+                        if src_shared != dst_shared:
+                            raise Problem(422, "cross_mount_move_not_supported")
+                        if src_shared:
+                            shared_batch_ops.append(
+                                {
+                                    "op": "move",
+                                    "rel_source": _shared_rel(src),
+                                    "rel_destination": _shared_rel(dst),
+                                    "hunks": op["hunks"],
+                                }
+                            )
+                            moved_cnt += 1
+                            continue
                         if src not in current_files:
                             if _has_dir_children(src):
                                 raise Problem(422, "directory_operation_not_supported")
@@ -626,6 +635,10 @@ def build_apply_patch_tool(
 
                     elif kind == "delete":
                         p = op["path"]
+                        if _is_shared_path(p):
+                            shared_batch_ops.append({"op": "delete", "rel_path": _shared_rel(p)})
+                            deleted_cnt += 1
+                            continue
                         if p not in current_files:
                             if _has_dir_children(p):
                                 raise Problem(422, "directory_operation_not_supported")
@@ -633,6 +646,23 @@ def build_apply_patch_tool(
                         _ = _extract_file_data_text(current_files[p])
                         delta[p] = None
                         deleted_cnt += 1
+
+                # Commit `/shared/` operations atomically BEFORE touching private state_files or turn_overlay!
+                if shared_batch_ops and shared_backend is not None:
+                    active_ref = (
+                        await get_active_checkpoint_ref()
+                        if get_active_checkpoint_ref is not None
+                        else None
+                    )
+                    eff_key = f"shared_patch:{model_id or 'turn'}:{call_id or 'patch'}"
+                    await asyncio.to_thread(
+                        shared_backend.apply_shared_batch,
+                        shared_batch_ops,
+                        effect_key=eff_key,
+                        model_turn=model_id or None,
+                        call_id=call_id or None,
+                        active_checkpoint_ref=active_ref,
+                    )
 
                 summary = {
                     "applied": True,
@@ -656,19 +686,20 @@ def build_apply_patch_tool(
                 ):
                     raise BusinessToolError("superseded")
 
-                coordinator.apply_delta(delta, turn_id=model_id)
-                return Command(
-                    update={
-                        "files": delta,
-                        "messages": [
-                            ToolMessage(
-                                content=json.dumps(summary, ensure_ascii=False),
-                                tool_call_id=call_id,
-                                name="apply_patch",
-                            )
-                        ],
-                    }
-                )
+                if delta:
+                    coordinator.apply_delta(delta, turn_id=model_id)
+                update_payload: dict[str, Any] = {
+                    "messages": [
+                        ToolMessage(
+                            content=json.dumps(summary, ensure_ascii=False),
+                            tool_call_id=call_id,
+                            name="apply_patch",
+                        )
+                    ],
+                }
+                if delta:
+                    update_payload["files"] = delta
+                return Command(update=update_payload)
             except Problem as exc:
                 return await _fail(exc.code, f"Patch rejected ({exc.code}).")
             finally:
@@ -695,8 +726,12 @@ def build_export_file_tool(
     budget: RunBudget | None = None,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
+    shared_backend: SharedThreadBackend | None = None,
+    shared_root: str = "/shared",
+    main_gen_scope: str = "main",
 ) -> BaseTool:
     allowed = frozenset(allowed_system_tools)
+    shared_clean = shared_root.rstrip("/") or "/shared"
 
     async def invoke_export_file(
         runtime: ToolRuntime[None, Any],
@@ -754,21 +789,24 @@ def build_export_file_tool(
                 attachments_root=attachments_root,
                 generated_root=generated_root,
                 allow_generated_main=True,
+                main_gen_scope=main_gen_scope,
             )
         except Problem as exc:
             return await _fail(exc.code, f"Cannot export '{str(path)[:128]}' ({exc.code}).")
 
         gen_clean = generated_root.rstrip("/") or "/generated"
         verified: dict[str, Any]
-        if norm_path.startswith(gen_clean + "/main/"):
+        if norm_path.startswith(gen_clean + "/"):
+            sub_parts = [s for s in norm_path[len(gen_clean) :].split("/") if s]
+            gen_scope = sub_parts[0] if sub_parts else "main"
             fname = PurePosixPath(norm_path).name
             gen_id = PurePosixPath(fname).stem
             with store.connection() as db:
                 gen_row = db.execute(
                     """SELECT display_name, mime_type, suffix, width, height, size_bytes, digest, content
                        FROM thread_files
-                       WHERE id = %s AND task = %s AND role = 'generated' AND scope = 'main'""",
-                    (gen_id, run["task"]),
+                       WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s""",
+                    (gen_id, run["task"], gen_scope),
                 ).fetchone()
             if gen_row is None or fname != f"{gen_id}{gen_row['suffix']}":
                 return await _fail("file_not_found", f"Generated file not found: {norm_path}")
@@ -786,6 +824,31 @@ def build_export_file_tool(
                 "digest": str(gen_row["digest"]),
                 "content": raw_bytes,
             }
+        elif shared_backend is not None and norm_path.startswith(shared_clean + "/"):
+            rel_shared = normalize_shared_key(norm_path[len(shared_clean) :])
+            shared_res = await asyncio.to_thread(shared_backend.read_text_with_revision, rel_shared)
+            if shared_res is None:
+                return await _fail("file_not_found", f"Shared file not found: {norm_path}")
+            file_text, _rev = shared_res
+            basename = PurePosixPath(norm_path).name
+            suffix = PurePosixPath(basename).suffix.lower()
+            if suffix not in EXPORTABLE_TEXT_SUFFIXES:
+                return await _fail(
+                    "unsupported_export_type",
+                    "Working text exports must use .txt, .md, .csv, or .json.",
+                )
+            try:
+                raw_bytes = file_text.encode("utf-8")
+                if len(raw_bytes) > MAX_UPLOAD_BYTES:
+                    return await _fail("export_too_large", "File exceeds the 5 MiB export limit.")
+                verified = await asyncio.to_thread(
+                    validate_file_bytes,
+                    basename,
+                    raw_bytes,
+                    allowed_suffixes=EXPORTABLE_TEXT_SUFFIXES,
+                )
+            except Problem as exc:
+                return await _fail(exc.code, f"Export validation failed ({exc.code}).")
         else:
             raw_state_files = state_map.get("files")
             current_files = overlay_files(

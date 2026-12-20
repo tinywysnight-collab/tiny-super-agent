@@ -28,6 +28,7 @@ from .db import (
     utc_month_bounds,
     utc_month_for_timestamp,
 )
+from .mentions import allocate_handle
 from .store import RETIRED_TOOL_NAMES, Problem, Store
 
 
@@ -1347,7 +1348,26 @@ def import_sqlite_workspace(
                         {"id": int(r["id"]), "revision": int(r["revision"])},
                     )
 
-            task_meta_by_id: dict[str, tuple[str, float, str]] = {}
+            pending_route_tasks = (
+                {str(pr["task"]) for pr in src.execute("SELECT task FROM pending_routes")}
+                if "pending_routes" in tables
+                else set()
+            )
+            pending_route_runs = (
+                {str(pr["run"]) for pr in src.execute("SELECT run FROM pending_routes")}
+                if "pending_routes" in tables
+                else set()
+            )
+            version_names: dict[tuple[str, int], str] = (
+                {
+                    (str(vr["agent"]), int(vr["version"])): str(vr["name"])
+                    for vr in src.execute("SELECT agent, version, name FROM versions")
+                }
+                if "versions" in tables
+                else {}
+            )
+
+            task_meta_by_id: dict[str, tuple[str, float, str, str, int]] = {}
             if "tasks" in tables:
                 t_cols = _sqlite_columns(src, "tasks")
                 for r in src.execute("SELECT * FROM tasks ORDER BY rowid ASC"):
@@ -1355,7 +1375,9 @@ def import_sqlite_workspace(
                     t_owner = str(r["owner"])
                     t_created = float(r["created"])
                     t_model = str(r["model"])
-                    task_meta_by_id[tid] = (t_owner, t_created, t_model)
+                    t_agent = str(r["agent_id"])
+                    t_ver = int(r["version"])
+                    task_meta_by_id[tid] = (t_owner, t_created, t_model, t_agent, t_ver)
                     put_row(
                         "tasks",
                         ("id",),
@@ -1365,8 +1387,8 @@ def import_sqlite_workspace(
                             "router_id": str(r["router_id"]),
                             "ws": str(r["ws"]),
                             "owner": t_owner,
-                            "agent_id": str(r["agent_id"]),
-                            "version": int(r["version"]),
+                            "agent_id": t_agent,
+                            "version": t_ver,
                             "model": t_model,
                             "title": str(r["title"]),
                             "status": str(r["status"]),
@@ -1379,6 +1401,22 @@ def import_sqlite_workspace(
                             else None,
                         },
                     )
+                    if tid not in pending_route_tasks:
+                        t_vname = version_names.get((t_agent, t_ver), t_agent)
+                        put_row(
+                            "task_agents",
+                            ("task", "agent_id"),
+                            {
+                                "task": tid,
+                                "agent_id": t_agent,
+                                "version": t_ver,
+                                "handle": allocate_handle(t_vname, t_agent, ()),
+                                "role_in_task": "peer",
+                                "active": True,
+                                "added_by": t_owner,
+                                "created": t_created,
+                            },
+                        )
 
             if "task_members" in tables:
                 for r in src.execute("SELECT * FROM task_members ORDER BY task ASC, member ASC"):
@@ -1388,7 +1426,7 @@ def import_sqlite_workspace(
                         {"member": str(r["member"]), "task": str(r["task"])},
                     )
             elif task_meta_by_id:
-                for tid, (t_owner, _tc, _tm) in sorted(task_meta_by_id.items()):
+                for tid, (t_owner, _tc, _tm, _ta, _tv) in sorted(task_meta_by_id.items()):
                     put_row(
                         "task_members",
                         ("member", "task"),
@@ -1400,11 +1438,18 @@ def import_sqlite_workspace(
                 for r in src.execute(
                     "SELECT * FROM task_delegate_versions ORDER BY task ASC, delegate ASC"
                 ):
+                    tdv_task = str(r["task"])
+                    tdv_parent = (
+                        str(r["parent_agent"])
+                        if "parent_agent" in tdv_cols and r["parent_agent"] is not None
+                        else task_meta_by_id[tdv_task][3]
+                    )
                     put_row(
                         "task_delegate_versions",
-                        ("task", "delegate"),
+                        ("task", "parent_agent", "delegate"),
                         {
-                            "task": str(r["task"]),
+                            "task": tdv_task,
+                            "parent_agent": tdv_parent,
                             "delegate": str(r["delegate"]),
                             "version": int(r["version"]),
                             "subagent_name": str(r["subagent_name"])
@@ -1414,12 +1459,16 @@ def import_sqlite_workspace(
                     )
 
             active_runs_for_binding: list[tuple[str, str]] = []
+            run_author_by_id: dict[str, str] = {}
+            run_agent_by_id: dict[str, str | None] = {}
+            run_rows_by_task: dict[str, list[tuple[int, str, str, str | None]]] = {}
             if "runs" in tables:
                 r_cols = _sqlite_columns(src, "runs")
                 for r in src.execute("SELECT * FROM runs ORDER BY seq ASC"):
                     rid = str(r["id"])
                     rtid = str(r["task"])
                     rstate = str(r["state"])
+                    rseq = int(r["seq"])
                     if rstate in ("queued", "running", "awaiting_children"):
                         active_runs_for_binding.append((rid, rtid))
                     rb = hist.runs.get(rid, _RunBackfill())
@@ -1428,11 +1477,32 @@ def import_sqlite_workspace(
                         if "author" in r_cols and r["author"] is not None
                         else task_meta_by_id[rtid][0]
                     )
+                    run_author_by_id[rid] = r_author
+                    r_mode = (
+                        str(r["mode"])
+                        if "mode" in r_cols and r["mode"] is not None
+                        else "normal"
+                    )
+                    is_unbound_route = rid in pending_route_runs or (
+                        rtid in pending_route_tasks and r_mode != "stage_plan"
+                    )
+                    r_agent_id: str | None = (
+                        None
+                        if (is_unbound_route or r_mode in ("stage_plan", "channel_ingest"))
+                        else task_meta_by_id[rtid][3]
+                    )
+                    r_version: int | None = (
+                        None if r_agent_id is None else task_meta_by_id[rtid][4]
+                    )
+                    run_agent_by_id[rid] = r_agent_id
+                    run_rows_by_task.setdefault(rtid, []).append(
+                        (rseq, rid, rstate, rb.question_id)
+                    )
                     put_row(
                         "runs",
                         ("seq",),
                         {
-                            "seq": int(r["seq"]),
+                            "seq": rseq,
                             "id": rid,
                             "task": rtid,
                             "ws": str(r["ws"]),
@@ -1448,9 +1518,7 @@ def import_sqlite_workspace(
                             if "reasoning_effort" in r_cols
                             and r["reasoning_effort"] is not None
                             else None,
-                            "mode": str(r["mode"])
-                            if "mode" in r_cols and r["mode"] is not None
-                            else "normal",
+                            "mode": r_mode,
                             "attempts": rb.attempts,
                             "first_started_at": rb.first_started_at,
                             "question_id": rb.question_id,
@@ -1461,6 +1529,9 @@ def import_sqlite_workspace(
                             "failed_checkpoint_ref": rb.failed_checkpoint_ref,
                             "resumed_from_run": rb.resumed_from_run,
                             "requests_logged": rb.requests_logged,
+                            "agent_id": r_agent_id,
+                            "version": r_version,
+                            "initiating_user": r_author,
                         },
                         jcols=frozenset({"failed_checkpoint_ref"}),
                     )
@@ -1517,6 +1588,7 @@ def import_sqlite_workspace(
                     {"run": run_id, "model": model_name, "count": count},
                 )
 
+            first_user_msg_seq_by_run: dict[str, int] = {}
             if "messages" in tables:
                 m_cols = _sqlite_columns(src, "messages")
                 legacy_ev_ts: dict[tuple[str, str], float] = {}
@@ -1536,6 +1608,8 @@ def import_sqlite_workspace(
                     m_task = str(r["task"])
                     m_run = str(r["run"])
                     m_role = str(r["role"])
+                    if m_role == "user" and m_run not in first_user_msg_seq_by_run:
+                        first_user_msg_seq_by_run[m_run] = m_seq
                     mb = hist.messages.get(m_seq, _MessageBackfill())
                     if "created" in m_cols:
                         m_created = float(r["created"]) if r["created"] is not None else None
@@ -1555,6 +1629,13 @@ def import_sqlite_workspace(
                         else:
                             m_created = None
                             m_tsrc = "sent"
+                    m_speaker_user = run_author_by_id.get(m_run) if m_role == "user" else None
+                    m_speaker_agent = (
+                        run_agent_by_id.get(m_run)
+                        or (task_meta_by_id[m_task][3] if m_task in task_meta_by_id else None)
+                        if m_role == "assistant"
+                        else None
+                    )
                     put_row(
                         "messages",
                         ("seq",),
@@ -1569,6 +1650,8 @@ def import_sqlite_workspace(
                             "unverified": mb.unverified,
                             "failure_error": mb.failure_error,
                             "rubric_result": mb.rubric_result,
+                            "speaker_user": m_speaker_user,
+                            "speaker_agent": m_speaker_agent,
                         },
                         jcols=frozenset({"rubric_result"}),
                     )
@@ -1580,9 +1663,10 @@ def import_sqlite_workspace(
                     cb = hist.checkpoints.get(tid) if intr is not None else None
                     put_row(
                         "thread_checkpoints",
-                        ("task",),
+                        ("task", "agent_id"),
                         {
                             "task": tid,
+                            "agent_id": task_meta_by_id[tid][3],
                             "checkpoint_ref": dict(_parse_json(r["checkpoint_ref"], {})),
                             "interrupt_id": intr,
                             "input_seq": int(r["input_seq"]),
@@ -1683,13 +1767,16 @@ def import_sqlite_workspace(
 
             if "pending_routes" in tables:
                 for r in src.execute("SELECT * FROM pending_routes ORDER BY run ASC"):
+                    pr_run = str(r["run"])
                     put_row(
                         "pending_routes",
                         ("run",),
                         {
-                            "run": str(r["run"]),
+                            "run": pr_run,
                             "task": str(r["task"]),
                             "candidates": list(_parse_json(r["candidates"], [])),
+                            "route_scope": "task_assign",
+                            "message_seq": first_user_msg_seq_by_run.get(pr_run),
                         },
                         jcols=frozenset({"candidates"}),
                     )
@@ -1807,18 +1894,36 @@ def import_sqlite_workspace(
             if "mcp_waits" in tables:
                 mw_cols = _sqlite_columns(src, "mcp_waits")
                 for r in src.execute("SELECT rowid AS _rid, * FROM mcp_waits ORDER BY rowid ASC"):
+                    mw_task = str(r["task"])
+                    mw_q = str(r["question"])
+                    mw_agent = (
+                        task_meta_by_id[mw_task][3] if mw_task in task_meta_by_id else None
+                    )
+                    task_runs = run_rows_by_task.get(mw_task, [])
+                    matched_run: str | None = None
+                    for _rseq, rid, _rstate, rqid in reversed(task_runs):
+                        if rqid == mw_q:
+                            matched_run = rid
+                            break
+                    if matched_run is None:
+                        for _rseq, rid, rstate, _rqid in reversed(task_runs):
+                            if rstate == "waiting":
+                                matched_run = rid
+                                break
                     put_row(
                         "mcp_waits",
                         ("question",),
                         {
                             "seq": int(r["_rid"]),
-                            "question": str(r["question"]),
-                            "task": str(r["task"]),
+                            "question": mw_q,
+                            "task": mw_task,
                             "server": str(r["server"]),
                             "member": str(r["member"]),
                             "invalidated": bool(r["invalidated"])
                             if "invalidated" in mw_cols
                             else False,
+                            "agent_id": mw_agent,
+                            "run": matched_run,
                         },
                         skip_cmp=frozenset({"seq"}),
                     )

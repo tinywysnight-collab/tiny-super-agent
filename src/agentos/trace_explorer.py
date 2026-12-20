@@ -46,7 +46,7 @@ def _runs(
     # A channel grant replaces ordinary membership, including for a delegated task.
     admin, repos = Store._authorized_channel_scope(user)
     filters = ["r.ws = %s", "r.mode <> 'channel_ingest'"]
-    args: list[object] = [user["ws"], user["id"], admin, user["id"], list(repos)]
+    args: list[object] = [user["ws"], user["ws"], user["id"], admin, user["id"], list(repos)]
     filters.append("""(
         (ct.task IS NULL AND EXISTS (
             SELECT 1 FROM effective_task_members m WHERE m.task=t.id AND m.member=%s
@@ -78,7 +78,7 @@ def _runs(
             )"""
         )
     if q:
-        filters.append("""(strpos(lower(concat_ws(' ', t.title, a.display_name, t.model,
+        filters.append("""(strpos(lower(concat_ws(' ', t.title, COALESCE(a.display_name, 'Router'), t.model,
                          t.id, t.thread_id, r.trace_id)),lower(%s))>0 OR r.id=%s
                      OR EXISTS (SELECT 1 FROM model_calls mc WHERE mc.run=r.id
                                 AND strpos(lower(mc.model),lower(%s))>0))""")
@@ -91,12 +91,34 @@ def _runs(
     hits = "array_agg(r.seq)" if (q or days or watchdog) else "NULL::bigint[]"
     # Apply access and pagination before reading complete run histories and their metrics.
     rows = db.execute(
-        f"""WITH matched AS MATERIALIZED (
+        f"""WITH attr AS (
+            SELECT r.*,
+                   CASE
+                       WHEN r.agent_id IS NOT NULL THEN r.agent_id
+                       WHEN r.mode NOT IN ('stage_plan', 'channel_ingest')
+                        AND NOT EXISTS (SELECT 1 FROM pending_routes pr WHERE pr.run = r.id)
+                        AND (
+                            EXISTS (
+                                SELECT 1 FROM run_model_bindings b
+                                WHERE b.run = r.id AND b.stage = 'agent'
+                            )
+                            OR NOT EXISTS (
+                                SELECT 1 FROM run_model_bindings b
+                                WHERE b.run = r.id
+                            )
+                        )
+                       THEN t.agent_id
+                       ELSE NULL
+                   END AS eff_agent_id
+            FROM runs r
+            JOIN tasks t ON t.id = r.task AND t.ws = r.ws
+            WHERE r.ws = %s AND r.mode <> 'channel_ingest'
+        ), matched AS MATERIALIZED (
             SELECT r.task, max(r.seq) AS latest, {hits} AS hits,
                    max(ct.github_state) AS github_state, max(ct.provider) AS channel_provider,
                    max(ct.item_kind) AS channel_item_kind
-            FROM runs r JOIN tasks t ON t.id=r.task AND t.ws=r.ws
-            JOIN agents a ON a.id=t.agent_id AND a.ws=t.ws
+            FROM attr r JOIN tasks t ON t.id=r.task AND t.ws=r.ws
+            LEFT JOIN agents a ON a.id=r.eff_agent_id AND a.ws=t.ws
             LEFT JOIN delegation_links l ON l.child_task=t.id
             LEFT JOIN channel_threads ct ON ct.task=COALESCE(l.parent_task,t.id)
             WHERE {" AND ".join(filters)}
@@ -105,14 +127,23 @@ def _runs(
         ), page AS (
             SELECT g.latest, g.github_state, g.channel_provider, g.channel_item_kind,
                    (g.hits IS NULL OR r.seq=ANY(g.hits)) AS matched,
-                   r.seq, r.id AS run_id, r.trace_id, r.state, r.task AS task_id,
-                   t.thread_id, t.title, t.status AS task_status, a.display_name AS agent,
+                   r.seq, r.id AS run_id, r.mode AS run_mode, r.trace_id, r.state, r.task AS task_id,
+                   t.thread_id, t.title, t.status AS task_status,
+                   r.eff_agent_id AS agent_id,
+                   CASE
+                       WHEN r.eff_agent_id IS NULL OR r.mode = 'stage_plan' THEN 'router'
+                       ELSE 'agent'
+                   END AS executor_kind,
+                   CASE
+                       WHEN r.eff_agent_id IS NULL OR r.mode = 'stage_plan' THEN 'Router'
+                       ELSE COALESCE(a.display_name, r.eff_agent_id)
+                   END AS agent,
                    t.model, COALESCE(r.queued_at,t.created) AS queued_at, r.first_started_at,
                    r.watchdog_summary,
                    COALESCE(r.committed_lease,r.lease) AS lease
             FROM matched g JOIN tasks t ON t.id=g.task
-            JOIN agents a ON a.id=t.agent_id AND a.ws=t.ws
-            JOIN runs r ON r.task=t.id AND r.ws=t.ws AND r.mode <> 'channel_ingest'
+            JOIN attr r ON r.task=t.id AND r.ws=t.ws
+            LEFT JOIN agents a ON a.id=r.eff_agent_id AND a.ws=t.ws
         )
         SELECT p.*, s.spans, s.turns, s.duration_ms, m.receipts, m.tokens,
                m.models, e.finished,
@@ -202,6 +233,8 @@ def _task_summary(runs: list[Row]) -> Row:
 
     latest = runs[-1]
     tokens = [r["tokens"] for r in runs if r["tokens"] is not None]
+    exec_agents = list(dict.fromkeys(r["agent"] for r in runs if r.get("executor_kind") != "router"))
+    task_agent_label = ", ".join(exec_agents) if exec_agents else latest["agent"]
     return {
         **{
             k: latest[k]
@@ -209,7 +242,6 @@ def _task_summary(runs: list[Row]) -> Row:
                 "task_id",
                 "thread_id",
                 "title",
-                "agent",
                 "task_status",
                 "github_state",
                 "channel_provider",
@@ -218,6 +250,7 @@ def _task_summary(runs: list[Row]) -> Row:
                 "queued_at",
             )
         },
+        "agent": task_agent_label,
         "model": ", ".join(dict.fromkeys(r["model"] for r in runs)),
         "runs": len(runs),
         "turns": total("turns"),
@@ -233,6 +266,9 @@ def _task_row(runs: list[Row]) -> Row:
     fields = (
         "trace_id",
         "state",
+        "agent",
+        "agent_id",
+        "executor_kind",
         "model",
         "queued_at",
         "matched",
@@ -335,7 +371,9 @@ def mount_trace_explorer(app: FastAPI, store: Store, auth: Callable[..., Row]) -
                     "channel_item_kind": task["channel_item_kind"],
                     "title": task["title"],
                     "thread_id": task["thread_id"],
-                    "agent": task["agent"],
+                    "agent": run["agent"],
+                    "agent_id": run["agent_id"],
+                    "executor_kind": run["executor_kind"],
                 })
         return {"items": rows}
 

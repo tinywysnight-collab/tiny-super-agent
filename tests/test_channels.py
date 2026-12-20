@@ -311,9 +311,9 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
             "SELECT seq FROM messages WHERE task=%s ORDER BY seq DESC LIMIT 1", (t1["id"],)
         ).fetchone())
         db.execute(
-            """INSERT INTO thread_checkpoints(task,checkpoint_ref,interrupt_id,input_seq)
-               VALUES (%s,%s::jsonb,%s,%s)
-               ON CONFLICT (task) DO UPDATE
+            """INSERT INTO thread_checkpoints(task,agent_id,checkpoint_ref,interrupt_id,input_seq)
+               VALUES (%s,'general',%s::jsonb,%s,%s)
+               ON CONFLICT (task, agent_id) DO UPDATE
                SET checkpoint_ref=EXCLUDED.checkpoint_ref,
                    interrupt_id=EXCLUDED.interrupt_id,
                    input_seq=EXCLUDED.input_seq""",
@@ -338,9 +338,9 @@ def test_pre_upgrade_pr_approval_migration_scopes_only_active_runs(
             "SELECT seq FROM messages WHERE task=%s ORDER BY seq LIMIT 1", (t2["id"],)
         ).fetchone())
         db.execute(
-            """INSERT INTO thread_checkpoints(task,checkpoint_ref,interrupt_id,input_seq)
-               VALUES (%s,%s::jsonb,%s,%s)
-               ON CONFLICT (task) DO UPDATE
+            """INSERT INTO thread_checkpoints(task,agent_id,checkpoint_ref,interrupt_id,input_seq)
+               VALUES (%s,'general',%s::jsonb,%s,%s)
+               ON CONFLICT (task, agent_id) DO UPDATE
                SET checkpoint_ref=EXCLUDED.checkpoint_ref,
                    interrupt_id=EXCLUDED.interrupt_id,
                    input_seq=EXCLUDED.input_seq""",

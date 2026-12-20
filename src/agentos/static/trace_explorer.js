@@ -93,9 +93,10 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, git
           ? fmt(Math.round(1000 * r.cached_input / r.input) / 10) + "%" : "—";
         const date = new Date(r.queued_at * 1000).toLocaleString(document.documentElement.lang,
           {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+        const execLabel = r.executor_kind === "router" ? t("router") : r.agent;
         return `<tr><th scope="row"><a href="${esc(link(r, r.watchdog?.decision_id || ""))}" title="${esc(r.title)}">${esc(r.title)}</a>
           <small>${esc(run)} · ${esc(date)}</small></th>
-          <td>${esc(r.model)}<small>${esc(r.agent)} · ${esc(r.effort || "—")}</small></td>
+          <td>${esc(r.model)}<small>${esc(execLabel)} · ${esc(r.effort || "—")}</small></td>
           <td>${esc(t(state))}${githubPill(r)}${watchdogBadge(r.watchdog, { showUnavailable: true })}</td><td>${metric(r, "duration_ms", duration)}</td>
           <td>${metric(r, "turns")}</td>
           <td>${metric(r,"model_requests",fmt,!r.requests_complete)} / ${metric(r,"model_calls")}</td>
@@ -157,6 +158,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, git
   function runRow(task, run, index, hit) {
     const label = t("teRun").replace("{n}", fmt(index + 1));
     const state = traceRunStatus(run.state, task.task_status, index === task.runs - 1);
+    const runAgentLabel = run.executor_kind === "router" ? t("router") : (run.agent || "");
     return `<tr data-trace-child class="${hit ? 'te-hit' : ''}">
       <td></td><td><div class="te-run">
         <a href="${esc(link({thread_id: task.thread_id, trace_id: run.trace_id}))}"
@@ -167,7 +169,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, git
           <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="11" rx="2"/><path d="M4 13H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></svg>
         </button></div>
         ${!run.spans && !["running","queued"].includes(run.state) ? `<small>${esc(t("teMissing"))}</small>` : ""}</td>
-      ${cells(run, state)}</tr>`;
+      ${cells(run, state, runAgentLabel)}</tr>`;
   }
 
   function row(task) {
