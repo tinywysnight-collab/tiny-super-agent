@@ -1,0 +1,99 @@
+# Peer result waits
+
+## Purpose
+
+A thread Agent can consult one or more peers, receive their outcomes in the original tool call and continue working without a member having to prompt it again.
+
+## ADDED Requirements
+
+### Requirement: Choose whether to wait for a handoff
+
+`mention_agent` SHALL accept an optional boolean `wait`, independent of `mode` (`sequential` by default or `parallel`). Omission and `false` SHALL preserve dispatch after successful caller completion. With `true` the caller SHALL yield at that call, let peers work and receive one result before its next model turn. Only explicit tool calls can dispatch peers.
+
+#### Scenario: Preserve existing handoffs in both modes
+
+- **WHEN** Architect uses sequential mode without `wait` or parallel mode with `wait=false`, and also writes a peer handle in prose
+- **THEN** the tool acknowledges staging. Only the requested peers start after Architect completes successfully, in the selected mode. The prose starts no work and peer completion triggers no automatic continuation.
+
+#### Scenario: Consult two peers in parallel and continue using tools
+
+- **WHEN** Architect requests Security and Perf with `wait=true` and `mode="parallel"` and Perf finishes first
+- **THEN** both peers are eligible together on the same input snapshot. Architect issues no further model request until both finish. Each peer publishes its own attributed reply. Architect then receives the two results, can edit its proposal or consult another peer and issues its final reply without a new member message.
+
+#### Scenario: Consult peers in order
+
+- **WHEN** Architect requests Security then Perf with `wait=true` and omits `mode`
+- **THEN** Perf starts only after Security succeeds and can see Security's published answer. Architect resumes after Perf finishes. A human question from Security holds both later steps until answered.
+
+#### Scenario: Reject invalid waits without dispatch
+
+- **WHEN** a call supplies `wait="false"`, `null`, a missing or blank prompt, an empty list, more than ten handles, the caller itself or a mixture of valid and inactive targets
+- **THEN** the caller receives a recoverable validation error. No peer starts and no wait remains. A valid list that repeats a peer by handle or ID dispatches that peer once at its first position.
+
+### Requirement: Return attributed outcomes for the requested work
+
+A waiting call SHALL receive one `results` array in resolved request order. Each entry identifies the peer by stable `agent_id` and `handle`, includes `status` and the terminal `run_id` if one exists, and supplies the published `answer` on success or a safe `error_code` otherwise. Correlation MUST follow the requested work across pauses and exclude unrelated replies, private data and raw tool output.
+
+#### Scenario: Match results to calls and preserve the caller's view
+
+- **WHEN** an unrelated reply, a private file marker and a progress update exist alongside the requested replies, and a peer resumes with a new Run ID
+- **THEN** only the final answers of the requested work reach the original tool call. Its caller retains the original history boundary, private files and plan. Large results identify truncation and retain a visible message reference. No hidden instructions, private files, credentials or internal traces enter the result.
+
+#### Scenario: Return mixed outcomes without inventing success
+
+- **WHEN** one parallel peer succeeds and another fails after its allowed retries
+- **THEN** the caller receives `completed` with the real answer and `failed` with the error code. A failed draft cannot become an answer. Rerunning the failed peer later does not reopen an already delivered call.
+
+#### Scenario: Stop the remainder of a failed sequential request
+
+- **WHEN** the first sequential peer fails or becomes unavailable before starting
+- **THEN** the first entry reports `failed` or `cancelled`, subsequent dependent entries report `cancelled` with `dependency_failed` and no invented Run IDs, and the caller can explain or retry the incomplete work.
+
+### Requirement: Suspend and resume without occupying a Worker
+
+A waiting caller SHALL release its execution slot, retain its execution version, effective model binding, checkpoint and remaining budget, and resume once after all requested outcomes are terminal. A wait MUST NOT complete the caller's enclosing stage, create a member question, consume calls while parked or block eligible work by other Agents. Only active execution counts against its time budget.
+
+#### Scenario: Complete with one Worker and preserve stage barriers
+
+- **WHEN** a single Worker processes an Architect step that waits on two peers before a later synthesis stage
+- **THEN** that Worker can serve both peers one at a time. An unrelated thread can make progress. The next stage stays blocked until Architect itself completes. Architect continues with its remaining limits even if an administrator changes its configuration while it waits.
+
+#### Scenario: Answer only the peer that needs human input
+
+- **WHEN** Security pauses for `ask_user`, Watchdog guidance or personal MCP authorization after Perf has completed, and a Worker restarts
+- **THEN** only Security has an actionable wait. The appropriate answer or consent resumes that peer. Architect stays parked until Security terminates and Perf's completed calls are not repeated. Concurrent real questions retain their own identities.
+
+#### Scenario: Recover dispatch and continuation once
+
+- **WHEN** a Worker fails before or after persisting a wait, two Workers finish the last peers concurrently, or a continuation is reclaimed after lease expiry
+- **THEN** each accepted call has one logical batch, at most one work item per distinct target and one delivered result. Stale attempts cannot publish, completed effects are retained and a safe rerun after synthesis failure reuses the result. Uncertain external writes remain subject to the existing rerun prohibition.
+
+### Requirement: Respect authority, dependencies and member intervention
+
+The system SHALL authorize only active peers in the same thread, preserve the initiating member's identity and each peer's pinned permissions, reject circular waits and enforce the existing hop limit. Withdrawal of access or newer member direction MUST prevent obsolete work from starting or resuming. A stopped wait MUST release the caller for later turns.
+
+#### Scenario: Reject circular waits and enforce hop limits
+
+- **WHEN** A waits for B and B tries to wait for A directly or through C, two concurrent calls would create a cycle, or a peer at the hop limit requests another wait
+- **THEN** the call closing the cycle fails recoverably with `wait_cycle`, or the excessive hop fails with `hop_limit_reached`. No partial batch starts. A valid nested wait returns from the innermost peer outward without requiring a handoff back.
+
+#### Scenario: Preserve the initiating member and enforce revocation
+
+- **WHEN** Alice initiates a peer request requiring personal authorization, Bob is also a thread member, and Alice later loses Channel access while a peer is paused
+- **THEN** Bob's credentials cannot satisfy Alice's consent. Revocation closes the affected wait and prevents further dispatch or result delivery under Alice. Unauthorized viewers cannot read wait details or evidence. Independent authorized work remains intact.
+
+#### Scenario: Handle removal and member preemption
+
+- **WHEN** a requested peer leaves before claim
+- **THEN** its entry becomes `cancelled` with `agent_not_in_thread` and unaffected parallel peers can finish. Reinviting the peer does not restart cancelled work.
+- **WHEN** the caller is removed or a new ordinary member turn supersedes the pending chain, including after results are ready but before continuation starts
+- **THEN** pending work and automatic continuation are cancelled. Already claimed work follows existing lease rules without launching obsolete follow-ups. Targeted answers to open questions do not count as new directions.
+
+### Requirement: Keep wait evidence attributable and bounded
+
+Authorized viewers SHALL be able to follow a request from the caller's tool call to peer Runs and the caller's continuation. Each execution retains its own model calls, tool receipts, reported usage and trace. The waiting caller MUST NOT charge peer usage, count a second tool call on resume or expose peer internals in status or receipt metadata.
+
+#### Scenario: Inspect a recovered wait and its costs
+
+- **WHEN** a member reopens a thread after a parallel request with one peer restart and inspects the execution log, tool evidence, trace and usage
+- **THEN** the member can identify the caller, mode, peers, outcomes and continuation. Each measured call contributes once to totals. Wait metadata contains safe references and statuses. Full result text stays out of the coordination receipt.
