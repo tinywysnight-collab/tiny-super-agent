@@ -68,7 +68,7 @@ An Agent granted `apply_patch` SHALL be able to add, update, move and delete ord
 
 ### Requirement: Deliver immutable files inside the current thread
 
-An authorized main Agent SHALL use `export_file(path)` to deliver a bounded snapshot of an ordinary supported text file or validated generated image as a downloadable thread file. Access MUST follow the current thread visibility rules. The operation MUST reject protected sources, oversized output and arbitrary URLs. Later edits SHALL leave the delivered version intact.
+An authorized main Agent SHALL use `export_file(path)` to deliver a bounded snapshot of an ordinary supported text file (from its private working root or the thread's `/shared/` directory) or a validated generated image as a downloadable thread file. Access MUST follow current thread visibility rules, rejecting protected sources, oversized output and URLs, and keeping delivered snapshots immutable.
 
 #### Scenario: Turn a data attachment into a downloadable report
 
@@ -80,9 +80,14 @@ An authorized main Agent SHALL use `export_file(path)` to deliver a bounded snap
 - **WHEN** an Agent tries to export a skill, raw receipt, another scope's file or a remote URL and then exports its own valid text report
 - **THEN** only the valid snapshot appears in the thread, with a safe display name and download disposition. No public link or external upload is created.
 
+#### Scenario: Export a collaborative /shared/ report after peer edits
+
+- **WHEN** `@architect` writes `/shared/summary.md`, `@security-reviewer` updates `/shared/summary.md` via `apply_patch`, and `@architect` calls `export_file("/shared/summary.md")` before editing `/shared/summary.md` again
+- **THEN** the exported thread download captures the exact post-review bytes at export time, later mutations to `/shared/summary.md` leave the downloaded artifact unchanged, and each file mutation and export records attributable receipts under its executing Agent's run.
+
 ### Requirement: Route attachments only to compatible Agents
 
-For automatic assignment the Router SHALL consider only authorized candidate versions that can read the complete attachment set on their own effective primary connection. It MUST enforce the same eligibility rule at selection, submission and final assignment. The routing model MUST receive neither original bytes nor locally extracted content.
+For automatic assignment (workspace-wide or within an existing thread's `task_agents` roster) the Router SHALL consider only authorized candidate versions that can read the complete attachment set on their effective primary connection. When a message explicitly targets one or more Agents, every targeted Agent MUST satisfy the same media eligibility rule at selection, submission and dispatch without sending media to Router.
 
 #### Scenario: Filter candidates by the whole attachment set
 
@@ -95,6 +100,11 @@ For automatic assignment the Router SHALL consider only authorized candidate ver
 - **THEN** the composer immediately reports the conflict and offers removal or a compatible selection. The server rejects submission with HTTP 422, preserves the unsent draft and stages no new unsupported file. No routing or Agent call occurs. Removing the conflicting attachment permits revalidation.
 - **WHEN** the final compatible candidate loses permission after the message was accepted but before assignment
 - **THEN** no incompatible Agent receives the files. The existing task reports the routing error and recovery action without creating another submission or pretending the accepted message was unsent.
+
+#### Scenario: Validate attachments across multi-Agent thread mentions and roster routing
+
+- **WHEN** a multi-Agent thread contains multimodal `@architect` (`image` enabled) and text-only `@backend` (`input_media = []`), and a member attaches a PNG first with `"@architect @backend Review this diagram"` and then retries with no `@mention` (or with `"@architect"` alone)
+- **THEN** the explicit `"@architect @backend"` submission is rejected with HTTP 422 naming `@backend` and its incompatible model while preserving the draft and staged PNG, whereas the unmentioned submission routes directly to `@architect` (the sole eligible active thread Agent) and a subsequent text-only `@backend` turn that attempts `read_file` on that earlier PNG receives a safe text limitation notice without raw binary blocks.
 
 ### Requirement: Read embedded PDF text locally
 
