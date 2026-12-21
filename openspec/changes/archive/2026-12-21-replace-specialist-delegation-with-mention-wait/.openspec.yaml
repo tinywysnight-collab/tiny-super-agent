@@ -1,0 +1,6 @@
+schema: spec-driven
+created: 2026-12-20
+goal: Add an optional wait parameter to mention_agent so the caller can resume
+  with peer results. Preserve existing handoffs when wait is omitted or false.
+  Remove per-Agent configuration of specialist subagents and retain the built-in
+  general-purpose subagent.

@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from PIL import Image
 from pypdf import PdfWriter
 
@@ -875,7 +876,6 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
                     ["read_file", "task", "ask_user"] if main_read else ["task", "ask_user"]
                 ),
                 "tools": [],
-                "delegate_ids": [alpha["id"], beta["id"]],
             },
         ).json()
 
@@ -1034,6 +1034,7 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
             "/api/tasks",
             json={"text": f"Start {case_tag}", "request_id": f"req-{case_tag}-1", "agent_id": parent["id"]},
         ).json()
+        historical_task(store, t_resp, parent, [alpha, beta])
         tid = t_resp["thread_id"]
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(model_fn)) as h1:

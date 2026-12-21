@@ -314,7 +314,9 @@ def build_mcp_resource_tools(
         pool_member = (
             "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
         )
-        if run.get("declined_mcp_server") == srv["id"]:
+        if run.get("declined_mcp_server") == srv["id"] or srv["id"] in run.get(
+            "declined_mcp_servers", ()
+        ):
             return pool_member, {"__declined__": True}
 
         async def _attempt() -> Any:

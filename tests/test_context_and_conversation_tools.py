@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 
 from agentos.api import create_app
 from agentos.context_tools import build_context_info_tool, build_tool_search_tool
@@ -62,7 +63,6 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
                 "task",
             ],
             "tools": [],
-            "delegate_ids": [spec["id"]],
         },
     ).json()
 
@@ -85,6 +85,7 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
             "agent_id": lead["id"],
         },
     ).json()
+    historical_task(store, t1, lead, [spec])
 
     observed_tool_results: dict[str, Any] = {}
     turn_idx = 0
@@ -601,7 +602,6 @@ async def test_send_update_fifo_prefix_merging_sleep_wake_and_rename_thread_conc
             "instructions": "Send updates, sleep, and rename thread.",
             "system_tools": ["send_update", "sleep", "rename_thread", "ask_user", "task"],
             "tools": [],
-            "delegate_ids": [spec["id"]],
         },
     ).json()
 
@@ -615,6 +615,7 @@ async def test_send_update_fifo_prefix_merging_sleep_wake_and_rename_thread_conc
             "agent_id": collab["id"],
         },
     ).json()
+    historical_task(store, t, collab, [spec])
     tid = t["thread_id"]
     assert alex_c.post(f"/api/threads/{tid}/members", json={"username": "bea"}).status_code == 200
 

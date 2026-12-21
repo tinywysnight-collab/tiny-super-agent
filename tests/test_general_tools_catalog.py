@@ -66,7 +66,7 @@ def test_23_system_tool_inventory_and_wire_reservations() -> None:
     assert len(SYSTEM_TOOL_NAMES) == 23
     assert set(SYSTEM_TOOL_DEFINITIONS) == set(EXPECTED_23_TOOLS)
     assert MAIN_ONLY_SYSTEM_TOOLS == frozenset(
-        {"search_history", "rename_thread", "send_update", "export_file"}
+        {"search_history", "rename_thread", "send_update", "export_file", "task"}
     )
     assert LEGACY_DEFAULT_SYSTEM_TOOLS == (
         "ls",

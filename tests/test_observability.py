@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pg_harness
 import pytest
 from cryptography.fernet import Fernet
+from legacy_delegation import historical_task
 
 from agentos.db import (
     Database,
@@ -866,7 +867,7 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                 "name": "LeadReviewer",
                 "instructions": "Coordinate repository review.",
                 "tools": [read_pr_tool],
-                "delegate_ids": [spec_agent["id"], sec_agent["id"]],
+
                 "model_connection": conn_primary["id"],
                 "reasoning_enabled": True,
             },
@@ -989,6 +990,7 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
             "req-obs-tree-1",
             agent=lead_agent["id"],
         )
+        historical_task(store, task, lead_agent, [spec_agent, sec_agent])
         worker = Worker(store, ChatModel(http, plugin_defs), _tool_exec)
         assert await worker.once() is True
 

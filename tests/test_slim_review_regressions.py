@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from test_deep_worker import instruction, reply
 from test_model_connections import connection, login
 
@@ -39,11 +40,19 @@ def db(pg_dsn, monkeypatch):
 
 def _agent(db: Store, name: str, **kwargs) -> str:
     config = {"name": name, "instructions": f"Instructions for {name}", "model": "", "tools": []}
-    return str(db.save_agent(OWNER, config | kwargs)["id"])
+    children = kwargs.pop("delegate_ids", [])
+    parent = db.save_agent(OWNER, config | kwargs)
+    if children:
+        db.legacy_fixture = (parent, [a for a in db.agents(OWNER) if a["id"] in children])
+    return str(parent["id"])
 
 
 def _new_task(db: Store, aid: str = "general", text: str = "hello") -> dict:
-    return db.enqueue(OWNER, text, "first", agent=aid)
+    task = db.enqueue(OWNER, text, "first", agent=aid)
+    if hasattr(db, "legacy_fixture") and db.legacy_fixture[0]["id"] == aid:
+        historical_task(db, task, *db.legacy_fixture)
+        del db.legacy_fixture
+    return task
 
 
 def _view(db: Store, task: dict) -> dict:
@@ -578,7 +587,6 @@ async def test_rerun_respects_removed_and_replaced_fallback_on_parent_and_subage
             "tools": [],
             "model_connection": primary,
             "fallback_model_connection": None,
-            "delegate_ids": [sub],
         },
         boss,
     )
@@ -675,7 +683,8 @@ async def test_preserve_primary_on_instruction_edit(db):
     assert result["model"] == "parent"
 
 
-async def test_deadline_survives_reclaim(db):
+@pytest.mark.parametrize("active", [False, True])
+async def test_reclaim_charges_confirmed_active_time_only(db, active):
     aid = _agent(db, "Timed", harness_limits={"max_run_seconds": 1})
     task = _new_task(db, aid)
     sent = []
@@ -688,7 +697,12 @@ async def test_deadline_survives_reclaim(db):
         return reply({"content": "Done"})
 
     await _step(db, respond)
-    await asyncio.sleep(1.2)
+    if active:
+        # Simulate a debit committed by the lost Worker's last successful heartbeat.
+        with db.connection(True) as conn:
+            conn.execute("UPDATE runs SET active_seconds=1.2 WHERE task=%s", (task["id"],))
+    else:
+        await asyncio.sleep(1.2)  # An expired lease cannot consume the replacement's time.
     await _step(db, respond)
     with db.connection() as conn:
         assert (
@@ -697,7 +711,8 @@ async def test_deadline_survives_reclaim(db):
             ).fetchone()["cnt"]
             == 2
         )
-    assert (len(sent), _view(db, task)["messages"][-1]["text"]) == (1, "run_deadline")
+    expected = (1, "run_deadline") if active else (2, "Done")
+    assert (len(sent), _view(db, task)["messages"][-1]["text"]) == expected
 
 
 def _batch(*calls):

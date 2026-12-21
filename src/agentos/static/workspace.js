@@ -1,11 +1,11 @@
-import { createTraceExplorer } from "./trace_explorer.js?v=cae771a4e893";
-import { copy } from "./strings.js?v=57ae64b6351d";
+import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
+import { copy } from "./strings.js?v=54b1f33a533d";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=6d34a4786848";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=d4bdb648ec5d";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=89bb35600b67";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -95,12 +95,23 @@ function composerAttachmentsHtml(route = path()) {
       '<button type="button" data-attach-remove="' + esc(item.localId) + '" aria-label="' + esc(t("attachRemove") + " " + item.name) + '">' +
       icon("close") + esc(t("attachRemove")) + '</button></span>';
   }).join("");
+  if (route.startsWith("pending/")) {
+    return '<div class="composer-attach-area" data-question-files="' + esc(route) + '">' +
+      '<label class="btn">' + icon("upload") + esc(t("attachFiles")) +
+      '<input type="file" multiple hidden accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json"></label>' +
+      '<div class="composer-attachments" aria-live="polite">' + chips + '</div></div>';
+  }
   return '<div class="composer-attach-area"><input type="file" id="composer-file-input" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.md,.csv,.json" hidden>' +
     '<p class="composer-sharing-note">' + esc(t("attachSharingNote")) + '</p>' +
     '<div class="composer-attachments" id="composer-attachments" aria-live="polite">' + chips + '</div></div>';
 }
 
 function refreshComposerAttachmentsDom(route = path()) {
+  if (route.startsWith("pending/")) {
+    const area = $('[data-question-files="' + CSS.escape(route) + '"]');
+    if (area) area.outerHTML = composerAttachmentsHtml(route);
+    return;
+  }
   if (path() !== route) return;
   const wrap = $("#compose .composer-attach-area");
   if (wrap) wrap.outerHTML = composerAttachmentsHtml(route);
@@ -113,6 +124,7 @@ function refreshComposerAttachmentsDom(route = path()) {
 
 const mediaErrors = new Set(["image_upload_disabled", "pdf_upload_disabled", "attachment_read_disabled", "no_compatible_agent"]);
 function uploadTarget(route) {
+  if (route.startsWith("pending/")) return { thread_id: route.split("/")[1] };
   if (route.startsWith("thread/")) return { thread_id: route.slice(7) };
   const draft = drafts.get(route) || "";
   const picked = [...(selectedTaskAgents.get(route) || [])];
@@ -548,7 +560,7 @@ function renderThreadExports(d) {
 }
 function renderRenameProposals(d) {
   const proposals = (d.pending_questions || []).filter(q => q.kind === "rename_thread" && q.question_id);
-  if (d.status !== "waiting" || !proposals.length) return "";
+  if (!proposals.length) return "";
   return proposals.map((q) => {
     const isOwner = user && user.id === (q.owner || d.owner);
     const promptText = t("renameProposalPrompt").replace("{title}", () => String(q.proposed_title || ""));
@@ -1369,7 +1381,7 @@ function runProgress(d) {
   let label = t(d.status);
   let since = events[0]?.created;
   if (d.status === "awaiting_children") {
-    since = events.findLast(e => e.kind === "delegated")?.created ?? since;
+    since = events.findLast(e => e.kind === "peer_wait" || e.kind === "delegated")?.created ?? since;
   } else if (d.status === "running") {
     let model;
     let activeTools = [];
@@ -1439,6 +1451,17 @@ function stageProgressBanner(d) {
       }
     }
   }
+  for (const run of d.execution_log || []) {
+    if (run.state !== "awaiting_children") continue;
+    for (const event of run.events.filter(e => e.kind === "peer_wait")) {
+      const peers = items.filter(item => item.batch_id === event.data.batch_id);
+      const labels = peers.map(item => {
+        return (item.agent_name || item.assignee_agent) + " · " + t(item.status);
+      });
+      if (labels.length) banners.push('<div class="stage-banner" data-peer-wait role="status">' +
+        esc(run.agent + " · " + t("peer_wait") + " · " + labels.join(" / ")) + "</div>");
+    }
+  }
   const hitHopLimit = (d.calls || []).some(
     (c) => c.name === "mention_agent" && c.result && c.result.error === "hop_limit_reached",
   );
@@ -1457,9 +1480,7 @@ function stageProgressBanner(d) {
 }
 function pendingQuestionsCards(d) {
   const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread" && q.question_id);
-  const isMulti = activeThreadAgents(d).length >= 2;
   if (!items.length) return "";
-  if (!isMulti && (d.status !== "waiting" || items.length <= 1)) return "";
   const cards = items.map((q) => {
     const key = pendingQuestionKey(d.thread_id, q.question_id);
     const qAgentName = q.agent_name || agentName(d);
@@ -1474,7 +1495,7 @@ function pendingQuestionsCards(d) {
       '</div><form class="pending-question-reply" data-question-id="' + esc(q.question_id) + '"><label>' +
       '<input aria-label="' + esc(q.text) + '" name="answer" maxlength="10000" value="' +
       esc(drafts.get(key) || "") + '" placeholder="' + esc(t("customReply")) +
-      '"></label><div class="child-actions"><button class="child-send" type="submit">' + icon("send") + t("send") + '</button>' +
+      '"></label>' + composerAttachmentsHtml(key) + '<div class="child-actions"><button class="child-send" type="submit">' + icon("send") + t("send") + '</button>' +
       (q.options || []).map((option) =>
         '<button class="child-option" type="submit" value="' + esc(option) + '">' + icon("check") + esc(optionDisplayLabel(q, option)) + '</button>').join("") +
       '</div></form></article>';
@@ -1608,6 +1629,9 @@ function executionLog(d) {
           stage_plan_published: "已发布阶段计划",
           handoff_targets_skipped: "跳过已移除的交接目标",
           cancelled: "已取消",
+          peer_answer: "已收到成员回复",
+          peer_wait: "等待同伴",
+          continued: "继续执行",
           delegated: "已委派",
           synthesis: "汇总结果",
           router: "协调助手",
@@ -1663,6 +1687,9 @@ function executionLog(d) {
           stage_plan_published: "Stage plan published",
           handoff_targets_skipped: "Skipped removed handoff targets",
           cancelled: "Cancelled",
+          peer_answer: "Member replied",
+          peer_wait: "Waiting for peers",
+          continued: "Continued",
           delegated: "Delegated",
           synthesis: "Consolidate results",
           router: "Conductor",
@@ -1717,8 +1744,10 @@ function executionLog(d) {
       v.limit != null && labels.limit + " " + v.limit,
       labels[v.action],
       v.status && t(v.status),
-      !isWdPause && !isWdChild && labels[v.reason],
-      v.error,
+      !isWdPause && !isWdChild && v.reason &&
+        (labels[v.reason] || (copy[locale] || copy.en)[v.reason]),
+      v.error && t(v.error),
+      v.continuation,
       v.candidates?.join(", "),
     ]
       .filter(Boolean)
@@ -2039,29 +2068,6 @@ function readonlyToolGroups(a) {
   }
   return sections.join("");
 }
-function delegateCheckbox(agent, checked) {
-  return '<label class="check"><input type="checkbox" name="delegate_ids" value="' +
-    esc(agent.id) + '"' + (checked ? " checked" : "") + '><span>' +
-    esc(agent.name) + '</span></label>';
-}
-function refreshDelegateChoices(latest) {
-  const options = $("#delegate-choices");
-  if (!options) return;
-  const current = path().split("/")[1];
-  const candidates = latest.filter((agent) => agent.id !== current);
-  const existing = new Map(Array.from(options.querySelectorAll("input"), (input) => [input.value, input]));
-  for (const agent of candidates) {
-    const input = existing.get(agent.id);
-    if (input) {
-      input.nextElementSibling.textContent = agent.name;
-      existing.delete(agent.id);
-    } else {
-      options.insertAdjacentHTML("beforeend", delegateCheckbox(agent, false));
-    }
-  }
-  for (const input of existing.values()) input.closest("label").remove();
-  options.querySelector(".empty-delegates").hidden = candidates.length > 0;
-}
 async function refreshToolChoices() {
   if (!catalogDirty || refreshingCatalog || loading || !$("#definition")) return;
   const active = revision;
@@ -2167,8 +2173,6 @@ function body() {
       readonlyToolGroups(a) +
       "<h2>" + t("skills") + "</h2><p>" +
       esc(skillReleases.filter(r => a.skill_ids?.includes(r.id)).map(r => r.name + " v" + r.version).join(", ") || t("noSkills")) +
-      "</p><h2>" + t("subagents") + "</h2><p>" +
-      esc(agents.filter((sub) => a.delegate_ids?.includes(sub.id)).map((sub) => sub.name).join(", ") || t("noSubagents")) +
       "</p><h2>" + t("watchdogMode") + "</h2><p>" +
       esc(t("watchdogMode_" + (a.watchdog_mode || "inherit"))) +
       '</p><a class="btn" id="start-agent" href="#start/' +
@@ -2200,12 +2204,7 @@ function body() {
       "</legend>" +
       toolChoices(a?.tools || [], a ? a.system_tools : null) +
       "</fieldset>" + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
-      '<fieldset id="delegate-choices"><legend>'  + t("subagents") +
-      '</legend><p class="field-hint">' + t("chooseSubagents") +
-      '</p><small class="empty-delegates"' + (agents.some((sub) => sub.id !== id) ? ' hidden' : '') + '>' +
-      t("noCandidates") + '</small>' +
-      agents.filter((sub) => sub.id !== id).map((sub) => delegateCheckbox(sub, a?.delegate_ids?.includes(sub.id))).join("") +
-      '</fieldset><button id="save-agent">' +
+      '<button id="save-agent">' +
       icon("check") + t("save") +
       "</button></form>"
     );
@@ -2218,11 +2217,10 @@ function body() {
       .filter(run => run.error).map(run => [run.run, run.error]));
     const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread");
     const isMultiAgent = activeThreadAgents(d).length >= 2;
-    const multiPending = isMultiAgent ? nonMcpPending.length >= 1 : (d.status === "waiting" && nonMcpPending.length > 1);
-    const activePendingQ = !multiPending && d.status === "waiting"
-      ? (nonMcpPending.find(q => q.question_id === d.question_id) || nonMcpPending[0] || null)
-      : null;
-    const question = !multiPending && activePendingQ && (d.question_options?.length || activePendingQ?.kind === "watchdog")
+    const activePendingQ = nonMcpPending.length === 1 ? nonMcpPending[0] : null;
+    const inlineReply = d.question_id && (!nonMcpPending.length ||
+      (activePendingQ && activePendingQ.question_id === d.question_id && !isMultiAgent));
+    const question = inlineReply && (d.question_options?.length || activePendingQ?.kind === "watchdog")
       ? d.messages.findLast((m) => m.role === "assistant" && m.kind !== "progress")
       : null;
     const headerAgentsHtml = isMultiAgent
@@ -2248,7 +2246,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + pendingQuestionsCards(d) + childAssignments(d.children) +
+      runProgress(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2298,7 +2296,7 @@ function body() {
       esc(inviteConfirmation()) + '</div>' +
       (d.assignment_closed && d.parent_thread_id
         ? '<a class="btn parent-continue" href="#thread/' + esc(d.parent_thread_id) + '">' + t("continueParent") + ' →</a>'
-        : compose(question ? "customReply" : "reply")) +
+        : compose(activePendingQ && !isMultiAgent ? "customReply" : "reply")) +
       "</div>"
     );
   }
@@ -2906,6 +2904,11 @@ root.addEventListener("change", async (e) => {
     reasoningEfforts.set(path(), e.target.value);
     return;
   }
+  const questionFiles = e.target.closest("[data-question-files]");
+  if (questionFiles && e.target.type === "file") {
+    await stageComposerFiles(questionFiles.dataset.questionFiles, e.target.files);
+    return;
+  }
   if (e.target.id === "composer-file-input") {
     await stageComposerFiles(path(), e.target.files);
     e.target.value = "";
@@ -2969,12 +2972,12 @@ root.addEventListener("click", async (e) => {
   }
   const removeAttach = e.target.closest("[data-attach-remove]");
   if (removeAttach) {
-    await removeComposerAttachment(path(), removeAttach.dataset.attachRemove);
+    await removeComposerAttachment(removeAttach.closest("[data-question-files]")?.dataset.questionFiles || path(), removeAttach.dataset.attachRemove);
     return;
   }
   const retryAttach = e.target.closest("[data-attach-retry]");
   if (retryAttach) {
-    await retryComposerAttachment(path(), retryAttach.dataset.attachRetry);
+    await retryComposerAttachment(retryAttach.closest("[data-question-files]")?.dataset.questionFiles || path(), retryAttach.dataset.attachRetry);
     return;
   }
   const renameBtn = e.target.closest("[data-rename-decision]");
@@ -3567,9 +3570,17 @@ async function answerPendingQuestion(form, choice) {
   const text = choice || form.elements.answer.value.trim();
   const key = pendingQuestionKey(detail.thread_id, qid);
   if (!text || pendingQuestionRepliesInFlight.has(key)) return;
+  const files = composerAttachments.get(key) || [];
+  if (files.some(f => f.status !== "ready" || !f.uploadId)) return;
+  const attachmentIds = files.map(f => f.uploadId);
   let submission = submissions.get(key);
-  if (!submission || submission.body.text !== text) {
-    submission = { body: { text, question_id: qid, request_id: crypto.randomUUID() } };
+  if (!submission || submission.body.text !== text ||
+      (submission.body.attachment_ids || []).join(",") !== attachmentIds.join(",")) {
+    submission = {
+      body: { text, question_id: qid, request_id: crypto.randomUUID(),
+        ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}) },
+      attachments: files.map(({ uploadId, name, size }) => ({ uploadId, name, size })),
+    };
     submissions.set(key, submission);
     saveSubmissions();
   }
@@ -3579,6 +3590,7 @@ async function answerPendingQuestion(form, choice) {
     await api("threads/" + encodeURIComponent(detail.thread_id) + "/messages", "POST", submission.body);
     if (!user || submissions.get(key) !== submission) return;
     submissions.delete(key);
+    composerAttachments.delete(key);
     drafts.delete(key);
     saveSubmissions();
     if (path() === p) await load();
@@ -3758,7 +3770,6 @@ root.addEventListener("submit", async (e) => {
     if (f.id === "definition") {
       const fd = new FormData(f);
       v.tools = fd.getAll("tools");
-      v.delegate_ids = fd.getAll("delegate_ids");
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
       const boundAgent = agents.find(a => a.id === id);
@@ -3779,10 +3790,10 @@ root.addEventListener("submit", async (e) => {
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         ...(supportsWatchdog || wdMode !== "inherit" ? { watchdog_mode: wdMode } : {}),
         ...(systemSelectionChanged(f) ? { visible_system_tools: fd.getAll("system_tools") } : {}),
-        tools: v.tools, skill_ids: v.skill_ids, delegate_ids: v.delegate_ids,
+        tools: v.tools, skill_ids: v.skill_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=system_tools], [name=tools], [name=delegate_ids]"))
+      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=system_tools], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -3860,7 +3871,7 @@ root.addEventListener("submit", async (e) => {
         prevTokKey !== JSON.stringify(validTokens) ||
         submission.body.reasoning_effort !== (turnEffort || undefined) ||
         prevAttKey !== readyAttachmentIds.join(",") ||
-        (choice && submission.body.question_id !== choice.dataset.question)
+        (replyQid && submission.body.question_id !== replyQid)
       ) {
         const body = { text, request_id: crypto.randomUUID() };
         if (replyQid) body.question_id = replyQid;
@@ -3960,7 +3971,6 @@ async function refreshShared() {
       const latest = await api("agents");
       if (user && n === revision && p === path()) {
         agents = latest;
-        refreshDelegateChoices(latest);
       }
       return;
     }

@@ -1003,3 +1003,73 @@ CREATE TABLE IF NOT EXISTS store (
 );
 
 CREATE INDEX IF NOT EXISTS idx_store_prefix ON store USING btree (prefix text_pattern_ops);
+
+-- The logical origin spans answers and safe retries. Only automatic segments
+-- share the budget. Never inherit either from a peer's parent_run.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS origin_run_id TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS budget_owner TEXT REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS peer_resume BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS cancel_checkpoint JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS active_seconds DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS active_since DOUBLE PRECISION;
+WITH RECURSIVE lineage AS (
+    SELECT id, task, id AS root FROM runs WHERE resumed_from_run IS NULL
+    UNION ALL
+    SELECT r.id, r.task, l.root FROM lineage l
+    JOIN runs r ON r.task = l.task AND r.resumed_from_run = l.id
+)
+UPDATE runs r SET origin_run_id = l.root, budget_owner = r.id
+FROM lineage l WHERE r.id = l.id AND r.origin_run_id IS NULL;
+UPDATE runs SET origin_run_id = id, budget_owner = id WHERE origin_run_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_run_origin ON runs(task, origin_run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_run_budget ON runs(budget_owner);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_resume ON runs(resumed_from_run) WHERE peer_resume;
+CREATE OR REPLACE FUNCTION set_run_origin() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.resumed_from_run IS NOT NULL THEN
+        SELECT origin_run_id, CASE WHEN NEW.peer_resume THEN budget_owner ELSE NEW.id END
+          INTO NEW.origin_run_id, NEW.budget_owner FROM runs
+          WHERE id = NEW.resumed_from_run AND task = NEW.task;
+    END IF;
+    NEW.origin_run_id := COALESCE(NEW.origin_run_id, NEW.id);
+    NEW.budget_owner := COALESCE(NEW.budget_owner, NEW.id);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS assign_run_origin ON runs;
+CREATE TRIGGER assign_run_origin BEFORE INSERT ON runs
+    FOR EACH ROW EXECUTE FUNCTION set_run_origin();
+
+CREATE TABLE IF NOT EXISTS peer_barriers (
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    checkpoint_ref JSONB NOT NULL,
+    answers JSONB NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','sealed','cancelled')),
+    successor TEXT UNIQUE REFERENCES runs(id)
+);
+ALTER TABLE peer_barriers ADD COLUMN IF NOT EXISTS call_order TEXT[] NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS idx_peer_open ON peer_barriers(task) WHERE status = 'open';
+CREATE TABLE IF NOT EXISTS peer_batches (
+    batch_id TEXT PRIMARY KEY,
+    caller TEXT NOT NULL REFERENCES peer_barriers(run) ON DELETE CASCADE,
+    interrupt_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    model_turn TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    error_code TEXT,
+    UNIQUE(caller, interrupt_id),
+    UNIQUE(caller, model_turn, call_id)
+);
+ALTER TABLE task_work_items ADD COLUMN IF NOT EXISTS peer_outcome JSONB;
+CREATE TABLE IF NOT EXISTS barrier_requests (
+    ws TEXT NOT NULL REFERENCES workspaces(id),
+    author TEXT NOT NULL REFERENCES users(id),
+    request_digest TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    caller TEXT NOT NULL REFERENCES peer_barriers(run) ON DELETE CASCADE,
+    question TEXT NOT NULL,
+    message_seq BIGINT REFERENCES messages(seq),
+    PRIMARY KEY(ws, author, request_digest),
+    UNIQUE(caller, question)
+);

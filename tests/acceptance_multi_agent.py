@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
+from peer_scenarios import PeerScenarios
 from pg_harness import temporary_test_schema, test_database_url
 
 from agentos.db import assert_test_database_dsn
@@ -46,6 +47,7 @@ def _free_port() -> int:
 class ControlPanelState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self.scenarios = None
         self.state: dict[str, Any] = {
             "stage_plan_mode": "parallel",  # "parallel" | "sequential" | "malformed" | "custom"
             "custom_stages": None,
@@ -462,18 +464,20 @@ class LiveTraceWsCollector:
                 pass
 
 
-def _complete_oauth_consent(client: httpx.Client, auth_url: str, who: str) -> None:
-    """Follow loopback `/authorize` link for `who` and submit `/api/mcp/callback`."""
+def _fixture_callback(auth_url: str, who: str) -> dict[str, str]:
+    """Prepare a loopback response so a test can defer delivery until after removal."""
+    assert urlsplit(auth_url).hostname == "127.0.0.1"
     page = httpx.get(auth_url, timeout=10.0)
     assert page.status_code == 200, page.text
     match = re.search(rf'href="([^"]+)">Authorize {re.escape(who)}<', page.text)
     assert match is not None, f"Authorize link for {who} not found in: {page.text}"
     callback_url = unescape(match.group(1))
     qs = parse_qs(urlsplit(callback_url).query)
-    cb_resp = client.post(
-        "/api/mcp/callback",
-        json={"state": qs["state"][0], "code": qs["code"][0]},
-    )
+    return {"state": qs["state"][0], "code": qs["code"][0]}
+
+
+def _complete_oauth_consent(client: httpx.Client, auth_url: str, who: str) -> None:
+    cb_resp = client.post("/api/mcp/callback", json=_fixture_callback(auth_url, who))
     assert cb_resp.status_code == 200, cb_resp.text
 
 
@@ -584,7 +588,9 @@ def _start_fixture_model_server(panel: ControlPanelState, port: int) -> Threadin
 
         def do_GET(self) -> None:
             if self.path == "/panel/state":
-                self._send_json(200, panel.get())
+                self._send_json(
+                    200, panel.get() | (panel.scenarios.live() if panel.scenarios else {})
+                )
                 return
             self._send_json(404, {"error": "not_found"})
 
@@ -592,7 +598,11 @@ def _start_fixture_model_server(panel: ControlPanelState, port: int) -> Threadin
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/panel/state":
-                self._send_json(200, panel.update(body))
+                if panel.scenarios and ("peer_case" in body or "peer_action" in body):
+                    outcome = panel.scenarios.control(body)
+                    self._send_json(422 if "error" in outcome else 200, outcome)
+                else:
+                    self._send_json(200, panel.update(body))
                 return
             if self.path.endswith("/chat/completions"):
                 started_at = time.time()
@@ -696,6 +706,14 @@ def _start_fixture_model_server(panel: ControlPanelState, port: int) -> Threadin
 
                 agent_key = _detect_agent_key(first_sys)
                 step = panel.pop_agent_step(agent_key)
+                if (
+                    step
+                    and step.get("hold")
+                    and panel.scenarios
+                    and not panel.scenarios.gate.wait(180)
+                ):
+                    self._send_json(503, {"error": "fixture_gate_timeout"})
+                    return
                 delay = float(
                     (step or {}).get("delay_seconds")
                     or (cfg.get("agent_delays") or {}).get(agent_key)
@@ -783,6 +801,26 @@ def _start_fixture_model_server(panel: ControlPanelState, port: int) -> Threadin
                         "agent_key": agent_key,
                         "model": model_name,
                         "msg_count": len(msgs),
+                        "marker_counts": {
+                            marker: full_text.count(marker)
+                            for marker in (
+                                "PUBLIC-01",
+                                "SEC-41",
+                                "PERF-82",
+                                "BODY-01",
+                                "PUBLIC-06",
+                                "BODY-06",
+                                "LATE-99",
+                                "PROGRESS-19",
+                                "PRIVATE-77", "FIRST-32", "PUBLIC-15", "BODY-15", "SKIPPED-15",
+                                "LATER-64", "NEW-75", "CITY-BODY", "Shanghai",
+                                "plan01.txt", "review06.txt", "origin15.txt", "skipped15.txt",
+                            )
+                        },
+                        "offered_tools": [t["function"]["name"] for t in body.get("tools", [])],
+                        "tool_call_ids": [
+                            m.get("tool_call_id") for m in msgs if m.get("role") == "tool"
+                        ],
                         "tool_names": [tc["function"]["name"] for tc in (tool_calls or [])],
                         "tool_results": tool_results,
                         "started_at": started_at,
@@ -1068,20 +1106,35 @@ def run_acceptance(serve: bool = False) -> None:
                     cwd=str(ROOT),
                 )
                 procs.append(api_proc)
-                for _w_idx in range(1, 4):
-                    procs.append(
-                        subprocess.Popen(
-                            [sys.executable, "-m", "agentos.main", "worker"],
-                            env=env,
-                            cwd=str(ROOT),
-                        )
+
+                (Path(tmpdir) / "fault").write_text("released")
+
+                def launch_worker():
+                    command = (
+                        [sys.executable, str(ROOT / "tests/peer_scenarios.py"), tmpdir, "worker"]
+                        if serve
+                        else [sys.executable, "-m", "agentos.main", "worker"]
                     )
+                    return subprocess.Popen(
+                        command,
+                        env=env,
+                        cwd=str(ROOT),
+                    )
+
+                for _w_idx in range(1, 4):
+                    procs.append(launch_worker())
                 base_url = f"http://127.0.0.1:{api_port}"
                 _wait_ready(mcp_base + "/.well-known/oauth-protected-resource")
                 _wait_ready(mat_mcp_base + "/.well-known/oauth-protected-resource")
                 _wait_ready(base_url + "/api/session")
                 seeded = _seed_workspace_via_api(base_url, model_base, mat_mcp_base)
 
+                if serve:
+                    os.environ["AGENTOS_CHANNEL_MAP"] = str(cmap)
+                panel.scenarios = PeerScenarios(
+                    scoped_dsn, seeded, procs, panel, launch_worker, tmpdir,
+                    base_url=base_url, callback=_fixture_callback,
+                )
                 if serve:
                     print(
                         json.dumps(
@@ -1169,6 +1222,85 @@ def run_acceptance(serve: bool = False) -> None:
                             f"Expected overlapping parallel Worker intervals, got {sec_c} vs {perf_c}"
                         )
                         evidence["parallel_overlap_seconds"] = round(overlap, 3)
+
+                        # PW-01. Observe actual inputs and tool messages on separate Worker leases.
+                        for mode in ("sequential", "parallel"):
+                            trial = (
+                                client.post(
+                                    "/api/tasks",
+                                    json={
+                                        "agent_id": seeded["architect"],
+                                        "text": "Ready",
+                                        "request_id": "peer-setup-" + mode,
+                                    },
+                                )
+                                .raise_for_status()
+                                .json()["thread_id"]
+                            )
+                            _poll_thread_until(
+                                client, trial, lambda d: d.get("status") == "completed"
+                            )
+                            for key in ("security", "perf"):
+                                client.post(
+                                    f"/api/threads/{trial}/agents", json={"agent_id": seeded[key]}
+                                ).raise_for_status()
+                            panel.update(
+                                {
+                                    "reset_calls": True,
+                                    "agent_delays": {},
+                                    "agent_scripts": {
+                                        "architect": [
+                                            {
+                                                "tool_calls": [
+                                                    {
+                                                        "id": "consult-1",
+                                                        "name": "mention_agent",
+                                                        "arguments": {
+                                                            "handles": [
+                                                                "security-reviewer",
+                                                                "perf-reviewer",
+                                                            ],
+                                                            "prompt": "Review",
+                                                            "mode": mode,
+                                                            "wait": True,
+                                                        },
+                                                    }
+                                                ]
+                                            },
+                                            {"content": "Revised plan"},
+                                        ],
+                                        "security": [{"delay_seconds": 1, "content": "SEC-41"}],
+                                        "perf": [{"content": "PERF-82"}],
+                                    },
+                                }
+                            )
+                            client.post(
+                                f"/api/threads/{trial}/messages",
+                                json={
+                                    "text": "@architect Review PUBLIC-01",
+                                    "request_id": "peer-" + mode,
+                                },
+                            ).raise_for_status()
+                            detail = _poll_thread_until(
+                                client, trial, lambda d: d.get("status") == "completed"
+                            )
+                            calls = [c for c in panel.get()["calls"] if c.get("kind") == "agent"]
+                            reviewers = [c for c in calls if c["agent_key"] == "perf"]
+                            assert len(reviewers) == 1, (mode, [c["agent_key"] for c in calls])
+                            assert bool(reviewers[0]["marker_counts"]["SEC-41"]) == (
+                                mode == "sequential"
+                            )
+                            last = [c for c in calls if c["agent_key"] == "architect"][-1]
+                            assert last["tool_call_ids"].count("consult-1") == 1, last[
+                                "tool_call_ids"
+                            ]
+                            result = next(v for v in last["tool_results"] if "SEC-41" in v)
+                            assert result.index("SEC-41") < result.index("PERF-82")
+                            assert (
+                                sum(r["state"] == "continued" for r in detail["execution_log"]) == 1
+                            )
+                            evidence["peer_wait_" + mode] = "ordered, exactly once"
+                            panel.update({"agent_scripts": {}})
 
                         # 2. Verify /shared/ file write -> ask_user pause/resume -> mention_agent handoff
                         #    -> real read_file tool read-back + personal OAuth audit_repo_policy + record_perf_marker
@@ -1553,12 +1685,98 @@ def run_acceptance(serve: bool = False) -> None:
                             "ws_perf_frames": len(perf_deltas),
                         }
 
+                        # PW-03 runs last, since draining changes this launcher's worker count.
+                        scenario = panel.scenarios.control({"peer_case": "PW-03"})
+                        assert scenario["active_workers"] == len(scenario["heartbeats"]) == 1
+                        trial = scenario["thread"]
+                        endpoint = f"/api/threads/{trial}/messages"
+                        client.post(
+                            endpoint,
+                            json={
+                                "text": "@architect Review, then @zero-tool-critic summarize.",
+                                "request_id": "solo-consult",
+                            },
+                        ).raise_for_status()
+                        paused = _poll_thread_until(
+                            client, trial, lambda d: bool(d.get("pending_questions"))
+                        )
+                        assert any(
+                            r["state"] == "awaiting_children" for r in paused["execution_log"]
+                        )
+                        with httpx.Client(
+                            base_url=base_url, headers={"X-Workspace-Request": "1"}
+                        ) as bob:
+                            bob.post(
+                                "/api/login", json={"username": "bob", "password": "bob-pass"}
+                            ).raise_for_status()
+                            separate = (
+                                bob.post(
+                                    "/api/tasks",
+                                    json={
+                                        "text": "Reply OK",
+                                        "agent_id": seeded["architect"],
+                                        "request_id": "solo-bob",
+                                    },
+                                )
+                                .raise_for_status()
+                                .json()
+                            )
+                            _poll_thread_until(
+                                bob, separate["thread_id"], lambda d: d["status"] == "completed"
+                            )
+                        db = panel.scenarios.db
+                        owner = panel.scenarios.owner
+                        arch = next(a for a in db.agents(owner) if a["id"] == seeded["architect"])
+                        db.save_agent(
+                            owner,
+                            {
+                                "name": arch["name"],
+                                "instructions": arch["instructions"],
+                                "tools": [],
+                                "model_connection": seeded["text_connection"],
+                            },
+                            arch["id"],
+                        )
+                        time.sleep(16)
+                        client.post(
+                            endpoint,
+                            json={
+                                "text": "Shanghai",
+                                "request_id": "solo-answer",
+                                "question_id": paused["pending_questions"][0]["question_id"],
+                            },
+                        ).raise_for_status()
+                        _poll_thread_until(client, trial, lambda d: d["status"] == "completed")
+                        calls = panel.get()["calls"]
+                        assert [c["agent_key"] for c in calls if c.get("kind") == "agent"][
+                            -1
+                        ] == "critic"
+                        segments = panel.scenarios.live()["segments"]
+                        (resumed,) = [s for s in segments if s["peer_resume"]]
+                        assert resumed["model"] == "fixture-mm" and resumed["requests"] == 1
+                        client.post(
+                            endpoint,
+                            json={
+                                "text": "@architect Identify the plan.",
+                                "request_id": "solo-post-switch",
+                            },
+                        ).raise_for_status()
+                        _poll_thread_until(client, trial, lambda d: d["status"] == "completed")
+                        assert panel.get()["calls"][-1]["model"] == "fixture-text"
+                        evidence["one_worker"] = (
+                            "outer stage, independent task, budget and model switch passed"
+                        )
+
                         print(
                             "3-Worker multi-Agent acceptance passed:\n"
                             + json.dumps(evidence, indent=2),
                             flush=True,
                         )
             finally:
+                if panel.scenarios:
+                    panel.scenarios.gate.set()
+                    panel.scenarios.fault.write_text("released")
+                    panel.scenarios.db.close()
                 for p in procs:
                     p.terminate()
                 for p in procs:

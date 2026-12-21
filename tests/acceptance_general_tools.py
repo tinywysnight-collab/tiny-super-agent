@@ -279,7 +279,6 @@ class GeneralToolsHarness:
                     "system_tools": list(SYSTEM_TOOL_NAMES),
                     "tools": [],
                     "skill_ids": [skill_rel_id],
-                    "delegate_ids": [spec["id"]],
                 },
             )
         else:
@@ -293,6 +292,10 @@ class GeneralToolsHarness:
             f"seed-priv-{case_id}-{secrets.token_hex(4)}",
             agent=res_ag["id"],
         )
+
+        from legacy_delegation import historical_task
+
+        historical_task(self.store, priv, res_ag, [spec])
 
         # Seed a pre-upgrade legacy Agent version (`system_tools IS NULL`) in legacy_store
         with self.legacy_store.connection(True) as ldb:

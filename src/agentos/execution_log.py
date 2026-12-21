@@ -42,11 +42,37 @@ def record(
         )
 
 
+def peer_links(db: TxConn, task: str) -> dict[str, Data]:
+    """Safe task-scoped references for both execution logs and authorized traces."""
+    links: dict[str, Data] = {}
+    for row in db.execute(
+        """SELECT b.run, b.successor, p.batch_id, p.call_id, p.model_turn, p.mode,
+                  p.error_code, COALESCE(jsonb_agg(jsonb_build_object(
+                      'item_id', w.id, 'agent_id', w.assignee_agent, 'run_id', w.run_id,
+                      'status', w.status, 'message_seq', w.peer_outcome->'message_seq',
+                      'error_code', w.peer_outcome->'error_code'
+                  ) ORDER BY w.ordinal) FILTER (WHERE w.id IS NOT NULL), '[]') AS items
+           FROM peer_barriers b JOIN peer_batches p ON p.caller = b.run
+           LEFT JOIN task_work_items w ON w.task = b.task AND w.batch_id = p.batch_id
+           WHERE b.task = %s GROUP BY b.run, b.successor, p.batch_id
+           ORDER BY b.run, array_position(b.call_order, p.call_id), p.call_id""",
+        (task,),
+    ):
+        call = dict(row)
+        caller = call.pop("run")
+        link = links.setdefault(caller, {"peer_calls": []})
+        link["continuation"] = call.pop("successor")
+        link["peer_calls"].append(call)
+    return links
+
+
 def execution_log(db: TxConn, task: str) -> list[Data]:
+    links = peer_links(db, task)
     runs: list[Data] = []
     for run in db.execute(
         """WITH attr AS (
                SELECT r.id, r.seq, r.state, r.mode, r.requests_logged, r.trace_id,
+                      r.origin_run_id, r.resumed_from_run, r.peer_resume,
                       CASE
                           WHEN r.agent_id IS NOT NULL THEN r.agent_id
                           WHEN r.mode NOT IN ('stage_plan', 'channel_ingest')
@@ -64,7 +90,7 @@ def execution_log(db: TxConn, task: str) -> list[Data]:
                WHERE r.task = %s
            )
            SELECT attr.id, attr.state, attr.mode, attr.requests_logged, attr.trace_id,
-                  attr.eff_agent_id,
+                  attr.origin_run_id, attr.resumed_from_run, attr.peer_resume, attr.eff_agent_id,
                   a.display_name AS agent_name,
                   ta.handle AS agent_handle
            FROM attr
@@ -114,6 +140,10 @@ def execution_log(db: TxConn, task: str) -> list[Data]:
         runs.append(
             {
                 "run": run["id"],
+                "origin_run_id": run["origin_run_id"],
+                "resumed_from_run": run["resumed_from_run"],
+                "peer_resume": run["peer_resume"],
+                **links.get(run["id"], {}),
                 "trace_id": str(run["trace_id"] or run_trace_id(str(run["id"]))),
                 "state": run["state"],
                 "mode": run_mode,

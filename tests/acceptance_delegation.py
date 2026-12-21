@@ -14,12 +14,15 @@ import httpx
 import uvicorn
 from cryptography.fernet import Fernet
 from fastapi import Request
+from legacy_delegation import historical_task
 from mcp_fixture import app, ledger
 from playwright.sync_api import expect, sync_playwright
 from test_deep_worker import instruction
 
+from agentos.store import Settings, Store
 
-def verify(base: str, password: str, restart_worker) -> None:
+
+def verify(base: str, password: str, restart_worker, store, start_worker) -> None:
     """Compatibility entry point for live single-thread SubAgent delegation verification."""
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=os.getenv("AGENTOS_BROWSER", "chrome"))
@@ -31,14 +34,13 @@ def verify(base: str, password: str, restart_worker) -> None:
         expect(page.locator("#logout")).to_be_attached()
         api = page.request
 
-        def create(name: str, instructions: str, tools=(), delegates=()) -> str:
+        def create(name: str, instructions: str, tools=()) -> str:
             page.goto(base + "/#new")
             page.locator("[name=name]").fill(name)
             page.locator("[name=instructions]").fill(instructions)
             for item in tools:
                 page.locator(f'input[name=tools][value="{item}"]').check()
-            for child in delegates:
-                page.locator(f'input[name=delegate_ids][value="{child}"]').check()
+            expect(page.locator("input[name=delegate_ids]")).to_have_count(0)
             page.locator("#save-agent").click()
             expect(page.locator("#start-agent")).to_be_visible()
             return page.url.split("#agent/")[1]
@@ -54,20 +56,19 @@ def verify(base: str, password: str, restart_worker) -> None:
         leader = create(
             "Project Assistant",
             "Delegate venue confirmation and event checklist to your configured workspace specialists.",
-            delegates=[venue, notes],
         )
         definitions = api.get(base + "/api/agents").json()
-        assert set(next(a["delegate_ids"] for a in definitions if a["id"] == leader)) == {
-            venue,
-            notes,
-        }
-        page.goto(base + "/#router")
-        page.locator("#composer").fill(
-            "@Project Assistant Prepare tomorrow's demo: confirm the venue city (ask me if missing) "
-            "and draft the checklist."
+        assert all("delegate_ids" not in a for a in definitions)
+        by_id = {a["id"]: a for a in definitions}
+        task = store.enqueue(
+            {"ws": "workspace", "id": "owner"},
+            "Prepare tomorrow's demo: confirm the venue city (ask me if missing) and draft the checklist.",
+            "legacy-plan",
+            agent=leader,
         )
-        page.locator("#send").click()
-        page.locator(".timeline .task-card").last.click()
+        historical_task(store, task, by_id[leader], [by_id[venue], by_id[notes]])
+        start_worker()
+        page.goto(base + "/#thread/" + task["thread_id"])
         expect(page.locator("[data-thread-status]")).to_be_attached()
         thread_id = page.url.split("#thread/")[1]
         endpoint = base + "/api/threads/" + thread_id
@@ -240,7 +241,6 @@ def main() -> None:
 
         ledger.clear()
         api_proc = launch("serve", "--port", str(port))
-        worker_a = launch("worker")
         client = stack.enter_context(
             httpx.Client(base_url=base, headers={"X-Workspace-Request": "1"})
         )
@@ -312,7 +312,6 @@ def main() -> None:
                     "name": "Release Lead",
                     "instructions": "Coordinate PR and release target.",
                     "tools": [],
-                    "delegate_ids": [pr_sub["id"], rel_sub["id"]],
                 },
             )
             .raise_for_status()
@@ -329,7 +328,7 @@ def main() -> None:
         page.locator("[name=password]").fill("acceptance-only")
         page.locator("#login-submit").click()
 
-        thread = (
+        task = (
             client.post(
                 "/api/tasks",
                 json={
@@ -339,8 +338,14 @@ def main() -> None:
                 },
             )
             .raise_for_status()
-            .json()["thread_id"]
+            .json()
         )
+        thread = task["thread_id"]
+        fixture = Store(Settings(pg_dsn, password="acceptance-only"))
+        stack.callback(fixture.close)
+        historical_task(fixture, task, leader, [pr_sub, rel_sub])
+        fixture.initialize()
+        worker_a = launch("worker")
         page.goto(base + "/#thread/" + thread)
         expect(page.locator("[data-thread-status]")).to_have_attribute(
             "data-thread-status", "waiting", timeout=30000

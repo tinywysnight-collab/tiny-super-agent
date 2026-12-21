@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_definition
 
 from agentos.api import create_app
 from agentos.channels import load_channel_map
@@ -675,9 +676,9 @@ repositories:
                 "tools": [],
                 "model": "",
                 "model_connection": conn_id,
-                "delegate_ids": [spec["id"]],
             },
         )
+        historical_definition(store, reviewer_a, [spec])
         reviewer_b = store.save_agent(
             owner,
             {
@@ -833,14 +834,15 @@ repositories:
         assert store.tasks(outsider) == []
         assert {t["channel_item_number"] for t in store.tasks(gb2)} == {17, 19, 20}
 
-        # Verify PR #20 run has full model_connection and delegate model bindings!
+        # Verify PR #20 run retains its model without inheriting historical specialists.
         run20 = store.claim()
         assert run20 is not None and run20["task"] == gb1_tasks[20]["id"]
         assert run20["mode"] == "channel" and run20["author"] == gb1["id"]
         assert run20["model"] == "channel-gpt-5"
         with store.connection() as db:
             sub_b = binding(db, run20["id"], f"sub:{spec['id']}")
-            assert sub_b["model"] == "channel-gpt-5"
+            assert not sub_b
+            assert store.delegate_candidates(run20) == []
         store.finish(run20, "completed", "Checked PR #20.")
         assert store.claim() is None
 
@@ -3941,3 +3943,79 @@ async def test_github_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         assert len(store.thread(owner, old_issue["thread_id"])["messages"]) == 2
         with store.connection() as db:
             assert _val(db.execute("SELECT count(*) FROM runs").fetchone()) == 4
+
+
+@pytest.mark.parametrize("phase", ["parked", "queued", "settling"])
+def test_revoked_channel_peer_chain_never_resumes(tmp_path, monkeypatch, phase):
+    mapping = tmp_path / "channel-map.yaml"
+    mapping.write_text(
+        "users:\n  gb1: gh-gb1\n  gb2: gh-gb2\nrepositories:\n  demo/billing:\n    developers: [gb1, gb2]\n"
+    )
+    monkeypatch.setenv("AGENTOS_CHANNEL_MAP", str(mapping))
+    store = _make_store(tmp_path, monkeypatch)
+    store.add_member("gb1", "gb1-pass")
+    store.add_member("gb2", "gb2-pass")
+    deferred = store.login("gb2", "gb2-pass", None)[1]
+    user = store.login("gb1", "gb1-pass", None)[1]
+    peer = store.save_agent(
+        {"ws": "workspace", "id": "owner"},
+        {"name": "Reviewer", "instructions": "Review", "model": "", "tools": []},
+    )
+    task = store.enqueue(user, "Review PR", uid(), agent="general")
+    store.invite_thread_agent(user, task["thread_id"], peer["id"])
+    with store.connection(True) as db:
+        # The initiator is a mapped member. The thread owner retains access.
+        db.execute("UPDATE tasks SET owner='owner' WHERE id=%s", (task["id"],))
+        db.execute(
+            """INSERT INTO channel_threads(ws,provider,repo,item_number,item_kind,task,created)
+               VALUES ('workspace','github','demo/billing',17,'pr',%s,%s)""",
+            (task["id"], time.time()),
+        )
+    caller = store.claim()
+    ref = {"lease": caller["lease"], "checkpoint_id": uid()}
+    store.finish(
+        caller,
+        "awaiting_children",
+        "",
+        checkpoint_ref=ref,
+        cancel_checkpoint={**ref, "checkpoint_id": uid()},
+        peer_calls=[
+            {
+                "call_id": "audit",
+                "interrupt_id": uid(),
+                "mode": "parallel",
+                "model_turn": "model-turn",
+                "agent_ids": [peer["id"]],
+                "prompt": "Review",
+            }
+        ],
+    )
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO channel_events(ws,provider,repo,event_key,deferred_task,
+                   deferred_author,deferred_prompt,created) VALUES ('workspace','github','demo/billing',
+                   'bob-18',%s,%s,'Review callback PR 18',%s)""",
+            (task["id"], deferred["id"], time.time()),
+        )
+        assert store.promote_next_deferred_channel_event(db, task["id"]) == 0
+    if phase != "parked":
+        reviewer = store.claim()
+        assert reviewer["agent_id"] == peer["id"]
+        if phase == "queued":
+            store.finish(reviewer, "completed", "Approved")
+    mapping.write_text(
+        "users:\n  gb1: gh-gb1\n  gb2: gh-gb2\nrepositories:\n  demo/billing:\n    developers: [gb2]\n"
+    )
+    if phase == "settling":
+        store.finish(reviewer, "completed", "Approved")
+    promoted = store.claim()
+    assert promoted and promoted["mode"] == "channel"
+    assert promoted["author"] == deferred["id"] and promoted["input"] == "Review callback PR 18"
+    store.finish(promoted, "completed", "Authorized review")
+    assert not store.claim() and not store.claim()
+    with store.connection() as db:
+        assert store.task_is_idle(db, task["id"])
+        barrier = db.execute("SELECT * FROM peer_barriers WHERE run=%s", (caller["id"],)).fetchone()
+        assert barrier["status"] == "cancelled"
+        if phase != "queued":
+            assert barrier["successor"] is None

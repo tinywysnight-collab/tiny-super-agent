@@ -168,7 +168,9 @@ def clone_checkpoint_branch(store: Store, run: Row) -> str:
     return dst_tid
 
 
-def _peer_update_message(item: Mapping[str, Any]) -> HumanMessage:
+def _peer_update_message(
+    item: Mapping[str, Any], root: str = "/attachments", read_ok: bool = False
+) -> HumanMessage:
     role = str(item.get("role") or "assistant")
     text = str(item.get("text") or "")
     seq = item.get("seq")
@@ -178,6 +180,9 @@ def _peer_update_message(item: Mapping[str, Any]) -> HumanMessage:
         handle = item.get("speaker_handle")
         prefix = f"[Agent {name} (@{handle})]: " if handle else f"[Agent {name}]: "
         return HumanMessage(content=prefix + text, id=msg_id)
+    text += format_attachment_manifest(
+        item.get("attachments", ()), attachments_root=root, read_file_enabled=read_ok
+    )
     uname = str(item.get("speaker_username") or item.get("speaker_user") or "member")
     return HumanMessage(content=f"[Member {uname}]: {text}", id=msg_id)
 
@@ -267,7 +272,14 @@ def graph_input(
         }
     resume_map = run.get("resume_payload")
     if isinstance(resume_map, Mapping) and resume_map:
-        return Command(resume=dict(resume_map))
+        resolved = dict(resume_map)
+        for iid, value in resume_map.items():
+            if isinstance(value, dict) and "member_answer" in value:
+                read_ok = (interrupt_read_file_by_id or {}).get(iid, main_read_file)
+                resolved[iid] = value["member_answer"] + format_attachment_manifest(
+                    value["files"], attachments_root=attachments_root, read_file_enabled=read_ok
+                )
+        return Command(resume=resolved)
     inputs = run["engine_inputs"]
     if run["interrupt_id"]:
         pending_by_qid = {
@@ -315,7 +327,8 @@ def graph_input(
         )
         return Command(resume={target_iid: str(answer["text"]) + manifest})
     peer_msgs: list[BaseMessage] = [
-        _peer_update_message(u) for u in run.get("peer_updates", ())
+        _peer_update_message(u, attachments_root, main_read_file)
+        for u in run.get("peer_updates", ())
     ]
     input_msgs: list[BaseMessage] = []
     for item in inputs:
@@ -800,7 +813,11 @@ def _build_scope_extra_system_tools(
                 )
             )
         if "search_history" in chosen:
-            built.append(build_search_history_tool(store=store, run=run))
+            built.append(
+                build_search_history_tool(
+                    store=store, run=run, read_file_enabled="read_file" in chosen
+                )
+            )
         if "send_update" in chosen:
             built.append(
                 build_send_update_tool(
@@ -811,7 +828,7 @@ def _build_scope_extra_system_tools(
             )
         if "rename_thread" in chosen:
             built.append(build_rename_thread_tool(store=store, run=run))
-        if mention_agent_enabled and staged_handoffs is not None:
+        if (mention_agent_enabled or run.get("peer_calls")) and staged_handoffs is not None:
             built.append(
                 build_mention_agent_tool(
                     store=store,
@@ -1048,7 +1065,9 @@ async def execute_graph(
             try:
                 result: object
                 if name in remote:
-                    if run.get("declined_mcp_server") == remote[name]["server"]:
+                    if run.get("declined_mcp_server") == remote[name]["server"] or remote[name][
+                        "server"
+                    ] in run.get("declined_mcp_servers", ()):
                         return {"status": "declined"}
                     async def call_mcp() -> object:
                         params = inspect.signature(mcp.invoke).parameters
@@ -1328,7 +1347,8 @@ async def execute_graph(
                     f"Thread-shared files live under `{shared_root}/`. "
                     + (
                         f"Use `mention_agent` (remaining hops: {max(0, max_hops - hop_index)}/{max_hops}) "
-                        "to hand off or request peer follow-up; writing `@handle` in plain reply prose "
+                        "with wait=true to get peer results before continuing, or omit wait to hand off "
+                        "on success. Writing `@handle` in plain reply prose "
                         "does not trigger another Agent."
                         if mention_agent_enabled
                         else "Writing `@handle` in plain reply prose does not trigger another Agent."
@@ -1352,8 +1372,11 @@ async def execute_graph(
                 return ref_out
 
             peer_supplements = (
-                tuple(_peer_update_message(u) for u in run.get("peer_updates", ()))
-                if (run["interrupt_id"] or run.get("resume_payload"))
+                tuple(
+                    _peer_update_message(u, attachments_root, main_read_ok)
+                    for u in run.get("peer_updates", ())
+                )
+                if (run["interrupt_id"] or run.get("resume_payload")) and not run.get("peer_resume")
                 else ()
             )
             supplements = peer_supplements + tuple(
@@ -1673,6 +1696,7 @@ async def execute_graph(
                 system_tools=main_system_tools,
                 system_tools_raw=main_sys_raw_seq,
                 extra_system_tools=main_extra_sys,
+                replay_only=frozenset() if mention_agent_enabled else frozenset({"mention_agent"}),
                 gp_extra_system_tools=gp_extra_sys,
                 attachments_root=attachments_root,
                 generated_root=generated_root,
@@ -1766,6 +1790,56 @@ async def execute_graph(
                 ),
             }
             pending = result.get("__interrupt__", ())
+            cancel_ref = None
+            if pending and (
+                run.get("trigger_kind") == "agent_handoff"
+                or any(
+                    isinstance(it.value, dict) and it.value.get("kind") == "peer_wait"
+                    for it in pending
+                )
+            ):
+                from langgraph.checkpoint.base import empty_checkpoint
+
+                # Materialize completed parallel siblings but schedule no graph nodes.
+                snapshot = await graph.aget_state(config)
+                clean = empty_checkpoint()
+                values = dict(snapshot.values)
+                history = list(values.get("messages", ()))
+                last_ai = next((m for m in reversed(history) if isinstance(m, AIMessage)), None)
+                if last_ai:
+                    finished = {
+                        m.tool_call_id
+                        for m in history[history.index(last_ai) + 1 :]
+                        if isinstance(m, ToolMessage)
+                    }
+                    for call in last_ai.tool_calls:
+                        if call["id"] not in finished:
+                            history.append(
+                                ToolMessage(
+                                    content="Cancelled",
+                                    tool_call_id=str(call["id"]),
+                                    name=call["name"],
+                                )
+                            )
+                values["messages"] = history
+                clean["channel_values"] = values
+                clean["channel_versions"] = {
+                    key: saver.get_next_version(None, None) for key in values
+                }
+                cancellation_lease = uid()
+                cancellation_tid = f"{run['thread_id']}:{run['agent_id']}:{cancellation_lease}"
+                await saver.aput(
+                    {"configurable": {"thread_id": cancellation_tid, "checkpoint_ns": ""}},
+                    clean,
+                    {"source": "update", "step": 0, "parents": {}},
+                    clean["channel_versions"],
+                )
+                cancel_ref = {
+                    **ref,
+                    "lease": cancellation_lease,
+                    "branch_thread_id": cancellation_tid,
+                    "checkpoint_id": clean["id"],
+                }
             input_seq = None
             delivered = {item.id for item in result["messages"]}
             delivered_seqs: set[int] = {
@@ -1788,8 +1862,21 @@ async def execute_graph(
                 if q.get("interrupt_id") and q.get("question_id")
             }
             questions: list[Row] = []
+            peer_calls: list[Row] = []
             for item in pending:
                 val = item.value
+                if isinstance(val, dict) and val.get("kind") == "peer_wait":
+                    # Preserve model order even if parallel sibling receipts finish out of order.
+                    order = next(
+                        (
+                            [str(c["id"]) for c in msg.tool_calls]
+                            for msg in reversed(result["messages"])
+                            if isinstance(msg, AIMessage) and msg.id == val.get("model_turn")
+                        ),
+                        [],
+                    )
+                    peer_calls.append({**val, "interrupt_id": item.id, "call_order": order})
+                    continue
                 q_text = val["text"] if isinstance(val, dict) else str(val)
                 q_opts = val.get("options") if isinstance(val, dict) else None
                 q_srv = val.get("mcp_server") if isinstance(val, dict) else None
@@ -1814,9 +1901,11 @@ async def execute_graph(
                 questions.append(q_entry)
 
             rubric_summary: Row | None = None
-            if questions:
+            if peer_calls and not questions:
+                state, text, options, interrupt_id = "awaiting_children", "", None, None
+            elif questions:
                 first = questions[0]
-                state = "waiting"
+                state = "awaiting_children" if peer_calls else "waiting"
                 text = str(first["text"])
                 options = first["options"] or None
                 interrupt_id = str(first["interrupt_id"])
@@ -1866,7 +1955,9 @@ async def execute_graph(
             if telemetry.watchdog is not None
             else None,
             delivered_input_seqs=delivered_seqs,
-            suppress_message=suppress_msg,
+            suppress_message=suppress_msg or bool(peer_calls and not questions),
+            peer_calls=peer_calls,
+            cancel_checkpoint=cancel_ref,
             staged_handoffs=staged_handoffs if state == "completed" else None,
         )
     except Exception as exc:

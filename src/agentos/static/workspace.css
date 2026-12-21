@@ -1272,6 +1272,9 @@ td a:hover {
   .inspector:has(.panel-group[open] ~ .panel-group[open]) > .panel-group[open] {
     flex: 1 1 0;
   }
+  #conversation-panels:has(.panel-group[open] ~ .panel-group[open]) > #conversation-tree[open] {
+    min-height: 7rem;
+  }
   .inspector summary {
     position: sticky;
     top: 0;
@@ -1567,9 +1570,12 @@ td a:hover {
   }
 }
 
-#delegate-choices .field-hint {
-  margin: 0 0 12px;
-  font-size: .875rem;
+.pending-question-reply .composer-attach-area {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
 }
 .delegated-tasks {
   padding: 14px 18px;

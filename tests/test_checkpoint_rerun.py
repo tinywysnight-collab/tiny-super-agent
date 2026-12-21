@@ -1,10 +1,12 @@
 """In-place checkpoint rerun (`POST /api/tasks/{task}/rerun`) and write-ambiguity protection tests."""
 
 import json
+import time
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from test_deep_worker import instruction, reply
 from test_workspace import login
 
@@ -134,10 +136,10 @@ async def test_rerun_resumes_failed_parallel_subagent_without_rerunning_complete
             "instructions": "Coordinate alpha and beta.",
             "model": "",
             "tools": [],
-            "delegate_ids": [sub_a["id"], sub_b["id"]],
         },
     )
     task = store.enqueue(owner, "Run alpha and beta", "sub-rr", agent=parent["id"])
+    historical_task(store, task, parent, [sub_a, sub_b])
 
     tool_counts = {"weather": 0, "github_readme": 0}
 
@@ -214,9 +216,7 @@ async def test_rerun_blocks_uncertain_writes_and_enforces_membership(pg_dsn):
         raise httpx.ReadTimeout("write timed out in flight")
 
     seq = iter([instruction("weather", {"city": "Shanghai"}, "w-1")])
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: reply(next(seq)))
-    ) as http:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: reply(next(seq)))) as http:
         assert await Worker(store, ChatModel(http), timeout_write).once()
 
     detail = store.thread(owner, task["thread_id"])
@@ -290,3 +290,137 @@ async def test_rerun_blocks_uncertain_writes_and_enforces_membership(pg_dsn):
             json={"text": "Continue normal chat", "request_id": "normal-after-retired"},
         )
         assert follow_up.status_code == 200
+
+
+@pytest.mark.parametrize(("seconds", "calls"), [(7, 6), (4, 2)])
+def test_peer_budget_survives_takeover_without_debiting_idle_time(pg_dsn, seconds, calls):
+    from agentos.deep_model import RunBudget
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    store.enqueue(owner, "Consult", "budget", agent="general")
+    first = store.claim()
+    with store.connection(True) as db:
+        db.execute(
+            """UPDATE runs SET state='continued', lease=NULL, lease_until=NULL, active_seconds=%s,
+               sleep_seconds_reserved=10, active_since=NULL WHERE id=%s""",
+            (seconds, first["id"]),
+        )
+        db.execute(
+            """INSERT INTO runs(id,task,ws,author,request_id,input,state,resumed_from_run,
+               peer_resume,agent_id,version,first_started_at,active_seconds,human_turn_epoch,resume_payload)
+               SELECT 'automatic',task,ws,author,'next','','queued',id,TRUE,agent_id,version,1,3,human_turn_epoch,'{}'
+               FROM runs WHERE id=%s""",
+            (first["id"],),
+        )
+        db.execute(
+            "INSERT INTO run_model_requests VALUES (%s,'a',%s),('automatic','a',%s)",
+            (first["id"], calls * 2 // 3, calls - calls * 2 // 3),
+        )
+        db.execute(
+            """INSERT INTO model_calls(id, run, model, input, output)
+                      VALUES ('a',%s,'fixture',100,5), ('b','automatic','fixture',50,3)""",
+            (first["id"],),
+        )
+    resumed = store.claim()
+    assert resumed["budget_owner"] == first["id"]
+    for _ in range(2):
+        budget = RunBudget.from_run(resumed, store)
+        assert budget.calls_reserved == calls
+        assert budget.input_tokens_settled == budget.input_tokens_reserved == 150
+        assert seconds + 2.95 <= time.monotonic() - budget.started_at <= seconds + 4
+        assert store.get_sleep_seconds_reserved(resumed["id"]) == 10
+        assert store.renew(resumed)
+        with store.connection(True) as db:
+            db.execute("UPDATE runs SET lease_until=1, active_since=1 WHERE id='automatic'")
+        expired = resumed
+        resumed = store.claim()
+        assert not store.renew(expired)
+
+
+def test_peer_park_transaction_and_takeover(pg_dsn, monkeypatch):
+    from agentos import peer_waits
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    user = {"id": "owner", "ws": "workspace", "username": "owner"}
+    parent = store.enqueue(user, "Review", "pw-07", agent="general")
+    reviewer = store.save_agent(user, {"name": "Reviewer", "instructions": "Review", "tools": []})
+    store.invite_thread_agent(user, parent["thread_id"], reviewer["id"])
+    first = store.claim()
+
+    def suspend(run):
+        store.finish(
+            run,
+            "awaiting_children",
+            "",
+            checkpoint_ref={"lease": run["lease"], "checkpoint_id": "checkpoint"},
+            cancel_checkpoint={"lease": "cancel", "checkpoint_id": "clean"},
+            peer_calls=[
+                {
+                    "call_id": "consult",
+                    "interrupt_id": "wait",
+                    "model_turn": "turn",
+                    "mode": "parallel",
+                    "prompt": "Review",
+                    "agent_ids": [reviewer["id"]],
+                }
+            ],
+        )
+
+    park = peer_waits.park
+
+    def crash(*args):
+        park(*args)
+        raise RuntimeError("before park commit")
+
+    with monkeypatch.context() as m:
+        m.setattr(peer_waits, "park", crash)
+        with pytest.raises(RuntimeError, match="before park commit"):
+            suspend(first)
+    with store.connection(True) as db:
+        for table in ("peer_barriers", "peer_batches", "tool_calls", "task_work_items"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+        db.execute("UPDATE runs SET lease_until=1 WHERE id=%s", (first["id"],))
+    retry = store.claim()
+    assert retry["lease"] != first["lease"]
+    suspend(retry)
+    store.close()
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    suspend(first)
+    peer = store.claim()
+    assert peer["agent_id"] == reviewer["id"] and not store.claim()
+    store.finish(peer, "completed", "SEC-41")
+    original = store.claim()
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET lease_until=1 WHERE id=%s", (original["id"],))
+    replacement = store.claim()
+    assert replacement["id"] == original["id"] and replacement["lease"] != original["lease"]
+    assert replacement["resume_payload"]["wait"]["results"][0]["answer"] == "SEC-41"
+    store.finish(original, "completed", "STALE")
+    store.finish(replacement, "completed", "Summary")
+    assert not store.claim()
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) AS n FROM peer_batches").fetchone()["n"] == 1
+        assert db.execute("SELECT count(*) AS n FROM runs WHERE peer_resume").fetchone()["n"] == 1
+        assert not db.execute("SELECT 1 FROM messages WHERE text='STALE'").fetchone()
+
+
+def test_peer_panel_only_accepts_known_faults_and_blocks_target_claims():
+    from peer_scenarios import PeerScenarios, block_claim
+
+    scenario = PeerScenarios.__new__(PeerScenarios)
+    scenario.task = None
+    assert scenario._control({"peer_case": "PW-07", "fault": "typo"}) == {
+        "error": "unsupported_fault"
+    }
+    first = {"peer_resume": False, "trigger_kind": "agent_handoff", "mode": "agent"}
+    resumed = {**first, "peer_resume": True}
+    assert block_claim("only_target", first)
+    assert not block_claim("only_target", resumed)
+    assert block_claim("before_continuation", resumed)
+    assert not block_claim("before_continuation", first)
+    assert not block_claim("before_continuation", {**resumed, "mode": "rerun"})
+    assert not block_claim("released", resumed)

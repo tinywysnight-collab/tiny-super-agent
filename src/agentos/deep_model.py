@@ -124,73 +124,44 @@ class RunBudget:
         started_at = time.monotonic()
         if store is not None and run.get("id"):
             with store.connection() as db:
+                owner = run.get("budget_owner") or run["id"]
+                # Compare the three request counters per physical segment.
+                # A settled debit supersedes its estimate, even after takeover.
                 row = db.execute(
-                    """SELECT COUNT(*) AS call_cnt,
-                              COALESCE(
-                                  SUM(
-                                      COALESCE(
-                                          c.input::bigint,
-                                          (
-                                              SELECT (e.data->>'estimated_input')::bigint
-                                              FROM run_events e
-                                              WHERE e.run = c.run
-                                                AND e.kind = 'model_request'
-                                                AND e.data->>'request_id' = c.id
-                                              LIMIT 1
-                                          ),
-                                          0
-                                      )
-                                  ),
-                                  0
-                              ) AS tok_sum
-                       FROM model_calls c WHERE c.run = %s""",
-                    (run["id"],),
+                    """WITH segments AS (
+                           SELECT id, active_seconds FROM runs WHERE budget_owner = %s
+                       ), requests AS (
+                           SELECT DISTINCT ON (e.run, e.data->>'request_id') e.run,
+                                  e.data->>'request_id' AS req,
+                                  (e.data->>'estimated_input')::bigint AS estimate
+                           FROM run_events e JOIN segments s ON s.id = e.run
+                           WHERE e.kind = 'model_request' AND e.data->>'request_id' IS NOT NULL
+                           ORDER BY e.run, e.data->>'request_id', e.seq
+                       ), totals AS (
+                           SELECT s.id, s.active_seconds, GREATEST(
+                                (SELECT SUM(count) FROM run_model_requests WHERE run = s.id),
+                                (SELECT COUNT(*) FROM run_events WHERE run = s.id AND kind = 'model_request'),
+                                (SELECT COUNT(*) FROM model_calls WHERE run = s.id)
+                           ) AS calls FROM segments s
+                       )
+                       SELECT SUM(calls) AS calls, SUM(active_seconds) AS elapsed,
+                              (SELECT SUM(COALESCE(c.input, r.estimate, 0))
+                               FROM model_calls c JOIN segments s ON s.id = c.run
+                               LEFT JOIN requests r ON c.run = r.run AND c.id = r.req) AS settled,
+                              (SELECT SUM(r.estimate) FROM requests r
+                               WHERE NOT EXISTS (
+                                   SELECT 1 FROM model_calls c WHERE c.run = r.run AND c.id = r.req
+                               ) AND NOT EXISTS (
+                                   SELECT 1 FROM run_events f WHERE f.run = r.run
+                                     AND f.kind = 'model_attempt_failed' AND f.data->>'request_id' = r.req
+                               )) AS pending
+                       FROM totals""",
+                    (owner,),
                 ).fetchone()
-                if row is not None:
-                    used_calls, used_tokens = int(row["call_cnt"]), int(row["tok_sum"])
-                req_row = db.execute(
-                    """SELECT GREATEST(
-                           COALESCE((SELECT SUM(count) FROM run_model_requests WHERE run = %s), 0),
-                           (SELECT COUNT(*) FROM run_events WHERE run = %s AND kind = 'model_request')
-                       ) AS req_cnt""",
-                    (run["id"], run["id"]),
-                ).fetchone()
-                if req_row is not None:
-                    used_calls = max(used_calls, int(req_row["req_cnt"]))
-                unaccounted = db.execute(
-                    """SELECT COALESCE(SUM(COALESCE((e.data->>'estimated_input')::bigint, 0)), 0) AS est_sum
-                       FROM run_events e
-                       WHERE e.run = %s
-                         AND e.kind = 'model_request'
-                         AND e.data->>'request_id' IS NOT NULL
-                         AND NOT EXISTS (
-                             SELECT 1 FROM model_calls c
-                             WHERE c.run = e.run AND c.id = e.data->>'request_id'
-                         )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM run_events f
-                             WHERE f.run = e.run
-                               AND f.kind = 'model_attempt_failed'
-                               AND f.data->>'request_id' = e.data->>'request_id'
-                         )""",
-                    (run["id"],),
-                ).fetchone()
-                if unaccounted is not None:
-                    used_tokens += int(unaccounted["est_sum"])
-                first_ts = run.get("first_started_at")
-                if first_ts is None:
-                    first_started = db.execute(
-                        """SELECT COALESCE(
-                               (SELECT first_started_at FROM runs WHERE id = %s),
-                               (SELECT MIN(created) FROM run_events WHERE run = %s AND kind = 'started')
-                           ) AS first_ts""",
-                        (run["id"], run["id"]),
-                    ).fetchone()
-                    if first_started is not None:
-                        first_ts = first_started["first_ts"]
-                if first_ts is not None:
-                    elapsed = max(0.0, time.time() - float(first_ts))
-                    started_at -= elapsed
+                if row:
+                    used_calls = int(row["calls"] or 0)
+                    used_tokens = int(row["settled"] or 0) + int(row["pending"] or 0)
+                    started_at -= float(row["elapsed"] or 0)
         return cls(
             max_input_tokens=int(run.get("max_input_tokens") or DEFAULT_MAX_INPUT_TOKENS),
             max_model_calls=int(run.get("max_model_calls") or DEFAULT_MAX_MODEL_CALLS),
