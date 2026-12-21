@@ -311,7 +311,6 @@ def run_watchdog_harness(
                         *large_mcp_ids,
                     ],
                     "skill_ids": [main_skill["id"]],
-                    "delegate_ids": [qa_spec["id"], qa_poll_spec["id"], qa_oauth_sib["id"]],
                     "fallback_model_connection": fb_conn["id"],
                     "watchdog_mode": "inherit",
                 },
@@ -326,7 +325,6 @@ def run_watchdog_harness(
                     "name": "QA Observer Parent",
                     "instructions": "Coordinate specialists in observe mode.",
                     "tools": ["read_repo_file"],
-                    "delegate_ids": [qa_spec["id"]],
                     "watchdog_mode": "observe",
                 },
             )
@@ -431,6 +429,16 @@ def run_watchdog_harness(
             .raise_for_status()
             .json()
         )
+
+        # Recreate old definition rows without granting new tasks specialist access.
+        from legacy_delegation import historical_definition
+
+        legacy_store = Store(Settings(scoped_dsn, "owner", owner_pw))
+        try:
+            historical_definition(legacy_store, qa_rev, [qa_spec, qa_poll_spec, qa_oauth_sib])
+            historical_definition(legacy_store, qa_obs_parent, [qa_spec])
+        finally:
+            legacy_store.close()
 
         accounts = {"owner": owner_pw, "alice": alice_pw, "bob": bob_pw, "eve": eve_pw}
         agents = {

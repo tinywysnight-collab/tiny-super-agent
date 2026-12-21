@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 
+from . import peer_waits
 from .db import (
     PARTITIONED_TABLES,
     Database,
@@ -119,13 +120,7 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                                 FROM version_skills vs
                                 WHERE vs.agent = v.agent AND vs.version = v.version),
                                '[]'::jsonb
-                           ) AS skill_ids,
-                           COALESCE(
-                               (SELECT jsonb_agg(d.delegate ORDER BY d.delegate)
-                                FROM version_delegates d
-                                WHERE d.agent = v.agent AND d.version = v.version),
-                               '[]'::jsonb
-                           ) AS delegate_ids
+                           ) AS skill_ids
                     FROM agents a
                     JOIN versions v ON v.agent = a.id
                     LEFT JOIN version_reasoning_policy p ON p.agent = v.agent AND p.version = v.version
@@ -229,6 +224,7 @@ def _table_exists_in_current_schema(db: TxConn, table_name: str) -> bool:
 def _load_message_attachments_map(
     db: TxConn,
     task_id: str,
+    message_seqs: list[int] | None = None,
 ) -> dict[int, list[dict[str, Any]]]:
     if not _table_exists_in_current_schema(db, "thread_files"):
         return {}
@@ -241,8 +237,9 @@ def _load_message_attachments_map(
            WHERE tf.task = %s
              AND tf.role = 'upload'
              AND tf.message_seq IS NOT NULL
+             AND (%s::bigint[] IS NULL OR tf.message_seq = ANY(%s::bigint[]))
            ORDER BY tf.message_seq, tf.created, tf.id""",
-        (task_id,),
+        (task_id, message_seqs, message_seqs),
     ).fetchall()
     by_seq_raw: dict[int, tuple[list[str], dict[str, dict[str, Any]]]] = {}
     for row in rows:
@@ -291,12 +288,12 @@ def model_history(
     att_by_seq = _load_message_attachments_map(db, task)
     rows = db.execute(
         """WITH scoped AS (
-               SELECT r.id, r.state, r.included_in_run,
+               SELECT r.id, r.state, r.included_in_run, r.origin_run_id,
                       COALESCE(r.agent_id, t.agent_id) AS eff_agent_id,
                       MAX(CASE WHEN r.state != 'included' THEN r.seq END) OVER (ORDER BY r.seq) AS turn
                FROM runs r
                JOIN tasks t ON t.id = r.task
-               WHERE r.task = %s AND r.seq <= %s AND r.state != 'cancelled'
+               WHERE r.task = %s AND r.seq <= %s
            )
            SELECT r.turn AS run_seq, m.seq AS item_seq,
                   CASE WHEN m.role = 'user' THEN 0 ELSE 2 END AS phase,
@@ -307,7 +304,7 @@ def model_history(
                   a.display_name AS speaker_agent_name,
                   ta.handle AS speaker_agent_handle,
                   m.speaker_user,
-                  u.username AS speaker_username
+                  u.username AS speaker_username, NULL::bigint AS tool_turn, NULL::integer AS position
            FROM messages m
            JOIN scoped r ON m.run = r.id
            LEFT JOIN agents a ON a.id = m.speaker_agent
@@ -333,7 +330,8 @@ def model_history(
                          OR (%s::text IS NOT NULL AND m.run = %s)
                          OR (
                              (%s::bigint IS NULL OR m.seq <= %s)
-                             AND r.state IN ('completed', 'failed', 'waiting', 'included')
+                             AND (r.state IN ('completed','failed','waiting','included','awaiting_children','continued')
+                                  OR (r.state='cancelled' AND m.consumed_by_run IS NOT NULL))
                          )
                      )
                  )
@@ -341,14 +339,19 @@ def model_history(
            UNION ALL
            SELECT r.turn, c.seq, 1, 'tool', NULL::text, c.result,
                   c.name, c.args, c.call_id, c.model_turn,
-                  NULL::text, NULL::text, NULL::text, NULL::text, NULL::text
+                  NULL::text, NULL::text, NULL::text, NULL::text, NULL::text,
+                  MIN(c.seq) OVER (
+                      PARTITION BY r.origin_run_id, COALESCE(c.model_turn, c.seq::text)
+                  ), array_position(b.call_order, c.call_id)
            FROM tool_calls c
            JOIN scoped r ON c.run = r.id
-           WHERE c.status != 'superseded'
-             AND NOT c.framework
+           LEFT JOIN peer_barriers b ON b.run = r.id
+           WHERE c.status != 'superseded' AND r.state != 'cancelled'
+             AND (NOT c.framework OR
+                  (b.status = 'sealed' AND c.name = 'mention_agent' AND c.status != 'waiting'))
              AND %s::text IS NOT NULL
              AND r.eff_agent_id = %s
-           ORDER BY run_seq, phase, item_seq""",
+           ORDER BY run_seq, phase, tool_turn, position, item_seq""",
         (
             task,
             through_run,
@@ -499,6 +502,9 @@ class Store:
             "tool_effects",
             "task_agents",
             "task_work_items",
+            "peer_barriers",
+            "barrier_requests",
+            "peer_batches",
             "store",
         )
         required_columns = (
@@ -533,6 +539,14 @@ class Store:
             ("runs", "work_item_id"),
             ("runs", "snapshot_msg_seq"),
             ("runs", "target_agents"),
+            ("runs", "origin_run_id"),
+            ("runs", "budget_owner"),
+            ("runs", "peer_resume"),
+            ("runs", "cancel_checkpoint"),
+            ("runs", "active_seconds"),
+            ("runs", "active_since"),
+            ("task_work_items", "peer_outcome"),
+            ("peer_barriers", "call_order"),
             ("messages", "kind"),
             ("messages", "consumed_by_run"),
             ("messages", "speaker_agent"),
@@ -577,9 +591,9 @@ class Store:
                        FROM information_schema.columns
                        WHERE table_schema = current_schema()
                          AND table_name IN (
-                             'versions', 'tasks', 'runs', 'messages',
+                             'versions', 'tasks', 'runs', 'messages', 'task_work_items',
                              'thread_checkpoints', 'task_delegate_versions',
-                             'pending_routes', 'mcp_waits',
+                             'pending_routes', 'mcp_waits', 'peer_barriers',
                              'model_connection_revisions', 'mcp_servers',
                              'model_cooldowns', 'channel_threads',
                              'version_reasoning_policy', 'worker_heartbeats'
@@ -1015,11 +1029,15 @@ class Store:
                 db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
             ):
                 raise Problem(404, "not_found")
+            from .execution_log import peer_links
+
+            links = peer_links(db, task["id"])
             run_rows = db.execute(
                 """WITH attributed AS (
                        SELECT r.id, r.seq, r.mode, r.state, r.attempts, r.lease, r.committed_lease,
                               r.trace_id, r.queued_at, r.first_started_at, r.error_code,
                               r.watchdog_summary, r.stage_index, r.trigger_kind, r.hop_index,
+                              r.origin_run_id, r.resumed_from_run, r.peer_resume,
                               CASE
                                   WHEN r.agent_id IS NOT NULL THEN r.agent_id
                                   WHEN r.mode NOT IN ('stage_plan', 'channel_ingest')
@@ -1170,6 +1188,10 @@ class Store:
             runs_out.append(
                 {
                     "run_id": r_id,
+                    "origin_run_id": rr["origin_run_id"],
+                    "resumed_from_run": rr["resumed_from_run"],
+                    "peer_resume": rr["peer_resume"],
+                    **links.get(r_id, {}),
                     "seq": int(rr["seq"]),
                     "mode": str(rr["mode"]),
                     "state": str(rr["state"]),
@@ -1190,9 +1212,7 @@ class Store:
                     "first_started_at": float(rr["first_started_at"])
                     if rr["first_started_at"] is not None
                     else None,
-                    "error_code": str(rr["error_code"])
-                    if rr["error_code"] is not None
-                    else None,
+                    "error_code": str(rr["error_code"]) if rr["error_code"] is not None else None,
                     "watchdog_summary": redact_value(dict(rr["watchdog_summary"]))
                     if isinstance(rr["watchdog_summary"], dict)
                     else None,
@@ -1211,37 +1231,6 @@ class Store:
             "status": str(task["status"]),
             "runs": runs_out,
         }
-
-    @staticmethod
-    def _pin_task_delegates(
-        db: TxConn, task_id: str, ws: str, agent_id: str, version: int
-    ) -> None:
-        from .deep_graph import specialist_subagent_names
-
-        db.execute(
-            "DELETE FROM task_delegate_versions WHERE task = %s AND parent_agent = %s",
-            (task_id, agent_id),
-        )
-        rows = [
-            dict(r)
-            for r in db.execute(
-                """SELECT a.id, a.display_name AS name,
-                          (SELECT MAX(v.version) FROM versions v WHERE v.agent = d.delegate) AS version
-                   FROM version_delegates d
-                   JOIN agents a ON a.id = d.delegate
-                   WHERE d.agent = %s AND d.version = %s AND a.ws = %s
-                   ORDER BY a.id""",
-                (agent_id, version, ws),
-            ).fetchall()
-        ]
-        names = specialist_subagent_names(rows)
-        if rows:
-            db.executemany(
-                """INSERT INTO task_delegate_versions (
-                       task, parent_agent, delegate, version, subagent_name
-                   ) VALUES (%s, %s, %s, %s, %s)""",
-                [(task_id, agent_id, r["id"], r["version"], names[str(r["id"])]) for r in rows],
-            )
 
     def _enroll_task_agent(
         self,
@@ -1294,7 +1283,6 @@ class Store:
                ) VALUES (%s, %s, %s, %s, %s, TRUE, %s, %s)""",
             (task_id, agent_id, version, handle, role_in_task, added_by, ts),
         )
-        self._pin_task_delegates(db, task_id, ws, agent_id, version)
         return {
             "task": task_id,
             "agent_id": agent_id,
@@ -1473,6 +1461,8 @@ class Store:
                 "UPDATE task_agents SET active = FALSE WHERE task = %s AND agent_id = %s",
                 (task["id"], agent_id),
             )
+            peer_waits.invalidate(self, db, task["id"], "agent_not_in_thread", agent=agent_id)
+            self._recompute_task_status(db, task["id"])
             latest_run = db.execute(
                 "SELECT id FROM runs WHERE task = %s ORDER BY seq DESC LIMIT 1",
                 (task["id"],),
@@ -1510,9 +1500,11 @@ class Store:
         delegates = db.execute(
             """SELECT d.delegate
                FROM version_delegates d
+               JOIN task_delegate_versions tdv
+                   ON tdv.task = %s AND tdv.parent_agent = d.agent AND tdv.delegate = d.delegate
                WHERE d.agent = %s AND d.version = %s
                ORDER BY d.delegate""",
-            (agent_id, version),
+            (task_id, agent_id, version),
         ).fetchall()
         sub_snaps: dict[str, dict[str, Any]] = {}
         for row in delegates:
@@ -1550,7 +1542,16 @@ class Store:
         subs = snapshot.get("delegates")
         if isinstance(subs, Mapping):
             for sub_id, sub_s in sorted(subs.items()):
-                if isinstance(sub_s, Mapping):
+                if (
+                    isinstance(sub_s, Mapping)
+                    and db.execute(
+                        """SELECT 1 FROM task_delegate_versions tdv
+                       JOIN runs r ON r.task = tdv.task
+                       JOIN version_delegates d ON d.agent=tdv.parent_agent AND d.delegate=tdv.delegate
+                       WHERE r.id=%s AND tdv.parent_agent=%s AND d.version=%s AND tdv.delegate=%s""",
+                        (run_id, agent_id, version, sub_id),
+                    ).fetchone()
+                ):
                     bind(
                         db,
                         run_id,
@@ -1559,8 +1560,7 @@ class Store:
                         agent=str(sub_id),
                     )
 
-    @staticmethod
-    def _preempt_autonomous_handoffs(db: TxConn, task_id: str) -> int:
+    def _preempt_autonomous_handoffs(self, db: TxConn, task_id: str) -> int:
         row = db.execute(
             """UPDATE tasks
                SET human_turn_epoch = COALESCE(human_turn_epoch, 0) + 1
@@ -1570,6 +1570,7 @@ class Store:
         ).fetchone()
         assert row is not None
         new_epoch = int(row["human_turn_epoch"])
+        peer_waits.invalidate(self, db, task_id, "preempted_by_user")
         db.execute(
             """UPDATE task_work_items
                SET status = 'cancelled',
@@ -1651,7 +1652,7 @@ class Store:
                                          (SELECT MAX(wr.seq) FROM runs wr
                                           WHERE wr.task = tc.task
                                             AND wr.agent_id = tc.agent_id
-                                            AND wr.state = 'waiting'),
+                                            AND wr.state IN ('waiting','awaiting_children')),
                                          0
                                      )
                                )
@@ -1708,7 +1709,7 @@ class Store:
                            (SELECT MAX(wr.seq) FROM runs wr
                             WHERE wr.task = tc.task
                               AND wr.agent_id = tc.agent_id
-                              AND wr.state = 'waiting'),
+                              AND wr.state IN ('waiting','awaiting_children')),
                            0
                        )
                  )
@@ -1745,7 +1746,7 @@ class Store:
                      WHERE later.task = r.task
                        AND COALESCE(later.agent_id, '') = COALESCE(r.agent_id, '')
                        AND later.seq > r.seq
-                       AND later.state NOT IN ('cancelled', 'included')
+                       AND later.state NOT IN ('cancelled', 'included', 'continued')
                        AND (later.state != 'queued' OR later.question_id IS NOT NULL OR later.resume_payload IS NOT NULL)
                  )
                ORDER BY r.seq DESC LIMIT 1""",
@@ -1766,7 +1767,7 @@ class Store:
                    SELECT DISTINCT ON (COALESCE(r.agent_id, '__router__'))
                           r.id, r.agent_id, r.mode, r.state
                    FROM runs r
-                   WHERE r.task = %s AND r.state NOT IN ('cancelled', 'included')
+                   WHERE r.task = %s AND r.state NOT IN ('cancelled', 'included', 'continued')
                    ORDER BY COALESCE(r.agent_id, '__router__'), r.seq DESC
                ) latest_per_actor
                WHERE state = 'failed'
@@ -2042,11 +2043,6 @@ class Store:
         result = item | {
             "system_tools": norm_sys,
             "tools": norm_ext,
-            "delegate_ids": (
-                json.loads(item["delegate_ids"])
-                if isinstance(item["delegate_ids"], str)
-                else list(item["delegate_ids"])
-            ),
             "skill_ids": (
                 json.loads(item["skill_ids"])
                 if isinstance(item["skill_ids"], str)
@@ -2108,12 +2104,9 @@ class Store:
                JOIN version_delegates d ON d.agent = %s AND d.version = %s
                JOIN agents a ON a.id = d.delegate AND a.ws = t.ws
                JOIN users u ON u.id = %s AND u.ws = t.ws
-               LEFT JOIN task_delegate_versions tdv
+               JOIN task_delegate_versions tdv
                    ON tdv.task = t.id AND tdv.parent_agent = %s AND tdv.delegate = a.id
-               JOIN versions v ON v.agent = a.id AND v.version = COALESCE(
-                   tdv.version,
-                   (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = a.id)
-               )
+               JOIN versions v ON v.agent = a.id AND v.version = tdv.version
                LEFT JOIN version_reasoning_policy p ON p.agent = v.agent AND p.version = v.version
                WHERE t.id = %s
                ORDER BY a.id""",
@@ -2163,13 +2156,9 @@ class Store:
             t = one(db, "SELECT agent_id, version FROM tasks WHERE id = %s", (task_id,))
             agent_id, version = str(t["agent_id"]), int(t["version"])
         delegates = db.execute(
-            """SELECT d.delegate,
-                      COALESCE(
-                          tdv.version,
-                          (SELECT MAX(v.version) FROM versions v WHERE v.agent = d.delegate)
-                      ) AS version
+            """SELECT d.delegate
                FROM version_delegates d
-               LEFT JOIN task_delegate_versions tdv
+               JOIN task_delegate_versions tdv
                    ON tdv.task = %s AND tdv.parent_agent = %s AND tdv.delegate = d.delegate
                WHERE d.agent = %s AND d.version = %s
                ORDER BY d.delegate""",
@@ -2208,7 +2197,7 @@ class Store:
                                (SELECT MAX(wr.seq) FROM runs wr
                                 WHERE wr.task = tc.task
                                   AND wr.agent_id = tc.agent_id
-                                  AND wr.state = 'waiting'),
+                                  AND wr.state IN ('waiting','awaiting_children')),
                                0
                            )
                      )""",
@@ -2234,7 +2223,7 @@ class Store:
                                (SELECT MAX(wr.seq) FROM runs wr
                                 WHERE wr.task = tc.task
                                   AND wr.agent_id = tc.agent_id
-                                  AND wr.state = 'waiting'),
+                                  AND wr.state IN ('waiting','awaiting_children')),
                                0
                            )
                      )
@@ -2427,15 +2416,10 @@ class Store:
                 else prior_limits[key]
                 for key in ("max_input_tokens", "max_model_calls", "max_run_seconds")
             }
-            previous = list(current["delegate_ids"]) if current else []
-            delegates = sorted(set(data.get("delegate_ids", previous)))
-            if delegates:
-                eligible = {
-                    str(r["id"])
-                    for r in db.execute("SELECT id FROM agents WHERE ws = %s", (user["ws"],))
-                }
-                if agent_id in delegates or not set(delegates).issubset(eligible):
-                    raise Problem(422, "invalid_delegate")
+            if "delegate_ids" in data:
+                if data["delegate_ids"] != []:
+                    raise Problem(422, "specialist_configuration_removed")
+                data = {k: v for k, v in data.items() if k != "delegate_ids"}
             previous_skills = list(current["skill_ids"]) if current else []
             skills = sorted(set(data.get("skill_ids", previous_skills)))
             if skills:
@@ -2561,7 +2545,6 @@ class Store:
                 "reasoning_effort": reasoning_effort,
                 "watchdog_mode": watchdog_mode,
                 "harness_limits": limits,
-                "delegate_ids": delegates,
                 "skill_ids": skills,
                 "system_tools": norm_sys,
                 "tools": chosen_ext_tools,
@@ -2585,7 +2568,6 @@ class Store:
                     and set(current_norm_sys) == set(norm_sys)
                     and set(current_norm_ext) == set(chosen_ext_tools)
                     and set(previous_skills) == set(skills)
-                    and set(previous) == set(delegates)
                 ):
                     if data["name"] != current["name"]:
                         agent_catalog_changed(db, user["ws"])
@@ -2647,11 +2629,6 @@ class Store:
                 db.executemany(
                     "INSERT INTO version_skills (agent, version, release) VALUES (%s, %s, %s)",
                     [(agent_id, version, release) for release in sorted(skills)],
-                )
-            if delegates:
-                db.executemany(
-                    "INSERT INTO version_delegates (agent, version, delegate) VALUES (%s, %s, %s)",
-                    [(agent_id, version, target) for target in sorted(delegates)],
                 )
         return {**data, "id": agent_id, "version": version}
 
@@ -2876,7 +2853,7 @@ class Store:
     def get_sleep_seconds_reserved(self, run_id: str) -> int:
         with self.connection() as db:
             row = db.execute(
-                "SELECT sleep_seconds_reserved FROM runs WHERE id = %s",
+                "SELECT sleep_seconds_reserved FROM runs WHERE id = (SELECT budget_owner FROM runs WHERE id = %s)",
                 (run_id,),
             ).fetchone()
             return int(row["sleep_seconds_reserved"] or 0) if row is not None else 0
@@ -2925,6 +2902,12 @@ class Store:
                 "hashtext('agentos_request_id'), hashtext(%s || ':' || %s || ':' || %s))",
                 (str(user["ws"]), str(user["id"]), request_id),
             )
+            fingerprint = peer_waits.fingerprint(
+                ["rename", thread, question_id, decision, reasoning_effort]
+            )
+            receipt = peer_waits.replay(self, db, user, request_id, fingerprint)
+            if receipt is not None:
+                return receipt
             old = db.execute(
                 """SELECT t.*, r.mode AS run_mode, r.input AS run_decision,
                           r.question_id AS run_question_id,
@@ -3065,6 +3048,19 @@ class Store:
                 ),
             )
 
+            accepted = peer_waits.answer(
+                self,
+                db,
+                user,
+                task,
+                target_agent_id,
+                question_id,
+                request_id,
+                fingerprint,
+                decisions=resume_map,
+            )
+            if accepted is not None:
+                return accepted
             paused_run = db.execute(
                 """SELECT id, snapshot_msg_seq, work_item_id, batch_id, stage_index,
                           initiating_user, trigger_kind, triggered_by_agent, parent_run,
@@ -3221,6 +3217,23 @@ class Store:
                 "hashtext('agentos_request_id'), hashtext(%s || ':' || %s || ':' || %s))",
                 (str(user["ws"]), str(user["id"]), request_id),
             )
+            fingerprint = peer_waits.fingerprint(
+                [
+                    "reply",
+                    thread,
+                    question,
+                    text,
+                    reasoning_effort,
+                    att_ids,
+                    list(mention_tokens or ()),
+                    consent,
+                    agent,
+                    req_agent_ids,
+                ]
+            )
+            receipt = peer_waits.replay(self, db, user, request_id, fingerprint)
+            if receipt is not None:
+                return receipt
             old = db.execute(
                 """SELECT t.*, r.input, r.mode AS run_mode, r.reasoning_effort AS run_reasoning_effort,
                           r.rubric AS run_rubric, r.has_rubric AS has_run_rubric,
@@ -3319,12 +3332,15 @@ class Store:
                     result.pop(extra, None)
                 return result
 
-            if len(att_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
-                raise Problem(422, "too_many_attachments")
-            if len(set(att_ids)) != len(att_ids):
-                raise Problem(422, "duplicate_attachment_id")
+            def validate_uploads() -> list[str]:
+                if len(att_ids) > MAX_ATTACHMENTS_PER_MESSAGE:
+                    raise Problem(422, "too_many_attachments")
+                if len(set(att_ids)) != len(att_ids):
+                    raise Problem(422, "duplicate_attachment_id")
+                return media_policy.staged_media(db, user, att_ids)
 
-            kinds = media_policy.staged_media(db, user, att_ids)
+            # An exact retry was resolved above. Check a new answer's slot before its files.
+            kinds = [] if thread and question else validate_uploads()
             mode = "resumed" if thread else "explicit"
             options: list[Row] = []
             route_scope: str = "task_assign"
@@ -3413,6 +3429,23 @@ class Store:
                     )
                     if matched_pq is not None and matched_pq.get("kind") == "rename_thread":
                         raise Problem(409, "rename_confirmation_required")
+                    kinds = validate_uploads()
+                    if matched_pq and matched_pq.get("agent_id"):
+                        accepted = peer_waits.answer(
+                            self,
+                            db,
+                            user,
+                            task,
+                            str(matched_pq["agent_id"]),
+                            question,
+                            request_id,
+                            fingerprint,
+                            text=text,
+                            attachments=att_ids,
+                            consent=consent,
+                        )
+                        if accepted is not None:
+                            return accepted
                     asking_agent_id = (
                         str(matched_pq["agent_id"])
                         if matched_pq is not None and matched_pq.get("agent_id")
@@ -4104,14 +4137,6 @@ class Store:
             (int(msg_row["seq"]), run_id),
         )
         self._recompute_task_status(db, task_id)
-        has_pinned = db.execute(
-            "SELECT 1 FROM task_delegate_versions WHERE task = %s AND parent_agent = %s LIMIT 1",
-            (task_id, task["agent_id"]),
-        ).fetchone()
-        if has_pinned is None:
-            self._pin_task_delegates(
-                db, task_id, ws, str(task["agent_id"]), int(task["version"])
-            )
         setting = resolve(db, ws, self.cfg.default_model, str(task["agent_id"]))
         bind(
             db,
@@ -4336,6 +4361,12 @@ class Store:
                                      AND busy.state IN ('running', 'awaiting_children')
                                )
                                AND (
+                                   (r.peer_resume AND r.human_turn_epoch = t.human_turn_epoch
+                                    AND (wi.id IS NULL OR (wi.run_id=r.id AND wi.status='queued')))
+                                   OR (NOT r.peer_resume AND NOT EXISTS (
+                                      SELECT 1 FROM runs pc WHERE pc.task=r.task AND pc.agent_id=r.agent_id
+                                        AND pc.state='queued' AND pc.peer_resume
+                                   ) AND (
                                    (
                                        (
                                            EXISTS (
@@ -4352,7 +4383,7 @@ class Store:
                                                            (SELECT MAX(wr.seq) FROM runs wr
                                                             WHERE wr.task = tc.task
                                                               AND wr.agent_id = tc.agent_id
-                                                              AND wr.state = 'waiting'),
+                                                              AND wr.state IN ('waiting','awaiting_children')),
                                                            0
                                                        )
                                                  )
@@ -4402,7 +4433,7 @@ class Store:
                                                                (SELECT MAX(wr.seq) FROM runs wr
                                                                 WHERE wr.task = tc.task
                                                                   AND wr.agent_id = tc.agent_id
-                                                                  AND wr.state = 'waiting'),
+                                                                  AND wr.state IN ('waiting','awaiting_children')),
                                                                0
                                                            )
                                                      )
@@ -4462,6 +4493,7 @@ class Store:
                                              )
                                        )
                                    )
+                               ))
                                )
                            )
                        )
@@ -4525,6 +4557,7 @@ class Store:
                         "run_attempts_exhausted",
                         suppress_message=(row.get("mode") == "stage_plan"),
                     )
+                    peer_waits.settle(self, db, row["task"])
                     self._recompute_task_status(db, str(row["task"]))
                     self.promote_next_deferred_channel_event(db, str(row["task"]))
                     return ("retry", None)
@@ -4565,7 +4598,7 @@ class Store:
                       a.display_name AS speaker_agent_name,
                       ta.handle AS speaker_agent_handle,
                       u.username AS speaker_username,
-                      r.state AS msg_run_state,
+                      m.consumed_by_run, r.state AS msg_run_state,
                       r.agent_id AS msg_run_agent_id,
                       r.included_in_run AS msg_included_in_run,
                       cr.agent_id AS consumed_by_agent_id
@@ -4621,7 +4654,9 @@ class Store:
                     "failed",
                     "waiting",
                     "included",
-                ):
+                    "awaiting_children",
+                    "continued",
+                ) and not (m["msg_run_state"] == "cancelled" and m["consumed_by_run"]):
                     continue
                 out.append(
                     {
@@ -4649,6 +4684,7 @@ class Store:
         )
         record(db, row["id"], "started", {"reclaimed": row["state"] == "running"})
         lease = uid()
+        attempt_start = time.monotonic()
         trace_id = str(row.get("trace_id") or run_trace_id(str(row["id"])))
         updated = db.execute(
             """UPDATE runs
@@ -4656,12 +4692,13 @@ class Store:
                    lease = %s,
                    lease_until = %s,
                    attempts = COALESCE(attempts, 0) + 1,
+                   active_since = %s,
                    first_started_at = COALESCE(first_started_at, %s),
                    trace_id = COALESCE(trace_id, %s),
                    watchdog_summary = NULL
                WHERE id = %s
                RETURNING attempts, first_started_at""",
-            (lease, now + 120, now, trace_id, row["id"]),
+            (lease, now + 120, now, now, trace_id, row["id"]),
         ).fetchone()
         assert updated is not None
         if row.get("work_item_id"):
@@ -4810,19 +4847,13 @@ class Store:
         cp_input_seq = int(checkpoint["input_seq"]) if checkpoint else 0
         resumed_chain_ids: list[str] = []
         if row.get("question_id") is None and row.get("resume_payload") is None:
-            cur_resumed = row.get("resumed_from_run")
-            for _ in range(16):
-                if not cur_resumed:
-                    break
-                cid = str(cur_resumed)
-                if cid in resumed_chain_ids:
-                    break
-                resumed_chain_ids.append(cid)
-                prev_res = db.execute(
-                    "SELECT resumed_from_run FROM runs WHERE id = %s",
-                    (cid,),
-                ).fetchone()
-                cur_resumed = prev_res["resumed_from_run"] if prev_res else None
+            resumed_chain_ids = [
+                str(r["id"])
+                for r in db.execute(
+                    "SELECT id FROM runs WHERE task = %s AND origin_run_id = %s AND seq < %s",
+                    (row["task"], row["origin_run_id"], row["seq"]),
+                )
+            ]
         route_msg_seq = (
             int(pending_route["message_seq"])
             if pending_route and pending_route.get("message_seq") is not None
@@ -4884,7 +4915,7 @@ class Store:
             for m in inputs
         ]
         # For derived batch/handoff runs whose prompt lives on task_work_items without a separate user message row
-        if not enriched_inputs and row.get("work_item_id"):
+        if not enriched_inputs and row.get("work_item_id") and not row.get("peer_resume"):
             wi_prompt_row = db.execute(
                 """SELECT wi.prompt, wi.snapshot_msg_seq, wi.attachment_ids,
                           wi.trigger_kind, wi.created_by_agent,
@@ -4915,7 +4946,8 @@ class Store:
                         "text": str(wi_prompt_row["prompt"]),
                         "question_id": None,
                         "answered_interrupt_id": None,
-                        "attachments": att_map_for_inputs.get(fallback_seq, []),
+                        # A snapshot boundary is not a message authored for this handoff.
+                        "attachments": att_map_for_inputs.get(fallback_seq, []) if batch_msg else [],
                         "from_work_item": True,
                         "trigger_kind": str(wi_prompt_row.get("trigger_kind") or "direct"),
                         "triggered_by_agent": wi_prompt_row.get("created_by_agent"),
@@ -4932,11 +4964,18 @@ class Store:
                 agent_id=bound_agent_id,
                 after_seq=cp_input_seq,
                 snapshot_msg_seq=snapshot_seq_val,
-                exclude_seqs={int(item["seq"]) for item in enriched_inputs},
+                exclude_seqs={
+                    int(item["seq"])
+                    for item in enriched_inputs
+                    if item.get("trigger_kind") != "agent_handoff"
+                },
             )
             if bound_agent_id is not None
             else []
         )
+        for update in peer_updates:
+            if update["role"] == "user":
+                update["attachments"] = att_map_for_inputs.get(update["seq"], [])
         pending_questions = (
             Store._active_pending_questions(
                 db, str(row["task"]), active_interrupt, agent_id=bound_agent_id
@@ -5082,6 +5121,8 @@ class Store:
             ).fetchall()
         ]
         base_row = dict(row)
+        if row.get("peer_resume"):
+            base_row["resume_payload"] = peer_waits.materialize(db, base_row)
         base_row["agent_id"] = bound_agent_id
         base_row["version"] = int(row["version"]) if row.get("version") is not None else None
         base_row.pop("task_rubric", None)
@@ -5095,6 +5136,7 @@ class Store:
             | binding(db, str(row["id"]), bind_stage)
             | {
                 "attempts": int(updated["attempts"]),
+                "_attempt_start": attempt_start,
                 "first_started_at": updated["first_started_at"],
                 "rubric": run_rubric,
                 "agent_name": bound_agent_name,
@@ -5102,6 +5144,7 @@ class Store:
                 "active_roster": active_roster,
                 "stage_plan_targets": stage_plan_targets,
                 "peer_updates": peer_updates,
+                "peer_calls": peer_waits.call_ids(db, row),
                 "snapshot_msg_seq": snapshot_seq_val,
                 "checkpoint_ref": checkpoint_ref,
                 "rerun_from_checkpoint": rerun_from_checkpoint,
@@ -5119,7 +5162,9 @@ class Store:
                     else None
                 ),
                 "route_prompt": pending_route["input"] if pending_route else None,
-                "declined_mcp_server": str(decline["server"]) if decline else None,
+                "declined_mcp_server": str(decline["server"])
+                if decline
+                else base_row.get("declined_mcp_server"),
                 "lease": lease,
                 "trace_id": trace_id,
                 "root_span_id": r_span_id,
@@ -5269,7 +5314,7 @@ class Store:
                                        (SELECT MAX(wr.seq) FROM runs wr
                                         WHERE wr.task = tc.task
                                           AND wr.agent_id = tc.agent_id
-                                          AND wr.state = 'waiting'),
+                                          AND wr.state IN ('waiting','awaiting_children')),
                                        0
                                    )
                              )
@@ -5569,6 +5614,86 @@ class Store:
             return True
         return False
 
+    def _dispatch_peers(
+        self,
+        db: TxConn,
+        run: Row,
+        active_targets: list[tuple[str, int, str]],
+        sh_prompt: str,
+        sh_mode: str,
+        handoff_batch_id: str,
+        handoff_snap_seq: int,
+        is_preempted: bool = False,
+    ) -> None:
+        next_hop = int(run.get("hop_index") or 0) + 1
+        init_user = mcp_execution_member(run)
+        eff_agent_id = run["agent_id"]
+        locked_epoch = run["human_turn_epoch"]
+        finish_now = time.time()
+        prev_wi_ids: list[str] = []
+        for active_idx, (target_aid, t_ver, _target_handle) in enumerate(active_targets):
+            s_idx = 0 if sh_mode == "parallel" else active_idx
+            wi_new_id = uid()
+            snap_model = self._snapshot_agent_model_binding(
+                db, str(run["ws"]), str(run["task"]), target_aid, t_ver
+            )
+            if is_preempted:
+                wi_status = "cancelled"
+                wi_cancel: str | None = "preempted_by_user"
+            else:
+                wi_status = "queued" if s_idx == 0 else "pending"
+                wi_cancel = None
+            deps = [] if s_idx == 0 else list(prev_wi_ids)
+            db.execute(
+                """INSERT INTO task_work_items (
+                       id, task, batch_id, stage_index, ordinal, assignee_agent,
+                       bound_model_snapshot, depends_on, status, cancel_reason,
+                       trigger_kind, prompt, attachment_ids, reasoning_effort,
+                       rubric, initiating_user, created_by_agent, hop_index,
+                       human_turn_epoch, snapshot_msg_seq, run_id, created
+                   ) VALUES (
+                       %s, %s, %s, %s, %s, %s,
+                       %s, %s, %s, %s,
+                       'agent_handoff', %s, '[]'::jsonb, %s,
+                       NULL, %s, %s, %s,
+                       %s, %s, NULL, %s
+                   )""",
+                (
+                    wi_new_id,
+                    run["task"],
+                    handoff_batch_id,
+                    s_idx,
+                    active_idx,
+                    target_aid,
+                    jsonb(snap_model),
+                    jsonb(deps),
+                    wi_status,
+                    wi_cancel,
+                    sh_prompt,
+                    run.get("reasoning_effort"),
+                    init_user,
+                    eff_agent_id,
+                    next_hop,
+                    locked_epoch,
+                    handoff_snap_seq,
+                    finish_now,
+                ),
+            )
+            if not is_preempted and s_idx == 0:
+                wi_dict = one(
+                    db,
+                    "SELECT * FROM task_work_items WHERE id = %s",
+                    (wi_new_id,),
+                )
+                self._materialize_work_item_run(
+                    db,
+                    ws=str(run["ws"]),
+                    work_item=wi_dict,
+                    snapshot_msg_seq=handoff_snap_seq,
+                )
+            if sh_mode != "parallel":
+                prev_wi_ids = [wi_new_id]
+
     def _materialize_work_item_run(
         self,
         db: TxConn,
@@ -5838,6 +5963,15 @@ class Store:
             or float(locked["lease_until"]) <= actual_now
         ):
             return False, None
+        # Each lease carries a fixed monotonic baseline. The maximum avoids
+        # double debits on DB retry and excludes queue, suspension and crash gaps.
+        if run.get("_attempt_start") is not None:
+            elapsed = max(0.0, time.monotonic() - float(run["_attempt_start"]))
+            db.execute(
+                """UPDATE runs SET active_seconds = GREATEST(active_seconds, %s)
+                   WHERE id = %s AND lease = %s""",
+                (float(run["active_seconds"]) + elapsed, run["id"], run["lease"]),
+            )
         return True, float(locked["lease_until"])
 
     @staticmethod
@@ -5962,6 +6096,8 @@ class Store:
         delivered_input_seqs: Collection[int] | None = None,
         suppress_message: bool = False,
         staged_handoffs: Sequence[Mapping[str, Any]] | None = None,
+        peer_calls: list[Row] | None = None,
+        cancel_checkpoint: Row | None = None,
     ) -> None:
         clean_wd: dict[str, Any] | None = None
         if watchdog_summary is not None:
@@ -5997,7 +6133,7 @@ class Store:
                         eff_wd["outcome"] = "waiting"
                 changed = db.execute(
                     """UPDATE runs
-                       SET state = %s,
+                       SET state = %s, active_since = NULL,
                            error_code = %s,
                            failed_checkpoint_ref = %s,
                            active_checkpoint_ref = NULL,
@@ -6204,7 +6340,7 @@ class Store:
                 waiting_qid: str | None = None
                 waiting_opts: list[str] | None = None
                 waiting_pending: list[Row] | None = None
-                if state == "waiting":
+                if state == "waiting" or (peer_calls and pending_questions):
                     if pending_questions:
                         first = pending_questions[0]
                         waiting_qid = str(first["question_id"])
@@ -6244,7 +6380,7 @@ class Store:
                         )
 
                 eff_cp_input_seq = checkpoint_input_seq
-                if state in ("completed", "waiting"):
+                if state in ("completed", "waiting", "awaiting_children"):
                     delivered_set = (
                         {int(s) for s in delivered_input_seqs}
                         if delivered_input_seqs is not None
@@ -6418,20 +6554,13 @@ class Store:
                 handoff_target_handles: list[str] = []
                 consumed_handoff_effect_rows: list[tuple[str, str]] = []
                 if state == "completed":
-                    chain_ids: list[str] = [str(run["id"])]
-                    cur_anc = run.get("resumed_from_run")
-                    for _ in range(16):
-                        if not cur_anc:
-                            break
-                        anc_id = str(cur_anc)
-                        if anc_id in chain_ids:
-                            break
-                        chain_ids.append(anc_id)
-                        anc_row = db.execute(
-                            "SELECT resumed_from_run FROM runs WHERE id = %s AND task = %s",
-                            (anc_id, run["task"]),
-                        ).fetchone()
-                        cur_anc = anc_row["resumed_from_run"] if anc_row else None
+                    chain_ids = [
+                        str(r["id"])
+                        for r in db.execute(
+                            "SELECT id FROM runs WHERE task = %s AND origin_run_id = %s",
+                            (run["task"], run["origin_run_id"]),
+                        )
+                    ]
                     persisted_rows = db.execute(
                         """SELECT run, effect_key, result_json
                            FROM tool_effects
@@ -6456,6 +6585,9 @@ class Store:
                         if ek_mem and str(ek_mem) in seen_effect_keys:
                             continue
                         combined_handoffs.append(sh)
+                    if combined_handoffs and peer_waits.parent_stop_reason(self, db, run):
+                        # Consume the effects, but never dispatch a cancelled parent's descendants.
+                        combined_handoffs.clear()
                     for sh in combined_handoffs:
                         target_ids = [str(aid) for aid in (sh.get("agent_ids") or ())]
                         if not target_ids:
@@ -6513,7 +6645,7 @@ class Store:
                     handoff_targets=handoff_target_handles or None,
                     recompute_status=False,
                 )
-                if state == "waiting":
+                if state == "waiting" or (peer_calls and pending_questions):
                     member = mcp_execution_member(run)
                     for q in published.get("pending_questions") or ():
                         if q.get("mcp_server") and q.get("question_id"):
@@ -6653,8 +6785,6 @@ class Store:
                             (eff_run_id, eff_key),
                         )
                 if state == "completed" and resolved_handoffs:
-                    next_hop = int(run.get("hop_index") or 0) + 1
-                    init_user = mcp_execution_member(run)
                     latest_pub_row = db.execute(
                         """SELECT COALESCE(MAX(seq), 0) AS s
                            FROM messages
@@ -6669,72 +6799,30 @@ class Store:
                     handoff_snap_seq = int(latest_pub_row["s"]) if latest_pub_row else 0
                     for active_targets, sh_prompt, sh_mode in resolved_handoffs:
                         handoff_batch_id = uid()
-                        is_preempted = is_handoff_preempted
-                        prev_wi_ids: list[str] = []
-                        for active_idx, (target_aid, t_ver, _target_handle) in enumerate(
-                            active_targets
-                        ):
-                            s_idx = 0 if sh_mode == "parallel" else active_idx
-                            wi_new_id = uid()
-                            snap_model = self._snapshot_agent_model_binding(
-                                db, str(run["ws"]), str(run["task"]), target_aid, t_ver
-                            )
-                            if is_preempted:
-                                wi_status = "cancelled"
-                                wi_cancel: str | None = "preempted_by_user"
-                            else:
-                                wi_status = "queued" if s_idx == 0 else "pending"
-                                wi_cancel = None
-                            deps = [] if s_idx == 0 else list(prev_wi_ids)
-                            db.execute(
-                                """INSERT INTO task_work_items (
-                                       id, task, batch_id, stage_index, ordinal, assignee_agent,
-                                       bound_model_snapshot, depends_on, status, cancel_reason,
-                                       trigger_kind, prompt, attachment_ids, reasoning_effort,
-                                       rubric, initiating_user, created_by_agent, hop_index,
-                                       human_turn_epoch, snapshot_msg_seq, run_id, created
-                                   ) VALUES (
-                                       %s, %s, %s, %s, %s, %s,
-                                       %s, %s, %s, %s,
-                                       'agent_handoff', %s, '[]'::jsonb, %s,
-                                       NULL, %s, %s, %s,
-                                       %s, %s, NULL, %s
-                                   )""",
-                                (
-                                    wi_new_id,
-                                    run["task"],
-                                    handoff_batch_id,
-                                    s_idx,
-                                    active_idx,
-                                    target_aid,
-                                    jsonb(snap_model),
-                                    jsonb(deps),
-                                    wi_status,
-                                    wi_cancel,
-                                    sh_prompt,
-                                    run.get("reasoning_effort"),
-                                    init_user,
-                                    eff_agent_id,
-                                    next_hop,
-                                    locked_epoch,
-                                    handoff_snap_seq,
-                                    finish_now,
-                                ),
-                            )
-                            if not is_preempted and s_idx == 0:
-                                wi_dict = one(
-                                    db,
-                                    "SELECT * FROM task_work_items WHERE id = %s",
-                                    (wi_new_id,),
-                                )
-                                self._materialize_work_item_run(
-                                    db,
-                                    ws=str(run["ws"]),
-                                    work_item=wi_dict,
-                                    snapshot_msg_seq=handoff_snap_seq,
-                                )
-                            if sh_mode != "parallel":
-                                prev_wi_ids = [wi_new_id]
+                        self._dispatch_peers(
+                            db,
+                            run,
+                            active_targets,
+                            sh_prompt,
+                            sh_mode,
+                            handoff_batch_id,
+                            handoff_snap_seq,
+                            is_handoff_preempted,
+                        )
+
+                if cancel_checkpoint:
+                    db.execute(
+                        "UPDATE runs SET cancel_checkpoint = %s WHERE id = %s",
+                        (jsonb(cancel_checkpoint), run["id"]),
+                    )
+                if peer_calls and checkpoint_ref:
+                    peer_waits.park(self, db, run, checkpoint_ref, peer_calls)
+                elif state == "waiting" and batch_id:
+                    reason = peer_waits.parent_stop_reason(self, db, run)
+                    if reason:
+                        peer_waits.stop_run(db, run["id"], reason)
+                if peer_calls or (batch_id and state in ("completed", "failed", "waiting")):
+                    peer_waits.settle(self, db, run["task"])
 
                 # Step 8 & 9: Recompute aggregate tasks.status and promote deferred Channel events
                 self._recompute_task_status(db, str(run["task"]))
@@ -6845,7 +6933,20 @@ class Store:
                LIMIT 1""",
             (task_id, lease_id, lease_id),
         ).fetchone()
-        return run_ref is not None
+        if run_ref is not None:
+            return True
+        return (
+            db.execute(
+                """SELECT 1 FROM peer_barriers b JOIN runs r ON r.id = b.run
+               LEFT JOIN runs s ON s.id = b.successor
+               WHERE b.task = %s AND (b.status = 'open'
+                    OR (b.status = 'sealed' AND s.state IN ('queued','running')))
+                 AND (b.checkpoint_ref->>'lease' = %s OR r.cancel_checkpoint->>'lease' = %s)
+               LIMIT 1""",
+                (task_id, lease_id, lease_id),
+            ).fetchone()
+            is not None
+        )
 
     @staticmethod
     def _prune_lease_branch_if_unreferenced(
@@ -6904,7 +7005,7 @@ class Store:
                 event["draft_message_seq"] = draft_seq
         if rubric_summary:
             event.update(rubric_summary)
-        if state == "waiting":
+        if state == "waiting" or (state == "awaiting_children" and pending_questions):
             if pending_questions:
                 first = pending_questions[0]
                 event["question_id"] = first["question_id"]
@@ -7043,7 +7144,7 @@ class Store:
         ):
             return True
         completed_write = db.execute(
-            "SELECT 1 FROM pending_tool_writes WHERE task = %s AND run = %s AND state = 'completed' LIMIT 1",
+            "SELECT 1 FROM pending_tool_writes WHERE task = %s AND run IN (SELECT id FROM runs WHERE origin_run_id = (SELECT origin_run_id FROM runs WHERE id = %s)) AND state = 'completed' LIMIT 1",
             (task_id, latest_run_id),
         ).fetchone()
         if completed_write is None:
@@ -7075,6 +7176,10 @@ class Store:
                 "hashtext('agentos_request_id'), hashtext(%s || ':' || %s || ':' || %s))",
                 (str(user["ws"]), str(user["id"]), request_id),
             )
+            fingerprint = peer_waits.fingerprint(["rerun", task_id, agent_id])
+            receipt = peer_waits.replay(self, db, user, request_id, fingerprint)
+            if receipt is not None:
+                return receipt
             existing = db.execute(
                 """SELECT task, input, mode, agent_id, resumed_from_run,
                           question_id, resume_payload, answered_interrupt_id
@@ -7123,7 +7228,7 @@ class Store:
                        FROM (
                            SELECT DISTINCT ON (COALESCE(agent_id, '__router__')) *
                            FROM runs
-                           WHERE task = %s AND state NOT IN ('cancelled', 'included')
+                           WHERE task = %s AND state NOT IN ('cancelled', 'included', 'continued')
                            ORDER BY COALESCE(agent_id, '__router__'), seq DESC
                        ) latest_per_actor
                        WHERE state = 'failed'
@@ -7219,6 +7324,28 @@ class Store:
                 else latest.get("batch_id")
             )
             stage_idx = int(latest.get("stage_index") or 0)
+            # A waited failure is an immutable result of its original batch.
+            # A manual retry has no dependencies and cannot reopen that barrier.
+            if (
+                wi_id
+                and db.execute(
+                    "SELECT 1 FROM peer_batches WHERE batch_id = %s", (batch_id,)
+                ).fetchone()
+            ):
+                batch_id, original, wi_id, stage_idx = uid(), wi_id, uid(), 0
+                db.execute(
+                    """INSERT INTO task_work_items (
+                           id, task, batch_id, stage_index, ordinal, assignee_agent,
+                           bound_model_snapshot, status, trigger_kind, prompt, attachment_ids,
+                           reasoning_effort, rubric, initiating_user, created_by_agent, hop_index,
+                           human_turn_epoch, snapshot_msg_seq, created)
+                       SELECT %s, task, %s, 0, 0, assignee_agent, bound_model_snapshot, 'queued',
+                              trigger_kind, prompt, attachment_ids, reasoning_effort, rubric,
+                              initiating_user, created_by_agent, hop_index, human_turn_epoch,
+                              snapshot_msg_seq, %s
+                       FROM task_work_items WHERE id = %s""",
+                    (wi_id, batch_id, time.time(), original),
+                )
             new_mode = (
                 "stage_plan"
                 if is_stage_plan_rerun
@@ -7730,13 +7857,23 @@ class Store:
                     accepted, lease_until = self._lock_and_check_lease(db, run)
                     if not accepted or lease_until is None:
                         raise Problem(409, "superseded")
+                    if tool_name == "sleep":
+                        candidate_ids = [
+                            str(r["id"])
+                            for r in db.execute(
+                                "SELECT id FROM runs WHERE budget_owner = %s",
+                                (run.get("budget_owner") or run["id"],),
+                            )
+                        ]
+                    else:
+                        candidate_ids = candidate_runs
                     existing = db.execute(
                         """SELECT result_json, wake_at
                            FROM tool_effects
                            WHERE run = ANY(%s) AND effect_key = %s
                            ORDER BY (run = %s) DESC, created DESC
                            LIMIT 1""",
-                        (candidate_runs, effect_key, str(run["id"])),
+                        (candidate_ids, effect_key, str(run["id"])),
                     ).fetchone()
                     if existing is not None:
                         if active_checkpoint_ref is not None:
@@ -8439,7 +8576,7 @@ class Store:
                        FROM runs r
                        LEFT JOIN agents a ON a.id = r.agent_id
                        LEFT JOIN task_agents ta ON ta.task = r.task AND ta.agent_id = r.agent_id
-                       WHERE r.task = %s AND r.state NOT IN ('cancelled', 'included')
+                       WHERE r.task = %s AND r.state NOT IN ('cancelled', 'included', 'continued')
                        ORDER BY COALESCE(r.agent_id, '__router__'), r.seq DESC
                    ) sub
                    WHERE state = 'failed'
@@ -8519,7 +8656,7 @@ class Store:
                        )
                        OR EXISTS (
                            SELECT 1 FROM version_delegates d
-                           LEFT JOIN task_delegate_versions tdv
+                           JOIN task_delegate_versions tdv
                                ON tdv.task = %s AND tdv.parent_agent = d.agent AND tdv.delegate = d.delegate
                            WHERE (
                                (d.agent = %s AND d.version = %s)
@@ -8530,10 +8667,7 @@ class Store:
                                )
                            )
                              AND v.agent = d.delegate
-                             AND v.version = COALESCE(
-                                 tdv.version,
-                                 (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = d.delegate)
-                             )
+                             AND v.version = tdv.version
                        )
                    )
                    ORDER BY s.name""",

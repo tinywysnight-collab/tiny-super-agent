@@ -2004,3 +2004,173 @@ async def test_external_review_p1_p2_lease_race_checkpoint_integrity_idempotency
         )
     with pytest.raises(ImportConflictError, match="Checkpoint content conflict"):
         import_sqlite_workspace(good_target, exp_sq)
+
+
+def test_peer_wait_storage_upgrade(pg_dsn: str) -> None:
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    store.initialize()
+    user = {"id": "owner", "ws": "workspace"}
+    task = store.enqueue(user, "Wait", "initial", agent="general")
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT id, origin_run_id, budget_owner FROM runs WHERE task = %s", (task["id"],)
+        ).fetchone()
+        assert row["origin_run_id"] == row["budget_owner"] == row["id"]
+        for table in ("peer_barriers", "peer_batches", "barrier_requests"):
+            assert (
+                db.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table))).fetchone()
+                is None
+            )
+
+    first = store.claim()
+    store.finish(first, "failed", "model_http_503")
+    store.rerun(user, task["id"], "retry")
+    with store.connection(True) as db:
+        # Recreate a missing migration marker as well as nullable ancestry.
+        db.execute("ALTER TABLE runs RENAME COLUMN active_seconds TO legacy_elapsed")
+        db.execute(
+            "UPDATE runs SET origin_run_id=NULL, budget_owner=NULL WHERE task=%s", (task["id"],)
+        )
+    store.initialize()
+    store.initialize()
+    with store.connection() as db:
+        rows = db.execute("SELECT * FROM runs WHERE task=%s ORDER BY seq", (task["id"],)).fetchall()
+        assert len(rows) == 2
+        assert all(r["origin_run_id"] == first["id"] and r["budget_owner"] == r["id"] for r in rows)
+        constraints = db.execute(
+            """SELECT conrelid::regclass::text AS src, confrelid::regclass::text AS dst
+               FROM pg_constraint WHERE conrelid IN ('barrier_requests'::regclass,'peer_barriers'::regclass,
+                                                     'peer_batches'::regclass) AND contype='f'"""
+        )
+        assert {
+            ("barrier_requests", "messages"),
+            ("peer_barriers", "runs"),
+            ("peer_batches", "peer_barriers"),
+        } <= {(c["src"], c["dst"]) for c in constraints}
+
+
+def test_peer_receipts_survive_postgres_copy_and_reinitialization(pg_dsn: str) -> None:
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    user = {"id": "owner", "ws": "workspace", "username": "owner"}
+    task = store.enqueue(user, "Review", "copy", agent="general")
+    peer = store.save_agent(user, {"name": "Reviewer", "instructions": "Review", "tools": []})
+    store.invite_thread_agent(user, task["thread_id"], peer["id"])
+    run = store.claim()
+    assert run
+    store.finish(
+        run,
+        "awaiting_children",
+        "City?",
+        interrupt_id="city",
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": "cp"},
+        cancel_checkpoint={"lease": "cancel", "checkpoint_id": "cancel"},
+        pending_questions=[{"question_id": "question", "text": "City?", "interrupt_id": "city"}],
+        peer_calls=[
+            {
+                "call_id": "ask",
+                "interrupt_id": "wait",
+                "model_turn": "turn",
+                "mode": "parallel",
+                "agent_ids": [peer["id"]],
+                "prompt": "Review",
+            }
+        ],
+    )
+    store.enqueue(user, "Shanghai", "receipt", thread=task["thread_id"], question="question")
+    with psycopg.connect(pg_dsn) as conn, conn.cursor() as cur:
+        # A backup must include both new edges and the member's replay receipt.
+        backups = {}
+        for table in ("peer_barriers", "peer_batches", "barrier_requests"):
+            with cur.copy(
+                sql.SQL("COPY {} TO STDOUT (FORMAT BINARY)").format(sql.Identifier(table))
+            ) as cp:
+                backups[table] = b"".join(cp)
+        cur.execute("DELETE FROM peer_barriers")
+        for table, data in backups.items():
+            with cur.copy(
+                sql.SQL("COPY {} FROM STDIN (FORMAT BINARY)").format(sql.Identifier(table))
+            ) as cp:
+                cp.write(data)
+    store.initialize()
+    store.enqueue(user, "Shanghai", "receipt", thread=task["thread_id"], question="question")
+    reviewer = store.claim()
+    assert reviewer and reviewer["agent_id"] == peer["id"]
+    store.finish(reviewer, "completed", "SEC-41")
+    resumed = store.claim()
+    assert resumed and set(resumed["resume_payload"]) == {"city", "wait"}
+    assert resumed["resume_payload"]["wait"]["results"][0]["answer"] == "SEC-41"
+    with store.connection() as db:
+        answer = db.execute("""SELECT run,consumed_by_run FROM messages m
+                              JOIN barrier_requests br ON br.message_seq=m.seq""").fetchall()
+        assert len(answer) == 1 and answer[0]["run"] == answer[0]["consumed_by_run"] == run["id"]
+    store.finish(resumed, "completed", "Summary")
+    assert not store.claim()
+
+
+def test_sqlite_import_retains_only_pinned_task_and_repeated_channel_has_no_pin(
+    pg_dsn_factory, tmp_path, monkeypatch
+):
+    from legacy_delegation import historical_task
+
+    from agentos.channels import ensure_channel_thread, load_channel_map
+
+    source = Store(Settings(pg_dsn_factory(), password="testing-secret"))
+    source.initialize()
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+    parent = source.save_agent(
+        owner, {"name": "Project Assistant", "instructions": "Plan", "tools": []}
+    )
+    notes = source.save_agent(owner, {"name": "Notes", "instructions": "v1", "tools": []})
+    pinned = source.enqueue(owner, "Original", "pinned", agent=parent["id"])
+    historical_task(source, pinned, parent, [notes])
+    source.enqueue(owner, "Unpinned", "without-pin", agent=parent["id"])
+    source.save_agent(owner, {"name": "Notes", "instructions": "v2", "tools": []}, notes["id"])
+    snapshot = tmp_path / "legacy.db"
+    _export_pg_store_to_legacy_sqlite(source, snapshot)
+    source.close()
+    store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
+    for _ in range(2):
+        import_sqlite_workspace(store, snapshot)
+        store.initialize()
+    old = store.claim()
+    assert old["task"] == pinned["id"]
+    (delegate,) = store.delegate_candidates(old)
+    assert delegate["version"] == 1 and delegate["instructions"] == "v1"
+    store.finish(old, "completed", "Ready")
+    fresh = store.claim()
+    assert not store.delegate_candidates(fresh)
+    store.finish(fresh, "completed", "Ready")
+
+    mapping = tmp_path / "channel-map.yaml"
+    mapping.write_text(
+        "users:\n  owner: author\nrepositories:\n  demo/billing:\n    developers: [owner]\n"
+    )
+    monkeypatch.setenv("AGENTOS_CHANNEL_MAP", str(mapping))
+    for n in range(2):
+        with store.connection(True) as db:
+            task_id, _ = ensure_channel_thread(
+                db,
+                store,
+                ws="workspace",
+                repo="demo/billing",
+                item={"number": 17, "title": "Review callback", "user": {"login": "author"}},
+                snap=load_channel_map(),
+                agent_id=parent["id"],
+            )
+            store.enqueue_channel_run(
+                db,
+                ws="workspace",
+                task_id=task_id,
+                author_id="owner",
+                request_id=f"event-{n}",
+                prompt="Review",
+            )
+            assert not db.execute(
+                "SELECT 1 FROM task_delegate_versions WHERE task=%s", (task_id,)
+            ).fetchone()
+        channel = store.claim()
+        assert not store.delegate_candidates(channel)
+        assert not store.thread(owner, channel["thread_id"])["mcp_servers"]
+        store.finish(channel, "completed", "Reviewed")

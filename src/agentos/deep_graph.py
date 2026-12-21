@@ -1670,11 +1670,13 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         self,
         *,
         allowed_eager_wires: frozenset[str],
+        replay_only: frozenset[str] = frozenset(),
         deferred_mcp_paths: Mapping[str, str] | None = None,
         legacy_bare_wires: frozenset[str] = frozenset(),
         legacy_checkpoint_ai_ids: set[str] | None = None,
     ) -> None:
         self._allowed_eager = allowed_eager_wires
+        self._replay_only = replay_only
         self._deferred_paths = dict(deferred_mcp_paths or {})
         self._deferred_wires = frozenset(self._deferred_paths)
         self._legacy_bare_wires = legacy_bare_wires
@@ -1686,7 +1688,7 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
             if self._deferred_wires
             else set()
         )
-        permitted = self._allowed_eager | disclosed
+        permitted = (self._allowed_eager | disclosed) - self._replay_only
         filtered = [t for t in request.tools if _extract_offered_tool_name(t) in permitted]
         return request.override(tools=filtered)
 
@@ -2145,6 +2147,7 @@ def build_graph(
     system_tools: Sequence[str] | None = None,
     system_tools_raw: Sequence[str] | None = SYSTEM_TOOL_NAMES,
     extra_system_tools: Sequence[BaseTool] = (),
+    replay_only: frozenset[str] = frozenset(),
     gp_extra_system_tools: Sequence[BaseTool] | None = None,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
@@ -2471,6 +2474,7 @@ def build_graph(
     middleware.append(
         _ScopeToolFilterMiddleware(
             allowed_eager_wires=main_allowed_eager_wires,
+            replay_only=replay_only,
             deferred_mcp_paths=main_deferred_paths,
             legacy_bare_wires=main_legacy_bare,
             legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,

@@ -1053,39 +1053,37 @@ def test_agent_rename_across_windows_preserves_selection_and_history(browser, ba
 
 
 @pytest.mark.usefixtures("demo_tools")
-def test_configured_delegates_survive_language_switch_and_publish(page, store):
+def test_agent_editor_omits_specialists_in_both_languages(page, store):
     owner = {"id": "owner", "ws": "workspace"}
-    github = store.save_agent(owner, {
-        "name": "Repo reader", "instructions": "Read README", "model": "", "tools": ["github_readme"],
-    })
     login(page, "new")
     form = page.locator("#definition")
-    choices = form.get_by_role("group", name="Subagents")
-    expect(choices.get_by_role("checkbox")).to_have_count(2)
-    expect(choices.locator(":checked")).to_have_count(0)
+    expect(form.locator("#delegate-choices, [name=delegate_ids]")).to_have_count(0)
+    expect(form).to_contain_text("general-purpose")
     form.locator("[name=name]").fill("Project desk")
     form.locator("[name=instructions]").fill("Prepare the demo")
-    choices.get_by_role("checkbox", name="Repo reader").check()
-    choices.get_by_role("checkbox", name="General Agent").check()
-    store.rename_agent(owner, github["id"], "GitHub specialist")
-    expect(choices.get_by_role("checkbox", name="GitHub specialist")).to_be_checked()
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
-    choices = form.get_by_role("group", name="可委派的助手")
-    expect(choices.locator(":checked")).to_have_count(2)
     expect(form.locator("[name=instructions]")).to_have_value("Prepare the demo")
-    page.locator("#save-agent").click()
+    expect(form).to_contain_text("general-purpose")
+    expect(form.locator("#delegate-choices, [name=delegate_ids]")).to_have_count(0)
+    with page.expect_request(
+        lambda r: r.method == "POST" and r.url.endswith("/api/agents")
+    ) as sent:
+        page.locator("#save-agent").click()
+    assert "delegate_ids" not in sent.value.post_data_json
     expect(page.locator("h1")).to_have_text("Project desk")
     parent = next(a for a in store.agents(owner) if a["name"] == "Project desk")
-    assert set(parent["delegate_ids"]) == {"general", github["id"]}
+    assert "delegate_ids" not in parent
     page.goto("/#edit/" + parent["id"])
-    expect(choices.get_by_role("checkbox", name="Project desk")).to_have_count(0)
-    choices.get_by_role("checkbox", name="General Agent").uncheck()
-    page.locator("#save-agent").click()
+    expect(form.locator("[name=instructions]")).to_have_value("Prepare the demo")
+    expect(form.locator("#delegate-choices, [name=delegate_ids]")).to_have_count(0)
+    form.locator("[name=instructions]").fill("Review the demo")
+    with page.expect_request(
+        lambda r: r.method == "PUT" and r.url.endswith(parent["id"])
+    ) as edited:
+        page.locator("#save-agent").click()
+    assert "delegate_ids" not in edited.value.post_data_json
     expect(page.locator("h1")).to_have_text("Project desk")
-    revised = next(a for a in store.agents(owner) if a["id"] == parent["id"])
-    assert revised["version"] == parent["version"] + 1
-    assert revised["delegate_ids"] == [github["id"]]
 
 
 @pytest.mark.usefixtures("demo_tools")
@@ -1095,11 +1093,21 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
         "name": "Repository", "instructions": "Read a repository", "tools": ["github_readme"],
         "model": "",
     })
-    parent = store.save_agent(owner, {
-        "name": "Project", "instructions": "Delegate to the specialists", "tools": [],
-        "model": "", "delegate_ids": ["general", repo["id"]],
-    })
-    thread = store.enqueue(owner, "@Project Prepare the demo", "demo", agent=parent["id"])["thread_id"]
+    parent = store.save_agent(
+        owner,
+        {
+            "name": "Project",
+            "instructions": "Delegate to the specialists",
+            "tools": [],
+            "model": "",
+        },
+    )
+    from legacy_delegation import historical_task
+
+    task = store.enqueue(owner, "@Project Prepare the demo", "demo", agent=parent["id"])
+    general = next(a for a in store.agents(owner) if a["id"] == "general")
+    historical_task(store, task, parent, [general, repo])
+    thread = task["thread_id"]
     store.add_member("teammate", "test-only")
     store.invite(owner, thread, "teammate")
     run = store.claim()
@@ -1332,10 +1340,12 @@ def test_brand_contrast_and_keyboard(page, store):
 @pytest.mark.parametrize("language", ["en", "zh-CN"])
 def test_brand_status_labels(page, store, language):
     labels = {
-        "queued": ("Queued", "排队中"), "running": ("Running", "执行中"),
+        "queued": ("Queued", "排队中"),
+        "running": ("Running", "执行中"),
         "waiting": ("Waiting for your reply", "等你回复"),
-        "awaiting_children": ("Waiting for subagents", "等待子助手"),
-        "completed": ("Completed", "已完成"), "failed": ("Failed", "执行失败"),
+        "awaiting_children": ("Waiting for results", "等待结果"),
+        "completed": ("Completed", "已完成"),
+        "failed": ("Failed", "执行失败"),
     }
     threads = {}
     for status in labels:
@@ -4120,3 +4130,112 @@ def test_multi_agent_mixed_mentions_emoji_offsets_and_execution_log_ui(page, sto
     assert sent_c15["mention_tokens"][0]["start"] == 2
     assert sent_c15["text"][2 : sent_c15["mention_tokens"][0]["end"]] == "@architect"
     assert len(sent_c15["mention_tokens"]) == 2
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_peer_mixed_question_controls(page, store, remove):
+    from uuid import uuid4
+
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+    task = enqueue(store, "Review the plan")
+    reviewer = store.save_agent(
+        owner, {"name": "Reviewer", "instructions": "Review", "model": "", "tools": []}
+    )
+    store.invite_thread_agent(owner, task["thread_id"], reviewer["id"])
+    run = store.claim()
+    store.finish(
+        run,
+        "awaiting_children",
+        "Which city?",
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": uuid4().hex},
+        cancel_checkpoint={"lease": uuid4().hex, "checkpoint_id": uuid4().hex},
+        pending_questions=[
+            {"interrupt_id": "city", "question_id": "q-city", "text": "Which city?"}
+        ],
+        interrupt_id="city",
+        peer_calls=[
+            {
+                "interrupt_id": "review",
+                "call_id": "consult",
+                "model_turn": "turn",
+                "agent_ids": [reviewer["id"]],
+                "mode": "parallel",
+                "prompt": "Check",
+            }
+        ],
+    )
+    if remove:
+        store.remove_thread_agent(owner, task["thread_id"], reviewer["id"])
+    else:
+        peer = store.claim()
+    page.set_viewport_size({"width": 390, "height": 844})
+    login(page, "thread/" + task["thread_id"])
+    card = page.locator('[data-pending-question="q-city"]')
+    expect(card).to_have_count(1)
+    if not remove:
+        expect(page.locator("[data-peer-wait]")).to_contain_text("Reviewer")
+    page.locator("#composer").fill("Keep draft")
+    card.locator("[name=answer]").fill("Shanghai")
+    page.locator("#mobile-menu").click()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    if page.locator("#account-toggle").is_visible():
+        page.locator("#mobile-menu").click()
+    expect(card.locator("[name=answer]")).to_have_value("Shanghai")
+    expect(page.locator("#composer")).to_have_value("Keep draft")
+    card.locator("input[type=file]").set_input_files(
+        {"name": "city.txt", "mimeType": "text/plain", "buffer": b"private body"}
+    )
+    expect(card.locator("[data-status=ready]")).to_have_count(1)
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")) as sent:
+        card.locator(".child-send").click()
+    body = sent.value.post_data_json
+    assert body["question_id"] == "q-city" and len(body["attachment_ids"]) == 1
+    expect(card).to_have_count(0)
+    page.reload()
+    expect(page.locator("#composer")).to_be_visible()
+    expect(card).to_have_count(0)
+    if not remove:
+        store.finish(peer, "completed", "Reviewed")
+    successor = store.claim()
+    assert successor["peer_resume"]
+    answer = successor["resume_payload"]["city"]
+    assert answer["member_answer"] == "Shanghai"
+    assert answer["files"][0]["display_name"] == "city.txt"
+
+
+def test_peer_cancelled_log_translates_reason(page, store):
+    from uuid import uuid4
+
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+    task = enqueue(store, "Review the plan")
+    peer = store.save_agent(owner, {"name": "Reviewer", "instructions": "Review", "tools": []})
+    thread = task["thread_id"]
+    store.invite_thread_agent(owner, thread, peer["id"])
+    run = store.claim()
+    store.finish(
+        run,
+        "awaiting_children",
+        "",
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": uuid4().hex},
+        cancel_checkpoint={"lease": uuid4().hex, "checkpoint_id": uuid4().hex},
+        peer_calls=[{
+            "interrupt_id": "review",
+            "call_id": "consult",
+            "model_turn": "turn",
+            "agent_ids": [peer["id"]],
+            "mode": "parallel",
+            "prompt": "Check",
+        }],
+    )
+    store.enqueue(owner, "@reviewer Stop review", uuid4().hex, thread=thread)
+    store.finish(store.claim(), "completed", "Ready")
+    login(page, "thread/" + thread)
+    log = page.locator("#execution-log")
+    if log.get_attribute("open") is None:
+        log.locator("summary").first.click()
+    expect(log).to_contain_text("Preempted by new user message")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(log).to_contain_text("已被用户新消息抢占取消")
+    expect(page.locator("[data-pending-question]")).to_have_count(0)

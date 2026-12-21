@@ -59,7 +59,7 @@ LEGACY_DEFAULT_SYSTEM_TOOLS: tuple[str, ...] = (
 )
 
 MAIN_ONLY_SYSTEM_TOOLS: frozenset[str] = frozenset(
-    {"search_history", "rename_thread", "send_update", "export_file"}
+    {"search_history", "rename_thread", "send_update", "export_file", "task"}
 )
 
 FILE_SYSTEM_TOOLS: tuple[str, ...] = (
@@ -174,8 +174,8 @@ SYSTEM_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "id": "task",
         "source": "Deep Agents",
         "category": "system",
-        "scope": "agent_and_subagent",
-        "main_only": False,
+        "scope": "main_only",
+        "main_only": True,
         "read_only": False,
         "network": False,
         "mutates_files": False,

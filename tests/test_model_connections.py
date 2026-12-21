@@ -1,6 +1,7 @@
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_definition, historical_task
 from test_workspace import login
 
 from agentos.api import create_app
@@ -151,9 +152,9 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
             "instructions": "Delegate",
             "tools": [],
             "model": "",
-            "delegate_ids": [child["id"]],
         },
     )
+    historical_definition(store, parent, [child])
     task = store.enqueue(owner, "Project task", "routing")
     route = store.claim()
     assert route["candidates"] and route["connection_id"] == qwen["id"]
@@ -163,19 +164,17 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
     assert store.bind_route(route, candidate)
     assert route["connection_id"] == glm["id"]
     delegates = store.delegate_candidates(route)
-    assert len(delegates) == 1 and delegates[0]["id"] == child["id"]
-    assert delegates[0]["model_binding"]["model"] == "glm"
+    assert delegates == []
     api.put(
         "/api/model-connections/" + glm["id"],
         json=update | {"model": "renamed-model", "default": False},
     ).raise_for_status()
-    # Current bound run keeps its pinned revision for both parent and specialist.
-    assert store.delegate_candidates(route)[0]["model_binding"]["model"] == "glm"
+    assert store.delegate_candidates(route) == []
     store.finish(route, "completed", "Summary")
     store.enqueue(owner, "Continue", "next", thread=task["thread_id"])
     next_run = store.claim()
     assert next_run["model"] == store.cfg.default_model
-    assert store.delegate_candidates(next_run)[0]["model_binding"]["model"] == "renamed-model"
+    assert store.delegate_candidates(next_run) == []
 
 
 def test_legacy_pending_work_and_replacement_worker(workspace, monkeypatch):
@@ -313,10 +312,10 @@ def test_context_window_persistence_and_lean_schema_migration(workspace):
             "instructions": "Coord",
             "tools": [],
             "model": "",
-            "delegate_ids": [specialist["id"]],
         },
     )
     task = store.enqueue(owner, "Check pinned delegate", "pin-1", agent=parent["id"])
+    historical_task(store, task, parent, [specialist])
     store.save_agent(
         owner, {"name": "Spec", "instructions": "v2", "tools": [], "model": ""}, specialist["id"]
     )

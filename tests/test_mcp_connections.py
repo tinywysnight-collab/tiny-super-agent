@@ -1,6 +1,7 @@
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from test_workspace import login
 
 from agentos.api import create_app
@@ -343,11 +344,22 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, pg_dsn,
         read = next(item for item in mcp.catalog(store, "workspace") if item["name"] == "read_pr")
         cfg = {"name": "Reader", "instructions": "Read a PR", "tools": [read["id"]], "model": ""}
         child = store.save_agent(owner, cfg)
-        parent = store.save_agent(
-            owner, cfg | {"name": "Project", "tools": [], "delegate_ids": [child["id"]]}
-        )
-        thread = store.enqueue(owner, "Start the project", "p", agent=parent["id"])["thread_id"]
+        parent = store.save_agent(owner, cfg | {"name": "Project", "tools": []})
+        project = store.enqueue(owner, "Start the project", "p", agent=parent["id"])
+        thread = project["thread_id"]
+        historical_task(store, project, parent, [child])
         store.finish(store.claim(), "completed", "Ready")
+        assert server_id in {s["id"] for s in store.thread(owner, thread)["mcp_servers"]}
+        fresh = store.enqueue(owner, "Fresh", "fresh", agent=parent["id"])
+        unpinned = store.claim()
+        assert store.delegate_candidates(unpinned) == []
+        assert not store.thread(owner, fresh["thread_id"])["mcp_servers"]
+        assert not api.get("/api/threads/" + fresh["thread_id"]).json()["mcp_servers"]
+        store.finish(unpinned, "completed", "Fresh")
+        store.initialize()
+        assert server_id in {
+            s["id"] for s in api.get("/api/threads/" + thread).json()["mcp_servers"]
+        }
         store.invite(owner, thread, "bob")
         args = {"repo": "demo/billing", "number": 17}
         for user in (bob, owner):

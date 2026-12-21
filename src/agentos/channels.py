@@ -514,7 +514,6 @@ def ensure_channel_thread(
             now,
         ),
     )
-    store._pin_task_delegates(db, task_id, ws, str(av["id"]), int(av["version"]))
     db.execute(
         """INSERT INTO task_members (member, task)
            VALUES (%s, %s)
@@ -564,6 +563,30 @@ def reconcile_revoked_channel_waits(
     with nullcontext(db) if db is not None else store.connection(True) as conn:
         if conn.execute("SELECT 1 FROM channel_threads LIMIT 1").fetchone() is None:
             return 0
+        from . import peer_waits
+
+        reconciled = 0
+        chains = conn.execute(
+            """SELECT DISTINCT b.task, r.ws, COALESCE(r.initiating_user, r.author) AS member
+               FROM peer_barriers b JOIN channel_threads ct ON ct.task = b.task
+               JOIN runs r ON r.id = COALESCE(b.successor, b.run)
+               WHERE b.status != 'cancelled' AND r.state IN ('awaiting_children','queued')
+               ORDER BY b.task"""
+        ).fetchall()
+        for chain in chains:
+            task_id = str(chain["task"])
+            member = str(chain["member"])
+            if store.can_access_task(chain["ws"], member, task_id, db=conn):
+                continue
+            if not conn.execute(
+                "SELECT id FROM tasks WHERE id = %s FOR UPDATE SKIP LOCKED", (task_id,)
+            ).fetchone():
+                continue
+            peer_waits.invalidate(store, conn, task_id, "channel_access_revoked", member=member)
+            store._recompute_task_status(conn, task_id)
+            store.promote_next_deferred_channel_event(conn, task_id)
+            reconciled += 1
+
         waits = conn.execute(
             """SELECT w.question, w.task, w.server, w.member, w.run AS wait_run,
                       COALESCE(w.agent_id, t.agent_id) AS eff_agent,
@@ -577,9 +600,6 @@ def reconcile_revoked_channel_waits(
                WHERE tc.interrupt_id IS NOT NULL OR t.status = 'waiting'
                ORDER BY w.task, w.seq"""
         ).fetchall()
-        if not waits:
-            return 0
-        reconciled = 0
         handled_pairs: set[tuple[str, str]] = set()
         for w in waits:
             task_id = str(w["task"])

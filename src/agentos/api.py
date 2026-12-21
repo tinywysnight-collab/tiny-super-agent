@@ -69,7 +69,7 @@ class Definition(AgentName):
     tools: list[str] = Field(default_factory=list)
     model: str = Field(default="", max_length=180)
     skill_ids: list[Id] = Field(default_factory=list)
-    delegate_ids: list[Id] = Field(default_factory=list)
+    delegate_ids: list[object] = Field(default_factory=list)
 
 
 class MentionToken(Payload):

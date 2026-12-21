@@ -10,7 +10,9 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from pg_harness import temporary_test_schema
+from test_deep_worker import instruction, reply
 
 from agentos.api import create_app
 from agentos.observability_api import OPENMETRICS_CONTENT_TYPE, render_metrics_exposition
@@ -145,7 +147,6 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                     "name": "PR Reviewer",
                     "instructions": "Review PR thoroughly.",
                     "tools": ["web_search"],
-                    "delegate_ids": [spec_a["id"], spec_b["id"]],
                     "model_connection": primary_conn["id"],
                     "fallback_model_connection": fallback_conn["id"],
                 },
@@ -162,26 +163,16 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                 user_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
                 prompt0 = user_texts[0] if user_texts else ""
 
-                # Grader call -> pass rubric
-                if "rubric" in sys_text.lower() or "evaluate" in sys_text.lower():
-                    return httpx.Response(
-                        200,
-                        json={
-                            "id": f"grader-{call_counter}",
-                            "model": body["model"],
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": '{"passed": true, "feedback": "Verified."}',
-                                    },
-                                    "finish_reason": "stop",
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 300, "completion_tokens": 15, "total_tokens": 315},
+                if any(t["function"]["name"] == "GraderResponse" for t in body.get("tools", [])):
+                    return reply(instruction(
+                        "GraderResponse",
+                        {
+                            "result": "satisfied",
+                            "explanation": "The review cites the requested evidence.",
+                            "criteria": [{"name": "Verified evidence", "passed": True}],
                         },
-                    )
+                        "watchdog-grader",
+                    ))
 
                 # Subagent calls -> complete in 1 tool call + 1 answer
                 if "Inspect module" in sys_text:
@@ -373,28 +364,30 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                     },
                 )
 
-            async def _fake_tool(name: str, args: dict[str, Any]) -> object:
+            searches: list[str] = []
+
+            async def fake_search(args: dict[str, Any]) -> dict[str, Any]:
                 q = str(args.get("query") or "")
                 if q == "Shanghai":
                     # Delay slightly so Singapore finishes first -> tests reordered parallel completion!
                     await asyncio.sleep(0.03)
-                return {"tool": name, "query": q, "results": [{"title": f"Doc {q}", "url": f"https://example.com/{q}"}]}
+                searches.append(q)
+                return {"tool": "web_search", "query": q, "results": [{"title": f"Doc {q}", "url": f"https://example.com/{q}"}]}
 
+            monkeypatch.setattr("agentos.web_search.search", fake_search)
             async with httpx.AsyncClient(transport=httpx.MockTransport(_transport_handler)) as http:
-                worker = Worker(
-                    store,
-                    ChatModel(http),
-                    _fake_tool,
-                )
+                worker = Worker(store, ChatModel(http), None)
                 task = store.enqueue(
                     owner,
                     "WD-02 long review across 16 files\n/verify Confirm review mentions verified evidence",
                     "req-wd02",
                     agent=reviewer["id"],
                 )
+                historical_task(store, task, reviewer, [spec_a, spec_b])
                 assert await worker.once()
                 detail = store.thread(owner, task["thread_id"])
                 assert detail["status"] == "completed"
+                assert {"Shanghai", "Singapore", "City-16"} <= set(searches)
                 assert sum(m["input"] or 0 for m in detail["usage"]["models"]) > 50_000
 
                 traces = store.thread_traces(owner, task["thread_id"])

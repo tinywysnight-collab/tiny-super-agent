@@ -135,12 +135,13 @@ def args_digest(args: Row) -> str:
 
 
 def completed_write_signatures(store: Store, run: Row) -> tuple[set[tuple[str, str]], set[str]]:
-    """Return (tool, args_hash) pairs and unhashed legacy tools already completed on this run."""
+    """Return (tool, args_hash) pairs and unhashed legacy tools already completed in this origin."""
     with store.connection() as db:
         rows = db.execute(
             """SELECT DISTINCT tool, args_hash FROM pending_tool_writes
-               WHERE task = %s AND run = %s AND state = 'completed'""",
-            (run["task"], run["id"]),
+               WHERE task = %s AND run IN (SELECT id FROM runs WHERE origin_run_id = %s)
+                 AND state = 'completed'""",
+            (run["task"], run.get("origin_run_id") or run["id"]),
         ).fetchall()
     hashed: set[tuple[str, str]] = set()
     unhashed_tools: set[str] = set()
@@ -193,27 +194,21 @@ def check_existing_write_across_rerun_chain(
     model_turn: str | None,
     args: Row,
 ) -> tuple[bool, object | None]:
-    """Check `pending_tool_writes` for the active run and, on checkpoint rerun, its ancestor `resumed_from_run` chain."""
+    """Consult the indexed origin before any replay, including automatic resumes."""
     primary_key, _ = write_keys(run, tool_name, call_id, model_turn, args)
     found, res = check_existing_write(store, run, primary_key)
-    if found or not run.get("rerun_from_checkpoint") or not run.get("resumed_from_run"):
+    if found or not run.get("resumed_from_run"):
         return found, res
     with store.connection() as db:
-        ancestor_ids: list[str] = []
-        cur = str(run["resumed_from_run"])
-        seen_runs: set[str] = {str(run["id"])}
-        while cur and cur not in seen_runs and len(ancestor_ids) < 16:
-            seen_runs.add(cur)
-            ancestor_ids.append(cur)
-            parent_row = db.execute(
-                "SELECT resumed_from_run FROM runs WHERE id = %s AND task = %s",
-                (cur, run["task"]),
-            ).fetchone()
-            cur = (
-                str(parent_row["resumed_from_run"])
-                if parent_row and parent_row["resumed_from_run"]
-                else ""
+        ancestor_ids = [
+            str(r["id"])
+            for r in db.execute(
+                """SELECT DISTINCT w.run AS id FROM pending_tool_writes w
+                   JOIN runs r ON r.id = w.run
+                   WHERE r.task = %s AND r.origin_run_id = %s AND r.id != %s""",
+                (run["task"], run["origin_run_id"], run["id"]),
             )
+        ]
     for anc_id in ancestor_ids:
         candidate_keys: list[str] = []
         if run.get("agent_id"):

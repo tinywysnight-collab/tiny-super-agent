@@ -32,7 +32,7 @@ from .general_tools import (
     parse_mcp_resource_grant,
 )
 from .skill_backend import operation_slug
-from .store import Problem, Row, Store
+from .store import Problem, Row, Store, _load_message_attachments_map
 
 MAX_SEARCH_PAGE_SIZE = 20
 MAX_HISTORY_EXCERPT_CHARS = 240
@@ -68,7 +68,7 @@ SYSTEM_TOOL_DESCRIPTIONS: dict[str, str] = {
     "delete": "Remove a writable file or directory and its contents from this conversation.",
     "glob": "Find files by name or path pattern, such as **/*.csv.",
     "grep": "Find literal text inside readable virtual files.",
-    "task": "Delegate work to the built-in helper or selected specialists, using their permitted tools.",
+    "task": "Run the built-in general-purpose helper with the permitted tools and shared budget.",
     "write_todos": "Create or update this Agent's task checklist.",
     "ask_user": "Ask a required question and pause until a member answers.",
     "web_search": "Send a public search query for source excerpts, current weather or local time.",
@@ -329,7 +329,8 @@ def build_tool_search_tool(
                         "source": "AgentOS",
                         "description": (
                             "Hand off or request peer input from one or more active participating "
-                            "Agents in this multi-Agent thread (sequential or parallel), bounded by max_hops."
+                            "Agents after completion, or use wait=true for ordered results before continuing "
+                            "(sequential or parallel), bounded by max_hops."
                         ),
                         "read_only": False,
                         "callable_now": True,
@@ -708,7 +709,9 @@ def _build_history_excerpt(text: str, needle_lower: str) -> str:
     return sliced[:MAX_HISTORY_EXCERPT_CHARS]
 
 
-def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
+def build_search_history_tool(
+    *, store: Store, run: Row, read_file_enabled: bool = False
+) -> BaseTool:
     cursor_seed = f"search_history:{run['task']}"
     schema: dict[str, Any] = {
         "type": "object",
@@ -842,7 +845,8 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
                                      OR r.included_in_run = %s
                                      OR (
                                          (%s::bigint IS NULL OR m.seq <= %s)
-                                         AND r.state IN ('completed', 'failed', 'waiting', 'included')
+                                         AND (r.state IN ('completed','failed','waiting','included','awaiting_children','continued')
+                                              OR (r.state='cancelled' AND m.consumed_by_run IS NOT NULL))
                                      )
                                  )
                              )
@@ -866,6 +870,12 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
                         offset,
                     ),
                 ).fetchall()
+                visible = [int(r["seq"]) for r in rows[:MAX_SEARCH_PAGE_SIZE] if r["role"] == "user"]
+                attachments = (
+                    _load_message_attachments_map(db, str(run["task"]), visible)
+                    if read_file_enabled and visible
+                    else {}
+                )
             has_more = len(rows) > MAX_SEARCH_PAGE_SIZE
             items: list[dict[str, Any]] = []
             for r in rows[:MAX_SEARCH_PAGE_SIZE]:
@@ -885,6 +895,10 @@ def build_search_history_tool(*, store: Store, run: Row) -> BaseTool:
                     "created": float(r["created"]),
                     "excerpt": _build_history_excerpt(str(r["text"]), needle_low),
                 }
+                if files := attachments.get(int(r["seq"])):
+                    item_dict["attachments"] = [
+                        {"id": f["id"], "display_name": f["display_name"]} for f in files
+                    ]
                 if role_str == "assistant" and r.get("speaker_agent"):
                     item_dict["speaker_agent"] = str(r["speaker_agent"])
                     if r.get("speaker_agent_handle"):
@@ -1327,8 +1341,8 @@ def build_sleep_tool(
 
         def _reserve_sleep(db: TxConn) -> dict[str, Any]:
             r_row = db.execute(
-                "SELECT sleep_seconds_reserved FROM runs WHERE id = %s",
-                (run["id"],),
+                "SELECT sleep_seconds_reserved FROM runs WHERE id = %s FOR UPDATE",
+                (run.get("budget_owner") or run["id"],),
             ).fetchone()
             cur_used = int(r_row["sleep_seconds_reserved"] or 0) if r_row is not None else 0
             if cur_used + seconds > MAX_SLEEP_RUN_SECONDS:
@@ -1342,7 +1356,7 @@ def build_sleep_tool(
             )
             db.execute(
                 "UPDATE runs SET sleep_seconds_reserved = %s WHERE id = %s",
-                (new_used, run["id"]),
+                (new_used, run.get("budget_owner") or run["id"]),
             )
             return {
                 "requested_seconds": seconds,
@@ -1617,6 +1631,11 @@ def build_mention_agent_tool(
                 "maxLength": 4000,
                 "description": "Focused instruction or question for the target peer Agent(s).",
             },
+            "wait": {
+                "type": "boolean",
+                "default": False,
+                "description": "Wait for ordered peer results before continuing this turn.",
+            },
             "mode": {
                 "type": "string",
                 "enum": ["sequential", "parallel"],
@@ -1632,19 +1651,24 @@ def build_mention_agent_tool(
         handles: list[str] | None = None,
         prompt: str = "",
         mode: str = "sequential",
+        wait: bool = False,
+        **unknown: Any,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
         model_id = _locate_owning_ai_id(runtime.state, call_id)
         if not await asyncio.to_thread(store.renew, run):
             raise BusinessToolError("superseded")
 
-        clean_mode = mode if mode in ("sequential", "parallel") else "sequential"
-        raw_handles = [str(h).strip().lstrip("@") for h in (handles or ()) if str(h).strip()]
-        clean_prompt = str(prompt or "").strip()
+        raw_handles = (
+            [h.strip().lstrip("@") for h in handles if isinstance(h, str)]
+            if isinstance(handles, list)
+            else []
+        )
+        clean_prompt = prompt.strip() if isinstance(prompt, str) else ""
         raw_args: dict[str, Any] = {
-            "handles": raw_handles,
-            "prompt": clean_prompt[:512],
-            "mode": clean_mode,
+            "handles": raw_handles[:10],
+            "mode": mode,
+            "wait": wait,
         }
 
         async def _fail(code: str, msg: str, extra: Mapping[str, Any] | None = None) -> ToolMessage:
@@ -1667,12 +1691,27 @@ def build_mention_agent_tool(
                 status="error",
             )
 
-        if not raw_handles or not clean_prompt:
+        if (
+            unknown
+            or not isinstance(wait, bool)
+            or mode not in ("sequential", "parallel")
+            or not isinstance(handles, list)
+            or len(raw_handles) != len(handles)
+            or not 1 <= len(raw_handles) <= 10
+            or not all(raw_handles)
+            or not clean_prompt
+            or len(prompt) > 4000
+        ):
             return await _fail(
                 "invalid_input",
-                "mention_agent requires at least one peer handle and a non-empty prompt.",
+                "Use 1–10 active peers, a nonblank prompt up to 4000 characters, "
+                "sequential or parallel mode and a boolean wait.",
             )
 
+        # A resumed tool must receive its frozen result even after roster changes.
+        accepted = run.get("peer_calls") or {}
+        if wait and call_id in accepted and accepted[call_id] == model_id:
+            return json.dumps(interrupt({"kind": "peer_wait"}), ensure_ascii=False)
         max_h = team_max_hops()
         cur_hop = int(run.get("hop_index") or 0)
         if cur_hop >= max_h:
@@ -1727,13 +1766,26 @@ def build_mention_agent_tool(
                 "One or more target handles are not active Agents in this thread.",
             )
 
+        if wait:
+            outcome = interrupt(
+                {
+                    "kind": "peer_wait",
+                    "call_id": call_id,
+                    "model_turn": model_id,
+                    "agent_ids": target_ids,
+                    "handles": target_handles,
+                    "prompt": clean_prompt,
+                    "mode": mode,
+                }
+            )
+            return json.dumps(outcome, ensure_ascii=False)
         active_ref = await get_active_checkpoint_ref()
         effect_key = f"mention_agent:{model_id or 'turn'}:{call_id or ','.join(target_ids)}"
         handoff_spec: dict[str, Any] = {
             "agent_ids": target_ids,
             "handles": target_handles,
             "prompt": clean_prompt,
-            "mode": clean_mode,
+            "mode": mode,
             "next_hop_index": cur_hop + 1,
             "max_hops": max_h,
             "queued_on_finish": True,
@@ -1767,8 +1819,9 @@ def build_mention_agent_tool(
         coroutine=invoke_mention_agent,
         name="mention_agent",
         description=(
-            "Hand off work to one or more active peer Agents in this shared thread upon completing "
-            "your current turn. Raw @handle prose does not trigger Agents; use this tool explicitly."
+            "Ask active thread peers sequentially or in parallel. By default, hand off after "
+            "successful completion. Set wait=true to receive ordered results before continuing. "
+            "Raw @handle prose does not trigger Agents."
         ),
         args_schema=schema,
         infer_schema=False,

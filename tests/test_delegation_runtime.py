@@ -8,6 +8,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from legacy_delegation import historical_task
 from test_deep_worker import instruction, reply
 from test_workspace import login
 
@@ -62,10 +63,10 @@ async def test_concurrent_subagent_questions_resume_out_of_order_and_across_work
             "instructions": "Coordinate venue and schedule specialists.",
             "model": "",
             "tools": [],
-            "delegate_ids": [venue["id"], schedule["id"]],
         },
     )
     task = store.enqueue(owner, "Plan our launch event", "plan-1", agent=leader["id"])
+    historical_task(store, task, leader, [venue, schedule])
     thread = task["thread_id"]
 
     weather_executions = []
@@ -194,11 +195,11 @@ async def test_specialist_version_and_skills_stay_pinned_and_isolated_during_wai
                 "instructions": "Lead coordinator",
                 "tools": ["github_readme"],
                 "skill_ids": [p_rel["id"]],
-                "delegate_ids": [specialist["id"]],
             },
         ).raise_for_status().json()
 
         task = store.enqueue(owner, "Run specialist check", "pin-1", agent=parent["id"])
+        historical_task(store, task, parent, [specialist])
         thread = task["thread_id"]
 
         seen_sub_systems: list[str] = []
@@ -367,10 +368,10 @@ async def test_one_subagent_waits_for_mcp_oauth_while_completed_sibling_does_not
                             "instructions": "Run both specialists.",
                             "model": "",
                             "tools": [],
-                            "delegate_ids": [gh_sub["id"], wx_sub["id"]],
                         },
                     )
                     task = store.enqueue(owner, "Check PR 17 and Shanghai", "m-1", agent=leader["id"])
+                    historical_task(store, task, leader, [gh_sub, wx_sub])
                     thread = task["thread_id"]
 
                     weather_calls = 0

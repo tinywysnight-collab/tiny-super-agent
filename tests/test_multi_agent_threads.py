@@ -3398,3 +3398,822 @@ def test_mat_c26_compat_agent_id_plus_mixed_mentions_idempotent_replay(pg_dsn: s
     )
     assert r_bad.status_code == 409 and r_bad.json()["error"] == "request_conflict"
     assert admin_c.get(f"/api/threads/{tid}").status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["parallel", "sequential"])
+@pytest.mark.parametrize("wait", [True, False])
+async def test_peer_return_policy(pg_dsn: str, mode: str, wait: bool) -> None:
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    parent = _create_agent(client, "Architect")
+    peer = _create_agent(client, "Security Reviewer")
+    other = _create_agent(client, "Perf Reviewer")
+    task = client.post(
+        "/api/tasks",
+        json={
+            "text": "PUBLIC-01",
+            "request_id": uid(),
+            "agent_id": parent["id"],
+        },
+    ).json()
+    for agent in (peer, other):
+        assert client.post(
+            f"/api/threads/{task['thread_id']}/agents", json={"agent_id": agent["id"]}
+        ).is_success
+    seen: list[dict[str, Any]] = []
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if len(seen) == 1:
+            return _reply(
+                _tool_call(
+                    "mention_agent",
+                    {
+                        "handles": ["security-reviewer", peer["id"], "perf-reviewer"],
+                        "prompt": "Audit",
+                        "mode": mode,
+                        "wait": wait,
+                    },
+                    "consult",
+                )
+            )
+        return _reply({"content": f"receipt-{len(seen)}"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once()
+        with store.connection() as db:
+            states = db.execute("SELECT state FROM runs ORDER BY seq").fetchall()
+        assert states[0]["state"] == ("awaiting_children" if wait else "completed")
+        assert len(states) == (3 if mode == "parallel" else 2)
+        for _ in range(2 + int(wait)):
+            assert await worker.once()
+        assert not await worker.once()
+    assert len(seen) == 4
+    msg = next(m for m in seen[3 if wait else 1]["messages"] if m.get("tool_call_id") == "consult")
+    data, _ = json.JSONDecoder().raw_decode(msg["content"])
+    if wait:
+        assert [r["answer"] for r in data["results"]] == ["receipt-2", "receipt-3"]
+        assert [r["agent_id"] for r in data["results"]] == [peer["id"], other["id"]]
+        assert "PUBLIC-01" in json.dumps(seen[1]["messages"])
+        trace = client.get(f"/api/threads/{task['thread_id']}/traces").json()["runs"]
+        caller = next(r for r in trace if r["state"] == "continued")
+        successor = next(r for r in trace if r.get("peer_resume"))
+        assert caller["continuation"] == successor["run_id"]
+        assert successor["origin_run_id"] == caller["run_id"] == successor["resumed_from_run"]
+        assert caller["peer_calls"][0]["call_id"] == "consult"
+        assert "receipt-2" not in json.dumps(caller["peer_calls"])
+        assert {r["run_id"] for r in caller["peer_calls"][0]["items"]} == {
+            r["run_id"] for r in data["results"]
+        }
+    else:
+        assert data["queued_on_finish"] is True
+
+
+@pytest.mark.asyncio
+async def test_peer_rejects_malformed_arguments(pg_dsn: str) -> None:
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    peer = _create_agent(client, "Peer")
+    task = client.post(
+        "/api/tasks", json={"text": "Hi", "request_id": uid(), "agent_id": "general"}
+    ).json()
+    client.post(f"/api/threads/{task['thread_id']}/agents", json={"agent_id": peer["id"]})
+    invalid = [
+        {"wait": "false"},
+        {"extra": 1},
+        {"prompt": None},
+        {"handles": []},
+        {"handles": [None]},
+        {"wait": None},
+        {"wait": 1},
+        {"handles": ["peer"] * 11},
+        {"handles": "peer"},
+        {"mode": "bogus"},
+        {"prompt": " "},
+        {"prompt": "x" * 4001},
+    ]
+    seen = []
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if seen:
+            seen[-1] = body["messages"][-1]
+        if len(seen) == len(invalid):
+            return _reply({"content": "Done"})
+        args = {"handles": ["peer"], "prompt": "Review", **invalid[len(seen)]}
+        seen.append(None)
+        return _reply(_tool_call("mention_agent", args))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once()
+    assert all(m and "invalid_input" in str(m) for m in seen), seen
+    assert store.claim() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", ["early", "late", "remove", "preempt", "cycle", "failed", "paused"]
+)
+async def test_peer_barrier_lifecycle(pg_dsn: str, action: str) -> None:
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    arch = _create_agent(client, "Architect")
+    peer = _create_agent(client, "Reviewer")
+    task = client.post(
+        "/api/tasks", json={"text": "PUBLIC-15", "agent_id": arch["id"], "request_id": uid()}
+    ).json()
+    url = f"/api/threads/{task['thread_id']}"
+    client.post(url + "/agents", json={"agent_id": peer["id"]})
+    seen = []
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if len(seen) == 1:
+            msg = _tool_call(
+                "mention_agent",
+                {"handles": ["reviewer"], "prompt": "review", "wait": True},
+                "peer1",
+            )
+            if action in ("early", "late"):
+                msg["tool_calls"] += _tool_call("ask_user", {"text": "City?"}, "city")["tool_calls"]
+            return _reply(msg)
+        if action == "paused" and len(seen) == 2:
+            return _reply(_tool_call("ask_user", {"text": "City?"}))
+        if action == "cycle" and len(seen) == 2:
+            return _reply(
+                _tool_call(
+                    "mention_agent",
+                    {"handles": ["architect"], "prompt": "loop", "wait": True},
+                    "loop",
+                )
+            )
+        return _reply({"content": "OK"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once()
+        if action in ("early", "late"):
+            if action == "late":
+                assert await worker.once()
+            q = client.get(url).json()["pending_questions"]
+            assert len(q) == 1
+            reply = {"question_id": q[0]["question_id"], "text": "Shanghai", "request_id": uid()}
+            for _ in range(2):
+                assert client.post(url + "/messages", json=reply).status_code == 200
+            assert (
+                client.post(url + "/messages", json={**reply, "text": "Tokyo"}).status_code == 409
+            )
+            assert (
+                client.post(
+                    f"/api/tasks/{task['id']}/rerun", json={"request_id": reply["request_id"]}
+                ).status_code
+                == 409
+            )
+            assert not client.get(url).json()["pending_questions"]
+            if action == "early":
+                assert await worker.once()
+            assert len(seen) == 2
+        if action in ("remove", "paused"):
+            if action == "paused":
+                assert await worker.once()
+                assert len(client.get(url).json()["pending_questions"]) == 1
+            assert client.delete(url + "/agents/" + peer["id"]).is_success
+        if action == "preempt":
+            assert client.post(
+                url + "/messages", json={"text": "@architect new direction", "request_id": uid()}
+            ).is_success
+        if action == "failed":
+            claimed = store.claim()
+            assert claimed
+            store.finish(claimed, "failed", "model_http_503")
+        if action == "cycle":
+            assert await worker.once()
+            assert await worker.once()
+            assert "wait_cycle" in json.dumps(seen[-1]["messages"])
+        assert await worker.once()
+        assert not await worker.once()
+    last = json.dumps(seen[-1]["messages"])
+    if action in ("early", "late"):
+        assert "Shanghai" in last and "results" in last
+    if action == "preempt":
+        assert "new direction" in last and "PUBLIC-15" in last
+    if action in ("remove", "paused"):
+        assert "agent_not_in_thread" in last and not client.get(url).json()["pending_questions"]
+    if action == "failed":
+        assert "model_http_503" in last
+    if action in ("remove", "paused"):
+        assert "mention_agent" not in {tool["function"]["name"] for tool in seen[-1]["tools"]}
+    assert client.get(url).json()["status"] == ("failed" if action == "failed" else "completed")
+    if action == "failed":
+        store.rerun({"id": "owner", "ws": "workspace"}, task["id"], uid(), agent_id=peer["id"])
+        retry = store.claim()
+        assert retry["batch_id"] != claimed["batch_id"]
+        store.finish(retry, "completed", "Recovered")
+        assert not store.claim()
+        with store.connection() as db:
+            original = db.execute(
+                "SELECT * FROM task_work_items WHERE id=%s", (claimed["work_item_id"],)
+            ).fetchone()
+            assert original["status"] == "failed" and original["run_id"] == claimed["id"]
+
+
+async def test_peer_long_origin_releases_early_handoff_once(pg_dsn):
+    """PW-16. A staged asynchronous handoff must survive 17 parked segments."""
+    from agentos.deep_model import RunBudget
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    architect = _create_agent(client, "Architect")
+    review = _create_agent(client, "Review")
+    report = _create_agent(client, "Report")
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+    task = store.enqueue(owner, "Consult", uid(), agent=architect["id"])
+    for agent in [review, report]:
+        store.invite_thread_agent(owner, task["thread_id"], agent["id"])
+    turns = []
+
+    def respond(req):
+        count = len(turns)
+        turns.append(json.loads(req.content))
+        if count == 0:
+            return _reply(
+                _tool_call(
+                    "mention_agent",
+                    {
+                        "handles": ["report"],
+                        "prompt": "Report afterwards",
+                    },
+                    "later",
+                )
+            )
+        if count <= 17:
+            return _reply(
+                _tool_call(
+                    "mention_agent",
+                    {
+                        "handles": ["review"],
+                        "prompt": f"Review {count}",
+                        "wait": True,
+                    },
+                    f"review-{count}",
+                )
+            )
+        return _reply({"content": "All done"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        for idx in range(17):
+            assert await worker.once()
+            peer = store.claim()
+            assert peer and peer["agent_id"] == review["id"]
+            store.finish(peer, "completed", f"Result {idx}")
+        expired = store.claim()
+        assert expired["peer_resume"]
+        budget = RunBudget.from_run(expired, store)
+        assert budget.calls_reserved == 18 and budget.input_tokens_settled == 360
+        with store.connection(True) as db:
+            db.execute("UPDATE runs SET lease_until=1 WHERE id=%s", (expired["id"],))
+        assert await worker.once()
+        reporter = store.claim()
+        assert reporter and reporter["agent_id"] == report["id"]
+        store.finish(reporter, "completed", "Reported")
+        assert not store.claim()
+    assert len(turns) == 19
+    assert sum(m.get("tool_call_id") == "review-17" for m in turns[-1]["messages"]) == 1
+
+
+@pytest.mark.parametrize("fault", ["parallel", "sequential", "exhausted", "redirect"])
+def test_peer_frozen_outcome_and_recovery(pg_dsn, fault):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+    parent = store.enqueue(owner, "Review", uid(), agent="general")
+    agents = [
+        store.save_agent(owner, {"name": name, "instructions": name, "tools": [], "model": ""})
+        for name in ["Security", "Perf"]
+    ]
+    for agent in agents:
+        store.invite_thread_agent(owner, parent["thread_id"], agent["id"])
+    original = store.claim()
+    ref = {"lease": original["lease"], "checkpoint_id": uid()}
+    cancel = {"lease": uid(), "checkpoint_id": uid()}
+    store.finish(
+        original,
+        "awaiting_children",
+        "",
+        checkpoint_ref=ref,
+        cancel_checkpoint=cancel,
+        peer_calls=[
+            {
+                "interrupt_id": "join",
+                "call_id": "consult",
+                "model_turn": "turn",
+                "mode": "parallel" if fault in ("parallel", "redirect") else "sequential",
+                "agent_ids": [a["id"] for a in agents],
+                "prompt": "Review",
+            }
+        ],
+    )
+    with store.connection() as db:
+        for checkpoint in [ref, cancel]:
+            assert store._lease_is_referenced(db, parent["id"], checkpoint["lease"])
+    a = store.claim()
+    if fault in ("parallel", "redirect"):
+        b = store.claim()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(store.finish, peer, "completed", txt)
+                for peer, txt in [(a, "SEC"), (b, "PERF" * 10000)]
+            ]
+            for future in futures:
+                future.result()
+    elif fault == "exhausted":
+        with store.connection(True) as db:
+            db.execute("UPDATE runs SET lease_until=1, attempts=99 WHERE id=%s", (a["id"],))
+    else:
+        store.finish(a, "failed", "model_http_503")
+        store.rerun(owner, parent["id"], uid(), agent_id=a["agent_id"])
+    if fault == "redirect":
+        store.enqueue(owner, "@general-agent New direction", uid(), thread=parent["thread_id"])
+    run = store.claim()
+    assert run and run["agent_id"] == "general"
+    if fault == "redirect":
+        assert not run["peer_resume"] and run["checkpoint_ref"] == cancel
+    else:
+        results = run["resume_payload"]["join"]["results"]
+        assert [r["agent_id"] for r in results] == [a["id"] for a in agents]
+        if fault == "parallel":
+            assert results[0]["answer"] == "SEC" and results[1]["truncated"]
+            assert len(results[1]["answer"]) <= 6000
+        else:
+            assert results[0]["status"] == "failed"
+            assert results[1]["error_code"] == "dependency_failed" and "run_id" not in results[1]
+    store.finish(run, "completed", "Finished")
+    if fault == "sequential":
+        retry = store.claim()
+        assert retry["batch_id"] != a["batch_id"]
+        store.finish(retry, "completed", "Recovered")
+    assert not store.claim()
+
+
+async def test_peer_two_waits_and_member_files_survive_restart(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    caller, *others = [_create_agent(client, name) for name in ("Architect", "Security", "Perf")]
+    task = client.post(
+        "/api/tasks", json={"agent_id": caller["id"], "text": "Plan", "request_id": uid()}
+    ).json()
+    thread = task["thread_id"]
+    endpoint = f"/api/threads/{thread}"
+    for agent in others:
+        client.post(endpoint + "/agents", json={"agent_id": agent["id"]}).raise_for_status()
+    observed = []
+
+    def respond(req):
+        observed.append(json.loads(req.content))
+        if len(observed) == 1:
+            message = _tool_call("ask_user", {"text": "Which city?"}, "city")
+            for target in ("security", "perf"):
+                message["tool_calls"] += _tool_call(
+                    "mention_agent", {"handles": [target], "prompt": "Check", "wait": True}, target
+                )["tool_calls"]
+            return _reply(message)
+        return _reply({"content": "Done"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert await Worker(store, ChatModel(http), None).once()
+        (question,) = client.get(endpoint).json()["pending_questions"]
+        files = [
+            client.post(
+                "/api/uploads",
+                params={"name": f"{name}.txt", "thread_id": thread},
+                content=b"BODY-06",
+                headers={"Content-Type": "text/plain"},
+            )
+            .raise_for_status()
+            .json()["id"]
+            for name in ["city-b", "city-a"]
+        ]
+        answer = {
+            "question_id": question["question_id"],
+            "request_id": uid(),
+            "text": "Shanghai",
+            "attachment_ids": files,
+        }
+        assert client.post(endpoint + "/messages", json=answer).status_code == 200
+        store.initialize()
+        assert client.post(endpoint + "/messages", json=answer).status_code == 200
+        assert (
+            client.post(
+                endpoint + "/messages", json={**answer, "attachment_ids": files[::-1]}
+            ).status_code
+            == 409
+        )
+        for attachments in (files, []):
+            stale = client.post(
+                endpoint + "/messages",
+                json={**answer, "request_id": uid(), "attachment_ids": attachments},
+            )
+            assert stale.status_code == 409
+            assert stale.json()["error"] == "stale_question"
+        for _ in range(2):
+            run = store.claim()
+            assert "Shanghai" not in json.dumps(run["peer_updates"])
+            store.finish(run, "completed", run["agent_name"] + " result")
+        assert await Worker(store, ChatModel(http), None).once()
+        assert not store.claim()
+    tools = {
+        m["tool_call_id"]: m["content"] for m in observed[-1]["messages"] if m["role"] == "tool"
+    }
+    assert "Security result" in tools["security"] and "Perf result" not in tools["security"]
+    assert "Perf result" in tools["perf"] and "Security result" not in tools["perf"]
+    assert "Shanghai" in tools["city"] and "BODY-06" not in tools["city"]
+    assert tools["city"].index("city-b") < tools["city"].index("city-a")
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) AS n FROM barrier_requests").fetchone()["n"] == 1
+        row = db.execute(
+            "SELECT run,consumed_by_run FROM messages WHERE text='Shanghai'"
+        ).fetchone()
+        assert row["run"] == row["consumed_by_run"]
+        from agentos.store import model_history
+
+        history = model_history(db, task["id"], 10000, agent_id=caller["id"])
+        calls = [
+            c
+            for msg in history
+            if msg["role"] in ("tool", "tool_batch")
+            for c in msg.get("results", [msg])
+            if c["name"] == "mention_agent"
+        ]
+        assert [c["id"] for c in calls] == ["security", "perf"]
+        assert all("BODY-06" not in c["text"] for c in calls)
+
+
+async def test_helper_cannot_coordinate_peers_or_acquire_their_scope(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    agent = _create_agent(client, "Architect", system_tools=["task", "read_file", "context_info"])
+    peer = _create_agent(client, "Security")
+    task = client.post(
+        "/api/tasks", json={"agent_id": agent["id"], "text": "Check", "request_id": uid()}
+    ).json()
+    url = f"/api/threads/{task['thread_id']}"
+    client.post(url + "/agents", json={"agent_id": peer["id"]}).raise_for_status()
+    offers = []
+
+    def respond(req):
+        body = json.loads(req.content)
+        offers.append({t["function"]["name"] for t in body.get("tools", [])})
+        if len(offers) == 1:
+            return _reply(
+                _tool_call("task", {"subagent_type": "general-purpose", "description": "Check"})
+            )
+        if len(offers) == 3:
+            return _reply(_tool_call("task", {"subagent_type": "security", "description": "Check"}))
+        return _reply({"content": "Done"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert await Worker(store, ChatModel(http), None).once()
+    assert len(offers) == 4
+    assert {"mention_agent", "task"} <= offers[0]
+    assert "read_file" in offers[1] and not {"mention_agent", "task", "write_file"} & offers[1]
+    assert offers[2] == offers[3] == offers[0]
+    assert len(client.get(url).json()["execution_log"]) == 1
+    assert not store.claim()
+
+
+async def test_peer_hops_are_spent_only_on_dispatch(pg_dsn, monkeypatch):
+    monkeypatch.setenv("AGENTOS_TEAM_MAX_HOPS", "3")
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    agents = [
+        _create_agent(client, name) for name in ("Alpha", "Bravo", "Charlie", "Delta", "Echo")
+    ]
+    task = client.post(
+        "/api/tasks", json={"agent_id": agents[0]["id"], "text": "Check", "request_id": uid()}
+    ).json()
+    url = f"/api/threads/{task['thread_id']}"
+    for peer in agents[1:]:
+        client.post(url + "/agents", json={"agent_id": peer["id"]}).raise_for_status()
+    seen = []
+
+    def respond(req):
+        index = len(seen)
+        seen.append(json.loads(req.content)["messages"])
+        if index < 4:
+            return _reply(
+                _tool_call(
+                    "mention_agent",
+                    {
+                        "handles": [agents[index + 1]["id"]],
+                        "prompt": "Next",
+                        "wait": True,
+                    },
+                    f"go-{index}",
+                )
+            )
+        return _reply({"content": "Reviewed"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        for _ in range(7):
+            assert await worker.once()
+        assert not await worker.once()
+    assert "hop_limit_reached" in json.dumps(seen[4])
+    traces = client.get(url + "/traces").json()["runs"]
+    assert [r["hop_index"] for r in traces] == [0, 1, 2, 3, 2, 1, 0]
+    assert all(r["agent_id"] != agents[-1]["id"] for r in traces)
+
+
+@pytest.mark.parametrize("action", ["rename", "consent", "decline", "before_park", "late_question"])
+def test_peer_controls_and_preemption_are_atomic(pg_dsn, action):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    caller = _create_agent(client, "Architect")
+    peer = _create_agent(client, "Reviewer")
+    task = client.post(
+        "/api/tasks", json={"agent_id": caller["id"], "text": "Plan", "request_id": uid()}
+    ).json()
+    url = f"/api/threads/{task['thread_id']}"
+    client.post(url + "/agents", json={"agent_id": peer["id"]}).raise_for_status()
+    user = {"id": "owner", "username": "owner", "ws": "workspace"}
+    run = store.claim()
+    q = {"question_id": uid(), "interrupt_id": "human", "text": "Confirm?"}
+    if action == "rename":
+        q.update(
+            kind="rename_thread", proposed_title="Callback plan", title_revision=0, owner="owner"
+        )
+    if action in ("consent", "decline"):
+        service = (
+            client.post(
+                "/api/mcp/servers",
+                json={"name": "Account", "url": "https://example.org/mcp", "auth": "bearer"},
+            )
+            .raise_for_status()
+            .json()
+        )
+        q.update(mcp_server=service["id"])
+    if action == "before_park":
+        client.post(
+            url + "/messages", json={"text": "@architect New direction", "request_id": uid()}
+        ).raise_for_status()
+    store.finish(
+        run,
+        "awaiting_children",
+        "Confirm?",
+        checkpoint_ref={"lease": run["lease"], "checkpoint_id": uid()},
+        cancel_checkpoint={"lease": uid(), "checkpoint_id": uid()},
+        pending_questions=[q],
+        interrupt_id="human",
+        peer_calls=[
+            {
+                "call_id": "audit",
+                "interrupt_id": "wait",
+                "model_turn": "turn",
+                "mode": "parallel",
+                "agent_ids": [peer["id"]],
+                "prompt": "Check",
+            }
+        ],
+    )
+    if action == "before_park":
+        assert not client.get(url).json()["pending_questions"]
+        with store.connection() as db:
+            assert not db.execute("SELECT id FROM task_work_items").fetchall()
+            assert (
+                db.execute("SELECT state FROM runs WHERE id=%s", (run["id"],)).fetchone()["state"]
+                == "cancelled"
+            )
+        return
+    review = store.claim()
+    assert review["agent_id"] == peer["id"]
+    if action == "late_question":
+        client.post(
+            url + "/messages", json={"text": "@architect New direction", "request_id": uid()}
+        ).raise_for_status()
+        store.finish(
+            review,
+            "waiting",
+            "Late?",
+            checkpoint_ref={"lease": review["lease"], "checkpoint_id": uid()},
+            cancel_checkpoint={"lease": uid(), "checkpoint_id": uid()},
+            interrupt_id="late",
+            pending_questions=[{"question_id": uid(), "interrupt_id": "late", "text": "Late?"}],
+        )
+        assert not client.get(url).json()["pending_questions"]
+        return
+    if action == "rename":
+        payload = {"decision": "confirm", "question_id": q["question_id"], "request_id": uid()}
+        for _ in range(2):
+            client.post(url + "/rename-confirmation", json=payload).raise_for_status()
+        assert client.get(url).json()["title"] == "Callback plan"
+        assert (
+            client.post(
+                url + "/messages", json={"text": "no", "request_id": payload["request_id"]}
+            ).status_code
+            == 409
+        )
+    else:
+        assert (
+            client.post(
+                url + "/messages",
+                json={"text": "OK", "question_id": q["question_id"], "request_id": uid()},
+            ).status_code
+            == 403
+        )
+        consent = "Connection declined" if action == "decline" else "Connection authorized"
+        request = uid()
+        for _ in range(2):
+            store.enqueue(
+                user,
+                consent,
+                request,
+                thread=task["thread_id"],
+                question=q["question_id"],
+                consent=True,
+            )
+    assert not client.get(url).json()["pending_questions"]
+    assert not store.claim()
+    store.finish(review, "completed", "SEC")
+    resumed = store.claim()
+    assert set(resumed["resume_payload"]) == {"wait", "human"}
+    if action == "rename":
+        assert resumed["resume_payload"]["human"]["confirmed"]
+    else:
+        assert resumed["resume_payload"]["human"] == consent
+        assert bool(resumed.get("declined_mcp_server")) == (action == "decline")
+
+
+@pytest.mark.parametrize("phase", ["park", "transfer"])
+async def test_peer_private_sibling_write_survives_first_turn_cancellation(pg_dsn, phase):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    caller = _create_agent(client, "Architect")
+    peer = _create_agent(client, "Reviewer")
+    task = client.post(
+        "/api/tasks",
+        json={
+            "agent_id": caller["id"],
+            "text": "PUBLIC-15",
+            "request_id": uid(),
+        },
+    ).json()
+    url = f"/api/threads/{task['thread_id']}"
+    client.post(url + "/agents", json={"agent_id": peer["id"]}).raise_for_status()
+    observed = []
+
+    def respond(req):
+        observed.append(json.loads(req.content)["messages"])
+        if len(observed) == 1:
+            message = _tool_call(
+                "write_file", {"file_path": "/plan.txt", "content": "FIRST-32"}, "write"
+            )
+            message["tool_calls"] += _tool_call(
+                "mention_agent",
+                {
+                    "handles": ["reviewer"],
+                    "prompt": "Check",
+                    "wait": True,
+                },
+                "consult",
+            )["tool_calls"]
+            return _reply(message)
+        if len(observed) == 2:
+            return _reply(_tool_call("read_file", {"file_path": "/plan.txt"}, "read"))
+        return _reply({"content": "Recovered"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once()
+        if phase == "transfer":
+            store.finish(store.claim(), "completed", "Old response")
+        client.post(
+            url + "/messages", json={"text": "@architect New direction", "request_id": uid()}
+        ).raise_for_status()
+        assert await worker.once()
+        assert not store.claim()
+    assert len(observed) == 3
+    assert sum(m.get("tool_call_id") == "consult" for m in observed[1]) == 1
+    assert sum("New direction" in str(m) for m in observed[1]) == 1
+    assert "FIRST-32" in next(m["content"] for m in observed[2] if m.get("tool_call_id") == "read")
+
+
+
+@pytest.mark.parametrize("wait", [True, False])
+@pytest.mark.parametrize("reinvite", [True, False])
+async def test_removed_caller_blocks_late_mentions(pg_dsn, wait, reinvite):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    caller, reviewer, perf = [_create_agent(client, n) for n in ("Architect", "Review", "Perf")]
+    task = client.post(
+        "/api/tasks", json={"agent_id": caller["id"], "text": "Review", "request_id": uid()}
+    ).json()
+    roster = f"/api/threads/{task['thread_id']}/agents"
+    for agent in (reviewer, perf):
+        client.post(roster, json={"agent_id": agent["id"]}).raise_for_status()
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return _reply(_tool_call(
+                "mention_agent", {"handles": ["review"], "prompt": "Check", "wait": True}
+            ))
+        if len(calls) == 2:
+            client.delete(roster + "/" + caller["id"]).raise_for_status()
+            if reinvite:
+                client.post(roster, json={"agent_id": caller["id"]}).raise_for_status()
+            return _reply(_tool_call(
+                "mention_agent", {"handles": ["perf"], "prompt": "Obsolete", "wait": wait}
+            ))
+        return _reply({"content": "Done"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        for _ in range(6):
+            if not await worker.once():
+                break
+    with store.connection() as db:
+        states = db.execute("SELECT agent_id,state FROM runs ORDER BY seq").fetchall()
+        assert states[0]["state"] == "cancelled"
+        assert not [r for r in states if r["agent_id"] == perf["id"]]
+        assert states[1]["state"] == ("cancelled" if wait else "completed")
+        assert not db.execute("SELECT 1 FROM peer_barriers WHERE status='open'").fetchone()
+    assert len(calls) == (2 if wait else 3)
+
+
+async def test_peer_attachment_matches_history_once(pg_dsn):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+    parent, review, perf, observer = [
+        _create_agent(client, n) for n in ("Architect", "Review", "Perf", "Observer")
+    ]
+    task = client.post(
+        "/api/tasks", json={"agent_id": parent["id"], "text": "Ready", "request_id": uid()}
+    ).json()
+    endpoint = f"/api/threads/{task['thread_id']}"
+    for agent in (review, perf):
+        client.post(endpoint + "/agents", json={"agent_id": agent["id"]}).raise_for_status()
+    seen = []
+
+    def send(text, **extra):
+        client.post(endpoint + "/messages", json={"text": text, "request_id": uid(), **extra}).raise_for_status()
+
+    def respond(request):
+        index = len(seen)
+        seen.append(json.loads(request.content)["messages"])
+        if index == 2:
+            return _reply(_tool_call(
+                "mention_agent",
+                {"wait": True, "mode": "parallel", "handles": ["review", "perf"], "prompt": "Consult"},
+            ))
+        if index in (3, 5, 8):
+            return _reply(_tool_call("search_history", {"query": "PUBLIC-06"}, f"search-{index}"))
+        return _reply({"content": "Done"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once()
+        send("@perf Say ready.")
+        assert await worker.once()
+        file_id = client.post(
+            "/api/uploads",
+            params={"name": "review06.txt", "thread_id": task["thread_id"]},
+            content=b"BODY-06",
+            headers={"Content-Type": "text/plain"},
+        ).raise_for_status().json()["id"]
+        send("@architect Review PUBLIC-06.", attachment_ids=[file_id])
+        for _ in range(4):
+            assert await worker.once()
+        assert not await worker.once()
+        client.post(endpoint + "/agents", json={"agent_id": observer["id"]}).raise_for_status()
+        send("@observer Inspect the original request.")
+        assert await worker.once()
+    for index in (3, 5, 8):
+        prompt = json.dumps([m for m in seen[index] if m["role"] == "user"])
+        assert prompt.count("PUBLIC-06") == prompt.count("review06.txt") == 1
+        reply = next(m for m in seen[index+1] if m.get("tool_call_id") == f"search-{index}")
+        result = json.JSONDecoder().raw_decode(reply["content"])[0]
+        (match,) = result["matches"]
+        assert match["speaker"] == "owner"
+        (attachment,) = match["attachments"]
+        assert attachment["id"] == file_id and attachment["display_name"] == "review06.txt"
+        assert "BODY-06" not in prompt + reply["content"]

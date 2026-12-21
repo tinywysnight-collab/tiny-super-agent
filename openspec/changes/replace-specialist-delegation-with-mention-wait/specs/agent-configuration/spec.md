@@ -22,7 +22,7 @@ The Agent editor and definition API SHALL stop offering configurable specialist 
 #### Scenario: Reject legacy writes without silently assigning collaborators
 
 - **WHEN** an administrator sends a nonempty `delegate_ids` list to `POST /api/agents` or `PUT /api/agents/{agent}`
-- **THEN** the API returns HTTP 422 with `specialist_configuration_removed` and changes no definition, version or membership. Omission and an empty list are accepted without creating delegates. Definition responses omit the field. An unauthorized mutation still returns HTTP 403.
+- **THEN** the API returns HTTP 422 with `specialist_configuration_removed` and changes no definition, version or membership. Omission and an empty list are accepted without creating delegates. A non-list value including null returns HTTP 422 without mutation. Responses from `GET /api/agents`, `POST /api/agents` and `PUT /api/agents/{agent}` omit the field. An unauthorized mutation still returns HTTP 403.
 
 ### Requirement: Keep the built-in general-purpose helper available under task
 
@@ -55,4 +55,4 @@ The platform SHALL preserve pre-upgrade task-bound specialists, their scoped gra
 #### Scenario: Prevent fresh bindings through alternate entry points
 
 - **WHEN** a new task selects an old definition by explicit assignment, automatic routing or Channel dispatch, or a member enrolls an Agent for the first time in an older thread
-- **THEN** the new binding offers no configured specialists, including after restart or rerun. A preserved pre-upgrade binding reactivated in its original thread keeps its exact recorded scope. A missing specialist pin cannot resolve to a newer version.
+- **THEN** the new binding offers no configured specialists, including after restart or rerun. A preserved pre-upgrade binding reactivated in its original thread keeps its exact recorded scope. A missing specialist pin cannot resolve to a newer version. Neither the thread sidebar nor `GET /api/threads/{thread}` lists an MCP server available solely to an unpinned specialist. An exact historical pin preserves its authorized server without gaining later grants.

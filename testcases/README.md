@@ -4,7 +4,9 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| replace-specialist-delegation-with-mention-wait | [Peer waits and specialist retirement](replace-specialist-delegation-with-mention-wait.md) | PW-01 through PW-16 cover handoffs, ordered waits, member actions, recovery, access, history and pinned specialist compatibility |
 
 ## Archived changes
 

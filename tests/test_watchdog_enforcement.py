@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from legacy_delegation import historical_task
 from pg_harness import temporary_test_schema
 
 from agentos.runtime import ChatModel, Worker
@@ -233,7 +234,6 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
                     "instructions": "Parent coordinator.",
                     "model": "",
                     "tools": [],
-                    "delegate_ids": [spec["id"]],
                     "watchdog_mode": "observe",
                 },
             )
@@ -241,6 +241,7 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
             async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
                 worker = Worker(store, ChatModel(http), None)
                 task = store.enqueue(owner, "Run twin specialist check", "req-twins", agent=parent["id"])
+                historical_task(store, task, parent, [spec])
                 assert await worker.once()
 
             detail = store.thread(owner, task["thread_id"])

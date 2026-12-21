@@ -173,7 +173,7 @@ def _runs(
         LEFT JOIN LATERAL (
             SELECT max(created) AS finished FROM run_events
             WHERE run=p.run_id AND kind=p.state AND s.spans=0
-              AND p.state IN ('completed','failed','waiting','awaiting_children')
+              AND p.state IN ('completed','failed','waiting','awaiting_children','continued','cancelled')
         ) e ON TRUE
         ORDER BY p.latest DESC, p.seq ASC""",
         args,

@@ -108,7 +108,13 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
             return False
 
     wait(online)
-    first = start_worker("vm-a")
+    def launch_first():
+        nonlocal first
+        first = start_worker("vm-a")
+
+    first = None
+    if not workspace_delegation:
+        launch_first()
     if builtins_only or workspace_delegation:
         def restart_worker(task_id: str) -> None:
             with store.connection() as conn:
@@ -132,7 +138,7 @@ def run(tmp, stack, builtins_only, workspace_delegation=False):
         if workspace_delegation:
             from acceptance_delegation import verify
 
-            verify(base, password, restart_worker)
+            verify(base, password, restart_worker, store, launch_first)
         else:
             from acceptance import run as builtin_acceptance
 

@@ -49,9 +49,14 @@ A waiting call SHALL receive one `results` array in resolved request order. Each
 - **WHEN** the first sequential peer fails or becomes unavailable before starting
 - **THEN** the first entry reports `failed` or `cancelled`, subsequent dependent entries report `cancelled` with `dependency_failed` and no invented Run IDs, and the caller can explain or retry the incomplete work.
 
+#### Scenario: Retry a failed peer without reopening a sealed batch
+
+- **WHEN** a sequential peer exhausts retries, the caller explains the failure and a member reruns the failed peer
+- **THEN** once the caller finishes and the queue drains, the thread is `failed` and `failed_agents` identifies the unrecovered peer and its retry eligibility. An eligible retry has independent work. Its success clears that failure and returns an otherwise idle, healthy thread to `completed`. Even a retry before delivery cannot alter the original result, start skipped dependents or trigger another synthesis.
+
 ### Requirement: Suspend and resume without occupying a Worker
 
-A waiting caller SHALL release its execution slot, retain its execution version, effective model binding, checkpoint and remaining budget, and resume once after all requested outcomes are terminal. A wait MUST NOT complete the caller's enclosing stage, create a member question, consume calls while parked or block eligible work by other Agents. Only active execution counts against its time budget.
+A waiting caller SHALL release its Worker, retain its version, model binding, checkpoint and budget, and resume once all peer and member outcomes match their interrupt IDs. Waiting MUST NOT complete the enclosing stage, create a member question, consume calls or active time while parked, or block other eligible Agents.
 
 #### Scenario: Complete with one Worker and preserve stage barriers
 
@@ -62,6 +67,26 @@ A waiting caller SHALL release its execution slot, retain its execution version,
 
 - **WHEN** Security pauses for `ask_user`, Watchdog guidance or personal MCP authorization after Perf has completed, and a Worker restarts
 - **THEN** only Security has an actionable wait. The appropriate answer or consent resumes that peer. Architect stays parked until Security terminates and Perf's completed calls are not repeated. Concurrent real questions retain their own identities.
+
+#### Scenario: Join member answers and peer results on one checkpoint
+
+- **WHEN** Architect issues a real question and two waiting calls in the same turn, and the member answers before the peers finish or after both finish
+- **THEN** only the real question is actionable. Its accepted answer survives restart without starting a competing Run. The last required outcome releases exactly one continuation with all three results paired to their calls. Completed siblings stay complete. The same rule applies to rename confirmation and personal authorization. Stale, duplicate or wrong-user responses cannot fill another slot or cause another resume.
+
+#### Scenario: Accept a mixed answer and its attachments exactly once
+
+- **WHEN** a member answers a mixed question with a staged upload, retries the same request after restart and then reuses its request ID for changed text, different attachments or another operation
+- **THEN** the accepted answer appears once under that member with its files attached to the parked Run. Its interrupt receives the answer and authorized manifest once. An identical authorized retry returns HTTP 200. A conflicting reuse returns HTTP 409 `request_conflict` across reply, rename and rerun paths in either direction. No duplicate message, binding, title change, consent decision or Run is created.
+
+#### Scenario: Resume ahead of a queued handoff to the same Agent
+
+- **WHEN** a separate peer queues an asynchronous handoff to Architect in the same member turn before Architect's own continuation becomes ready
+- **THEN** the handoff waits while Architect is parked. The continuation claims the original outer item first, without consuming the handoff prompt. The queued handoff runs once after Architect finishes. Neither the parked segment nor its transfer advances the next stage.
+
+#### Scenario: Carry active limits and effects across long continuation chains
+
+- **WHEN** a caller stages an asynchronous request, sleeps and writes before more than sixteen successive consultations, including a continuation takeover
+- **THEN** only the caller's confirmed active intervals, requests and tokens debit its remaining allowance, once per actual use. The 15-second sleep allowance and completed write guards span automatic continuations. Parked and lease recovery gaps are free. Successful logical finish dispatches the original staged request exactly once. An uncertain write still blocks unsafe replay.
 
 #### Scenario: Recover dispatch and continuation once
 
@@ -80,7 +105,7 @@ The system SHALL authorize only active peers in the same thread, preserve the in
 #### Scenario: Preserve the initiating member and enforce revocation
 
 - **WHEN** Alice initiates a peer request requiring personal authorization, Bob is also a thread member, and Alice later loses Channel access while a peer is paused
-- **THEN** Bob's credentials cannot satisfy Alice's consent. Revocation closes the affected wait and prevents further dispatch or result delivery under Alice. Unauthorized viewers cannot read wait details or evidence. Independent authorized work remains intact.
+- **THEN** Bob's credentials cannot satisfy Alice's consent. Revocation closes the affected wait and prevents further dispatch or result delivery under Alice. Unauthorized viewers cannot read wait details or evidence. Independent authorized work remains intact. Revocation closes affected parked and queued work before any continuation can be created or claimed. Once the thread is idle the next authorized deferred Channel event can start exactly once.
 
 #### Scenario: Handle removal and member preemption
 
@@ -88,6 +113,16 @@ The system SHALL authorize only active peers in the same thread, preserve the in
 - **THEN** its entry becomes `cancelled` with `agent_not_in_thread` and unaffected parallel peers can finish. Reinviting the peer does not restart cancelled work.
 - **WHEN** the caller is removed or a new ordinary member turn supersedes the pending chain, including after results are ready but before continuation starts
 - **THEN** pending work and automatic continuation are cancelled. Already claimed work follows existing lease rules without launching obsolete follow-ups. Targeted answers to open questions do not count as new directions.
+
+#### Scenario: Remove the last outstanding or paused peer
+
+- **WHEN** a member removes the sole remaining peer before claim or while it awaits a question, Watchdog decision or consent
+- **THEN** the removal settles the peer immediately as `cancelled` with `agent_not_in_thread`, invalidates its open controls and skips its sequential dependents. No later Worker finish or callback is needed. The caller receives the accepted call's result once even with a one-Agent roster. New coordination stays unavailable.
+
+#### Scenario: Preserve completed first-turn work on preemption
+
+- **WHEN** a caller writes a private file in its first turn, waits and is superseded by a new ordinary prompt while parked or queued for automatic resume
+- **THEN** the next turn can read the file. Only the new prompt is processed. The original input stays consumed, completed effects remain recorded and no stale interrupt, unmatched tool call, obsolete synthesis or duplicate write reaches the new turn.
 
 ### Requirement: Keep wait evidence attributable and bounded
 
