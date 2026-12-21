@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -17,6 +18,7 @@ else:
 
 import httpx
 
+from .deployment import deployed
 from .store import RESERVED_TOOL_NAMES, WEB_SEARCH, Row, uid
 
 LOG = logging.getLogger(__name__)
@@ -143,6 +145,10 @@ class WorkerService:
         self.instance = uid()
         self.worker_id = worker_id
         self.eligible = False
+        self.last_response = float("-inf")
+
+    def can_work(self) -> bool:
+        return self.eligible and time.monotonic() - self.last_response < 10
 
     async def post(self, action: str, **fields: object) -> Row:
         response = await self.http.post(
@@ -158,12 +164,23 @@ class WorkerService:
         digest = release["digest"]
         report: Row = {"digest": digest, "attempt": release["attempt"], "tools": []}
         try:
-            response = await self.http.get(
-                f"{self.base}/wheels/{digest}",
-                params={"instance_id": self.instance},
-                headers=self.headers,
-            )
-            response.raise_for_status()
+            while True:
+                try:
+                    response = await self.http.get(
+                        f"{self.base}/wheels/{digest}",
+                        params={"instance_id": self.instance},
+                        headers=self.headers,
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code < 500 or not deployed():
+                        raise
+                except httpx.TransportError:
+                    if not deployed():
+                        raise
+                self.eligible = False
+                await asyncio.sleep(1)
             report["tools"] = await self.plugins.load(digest, release["filename"], response.content)
         except httpx.HTTPError as exc:
             report["error"] = f"Wheel download failed ({type(exc).__name__})"
@@ -175,8 +192,13 @@ class WorkerService:
             try:
                 receipt = await self.post("report", **report)
                 break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500:
+                    raise
             except httpx.TransportError:
-                await asyncio.sleep(1)
+                pass
+            self.eligible = False
+            await asyncio.sleep(1)
         if report["tools"] and not receipt["accepted"]:
             self.plugins.discard(digest)
 
@@ -192,19 +214,23 @@ class WorkerService:
                     state = await self.post("heartbeat" if registered else "register")
                     registered = True
                     self.eligible = state["eligible"]
+                    self.last_response = time.monotonic()
                     if installation is None and state["releases"]:
                         installation = asyncio.create_task(self.install(state["releases"][0]))
                 except httpx.TransportError as exc:
                     self.eligible = False
                     LOG.warning("Worker distribution unavailable (%s)", type(exc).__name__)
                 except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code == 409 and registered:
+                    self.eligible = False
+                    if exc.response.status_code == 409:
                         # A replacement process or a drain has revoked this instance.
                         self.eligible = False
                         registered = False
                         stop.set()
                         break
-                    raise
+                    if exc.response.status_code < 500:
+                        raise
+                    LOG.warning("Worker distribution temporarily unavailable")
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=1.0)
                 except TimeoutError:
@@ -213,7 +239,10 @@ class WorkerService:
             self.eligible = False
             try:
                 if registered:
-                    await self.post("drain")
+                    try:
+                        await self.post("drain")
+                    except httpx.HTTPError:
+                        LOG.warning("Unable to report drain")
             finally:
                 if installation is not None:
                     installation.cancel()

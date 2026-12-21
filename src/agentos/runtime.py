@@ -376,6 +376,11 @@ class WorkerHeartbeatDaemon:
         self._active_run: str | None = None
         self._draining = False
         self._last_housekeeping = self.started_at
+        self._published_at = float("-inf")
+
+    @property
+    def fresh(self) -> bool:
+        return time.monotonic() - self._published_at < 3 * self.interval_seconds
 
     def _effective_state(self) -> str:
         if self._draining:
@@ -383,6 +388,7 @@ class WorkerHeartbeatDaemon:
         return "busy" if self._active_run is not None else "idle"
 
     def sync_now(self, *, now: float | None = None) -> None:
+        started = time.monotonic()
         self.store.upsert_worker_heartbeat(
             worker_id=self.worker_id,
             instance=self.instance,
@@ -395,6 +401,8 @@ class WorkerHeartbeatDaemon:
             watchdog_mode=self.watchdog_mode,
             now=now,
         )
+
+        self._published_at = started
 
     def set_busy(self, run_id: str) -> None:
         self._active_run = run_id
@@ -421,8 +429,16 @@ class WorkerHeartbeatDaemon:
                 },
             )
 
+    async def _publish(self) -> None:
+        try:
+            await asyncio.to_thread(self.sync_now)
+        except Exception as exc:
+            self._published_at = float("-inf")
+            if not is_transient_db_error(exc):
+                raise
+
     async def serve(self, stop: asyncio.Event) -> None:
-        await asyncio.to_thread(self.sync_now)
+        await self._publish()
         emit_otlp_log(
             event_name="agentos.worker.lifecycle",
             severity="INFO",
@@ -443,8 +459,7 @@ class WorkerHeartbeatDaemon:
                     break
                 except TimeoutError:
                     pass
-                with suppress(Exception):
-                    await asyncio.to_thread(self.sync_now)
+                await self._publish()
                 now = time.time()
                 if now - self._last_housekeeping >= self.housekeeping_interval_seconds:
                     self._last_housekeeping = now

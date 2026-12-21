@@ -1,0 +1,122 @@
+# AgentOS on Kubernetes
+
+Use this guide from the repository root. The [manual acceptance cases](../testcases/deploy-agentos-to-kubernetes.md) describe the individual trials. The operator owns namespaces, credentials, database, backups, image import and Helm. The application has no Kubernetes API permissions or mounted service account token.
+
+## Build and load
+
+Install uv, Python 3.12+, Podman with a running Linux machine, Helm 3, kubectl and minikube. Start with a clean checkout. Verify the current context is the local minikube profile. Match the node architecture, using linux/amd64 for x86 nodes. Keep one build ID for the entire pair and one new trial ID for each reservation.
+
+```sh
+uv sync --locked
+export PROFILE=minikube REL=agentos OUT=dist/kubernetes QA=deploy/minikube/qa.sh
+export PATH="$PWD/.venv/bin:$PATH"
+kubectl config current-context
+minikube -p "$PROFILE" status
+kubectl --context "$PROFILE" get nodes -L kubernetes.io/arch
+export REV="$(git rev-parse HEAD)" PLATFORM=linux/arm64
+export BUILD_ID="$(uuidgen | tr A-Z a-z)"
+export TAG="qa-$(git rev-parse --short=12 HEAD)-$BUILD_ID"
+export IMAGE="localhost/agentos:$TAG"
+export BUNDLE_A="$OUT/$BUILD_ID/a" BUNDLE_B="$OUT/$BUILD_ID/b"
+export CHART="$BUNDLE_A/agentos-0.1.0.tgz"
+sh scripts/build-release.sh --revision "$REV" --platform "$PLATFORM" --image "$IMAGE" --chart-version 0.1.0 --output-dir "$BUNDLE_A"
+sh scripts/build-release.sh --revision "$REV" --platform "$PLATFORM" --image "$IMAGE-b" --chart-version 0.1.1 --output-dir "$BUNDLE_B"
+helm lint deploy/helm/agentos -f deploy/minikube/render.yaml
+helm template "$REL" "$CHART" -f deploy/minikube/render.yaml > "$OUT/rendered.yaml"
+for bundle in "$BUNDLE_A" "$BUNDLE_B"; do
+  (cd "$bundle" && shasum -a 256 -c SHA256SUMS) || exit 1
+  minikube -p "$PROFILE" image load "$bundle/agentos-image.tar" || exit 1
+  sh "$QA" check-image "$bundle/release.json" || exit 1
+done
+```
+
+The builder copies only allowlisted inputs, runs locked uv in a separate stage, checks all three CLI entry points, UID 10001, static assets, schema and plugin Python environment. It checks each saved layer for secret directories and the synthetic exclusion marker. Review the manifest for the Git revision, builder, base image digest, architecture, tag, configuration ID, chart version and schema contract. Check the image history with `podman history "$IMAGE"`. For a local uncommitted trial only, append `--snapshot` to both builds. This records the base revision plus the SHA-256 of the included source files. Never promote such builds. Keep both directories intact. The local policy is Never. A missing or different image on any node stops preflight.
+
+## Local installation
+
+Prepare only an unused test slot. The dependency image must also be available offline. The sample below selects a real model in a fresh workspace. Use a private key file and keep credentials out of Helm values, shell arguments, diagnostic logs and the repository.
+
+```sh
+podman pull docker.io/library/postgres:16-alpine
+podman save -o "$OUT/pg.tar" docker.io/library/postgres:16-alpine
+minikube -p "$PROFILE" image load "$OUT/pg.tar"
+sh "$QA" ensure-namespaces
+export TRIAL="$(uuidgen | tr A-Z a-z)"
+unset NS
+sh "$QA" reserve
+export NS="$(cat "$OUT/trials/$TRIAL/namespace")"
+export BASE="$OUT/trials/$TRIAL/base.yaml" SEED="$OUT/trials/$TRIAL/seed.yaml"
+export AGENTOS_MODEL_KEY_FILE="$PWD/.secrets/zai-key"
+sh "$QA" preflight && sh "$QA" prepare --real-model
+sh "$QA" preflight && helm upgrade --install "$REL" "$CHART" --kube-context "$PROFILE" -n "$NS" -f "$BASE" -f "$SEED" --wait --timeout 5m
+sh "$QA" status
+kubectl --context "$PROFILE" -n "$NS" port-forward --address 127.0.0.1 service/agentos-api 15184:5184
+```
+
+Stop after any error. Save the non-secret environment for subsequent terminals. Open http://127.0.0.1:15184 as owner. On macOS the operator can transfer the generated password directly to the clipboard with `kubectl --context minikube -n "$NS" get secret qa-bootstrap -o jsonpath='{.data.AGENTOS_PASSWORD}' | base64 -D | pbcopy`. Clear the clipboard after use. Run `sh "$QA" acceptance` from another terminal with the same trial settings to execute the browser acceptance against that port. Check the model receipt and usage. Restart forwarding whenever the selected Pod changes.
+
+## Chart settings and boundaries
+
+Use [values.yaml](../deploy/helm/agentos/values.yaml) and its [schema](../deploy/helm/agentos/values.schema.json). Supply image.ref, db.database, db.schema and runtimeSecret. Each Secret reference names a pre-existing object in the release namespace.
+
+| Setting | Effect |
+| --- | --- |
+| runtimeSecret | AGENTOS_DB and a stable AGENTOS_CREDENTIAL_KEY. Use an explicit PostgreSQL URI and a dedicated non-public schema. Keep the key for encrypted connections across redeployments. |
+| bootstrap.enabled and bootstrap.existingSecret | Supply AGENTOS_USER and AGENTOS_PASSWORD only to the first install hook. Retire the bootstrap Secret after storing the login privately. |
+| api and worker | Independent replicas, graceSeconds, nodeSelector and resources. The API needs at least one replica. Standalone Workers can scale to zero. Size surge and connection pools against PostgreSQL limits. |
+| model.name, model.url and model.existingSecret | Both roles use the model name. Only Workers get the optional endpoint and AGENTOS_MODEL_KEY. Use a credential-free endpoint. |
+| metricsSecret, channelMap, logDir, hopLimit and watchdogMode | API metrics token, mounted channel ConfigMap, writable telemetry location, team hop limit and Worker watchdog policy. |
+| ingress | Off by default. Use a namespace-specific host, TLS Secret, optional className and explicit trustedProxyCIDRs matching controller sources. Confirm HTTPS login, secure cookies, callbacks and WebSocket origin. Only loopback forwarding is trusted by default. |
+| managed | Select at installation. Provide admin, API TLS Secret, CA Secret, API token-map Secret and one distinct token Secret per Worker ID. The API receives AGENTOS_WORKER_TOKENS and each Worker gets its own AGENTOS_WORKER_TOKEN. |
+| image.pullPolicy and image.pullSecrets | A registry deployment needs an immutable digest and existing pull credentials. Promotion requires a verified clean release, a tested pair and separate approval to publish. |
+
+The [development overlay](../deploy/values/dev.yaml) sets three standalone Worker replicas and lists three identities for managed mode. Only one mode runs at a time. With managed mode enabled, the number of entries in `managed.workers` determines the pool size. A later values file replaces the entire list if it specifies the same key. To expand a managed pool, provision the additional Worker Secrets and a new API token map that retains all existing identities. Roll out the new `managed.tokensSecret` with the original Worker list first. Wait for the API and ingress to be ready before adding the new IDs.
+
+Managed mode uses one Recreate Deployment per ID and a private ephemeral plugin directory. The Worker verifies the API Service at `https://agentos-api.<namespace>.svc:5184` using the mounted CA. An optional managed.apiServiceName selects a single same-namespace Service label. Never supply a URL. The API certificate must cover its Service name and 127.0.0.1 for local forwarding. Use HTTPS probes, verify the ingress backend independently if enabled and keep the private CA confined to Worker distribution. Validate IDs, token mapping, certificates and Service ownership before rollout. A replacement reloads published wheels before claiming work.
+
+## Operations and recovery
+
+Run preflight before every mutation. Keep the operator dependencies outside Helm. Each slot uses a create-only reservation and a dedicated PostgreSQL 16 instance with a PVC and fresh schema in agentos_test. Reuse only this trial's non-secret state and original namespace. When all ten slots are busy, wait. For an abandoned reservation, stop the previous operator, confirm the trial ID and live ConfigMap UID match its saved state, inspect release and resource ownership and recover with that trial's original environment. Stop on disagreement. Never take over a reservation by age. Keep dev and uat out of test commands. Use their [separate overlays](../deploy/values/) with independent roles, databases, runtime Secrets and explicit targets when promoting an approved digest.
+
+The install hook runs init --bootstrap only on explicit first install. A retained install and every upgrade use --require-ready. Rollback uses the stored target's --check-only hook. Missing, initializing, unmarked or unsupported targets block retained startup. Only a matching bootstrap or import can resume its own incomplete setup. Review Helm history, Pod conditions, events and sanitized hook errors before retrying. Fix rendering errors before install. For a failed first revision with no successful predecessor, uninstall that failed release after checking ownership, remove only its leftover hook Jobs, and keep PostgreSQL and Secrets. Retry with seed values only if initialization has not committed. Never uninstall a working release after a failed upgrade.
+
+Back up the schema and preserve its encryption key separately before changing versions. Compare both manifests with the live ready generation. Use a tested pair built from the same inputs. Preserve the original revision number and the target hooks.
+
+```sh
+helm history "$REL" --kube-context "$PROFILE" -n "$NS"
+sh "$QA" check-upgrade "$BUNDLE_B/release.json"
+sh "$QA" preflight && helm upgrade "$REL" "$BUNDLE_B/agentos-0.1.1.tgz" --kube-context "$PROFILE" -n "$NS" -f "$BASE" -f "$OUT/trials/$TRIAL/b.yaml" --wait --timeout 5m
+sh "$QA" check-rollback "$BUNDLE_A/release.json" "$REVISION_A"
+sh "$QA" preflight && helm rollback "$REL" "$REVISION_A" --kube-context "$PROFILE" -n "$NS" --wait --timeout 5m
+```
+
+Helm rollback does not restore data. Stop writes and drain Workers for an incompatible change. Plan a forward migration or separately authorized restore. To reinstall against retained data, preflight, uninstall the application with Helm, inspect remaining hooks and reinstall A with base alone. Keep the managed overlay for a managed pool. Verify the original owner, connection and private thread. Only when ready to discard the whole isolated trial run `sh "$QA" cleanup`. It removes trial resources including the database volume and releases the matching reservation last. Keep the namespace.
+
+## Diagnose availability
+
+Use /health/live for API loop progress and /health/ready for the bounded database probe. Worker exec probes inspect an instance-specific loop tick and recent publication. Observe Ready, restart count, Pod UID and Worker eligibility independently. A dependency outage should turn readiness off without restarting the process. Check database reachability, managed registration, CA, token references and wheel delivery before forcing replacement. A drain stops new claims and lets active work settle within the grace period. With zero Workers new Runs stay queued. After abrupt loss, compare the original Run ID and next attempt, file revisions and provider ledger. A settled effect must occur once. An uncertain write needs intervention.
+
+For a separate gVisor check, reserve a fresh empty trial with the same bundle and run `sh "$QA" check-runtime gvisor`, then clean up. A missing class is a skip. A declared runsc class requires successful execution and the exact marker. A failed shim is a runtime failure. Inspect the node architecture and the runtime installation separately. The application keeps its normal runtime throughout.
+
+## Disposable acceptance fixtures
+
+For controlled scenarios use a **different empty slot** with a fresh TRIAL. The reservation command skips slots containing unrelated workloads, role bindings or releases. Stop on capacity exhaustion. Do not relax the rules to admit a busy slot. The real-model profile refuses synthetic commands.
+
+* For a scripted standalone trial use `sh "$QA" prepare`. For a managed trial use `sh "$QA" prepare --managed`, then append `-f "$OUT/trials/$TRIAL/managed.yaml"` to the install or upgrade. The generated trial CA is in `$OUT/trials/$TRIAL/ca.crt`. Use it only for this trial. The API and gate use separate certificates. The gate verifies the upstream API with that CA.
+* After the first install run `sh "$QA" seed-members`. This adds a loopback relay only to the disposable Deployments, then creates Alice, an encrypted model connection, the three reviewer presets and a synthetic MCP write available to Perf Reviewer. The relay forwards to the trial provider in the same namespace. It lets the client use a loopback address without weakening the normal endpoint rules. After reinstall run `sh "$QA" attach` to restore the relays without seeding. Use the qa-alice Secret for the test member. The qa-owner Secret is a private test-client copy of the initial login for replacement checks. Neither is an application runtime input.
+* The scenario selector and managed gate are controlled via operator exec in the fixture Pod. Use `sh "$QA" status` for counts and safe events, and always clear holds with `sh "$QA" release`. Treat expiration as failure. The fixture records write acceptance before returning the acknowledgement. For database suspension always run `sh "$QA" db-online` during recovery, including on test failures.
+* Run `sh "$QA" check-managed-config` before the managed install. Supply the path to a generated negative override to check a rejection. Run `sh "$QA" check-managed-tls` after startup. Use the local qa_echo wheel in the trial directory for upload testing. A drained managed Deployment stays at zero until it is restored during the outage drill or the test environment is removed.
+* Startup, compatibility and import checks run inside disposable Pods. Each gets a fresh schema in the trial database. The trial database volume retains this evidence until cleanup. The additional sequence, interrupted-import and proxy regression tests use the host test database as described in [the project guide](../AGENTS.md).
+
+
+## Local failure drills and recovery
+
+The synthetic database uses a Pod-local process namespace so the PostgreSQL postmaster can be stopped along with existing sessions. Run `sh "$QA" db-online` in a finally block. During suspension inspect Pod readiness and restart counts directly, then confirm the WebSocket resumes, a new task completes and the same instances publish heartbeats. Never use these controls on an external database. A slow model should leave the loop tick moving. A stale heartbeat should remove readiness while liveness continues.
+
+Standalone test workloads receive a loopback relay and two explicit signals only after attaching the test fixture. SIGUSR1 blocks the main thread for the liveness drill. SIGUSR2 exits immediately for lease recovery. SIGTERM retains the application's own drain handler. Look for an unchanged Run ID with a later attempt and one settled effect after a crash. An unacknowledged external write produces `tool_outcome_unknown` and blocks rerun until a human reconciles the provider ledger. The model gate covers the 120-second lease with a 165-second deadline. A held wheel expires and clears after 60 seconds. A Worker may keep sending heartbeats while waiting for the wheel. It must become eligible before claiming its queued Run.
+
+If a managed Worker is live but unavailable, check the client trust chain and service name from each TLS client, then the intended token reference, registered instance and plugin report. The synthetic gate verifies the API independently. Its CA and the API CA are private to the test. Check for strict certificate key identifiers and key usage. Do not relax certificate validation. Compare the names of the active Pods and ignore a retiring Pod only after its deletion timestamp appears.
+
+For a local ingress ensure the controller watches the trial namespace and has its reader binding only while the reservation is held. Use the controller's exact source address and a trusted leaf certificate. A default route returning HTTP 200 does not prove an application route. Check `/health/ready`, a secure session cookie, the API callback path, and an authenticated WebSocket with the actual HTTPS origin. After a controller restart recheck the source address. Keep trial relays and synthetic service URLs out of dev and UAT.
+
+For a previously unmarked PostgreSQL workspace stop writers, check a private schema backup and preserve the original credential key separately. Normal release commands reject an unmarked populated schema. Use a reviewed offline import into an empty target under the same schema lock. Compare rows, sequences and account identities before publishing generation 1 and origin import in the transaction. Keep the prior schema for recovery. A data rollback after new work has arrived requires a separate backup and explicit reconciliation of post-cutover writes.

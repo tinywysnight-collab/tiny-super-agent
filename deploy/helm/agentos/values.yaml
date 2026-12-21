@@ -1,0 +1,42 @@
+image:
+  ref: ""
+  pullPolicy: Never
+  pullSecrets: []
+runtimeSecret: ""
+db: {database: "", schema: ""}
+bootstrap: {enabled: false, existingSecret: ""}
+api:
+  replicas: 1
+  graceSeconds: 30
+  nodeSelector: {}
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {memory: 480Mi}
+worker:
+  replicas: 1
+  graceSeconds: 60
+  nodeSelector: {}
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {memory: 512Mi}
+managed:
+  enabled: false
+  workers: []
+  admin: ""
+  apiServiceName: ""
+  tlsSecret: ""
+  caSecret: ""
+  tokensSecret: ""
+ingress:
+  enabled: false
+  host: ""
+  tlsSecret: ""
+  className: ""
+  trustedProxyCIDRs: []
+model: {name: glm-5.4, url: "", existingSecret: ""}
+channelMap: ""
+metricsSecret: ""
+watchdogMode: ""
+hopLimit: 0
+trial: ""
+logDir: ""

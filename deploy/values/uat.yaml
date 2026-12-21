@@ -1,0 +1,2 @@
+runtimeSecret: agentos-runtime
+db: {database: agentos_uat, schema: agentos}

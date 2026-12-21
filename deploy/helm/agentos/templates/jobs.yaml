@@ -1,0 +1,24 @@
+{{- $seed := and .Release.IsInstall .Values.bootstrap.enabled }}
+{{- $phase := ternary "pre-install" "pre-upgrade" .Release.IsInstall }}
+{{- range $hook := list $phase "pre-rollback" }}
+{{- $bootstrap := and $seed (eq $hook "pre-install") }}
+{{- $mode := ternary "--check-only" (ternary "--bootstrap" "--require-ready" $bootstrap) (eq $hook "pre-rollback") }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $.Release.Name }}-{{ $hook }}
+  labels: {agentos.io/trial: {{ $.Values.trial | quote }}}
+  annotations:
+    helm.sh/hook: {{ $hook }}
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 120
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels: {agentos.io/trial: {{ $.Values.trial | quote }}}
+    spec:
+      {{- include "agentos.pod" (dict "root" $ "role" "init" "args" (list "init" $mode) "bootstrap" $bootstrap "hook" $hook) | nindent 6 }}
+{{- end }}

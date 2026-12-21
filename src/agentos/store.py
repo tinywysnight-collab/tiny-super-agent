@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 
+from . import deployment
 from .db import (
     PARTITIONED_TABLES,
     Database,
@@ -699,13 +700,27 @@ class Store:
         with self.db.schema_init_lock() as lock_conn:
             self._initialize_schema_locked(lock_conn)
 
-    def initialize(self) -> None:
-        """Create schema and seed the initial workspace/owner/General Agent only when empty."""
-        with self.db.schema_init_lock() as lock_conn:
-            self._initialize_schema_locked(lock_conn)
-            self._seed_workspace_locked()
+    @contextmanager
+    def import_target(self) -> Iterator[None]:
+        if not deployment.deployed():
+            self.initialize_schema()
+            yield
+            return
+        with self.db.schema_init_lock() as conn:
+            deployment.admit(conn, "import")
+            self._initialize_schema_locked(conn)
+            yield
 
-    def _seed_workspace_locked(self) -> None:
+    def initialize(self, *, bootstrap: bool = False, check_only: bool = False) -> None:
+        strict = deployment.deployed()
+        with self.db.schema_init_lock(create=not strict or bootstrap) as conn:
+            fresh = strict and deployment.admit(conn, "bootstrap" if bootstrap else None)
+            if check_only:
+                return
+            self._initialize_schema_locked(conn)
+            self._seed_workspace_locked(seed=not strict or fresh, publish=fresh)
+
+    def _seed_workspace_locked(self, *, seed: bool = True, publish: bool = False) -> None:
         with self.connection(write=True) as db:
             db.execute("SET LOCAL lock_timeout = '30s'")
             legacy = db.execute("SELECT digest FROM plugin_tools WHERE id = %s", (WEB_SEARCH,)).fetchone()
@@ -797,6 +812,8 @@ class Store:
                             "UPDATE tasks SET status = 'failed', question_id = NULL WHERE id = %s",
                             (row["task_id"],),
                         )
+            if not seed:
+                return
             if db.execute("SELECT 1 FROM workspaces LIMIT 1").fetchone():
                 return
             if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
@@ -823,6 +840,9 @@ class Store:
                     jsonb(list(TOOL_NAMES)),
                 ),
             )
+
+            if publish:
+                deployment.publish_ready(db, "bootstrap")
 
     @staticmethod
     def _is_retired_pr_approval(

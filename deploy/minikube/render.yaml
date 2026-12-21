@@ -1,0 +1,3 @@
+image: {ref: localhost/agentos:render, pullPolicy: Never}
+runtimeSecret: agentos-runtime
+db: {database: agentos_test, schema: test_render}

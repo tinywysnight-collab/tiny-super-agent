@@ -527,7 +527,7 @@ class Database:
 
     @contextmanager
     def schema_init_lock(
-        self, *, timeout_seconds: float = 30.0
+        self, *, timeout_seconds: float = 30.0, create: bool = True
     ) -> Iterator[psycopg.Connection[DictRow]]:
         """Serialize schema creation, checkpointer DDL, and seed bootstrap without holding a snapshot."""
         deadline = time.monotonic() + timeout_seconds
@@ -547,11 +547,12 @@ class Database:
                     )
                 time.sleep(0.02 + random.uniform(0.0, 0.015))
             try:
-                lock_conn.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {s}").format(
-                        s=sql.Identifier(self.schema)
+                if create:
+                    lock_conn.execute(
+                        sql.SQL("CREATE SCHEMA IF NOT EXISTS {s}").format(
+                            s=sql.Identifier(self.schema)
+                        )
                     )
-                )
                 cur_row = lock_conn.execute("SELECT current_schema() AS s").fetchone()
                 cur_schema = cur_row["s"] if cur_row is not None else None
                 _assert_non_public_current_schema(cur_schema)

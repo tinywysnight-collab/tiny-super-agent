@@ -4,7 +4,9 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| deploy-agentos-to-kubernetes | [Kubernetes release](deploy-agentos-to-kubernetes.md) | K8-01 through K8-11 cover image import, workspace retention, ingress and access, Worker scaling, recovery, managed plugins, rollback, runtime checks and namespace isolation |
 
 ## Archived changes
 

@@ -12,6 +12,10 @@ Provide the same stable `AGENTOS_CREDENTIAL_KEY` to the API and Workers outside 
 
 Each accepted message binds the current Agent model for that turn. A later reply in the same thread can use another provider and receives the thread context. The thread keeps its bound instructions, skills, tool permissions and approval identity. The execution log displays the connection and the model for each request and receipt.
 
+## Deploy to Kubernetes
+
+Follow the [operator guide](docs/KUBERNETES.md) to build a local image and Helm bundle, reserve an isolated minikube slot and verify API and Worker readiness. The guide also covers release compatibility, retained PostgreSQL data and cleanup.
+
 ## Run locally
 
 Install Python 3.12+, PostgreSQL 16+, and uv. Provision the three isolated databases (`createdb agentos_test`, `createdb agentos_dev`, and `createdb agentos_uat` — see [docs/DATABASE.md](docs/DATABASE.md) for the full database architecture, partitioning, concurrency fencing, and deadlock-prevention specification). From the project root:
@@ -200,7 +204,7 @@ The first release supports Workers running as ordinary service accounts on a VM 
 
 4. Keep an Agent creation or edit form open in another account. Once all target Workers load the wheel, **Time zone converter** appears unchecked. Select it and save. Start a new thread and ask it to convert `2026-01-12 09:00 Asia/Shanghai` to `America/New_York`. The tool receipt should read `2026-01-11 20:00`. Earlier threads keep the tool list of their original Agent version.
 
-Subsequent new wheels load while the API and Workers are running. Each release is identified by its SHA-256 digest. Reuploading identical bytes reuses the release. Uploading selects the Workers that can claim tasks at that moment. A selected Worker that disconnects stays in the target list until it returns or explicitly drains. A Worker already offline at upload catches up when it returns, before it can claim tasks. Each manual retry starts a new installation attempt for that Worker. The first release supports new packages. Package upgrades and Kubernetes image rollouts are deferred.
+Subsequent new wheels load while the API and Workers are running. Each release is identified by its SHA-256 digest. Reuploading identical bytes reuses the release. Uploading selects the Workers that can claim tasks at that moment. A selected Worker that disconnects stays in the target list until it returns or explicitly drains. A Worker already offline at upload catches up when it returns, before it can claim tasks. Each manual retry starts a new installation attempt for that Worker. The first release supports new packages. In-place tool package upgrades remain deferred. For application rollouts, follow the [Kubernetes release procedure](docs/KUBERNETES.md#operations-and-recovery).
 
 When updating an existing installation to the attempt-aware protocol, update the API first and then restart its Workers with the same stable IDs and plugin directories. The API migrates existing installation records at startup.
 

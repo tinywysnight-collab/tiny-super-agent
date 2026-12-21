@@ -8,7 +8,7 @@ Operators can install, verify, scale, upgrade and remove an AgentOS release on K
 
 ### Requirement: Deliver a runnable release
 
-The release SHALL provide one versioned Linux container image for initialization, the API with the live workspace UI, and the Worker. Operators MUST receive a loadable image archive, a packaged Helm chart, a source revision, target platform, image identifier and checksums. The release MUST use locked application dependencies and exclude local configuration, runtime data, credentials, test fixtures and development tools.
+One versioned Linux image SHALL run initialization, the API with the live UI, and the Worker. Each bundle MUST include a loadable image archive, packaged Helm chart, source revision, platform, image ID, current and supported schema generations and checksums. Separate output directories MUST preserve both bundles for rollback. The image MUST use locked dependencies and exclude local configuration, runtime data, credentials, fixtures and development tools.
 
 #### Scenario: Build and import the release on minikube
 
@@ -45,13 +45,13 @@ The chart SHALL deploy a separately scalable API and Worker tier using the same 
 
 #### Scenario: Reject missing or unsafe configuration
 
-- **WHEN** a required Secret reference or key is missing, the database is unreachable during initialization or the configured schema is public
-- **THEN** installation fails visibly before new replicas can serve traffic or claim work. No default local database or generated replacement credential is used. After correction a retry can succeed without duplicate seed records. Rendered resources, release values, probe bodies and diagnostic logs exclude secret values.
+- **WHEN** a required Secret reference or key is missing, the database URI is missing or empty, the bootstrap password is empty on explicit bootstrap, the credential key is empty or malformed, the database is unreachable during initialization, or the schema is public or conflicts with the DSN search path
+- **THEN** installation fails visibly before new replicas can serve traffic or claim work. An empty bootstrap password identifies the missing field before database access. Without explicit bootstrap, initialization rejects missing or incomplete targets without creating a schema, applying DDL or seeding. No default local database or generated replacement credential is used. After correction a failed first install can be removed and retried without losing dependencies or duplicating seed records. Rendered resources, release values, probe bodies and diagnostic logs exclude secret values.
 
 #### Scenario: Use the workspace through a supported endpoint
 
 - **WHEN** a member signs in through local port forwarding or an explicitly configured TLS ingress and submits a task
-- **THEN** the live UI, API, authenticated WebSocket and downloads work through the same origin. The member can see a completed reply, actual tool evidence for a tool-using task and reported usage. An unauthenticated client cannot read the thread or its stream. The Worker has no public endpoint.
+- **THEN** the live UI, API, authenticated WebSocket and downloads work through the same origin. The member can see a completed reply, actual tool evidence for a tool-using task and reported usage. An unauthenticated client cannot read the thread or its stream. The Worker has no public endpoint. TLS ingress requires explicit trusted proxy sources. Only those sources can supply the forwarded scheme for HTTP and WebSocket origin checks. Port forwarding alone trusts only loopback.
 
 ### Requirement: Operate independent workloads
 
@@ -64,13 +64,13 @@ Operators SHALL be able to configure resource requests, limits, replica counts a
 
 #### Scenario: Distinguish a dependency outage from a stalled process
 
-- **WHEN** the test database becomes unavailable after startup and then recovers
-- **THEN** affected instances stop reporting readiness. A database outage alone does not cause liveness restart loops. Probes do not execute model requests or mutate the workspace. The service becomes available again after recovery.
+- **WHEN** the test database becomes unavailable or stops responding after startup with an active WebSocket and standalone or managed Workers, then recovers
+- **THEN** affected instances stop reporting readiness. The API and Workers stay live without restarts. Managed Workers suspend claims on transport errors and server failures until eligibility is restored. Probes do not execute model requests or mutate the workspace. The service becomes available again after recovery.
 
 #### Scenario: Replace a managed plugin Worker
 
 - **WHEN** a managed Worker with a published test tool is replaced with an empty plugin directory
-- **THEN** the replacement registers with its assigned identity, reloads published tools before claiming eligible work and serves a successful tool call. No two configured replicas share one identity or writable plugin directory. Duplicate identities fail configuration validation.
+- **THEN** the replacement registers with its assigned identity, reloads published tools before claiming eligible work and serves a successful tool call. No two configured replicas share one identity or writable plugin directory. Duplicate identities and mismatched token mappings fail validation. Distribution requires verified HTTPS to an approved Service in the same namespace. With ingress disabled, the configured plugin administrator can publish through the API, managed Workers verify the internal TLS endpoint and external calls retain their usual public trust roots.
 
 ### Requirement: Preserve work through replacement
 
@@ -93,12 +93,12 @@ Operators SHALL have a documented upgrade, compatibility check, recovery and rem
 #### Scenario: Upgrade and roll back compatible revisions
 
 - **WHEN** an operator upgrades a workspace with an unanswered question to a compatible release and rolls the application back
-- **THEN** the previous image and settings can run against the retained schema. The original thread accepts its answer once and saved model access still works. An incompatible schema blocks the documented rollback path before starting older processes.
+- **THEN** the previous image and settings can run against the retained schema. The original thread accepts its answer once and saved model access still works. A persistent schema generation must match the release compatibility metadata. Unknown or incompatible generations stop preflight and the corresponding Helm hook before workload replacement. API and Worker startup also refuse unsupported schemas.
 
 #### Scenario: Reinstall after uninstall
 
 - **WHEN** an operator removes the application release and reinstalls using the same schema and Secrets
-- **THEN** application resources are removed, operator-owned dependencies survive, and the original workspace reopens with its history and no duplicate account.
+- **THEN** application resources are removed, operator-owned dependencies survive, and the original workspace reopens with its history and no duplicate account. Retained installation requires a compatible ready generation. A successful offline SQLite import records that generation atomically with the imported data. Failed imports cannot make a new target ready.
 
 ### Requirement: Assess sandbox runtime support independently
 

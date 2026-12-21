@@ -1,0 +1,16 @@
+*
+!Dockerfile
+!uv.lock
+!pyproject.toml
+!src/
+src/*
+!src/agentos/
+!src/agentos/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/.secrets/
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/.DS_Store

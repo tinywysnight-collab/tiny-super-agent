@@ -1,0 +1,67 @@
+{{- include "agentos.validate" . }}
+{{- $v := .Values }}
+{{- $apps := list (dict "role" "api" "args" (list "serve" "--port" "5184") "replicas" $v.api.replicas "suffix" "api") }}
+{{- if $v.managed.enabled }}
+{{- range $v.managed.workers }}
+{{- $apps = append $apps (dict "role" "worker" "args" (list "worker") "suffix" (printf "worker-%s" .id) "replicas" 1 "id" .id "secret" .secret) }}
+{{- end }}
+{{- else }}
+{{- $apps = append $apps (dict "role" "worker" "args" (list "worker") "replicas" $v.worker.replicas "suffix" "worker") }}
+{{- end }}
+{{- range $app := $apps }}
+{{- $name := printf "%s-%s" $.Release.Name $app.suffix }}
+{{- if gt (len $name) 63 }}{{ fail "Resource name is too long" }}{{ end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {agentos.io/trial: {{ $v.trial | quote }}}
+spec:
+  replicas: {{ $app.replicas }}
+  {{- if $app.id }}
+  strategy: {type: Recreate}
+  {{- end }}
+  selector:
+    matchLabels: {app: {{ $name }}}
+  template:
+    metadata:
+      labels: {app: {{ $name }}, agentos.io/trial: {{ $v.trial | quote }}}
+    spec:
+      {{- include "agentos.pod" (merge $app (dict "root" $)) | nindent 6 }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {agentos.io/trial: {{ $v.trial | quote }}}
+spec:
+  type: ClusterIP
+  selector: {app: {{ .Release.Name }}-api}
+  ports: [{port: 5184, targetPort: 5184}]
+{{- if $v.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {agentos.io/trial: {{ $v.trial | quote }}}
+spec:
+  {{- with $v.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  tls:
+    - hosts: [{{ $v.ingress.host | quote }}]
+      secretName: {{ $v.ingress.tlsSecret | quote }}
+  rules:
+    - host: {{ $v.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ .Release.Name }}-api
+                port: {number: 5184}
+{{- end }}

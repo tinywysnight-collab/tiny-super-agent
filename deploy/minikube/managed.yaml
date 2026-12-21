@@ -1,0 +1,10 @@
+managed:
+  enabled: true
+  admin: owner
+  tlsSecret: qa-api-tls
+  caSecret: qa-ca
+  tokensSecret: qa-tokens
+  apiServiceName: qa-gate
+  workers:
+    - {id: qa-a, secret: qa-a}
+    - {id: qa-b, secret: qa-b}

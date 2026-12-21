@@ -3,13 +3,15 @@ import asyncio
 import json
 import os
 import signal
-from contextlib import suppress
+import ssl
+from contextlib import AsyncExitStack, suppress
 from getpass import getpass
 from pathlib import Path
 
 import httpx
 import uvicorn
 
+from . import deployment, health
 from .api import create_app
 from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
@@ -24,7 +26,9 @@ async def work(store: Store) -> None:
     draining = asyncio.Event()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(150, connect=12)) as http:
+    async with AsyncExitStack() as stack:
+        timeout = httpx.Timeout(150, connect=12)
+        http = await stack.enter_async_context(httpx.AsyncClient(timeout=timeout))
         worker_id = os.getenv("AGENTOS_WORKER_ID", "")
         token = os.getenv("AGENTOS_WORKER_TOKEN", "")
         service = None
@@ -34,8 +38,14 @@ async def work(store: Store) -> None:
                 Path(os.getenv("AGENTOS_PLUGIN_DIR", f".agentos/plugins/{worker_id}")),
                 legacy_search_digest=store.legacy_search_digest,
             )
+            distribution = http
+            if deployment.deployed():
+                context = ssl.create_default_context(cafile=os.environ["AGENTOS_API_CA_FILE"])
+                distribution = await stack.enter_async_context(
+                    httpx.AsyncClient(timeout=timeout, verify=context, trust_env=False)
+                )
             service = WorkerService(
-                http,
+                distribution,
                 plugins,
                 os.getenv("AGENTOS_API_URL", "http://127.0.0.1:5184"),
                 worker_id,
@@ -47,6 +57,7 @@ async def work(store: Store) -> None:
             instance=service.instance if service else "",
             managed=service is not None,
             watchdog_mode=worker_watchdog_mode,
+            interval_seconds=3 if deployment.deployed() else 15,
         )
         drain_tasks: set[asyncio.Task[None]] = set()
 
@@ -69,20 +80,30 @@ async def work(store: Store) -> None:
             adapter.call,
         )
         identity = (service.worker_id, service.instance) if service else None
+
+        def available() -> bool:
+            return (
+                not draining.is_set()
+                and not stop.is_set()
+                and (not deployment.deployed() or hb_daemon.fresh)
+                and (service is None or service.can_work())
+            )
+
         async with asyncio.TaskGroup() as tasks:
+            if deployment.deployed():
+                tasks.create_task(health.record_status(stop, available))
             tasks.create_task(hb_daemon.serve(stop))
             tasks.create_task(ChannelPoller(store, http).serve(draining))
             if service:
                 tasks.create_task(service.serve(stop))
-            while not draining.is_set():
-                if (not service or service.eligible) and await worker.once(
-                    identity, heartbeat=hb_daemon
-                ):
+            while not draining.is_set() and not stop.is_set():
+                if available() and await worker.once(identity, heartbeat=hb_daemon):
                     continue
                 try:
                     await asyncio.wait_for(draining.wait(), timeout=0.25)
                 except TimeoutError:
                     pass
+            draining.set()
             if drain_tasks:
                 with suppress(Exception):
                     await asyncio.gather(*list(drain_tasks))
@@ -95,19 +116,32 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve").add_argument("--port", type=int, default=argparse.SUPPRESS)
     commands.add_parser("worker")
-    commands.add_parser("init")
+    group = commands.add_parser("init").add_mutually_exclusive_group()
+    for flag in ("bootstrap", "require-ready", "check-only"):
+        group.add_argument("--" + flag, action="store_const", const=flag, dest="mode")
     commands.add_parser("add-member").add_argument("username")
     commands.add_parser("import-sqlite").add_argument("sqlite_path", type=Path)
     args = parser.parse_args()
     if args.command == "worker":
         parse_worker_watchdog_mode()
+    mode = getattr(args, "mode", None)
+    if deployment.deployed():
+        try:
+            deployment.validate(args.command, mode)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif mode:
+        parser.error("Initialization flags require deployment mode")
     store = Store(Settings.environment())
     try:
         if args.command == "import-sqlite":
             summary = import_sqlite_workspace(store, args.sqlite_path)
             print(json.dumps(summary, sort_keys=True))
             return
-        store.initialize()
+        if mode:
+            store.initialize(bootstrap=mode == "bootstrap", check_only=mode == "check-only")
+        else:
+            store.initialize()
         if args.command == "add-member":
             password = os.getenv("AGENTOS_MEMBER_PASSWORD") or getpass("New member password: ")
             try:
@@ -122,7 +156,13 @@ def main() -> None:
                 host=os.getenv("AGENTOS_HOST", "127.0.0.1"),
                 port=args.port,
                 access_log=False,
+                ssl_certfile=os.getenv("AGENTOS_TLS_CERT_FILE"),
+                ssl_keyfile=os.getenv("AGENTOS_TLS_KEY_FILE"),
             )
+    except Exception as exc:
+        if not deployment.deployed():
+            raise
+        parser.error(f"Deployment {args.command} failed ({type(exc).__name__})")
     finally:
         store.close()
 

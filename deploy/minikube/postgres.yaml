@@ -1,0 +1,30 @@
+automountServiceAccountToken: false
+# Keep the test postmaster out of PID 1 so SIGSTOP also blocks new connections.
+shareProcessNamespace: true
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 70
+  runAsGroup: 70
+  fsGroup: 70
+  seccompProfile: {type: RuntimeDefault}
+containers:
+  - name: database
+    image: docker.io/library/postgres:16-alpine
+    imagePullPolicy: Never
+    args: ["-c", "shared_buffers=32MB"]
+    env:
+      - {name: POSTGRES_DB, value: agentos_test}
+      - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+      - name: POSTGRES_PASSWORD
+        valueFrom: {secretKeyRef: {name: qa-postgres, key: POSTGRES_PASSWORD}}
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities: {drop: ["ALL"]}
+    readinessProbe:
+      exec: {command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "agentos_test"]}
+      periodSeconds: 3
+    volumeMounts:
+      - {name: data, mountPath: /var/lib/postgresql/data}
+volumes:
+  - name: data
+    persistentVolumeClaim: {claimName: qa-db}

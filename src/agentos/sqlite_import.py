@@ -20,6 +20,7 @@ from psycopg import sql
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
+from . import deployment
 from .crypto import cipher
 from .db import (
     ensure_run_events_partitions_on_conn,
@@ -786,7 +787,15 @@ def import_sqlite_workspace(
         raise ImportPreFlightError(f"SQLite source file does not exist: {resolved_path}")
 
     # 1. Schema-only initialization (never seed default owner/general rows — PG-01)
-    store.initialize_schema()
+    with store.import_target():
+        return _import_prepared(store, resolved_path, _after_sequence_hook)
+
+
+def _import_prepared(
+    store: Store,
+    resolved_path: Path,
+    _after_sequence_hook: Callable[[str, str], None] | None,
+) -> dict[str, Any]:
 
     # Pre-verify all 12 owned sequences resolve non-null before any mutation (PG-04, PG-09, PG-14)
     seq_names: dict[tuple[str, str], str] = {}
@@ -2097,6 +2106,8 @@ def import_sqlite_workspace(
                     watermarks[f"{tbl}.{col}"] = target_next
                 if _after_sequence_hook is not None:
                     _after_sequence_hook(tbl, col)
+            if deployment.deployed():
+                deployment.publish_ready(tx_wrap, "import")
 
     return {
         "inserted_rows": inserted_counts,

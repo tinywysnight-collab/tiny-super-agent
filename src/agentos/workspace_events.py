@@ -15,7 +15,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from .db import validate_identifier
+from .db import is_transient_db_error, validate_identifier
 from .rollouts import Rollouts
 from .store import Problem, Store
 from .telemetry import decrypt_live_frame, live_notify_channel
@@ -92,8 +92,14 @@ class WorkspaceEvents:
                 continue
             snapshot = list(self.clients)
             sessions = tuple({sub.token_digest for sub in snapshot})
-            revisions = await asyncio.to_thread(self.store.session_revisions, sessions)
-            catalog = await asyncio.to_thread(self.rollouts.revision)
+            try:
+                revisions = await asyncio.to_thread(self.store.session_revisions, sessions)
+                catalog = await asyncio.to_thread(self.rollouts.revision)
+            except Exception as exc:
+                if not is_transient_db_error(exc):
+                    raise
+                await asyncio.sleep(1)
+                continue
             for sub in snapshot:
                 if not sub.updates.empty():
                     with suppress(asyncio.QueueEmpty):

@@ -1,0 +1,8 @@
+runtimeSecret: agentos-runtime
+db: {database: agentos_dev, schema: agentos}
+worker: {replicas: 3}
+managed:
+  workers:
+    - {id: local-worker, secret: agentos-worker-auth}
+    - {id: local-worker-2, secret: agentos-worker-auth-2}
+    - {id: local-worker-3, secret: agentos-worker-auth-3}

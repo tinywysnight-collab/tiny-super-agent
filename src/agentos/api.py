@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
 from .general_tools import SYSTEM_TOOL_DEFINITIONS, SYSTEM_TOOL_NAMES, VISIBLE_SYSTEM_TOOLS
+from .health import Readiness
 from .mcp_api import mount_mcp_routes
 from .media_policy import MediaProblem
 from .metering import Usage
@@ -120,6 +121,23 @@ def create_app(store: Store) -> FastAPI:
     events = WorkspaceEvents(store)
     app = FastAPI(title="Super Agent", docs_url=None, redoc_url=None, lifespan=events.lifespan)
     app.add_api_websocket_route("/api/events", events.subscribe)
+
+    def check_db() -> None:
+        with store.connection() as db:
+            db.execute("SELECT 1")
+
+    readiness = Readiness(check_db)
+
+    @app.get("/health/live")
+    async def live() -> JSONResponse:
+        return JSONResponse({"status":"ok"})
+
+    @app.get("/health/ready")
+    async def ready() -> JSONResponse:
+        if await readiness.check():
+            return JSONResponse({"status":"ok"})
+        return JSONResponse({"status":"unavailable"},status_code=503)
+
     static = Path(__file__).with_name("static")
     administrator = os.getenv("AGENTOS_PLUGIN_ADMIN", "")
     rollouts = Rollouts(store)
