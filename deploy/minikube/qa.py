@@ -21,6 +21,7 @@ SLOTS = tuple(f"test-{i}" for i in range(1, 11))
 DB = "agentos_test"
 LABEL = "agentos.io/trial"
 LOCK = "agentos-reservation"
+READER = "agentos-traefik-reader"
 CONTEXT = "minikube"
 KUBE = ["kubectl", "--context", CONTEXT]
 HERE = Path(__file__).resolve().parent
@@ -72,7 +73,30 @@ def ensure_namespaces():
         print(ns, obj["metadata"]["uid"])
 
 
-def empty(ns):
+def persistent_reader(ns: str) -> bool:
+    """Only the operator's permanent Helm binding can coexist with an empty slot."""
+    binding = json.loads(run(*KUBE, "-n", ns, "get", "rolebinding", READER, "-o", "json"))
+    meta = binding["metadata"]
+    labels = meta.get("labels", {})
+    annotations = meta.get("annotations", {})
+    return (
+        meta.get("name") == READER
+        and meta.get("namespace") == ns
+        and not meta.get("ownerReferences")
+        and not meta.get("deletionTimestamp")
+        and LABEL not in labels
+        and labels.get("app.kubernetes.io/managed-by") == "Helm"
+        and annotations.get("meta.helm.sh/release-name") == "traefik"
+        and annotations.get("meta.helm.sh/release-namespace") == "traefik"
+        and binding.get("roleRef")
+        == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": READER}
+        and binding.get("subjects")
+        == [{"kind": "ServiceAccount", "name": "traefik", "namespace": "traefik"}]
+    )
+
+
+def empty(ns: str) -> bool:
+    validate_slot(CONTEXT, ns, DB)
     objects = run(
         *KUBE,
         "-n",
@@ -83,7 +107,11 @@ def empty(ns):
         "-o",
         "name",
     )
-    return not set(objects.splitlines()) - {"configmap/kube-root-ca.crt", "serviceaccount/default"}
+    occupants = set(objects.splitlines()) - {"configmap/kube-root-ca.crt", "serviceaccount/default"}
+    if not occupants:
+        return True
+    reader = f"rolebinding.rbac.authorization.k8s.io/{READER}"
+    return occupants == {reader} and persistent_reader(ns)
 
 
 def write(path, data):

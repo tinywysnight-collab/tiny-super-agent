@@ -1,6 +1,7 @@
 """The deployment boundary must fail closed before serving or claiming."""
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -397,6 +398,97 @@ def test_release_checks(tmp_path):
             checks["check_node"](
                 {"platform": "linux/arm64", "image": "qa", "imageID": "a"}, arch, images
             )
+
+
+def test_traefik_reader_scope_matches_local_environments():
+    from deploy.minikube import qa
+
+    values = yaml.safe_load(Path("deploy/minikube/traefik.yaml").read_text())
+    provider = values["providers"]["kubernetesIngress"]
+    expected = ["traefik", "dev", "uat", *qa.SLOTS]
+    assert provider["enabled"] and provider["ingressClass"] == "traefik"
+    assert provider["namespaces"] == expected
+    assert not values["rbac"]["enabled"]
+    objects = values["extraObjects"]
+    readers = [item for item in objects if item["kind"] == "RoleBinding"]
+    assert [obj["metadata"]["namespace"] for obj in readers] == expected
+    for item in readers:
+        assert item["metadata"] == {"name": qa.READER, "namespace": item["metadata"]["namespace"]}
+        assert item["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": qa.READER,
+        }
+        assert item["subjects"] == [
+            {"kind": "ServiceAccount", "name": "traefik", "namespace": "traefik"}
+        ]
+    for item in objects:
+        if item["kind"] == "ClusterRoleBinding":
+            assert item["roleRef"]["name"] == "agentos-traefik-discovery"
+        if item["kind"] == "ClusterRole":
+            assert all(set(r["verbs"]) <= {"get", "list", "watch"} for r in item["rules"])
+
+
+def test_reservations_only_accept_permanent_traefik_reader(monkeypatch):
+    from deploy.minikube import qa
+
+    name = "agentos-traefik-reader"
+    namespace = "test-10"
+    subject = {"kind": "ServiceAccount", "name": "traefik", "namespace": "traefik"}
+    role = {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name}
+    metadata = {
+        "name": name,
+        "namespace": namespace,
+        "labels": {"app.kubernetes.io/managed-by": "Helm"},
+        "annotations": {
+            "meta.helm.sh/release-name": "traefik",
+            "meta.helm.sh/release-namespace": "traefik",
+        },
+    }
+    binding = {"metadata": metadata, "roleRef": role, "subjects": [subject]}
+    defaults = ["configmap/kube-root-ca.crt", "serviceaccount/default"]
+    objects = defaults.copy()
+
+    def read(*args):
+        assert args[:6] == (*qa.KUBE, "-n", namespace, "get")
+        if args[-1] == "name":
+            return "\n".join(objects)
+        assert args[6:] == ("rolebinding", name, "-o", "json")
+        return json.dumps(binding)
+
+    monkeypatch.setattr(qa, "run", read)
+    assert qa.empty(namespace)
+    objects.append("rolebinding.rbac.authorization.k8s.io/" + name)
+    assert qa.empty(namespace)
+    for extra in [
+        "configmap/agentos-reservation",
+        "rolebinding.rbac.authorization.k8s.io/other",
+        "pod/foreign",
+        "secret/unrelated",
+    ]:
+        objects.append(extra)
+        assert not qa.empty(namespace)
+        objects.pop()
+    for changes in [
+        {"namespace": "dev"},
+        {"name": "other"},
+        {"deletionTimestamp": "2026-12-21T00:00:00Z"},
+        {"ownerReferences": [{"name": "agentos-reservation"}]},
+        {"labels": {}},
+        {"labels": {**metadata["labels"], qa.LABEL: "old-trial"}},
+        {"annotations": {**metadata["annotations"], "meta.helm.sh/release-name": "other"}},
+        {"annotations": {**metadata["annotations"], "meta.helm.sh/release-namespace": "dev"}},
+    ]:
+        binding["metadata"] = {**metadata, **changes}
+        assert not qa.empty(namespace)
+    binding["metadata"] = metadata
+    for subjects in [[], [subject, subject], [{**subject, "namespace": "other"}]]:
+        binding["subjects"] = subjects
+        assert not qa.empty(namespace)
+    binding["subjects"] = [subject]
+    for changes in [{"name": "other"}, {"kind": "Role"}, {"apiGroup": "other"}]:
+        binding["roleRef"] = {**role, **changes}
+        assert not qa.empty(namespace)
 
 
 def test_reservations_and_runtime():

@@ -10,6 +10,7 @@ No active changes.
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| enable-persistent-test-ingress | [Persistent test ingress](enable-persistent-test-ingress.md) | PI-01 through PI-03 cover slot reuse, unexpected occupants, automatic route discovery and cleanup with stable development access |
 | replace-specialist-delegation-with-mention-wait | [Peer waits and specialist retirement](replace-specialist-delegation-with-mention-wait.md) | PW-01 through PW-16 cover handoffs, ordered waits, member actions, recovery, access, history and pinned specialist compatibility |
 | deploy-agentos-to-kubernetes | [Kubernetes release](deploy-agentos-to-kubernetes.md) | K8-01 through K8-11 cover image import, workspace retention, ingress and access, Worker scaling, recovery, managed plugins, rollback, runtime checks and namespace isolation |
 | add-multi-agent-threads | [Multi-Agent threads](add-multi-agent-threads.md) | MAT-01 through MAT-12 cover roster permissions, routing, staged work, independent waits, shared files, recovery and live traces |

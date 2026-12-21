@@ -100,7 +100,7 @@ For a separate gVisor check, reserve a fresh empty trial with the same bundle an
 
 ## Disposable acceptance fixtures
 
-For controlled scenarios use a **different empty slot** with a fresh TRIAL. The reservation command skips slots containing unrelated workloads, role bindings or releases. Stop on capacity exhaustion. Do not relax the rules to admit a busy slot. The real-model profile refuses synthetic commands.
+For controlled scenarios use a **different empty slot** with a fresh TRIAL. An empty slot can contain the default ServiceAccount, root CA ConfigMap and the permanent Traefik reader described below. The reservation command skips unrelated objects, additional bindings, trial-owned readers and mismatched Helm ownership, roles or subjects. Stop on capacity exhaustion. The real-model profile refuses synthetic commands.
 
 * For a scripted standalone trial use `sh "$QA" prepare`. For a managed trial use `sh "$QA" prepare --managed`, then append `-f "$OUT/trials/$TRIAL/managed.yaml"` to the install or upgrade. The generated trial CA is in `$OUT/trials/$TRIAL/ca.crt`. Use it only for this trial. The API and gate use separate certificates. The gate verifies the upstream API with that CA.
 * After the first install run `sh "$QA" seed-members`. This adds a loopback relay only to the disposable Deployments, then creates Alice, an encrypted model connection, the three reviewer presets and a synthetic MCP write available to Perf Reviewer. The relay forwards to the trial provider in the same namespace. It lets the client use a loopback address without weakening the normal endpoint rules. After reinstall run `sh "$QA" attach` to restore the relays without seeding. Use the qa-alice Secret for the test member. The qa-owner Secret is a private test-client copy of the initial login for replacement checks. Neither is an application runtime input.
@@ -117,6 +117,22 @@ Standalone test workloads receive a loopback relay and two explicit signals only
 
 If a managed Worker is live but unavailable, check the client trust chain and service name from each TLS client, then the intended token reference, registered instance and plugin report. The synthetic gate verifies the API independently. Its CA and the API CA are private to the test. Check for strict certificate key identifiers and key usage. Do not relax certificate validation. Compare the names of the active Pods and ignore a retiring Pod only after its deletion timestamp appears.
 
-For a local ingress ensure the controller watches the trial namespace and has its reader binding only while the reservation is held. Use the controller's exact source address and a trusted leaf certificate. A default route returning HTTP 200 does not prove an application route. Check `/health/ready`, a secure session cookie, the API callback path, and an authenticated WebSocket with the actual HTTPS origin. After a controller restart recheck the source address. Keep trial relays and synthetic service URLs out of dev and UAT.
+## Persistent local Traefik
+
+The operator owns one Helm release named `traefik` in namespace `traefik`. Its [local values](../deploy/minikube/traefik.yaml) select the infrastructure namespace for HTTPS check pages, dev, uat and test-1 through test-10. Each namespace binds the read-only `agentos-traefik-reader` ClusterRole to the single `traefik` ServiceAccount in `traefik`. Keep these bindings outside the application release and trial inventory. They carry no trial label or owner reference. The separate discovery role reads only cluster metadata. Limit creation of Ingresses and Secrets in this local cluster to trusted operators.
+
+For the initial conversion, verify the minikube context, operator-owned namespaces and current release first. Save the operator values privately. Compare rendered objects with the installed release and plan for a brief connection reset. The example assumes the existing chart package in the Mac operator directory.
+
+```sh
+export TCHART="$HOME/.agentos/minikube/traefik-43.3.1.tgz"
+helm lint "$TCHART" -f deploy/minikube/traefik.yaml
+helm template traefik "$TCHART" -n traefik -f deploy/minikube/traefik.yaml
+helm upgrade traefik "$TCHART" --kube-context minikube -n traefik --reset-values -f deploy/minikube/traefik.yaml --wait --timeout 3m
+kubectl --context minikube -n traefik get pods -l app.kubernetes.io/name=traefik -o wide
+```
+
+After any controller replacement, refresh each active application's trusted proxy list with the new Pod address as an exact /32 on this IPv4 profile. For the Mac dev overlay, keep the live release image, chart, managed Workers and local post-renderer. Change only `ingress.trustedProxyCIDRs[0]`. The post-renderer also pins the bridge to that address. Verify both HTTPS hosts, the API and Worker readiness and the supervised loopback forward. On failure restore the saved controller values without obsolete trial bindings, then recheck the actual address and refresh trust again. Never assume the old address was reused.
+
+For routine test deployments, reserve and preflight as usual. Supply an owned TLS Secret for the slot, set `ingress.enabled=true`, `ingress.className=traefik`, `ingress.host` to the slot hostname, `ingress.tlsSecret` to that Secret and `ingress.trustedProxyCIDRs` to the live exact address. Keep the trusted leaf certificate and its key private. Traefik watches matching rules as they appear and disappear. Do not upgrade it for each trial. A check page at / can return HTTP 200 with no application installed. Check `/health/ready`, a secure session cookie, the API callback path and an authenticated WebSocket with the actual HTTPS origin. Keep trial relays and synthetic service URLs out of dev and UAT.
 
 For a previously unmarked PostgreSQL workspace stop writers, check a private schema backup and preserve the original credential key separately. Normal release commands reject an unmarked populated schema. Use a reviewed offline import into an empty target under the same schema lock. Compare rows, sequences and account identities before publishing generation 1 and origin import in the transaction. Keep the prior schema for recovery. A data rollback after new work has arrived requires a separate backup and explicit reconciliation of post-cutover writes.

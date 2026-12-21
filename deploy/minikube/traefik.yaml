@@ -1,0 +1,130 @@
+# Operator values for the local traefik/traefik release (chart 43.3.1).
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+ingressClass:
+  enabled: true
+  name: traefik
+  isDefaultClass: false
+api:
+  dashboard: false
+providers:
+  kubernetesCRD:
+    enabled: false
+  kubernetesIngress:
+    enabled: true
+    ingressClass: traefik
+    allowExternalNameServices: false
+    crossProviderNamespaces: [""]
+    publishedService:
+      enabled: false
+    namespaces: [traefik, dev, uat, test-1, test-2, test-3, test-4, test-5, test-6, test-7, test-8, test-9, test-10]
+ports:
+  web:
+    enabled: false
+  websecure:
+    asDefault: true
+service:
+  spec:
+    type: ClusterIP
+metrics:
+  prometheus: null
+resources:
+  requests: {cpu: 20m, memory: 48Mi}
+  limits: {memory: 192Mi}
+rbac:
+  enabled: false
+extraObjects:
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata: {name: agentos-traefik-discovery}
+    rules:
+      - apiGroups: [""]
+        resources: [nodes, namespaces]
+        verbs: [get, list, watch]
+      - apiGroups: [networking.k8s.io]
+        resources: [ingressclasses]
+        verbs: [get, list, watch]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata: {name: agentos-traefik-discovery}
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agentos-traefik-discovery}
+    subjects: [{kind: ServiceAccount, name: traefik, namespace: traefik}]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata: {name: agentos-traefik-reader}
+    rules:
+      - apiGroups: [""]
+        resources: [configmaps, services, secrets]
+        verbs: [get, list, watch]
+      - apiGroups: [discovery.k8s.io]
+        resources: [endpointslices]
+        verbs: [list, watch]
+      - apiGroups: [networking.k8s.io]
+        resources: [ingresses]
+        verbs: [get, list, watch]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: traefik}
+    roleRef: &reader {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agentos-traefik-reader}
+    subjects: &controller [{kind: ServiceAccount, name: traefik, namespace: traefik}]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: dev}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: uat}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-1}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-2}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-3}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-4}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-5}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-6}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-7}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-8}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-9}
+    roleRef: *reader
+    subjects: *controller
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata: {name: agentos-traefik-reader, namespace: test-10}
+    roleRef: *reader
+    subjects: *controller
