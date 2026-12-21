@@ -4,14 +4,13 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-| Change | Manual casebook | What to observe |
-| --- | --- | --- |
-| deploy-agentos-to-kubernetes | [Kubernetes release](deploy-agentos-to-kubernetes.md) | K8-01 through K8-11 cover image import, workspace retention, ingress and access, Worker scaling, recovery, managed plugins, rollback, runtime checks and namespace isolation |
+No active changes.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| deploy-agentos-to-kubernetes | [Kubernetes release](deploy-agentos-to-kubernetes.md) | K8-01 through K8-11 cover image import, workspace retention, ingress and access, Worker scaling, recovery, managed plugins, rollback, runtime checks and namespace isolation |
 | add-multi-agent-threads | [Multi-Agent threads](add-multi-agent-threads.md) | MAT-01 through MAT-12 cover roster permissions, routing, staged work, independent waits, shared files, recovery and live traces |
 | read-pdf-text-and-simplify-tool-selection | [PDF reading and tool selection](read-pdf-text-and-simplify-tool-selection.md) | Model upload permissions, routing, PDF delivery and recovery, privacy and visible system tool grants |
 | improve-general-agent-tools | [General Agent tools](improve-general-agent-tools.md) | GT-01 through GT-22, 23-tool system catalog and version isolation, dial-pinned public web fetch and offline IANA time, message attachments and multimodal revision gating, atomic multi-file patches and immutable exports, scoped tool/context/history/compaction operations, interruptible waits and owner-confirmed renames, endpoint-bound MCP resources and validated image outputs, and lease-fenced crash recovery |

@@ -20,7 +20,7 @@ AgentOS currently requires separate host processes and local setup for every env
 
 ### Modified Capabilities
 
-None. The release exercises the accepted [PostgreSQL](../../specs/postgresql-storage/spec.md), [multi-Agent](../../specs/multi-agent-threads/spec.md), [observability](../../specs/observability/spec.md) and [plugin](../../specs/tool-plugin-management/spec.md) contracts.
+None. The release exercises the accepted [PostgreSQL](../../../specs/postgresql-storage/spec.md), [multi-Agent](../../../specs/multi-agent-threads/spec.md), [observability](../../../specs/observability/spec.md) and [plugin](../../../specs/tool-plugin-management/spec.md) contracts.
 
 ## Impact
 

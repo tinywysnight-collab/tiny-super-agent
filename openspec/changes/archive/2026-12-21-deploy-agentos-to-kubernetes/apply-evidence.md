@@ -34,7 +34,7 @@ Podman 6.2.1 built both linux/arm64 images from base digest `sha256:424829d39445
 
 ## Environment and resumption
 
-The existing minikube profile is running Helm release agentos, revision 1, in test-1. API, standalone Worker and dedicated PostgreSQL all remained ready with zero restarts at the 15-minute check. The database is agentos_test, with a ready generation 1 bootstrap marker. No changes were made to dev or uat. The trial uses ClusterIP only. The [operator guide](../../../docs/KUBERNETES.md) explains login, recovery and cleanup.
+The existing minikube profile is running Helm release agentos, revision 1, in test-1. API, standalone Worker and dedicated PostgreSQL all remained ready with zero restarts at the 15-minute check. The database is agentos_test, with a ready generation 1 bootstrap marker. No changes were made to dev or uat. The trial uses ClusterIP only. The [operator guide](../../../../docs/KUBERNETES.md) explains login, recovery and cleanup.
 
 A separate cluster operation added the agentos-traefik-reader RoleBinding to every slot at 13:44:49 UTC, after application installation and runtime checks. The fixture allocator rejected the second reservation. The remaining live exercises require an available independent test slot. Preserve the application and existing cluster resources. No verification pass, published casebook or archive has been declared.
 
