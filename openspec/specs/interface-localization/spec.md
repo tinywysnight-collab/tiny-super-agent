@@ -55,27 +55,27 @@ The workspace UI SHALL display localized English and Simplified Chinese controls
 
 ### Requirement: Localize Watchdog diagnostics, recovery controls, and trace filters
 
-The workspace UI SHALL localize Agent `watchdog_mode` controls, `#observability` Worker mode and 24-hour Watchdog cards, Trace Explorer and execution/step table Watchdog filters and badges, replay statuses, `Execution log` reasons, and system-generated Watchdog wait banners and recovery buttons (`Continue`, `Finish with available evidence`) in English and Simplified Chinese, submitting canonical option values while preserving drafts and untranslated `ask_user` options.
+The workspace UI SHALL localize `#observability` Worker mode and 24-hour Watchdog cards, Trace Explorer and execution/step table Watchdog filters and badges, `Execution log` reasons, and system-generated Watchdog wait banners and recovery buttons (`Continue`, `Finish with available evidence`) in English and Simplified Chinese, submitting canonical option values while preserving drafts and untranslated `ask_user` options.
 
 #### Scenario: Switch languages in place on a Watchdog pause without altering ask_user options
 
-- **WHEN** an enforced task enters `waiting` on a Watchdog pause alongside another thread waiting on a model-authored `ask_user` question with custom options, and the member types an unsent custom reply draft and switches between English and Simplified Chinese
+- **WHEN** an active-supervision task enters `waiting` on a Watchdog pause alongside another thread waiting on a model-authored `ask_user` question with custom options, and the member types an unsent custom reply draft and switches between English and Simplified Chinese
 - **THEN** the Watchdog diagnosis banner, evidence link caption, and `Continue` / `Finish with available evidence` button labels switch immediately to the selected language (submitting the canonical English instruction if clicked) while preserving the unsent draft, whereas the `ask_user` thread retains its original untranslated option text.
 
 ### Requirement: Present tool descriptions in both languages
 
-Every member-facing system tool and server resource permission SHALL have a localized name and functional description visible on the new, edit and read-only Agent screens. The interface MUST preserve third-party descriptions as supplied, localize their surrounding labels and missing-description fallback, and keep identifiers and checkbox states stable on a language change.
+Every system capability group (`files_read`, `files_write`, `web`, `collaboration`, `conversation`), external tool, and server resource permission SHALL have a localized name and functional description visible on the new, edit and read-only Agent screens. The interface MUST preserve third-party descriptions as supplied, localize their surrounding labels and missing-description fallback, and keep identifiers and checkbox states stable on a language change.
 
 #### Scenario: Compare tool descriptions on a phone and desktop
 
-- **WHEN** an administrator switches language after clearing Web fetch and a member opens the saved definition on a phone
-- **THEN** both can read what each tool does without hovering, including its data scope and material effects. Web fetch stays unchecked and third-party text remains unchanged, with no clipped descriptions or horizontal scrolling.
+- **WHEN** an administrator switches language after clearing `web` and a member opens the saved definition on a phone
+- **THEN** both can read what each capability group and external tool does without hovering, including its covered operations, data scope and material effects. `web` stays unchecked and third-party text remains unchanged, with no clipped descriptions or horizontal scrolling.
 
 #### Scenario: Preserve visible tool state while redrawing the form
 
-- **WHEN** an administrator changes a system choice and an MCP selection, switches languages and receives a catalog refresh before saving
-- **THEN** all 17 visible system choices retain their states. The six internal operations stay absent from Agent screens in both languages. Focus, other fields and external selections survive. New external choices start unchecked.
-- **AND** the warning about clearing all system grants follows the active language without naming the internal tools. Actual internal calls still have localized labels in authorized execution records.
+- **WHEN** an administrator changes a system capability group and an MCP selection, switches languages and receives a catalog refresh before saving
+- **THEN** all five capability groups retain their states. The four automatic core runtime operations (`tool_search`, `context_info`, `write_todos`, `compact_conversation`) stay absent from individual checkboxes in both languages. Focus, other fields and external selections survive. New external choices start unchecked.
+- **AND** the warning about clearing all system capability groups follows the active language. Actual internal calls still have localized labels in authorized execution records.
 
 ### Requirement: Localize tool choices and file interactions in place
 
@@ -140,4 +140,4 @@ The live workspace SHALL identify the waiting caller and its requested peers, sh
 #### Scenario: Explain the built-in helper on Agent screens
 
 - **WHEN** an administrator edits an Agent and a member inspects its saved definition in both languages
-- **THEN** the `task` description explains the built-in helper. No specialist selector or empty specialist section appears. Existing tool choices, the internal tool visibility rule and unsaved edits survive a language switch.
+- **THEN** the `collaboration` capability group description explains the built-in `general-purpose` helper and multi-Agent thread coordination. No specialist selector, per-Agent Watchdog selector, or empty specialist section appears. Existing capability-group choices and unsaved edits survive a language switch.

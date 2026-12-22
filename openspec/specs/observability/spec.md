@@ -42,7 +42,7 @@ Both `trace_spans` and `trace_payloads` SHALL reside in the dedicated non-`publi
 
 ### Requirement: Track Worker liveness and expose live observability UI and low-cardinality metrics
 
-Every `agentos worker` process SHALL maintain one `worker_heartbeats` row (`15s` interval, `stale` after `45s`, `draining` on shutdown, deleted on exit, pruned after `24h` stale) with its active `watchdog_mode`. Live gauges (active and Watchdog `waiting` tasks, `runs.queued_at` queue age, workspace `model_cooldowns`, and 24h Watchdog counts) SHALL be computed on demand for `#observability` and `GET /metrics` (Prometheus `0.0.4` and OpenMetrics `1.0.0`) without storing historical samples.
+Every `agentos worker` process SHALL maintain one `worker_heartbeats` row (`15s` interval, `stale` after `45s`, `draining` on shutdown, deleted on exit, pruned after `24h` stale) with its active `watchdog_mode`. Live gauges (waiting tasks, `runs.queued_at` queue age, `model_cooldowns`, and 24h Watchdog counts) SHALL be computed on demand for `#observability` and `GET /metrics` (Prometheus `0.0.4` and OpenMetrics `1.0.0`).
 
 #### Scenario: Monitor live Worker heartbeats, graceful draining, queue backlog age, cooldowns, and Channels
 
@@ -51,8 +51,8 @@ Every `agentos worker` process SHALL maintain one `worker_heartbeats` row (`15s`
 
 #### Scenario: Surface Worker Watchdog rollout mode drift and low-cardinality supervision metrics
 
-- **WHEN** two live non-stale Workers publish heartbeats with mismatched `AGENTOS_WATCHDOG_MODE` values (`enforce` and `observe`) while the workspace holds active `running` and committed runs across the 24-hour `runs.watchdog_summary.last_event_at >= now - 86400` window—including a run started `>24h` ago that paused within `24h` and later resumed to completion, an in-flight multi-action run with a superseded attempt, an observation-only run on a task with an older (`>24h`) intervention, an active Watchdog wait, and a `>24h`-old paused run
-- **THEN** `GET /api/observability` and `#observability` display each live Worker's `watchdog_mode` (highlighting mixed-mode drift), active `watchdog_waiting_tasks`, and deduplicated 1-per-run mutually exclusive 24-hour counts (`watchdog_paused_24h` for `paused = true` including later-resumed pauses, `watchdog_intervened_24h` for `action_count > 0 AND NOT paused`, and `watchdog_observed_24h` for `observed_count > 0 AND action_count = 0` evaluated per run), and `GET /metrics` exports matching low-cardinality `agentos_watchdog_workers{mode}`, `agentos_watchdog_waiting_tasks`, and `agentos_watchdog_runs_24h{disposition}` gauges without run, task, or user labels.
+- **WHEN** live non-stale Workers publish heartbeats (`enforce` by default or operator `observe`) while the workspace holds active `running` and committed runs across the 24-hour `runs.watchdog_summary.last_event_at >= now - 86400` window—including a run started `>24h` ago that paused within `24h` and later resumed to completion, an in-flight multi-action run with a superseded attempt, an observation-only run on a task with an older (`>24h`) intervention, an active Watchdog wait, and a `>24h`-old paused run
+- **THEN** `GET /api/observability` and `#observability` display each live Worker's `watchdog_mode` without mixed-mode drift warnings, active `watchdog_waiting_tasks`, and deduplicated 1-per-run mutually exclusive 24-hour counts (`watchdog_paused_24h` for `paused = true` including later-resumed pauses, `watchdog_intervened_24h` for `action_count > 0 AND NOT paused`, and `watchdog_observed_24h` for `observed_count > 0 AND action_count = 0` evaluated per run), and `GET /metrics` exports matching low-cardinality `agentos_watchdog_workers{mode}`, `agentos_watchdog_waiting_tasks`, and `agentos_watchdog_runs_24h{disposition}` gauges without run, task, or user labels.
 
 ### Requirement: Emit separate rolling OTLP JSONL trace and log files when configured
 
@@ -79,16 +79,6 @@ Authorized thread viewers SHALL see live and persisted Watchdog observations, ac
 - **WHEN** a new lease replaces a Worker during a decision, a viewer loses access, or trace payloads expire
 - **THEN** late decisions cannot affect the winning attempt, queued live updates respect current access, and retained metadata remains understandable without payloads
 - **AND** Watchdog metadata, notices and exports contain no raw arguments, result bodies, credentials, private reasoning or inaccessible resource names. Diagnostic records add no billable calls.
-
-### Requirement: Replay rules against retained evidence
-
-An authorized member SHALL be able to evaluate V1 rules on a recorded run without changing its execution, messages, usage, interventions or status. The result MUST identify simulated findings separately and mark missing or insufficient evidence explicitly.
-
-#### Scenario: Replay complete and incomplete histories
-
-- **WHEN** the member replays an observed run twice and compares it with an older run missing some evidence
-- **THEN** identical retained inputs produce the same simulated findings for the same rule version. Unsupported checks show unavailable or partial coverage, with no invented outcome, prompt, tool execution or automatic action.
-- **AND** access is rechecked for the exact thread and run. A mismatched or inaccessible run discloses no replay data.
 
 ### Requirement: Multiplex concurrent multi-Agent live traces in a shared thread
 

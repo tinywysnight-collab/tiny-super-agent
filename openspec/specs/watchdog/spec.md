@@ -6,21 +6,6 @@ Help Agents recover from repeated, unproductive actions while allowing long, use
 
 ## Requirements
 
-### Requirement: Control deterministic supervision by mode
-
-The Worker SHALL default to `observe`, accept `nudge` and `enforce`, enforce the Worker rollout mode as an upper ceiling over any pinned per-Agent `watchdog_mode` (`inherit`, `observe`, `nudge`, `enforce` ordered `observe < nudge < enforce`), and evaluate the same deterministic signals in each mode. V1 MUST add no independent model or tool requests, grant no capabilities and leave existing hard limits, retries, grading and usage accounting in force.
-
-#### Scenario: Compare identical work across rollout modes
-
-- **WHEN** a persistent read failure repeats through the escalation thresholds in each mode
-- **THEN** observation only records findings, nudge allows a targeted correction without forced wrap-up or pause, and enforcement allows the full sequence
-- **AND** detection itself adds no provider request or tool receipt. Actual prompt tokens remain attributable to ordinary Agent requests.
-
-#### Scenario: Respect per-Agent downgrade and emergency Worker rollback
-
-- **WHEN** the Worker runs in `enforce` while a parent Agent version configures `watchdog_mode="observe"` (delegating both to built-in `general-purpose` and to a configured specialist pinned to `inherit` or `enforce`), another polling specialist configures `watchdog_mode="observe"` under an `enforce` parent, and the operator later restarts the Worker in `observe`
-- **THEN** the downgraded parent and its built-in `general-purpose` child run in `observe` without forced wrap-up or early return, each configured workspace specialist resolves `min(worker_mode, specialist_version_mode)` from its own pinned version independently of the parent's `watchdog_mode`, and restarting the Worker in `observe` immediately caps every main, `general-purpose`, and specialist invocation to observation only.
-
 ### Requirement: Protect productive work and distinguish slow calls
 
 Elapsed time, high input or output volume, model call count, lack of tool use and reasoning duration SHALL NOT independently trigger a correction, forced return or wait. An in-flight call crossing the diagnostic threshold SHALL be observable while still running. Existing timeout, cancellation and budget handling MUST retain precedence.
@@ -92,17 +77,27 @@ Active correction SHALL give a specific ephemeral hint on the next eligible requ
 - **WHEN** a budget expires, a write is in flight or has uncertain outcome, a pending user question or personal consent exists, or a Worker loses its lease
 - **THEN** Watchdog cannot cancel or replay a write, bypass consent, consume an unrelated answer, mask a terminal failure or publish from a superseded attempt.
 
-### Requirement: Contain unproductive delegated work
+### Requirement: Supervise loops deterministically by default with an operator observe override
 
-Each main and child invocation SHALL have its own progress history within the shared run budget. Under enforcement a persistently blocked child SHALL return its available evidence and blocker to the parent without suspending healthy siblings. The parent SHALL independently detect repetitive delegation of equivalent work with unchanged outcomes.
+The Worker SHALL default to active deterministic supervision (`enforce`) across all Agent versions and built-in `general-purpose` child invocations, and SHALL accept `AGENTOS_WATCHDOG_MODE=observe` only as an operator passive-logging escape hatch (rejecting invalid `AGENTOS_WATCHDOG_MODE` values at startup). Watchdog MUST add no independent model or tool requests, grant no capabilities, and leave existing hard limits, retries, grading and usage accounting in force.
 
-#### Scenario: Isolate two concurrent calls to the same specialist
+#### Scenario: Active default supervision versus operator observe rollback
 
-- **WHEN** one invocation loops through wrap-up while another invocation of the same specialist advances
+- **WHEN** a persistent read failure repeats through the escalation thresholds on a default Worker (`AGENTOS_WATCHDOG_MODE` unset or `enforce`) versus a Worker restarted with `AGENTOS_WATCHDOG_MODE=observe`
+- **THEN** the default Worker executes the active deterministic supervision sequence (path correction / targeted hint, wrap-up request, and safe main-Agent pause or child early return), whereas the `observe` Worker records only observations without modifying tool outputs, prompts, or run lifecycle
+- **AND** detection itself adds no provider request or tool receipt, and actual prompt tokens remain attributable to ordinary Agent requests.
+
+### Requirement: Isolate unproductive built-in helper delegations
+
+Each main and built-in `general-purpose` child invocation SHALL have its own progress history within the shared run budget. Under active supervision a persistently blocked child SHALL return its available evidence and blocker to the parent without suspending healthy siblings. The parent SHALL independently detect repetitive delegation of equivalent work with unchanged outcomes.
+
+#### Scenario: Isolate two concurrent calls to the built-in helper
+
+- **WHEN** one `general-purpose` invocation loops through wrap-up while a concurrent `general-purpose` invocation in the same turn advances
 - **THEN** only the blocked invocation returns early, the other finishes normally, and the parent receives both outcomes without a task-wide Watchdog wait
 - **AND** the early return records `child_returned` on the child `invoke_agent` span, parent `task` span, and `Execution log` while completing the framework `task` receipt without counting a synthetic `subagent_error` tool failure.
 
 #### Scenario: Detect repeated delegation without penalizing new assignments
 
-- **WHEN** the parent sends equivalent assignments three times with unchanged outcomes and subsequently changes the target or receives new child evidence
+- **WHEN** the parent sends equivalent `task` assignments three times with unchanged outcomes and subsequently changes the assignment or receives new child evidence
 - **THEN** repeated delegation is identified in the parent, distinct assignments remain independent and new evidence clears escalation.

@@ -73,12 +73,12 @@ The CLI SHALL provide an atomic, idempotent `agentos import-sqlite <sqlite-path>
 
 ### Requirement: Isolate per-Agent thread checkpoints and claim parallel peer runs safely
 
-Schema bootstrap and `agentos import-sqlite` SHALL provision `task_agents` (skipping unassigned `task_assign` routes), `task_work_items`, per-run `pending_routes`, LangGraph's `store` table (in the non-`public` schema), and composite `thread_checkpoints(task, agent_id)` and `task_delegate_versions(task, parent_agent, delegate)`. Workers SHALL claim peers concurrently across strictly earlier-stage barriers via `FOR UPDATE SKIP LOCKED` while serializing same-`(task, agent_id)` runs.
+Schema bootstrap and `agentos import-sqlite` SHALL provision `task_agents` (skipping unassigned `task_assign` routes), `task_work_items`, per-run `pending_routes`, LangGraph's `store` table (in the non-`public` schema), and composite `thread_checkpoints(task, agent_id)`, preserving historical specialist rows without runtime specialist execution. Workers SHALL claim peers concurrently across earlier-stage barriers via `FOR UPDATE SKIP LOCKED` while serializing same-`(task, agent_id)` runs.
 
 #### Scenario: Upgrade pre-existing threads and initialize shared store tables in non-public schemas
 
-- **WHEN** `Store.initialize_schema()` runs against a fresh schema and an upgraded schema (containing waiting tasks, specialist delegates, failed reruns, and an unassigned `pending_routes` task), and `agentos import-sqlite` runs twice against a legacy SQLite workspace containing active waits, specialist delegates, a pending route, and a failed rerunnable checkpoint
-- **THEN** bootstrap and import keep `public` empty, upgrade/import composite keys `(task, agent_id)` and `(task, parent_agent, delegate)` plus historical speaker/agent attribution losslessly and idempotently on the second pass, leave unassigned `pending_routes` tasks out of `task_agents` until `bind_route` selects the winning Agent, and resume legacy `thread_id:lease` and per-Agent `thread_id:agent_id:lease` checkpoints cleanly.
+- **WHEN** `Store.initialize_schema()` runs against a fresh schema and an upgraded schema (containing waiting tasks, historical specialist rows, failed reruns, and an unassigned `pending_routes` task), and `agentos import-sqlite` runs twice against a legacy SQLite workspace containing active waits, historical specialist records, a pending route, and a failed rerunnable checkpoint
+- **THEN** bootstrap and import keep `public` empty, upgrade/import composite `(task, agent_id)` checkpoints and historical speaker/agent attribution losslessly and idempotently on the second pass without enabling runtime workspace specialist execution, leave unassigned `pending_routes` tasks out of `task_agents` until `bind_route` selects the winning Agent, and resume legacy `thread_id:lease` and per-Agent `thread_id:agent_id:lease` checkpoints cleanly.
 
 #### Scenario: Claim parallel peer Agent runs concurrently while serializing same-Agent turns
 

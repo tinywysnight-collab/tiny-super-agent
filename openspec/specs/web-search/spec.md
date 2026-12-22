@@ -18,22 +18,6 @@ The Worker SHALL provide one read-only `web_search` tool for an enabled Agent. W
 - **WHEN** no valid result matches the requested domain
 - **THEN** the search returns an empty list without substituting unrelated evidence.
 
-### Requirement: Provide current weather and local time
-
-The same tool SHALL support current weather for a city and local time for a city or IANA time zone. Results MUST identify the resolved location or zone, time with UTC offset and data source. A weather receipt MUST include units and the time for which the conditions apply.
-
-#### Scenario: Weather in a city
-- **WHEN** the Agent requests current weather in Shanghai
-- **THEN** a successful receipt identifies the city and shows current conditions, temperature in degrees Celsius, observation or model time and a source link.
-
-#### Scenario: Local clock
-- **WHEN** the Agent requests current time for Singapore or `Asia/Singapore`
-- **THEN** it receives a timestamp for the resolved zone using the current clock and applicable UTC offset.
-
-#### Scenario: Unknown location
-- **WHEN** the location service cannot resolve the requested place
-- **THEN** the response identifies that no location was found and supplies no invented weather or time.
-
 ### Requirement: Isolate public lookups and handle failures
 
 The tool MUST work without credentials or a proxy. The Worker SHALL restrict external requests to fixed providers, use an optional operator-controlled search proxy only for these requests, and bound response sizes and wait times. Model arguments MUST NOT override endpoints or proxy settings. External errors MUST NOT expose credential values or raw error pages.
@@ -73,3 +57,22 @@ The Worker MUST validate destinations before every connection including redirect
 
 - **WHEN** an origin times out, exceeds the redirect or byte limit, returns a non-success status or serves an unsupported binary file
 - **THEN** the failed receipt distinguishes the reason from a successful truncated page, omits raw response bodies and secrets, and a later authorized plain-text fetch can succeed.
+
+### Requirement: Provide current weather and refer clock lookups to current_time
+
+`web_search` SHALL support current weather lookups for a city, while local clock lookups for an IANA time zone SHALL be served exclusively by the offline `current_time` tool rather than `web_search`. Weather results MUST identify the resolved location, observation or model time with UTC offset, units, and data source. Passing `kind="time"` to `web_search` SHALL return a recoverable validation error directing the caller to `current_time`.
+
+#### Scenario: Weather in a city
+
+- **WHEN** the Agent requests current weather in Shanghai via `web_search`
+- **THEN** a successful receipt identifies the city and shows current conditions, temperature in degrees Celsius, observation or model time, and a source link.
+
+#### Scenario: Reject time lookups on web_search in favor of current_time
+
+- **WHEN** a model call passes `kind="time"` to `web_search` for Singapore or `Asia/Singapore`
+- **THEN** `web_search` sends zero network requests and returns a recoverable validation error instructing the model to call `current_time` for IANA clock lookups.
+
+#### Scenario: Unknown location
+
+- **WHEN** the location service cannot resolve the requested place for a weather lookup
+- **THEN** the response identifies that no location was found and supplies no invented weather.

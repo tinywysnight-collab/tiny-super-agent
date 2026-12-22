@@ -4,14 +4,13 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-| Change | Manual casebook | What to observe |
-| --- | --- | --- |
-| refactor-native-deepagent-runtime | [Native DeepAgents runtime, security hardening, and capability groups](refactor-native-deepagent-runtime.md) | ND-01 through ND-10 cover wheel upload limits and isolated plugin subprocesses, dial-pinned MCP/OAuth SSRF and RFC 8414 validation, login rate limiting, lease-fenced write reservations, native `ChatOpenAI` streaming and per-scope middlewares, unified tool lifecycle and MCP web search, `peer_waits`-aware `stage_plan`, five system capability groups, single-mode active Watchdog, and bilingual localization |
+No active changes.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| refactor-native-deepagent-runtime | [Native DeepAgents runtime, security hardening, and capability groups](refactor-native-deepagent-runtime.md) | ND-01 through ND-10 cover wheel upload limits and isolated plugin subprocesses, dial-pinned MCP/OAuth SSRF and RFC 8414 validation, login rate limiting, lease-fenced write reservations, native `ChatOpenAI` streaming and per-scope middlewares, unified tool lifecycle and MCP web search, `peer_waits`-aware `stage_plan`, five system capability groups, single-mode active Watchdog, and bilingual localization |
 | enable-persistent-test-ingress | [Persistent test ingress](enable-persistent-test-ingress.md) | PI-01 through PI-03 cover slot reuse, unexpected occupants, automatic route discovery and cleanup with stable development access |
 | replace-specialist-delegation-with-mention-wait | [Peer waits and specialist retirement](replace-specialist-delegation-with-mention-wait.md) | PW-01 through PW-16 cover handoffs, ordered waits, member actions, recovery, access, history and pinned specialist compatibility |
 | deploy-agentos-to-kubernetes | [Kubernetes release](deploy-agentos-to-kubernetes.md) | K8-01 through K8-11 cover image import, workspace retention, ingress and access, Worker scaling, recovery, managed plugins, rollback, runtime checks and namespace isolation |
