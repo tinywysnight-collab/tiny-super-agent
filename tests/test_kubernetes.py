@@ -262,39 +262,29 @@ async def test_registration_recovers(tmp_path):
     assert calls[:2] == ["/api/worker/qa/register"] * 2
 
 
-def test_import_generation(deployment, tmp_path):
-    import sqlite3
-    from contextlib import closing
-
-    from agentos.sqlite_import import import_sqlite_workspace
+def test_historical_import_generation_admitted(deployment):
     from agentos.store import salted_password
 
-    path = tmp_path / "seed.sqlite3"
-    with closing(sqlite3.connect(path)) as db, db:
-        db.executescript("""
-          CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-          CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT, username TEXT, password TEXT, locale TEXT);
-          INSERT INTO workspaces VALUES ('workspace');
-        """)
+    deployment.initialize_schema()
+    with deployment.connection(True) as db:
         db.execute(
-            "INSERT INTO users VALUES ('owner','workspace','imported',?,'en')",
-            (salted_password("fixture"),),
+            """CREATE TABLE IF NOT EXISTS agentos_schema_version (
+                   singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+                   generation integer NOT NULL, state text NOT NULL, origin text NOT NULL
+               )"""
         )
-
-    def abort_sequence(*args):
-        raise RuntimeError("interrupted")
-
-    with pytest.raises(RuntimeError, match="interrupted"):
-        import_sqlite_workspace(deployment, path, _after_sequence_hook=abort_sequence)
-    with deployment.connection() as db:
-        assert (
-            db.execute("SELECT state FROM agentos_schema_version").fetchone()["state"]
-            == "initializing"
-        )
+        db.execute("DELETE FROM agentos_schema_version")
+        db.execute("INSERT INTO agentos_schema_version VALUES (true, 1, 'initializing', 'import')")
     with pytest.raises(RuntimeError):
         deployment.initialize(bootstrap=True)
-    import_sqlite_workspace(deployment, path)
-    import_sqlite_workspace(deployment, path)
+    with deployment.connection(True) as db:
+        db.execute("INSERT INTO workspaces (id) VALUES ('workspace') ON CONFLICT DO NOTHING")
+        db.execute(
+            """INSERT INTO users (id, ws, username, password, locale)
+               VALUES ('owner', 'workspace', 'imported', %s, 'en')""",
+            (salted_password("fixture"),),
+        )
+        db.execute("UPDATE agentos_schema_version SET state = 'ready' WHERE origin = 'import'")
     deployment.initialize()
     with deployment.connection() as db:
         assert db.execute("SELECT state,origin FROM agentos_schema_version").fetchone() == {
@@ -810,8 +800,12 @@ def test_unmarked_and_interrupted_target(deployment):
         db.execute("INSERT INTO agentos_schema_version VALUES (1, 'initializing', 'bootstrap')")
     with pytest.raises(RuntimeError, match="Incomplete"):
         deployment.initialize()
-    with pytest.raises(RuntimeError, match="Conflicting"), deployment.import_target():
-        pytest.fail("Unexpected import")
+    with deployment.db.schema_init_lock() as lock_conn, pytest.raises(
+        RuntimeError, match="Conflicting"
+    ):
+        from agentos.deployment import admit
+
+        admit(lock_conn, "import")
     deployment.initialize(bootstrap=True)
     deployment.initialize(bootstrap=True)
     with deployment.connection() as db:
@@ -1008,43 +1002,6 @@ def test_managed_target_during_replacement(monkeypatch):
     monkeypatch.setattr(checks, "worker_pods", lambda *_: [new, new])
     with pytest.raises(ValueError):
         checks.target(None, "qa-a")
-
-
-def test_offline_import_exercises_saved_provider(pg_dsn, monkeypatch):
-    import psycopg
-
-    from deploy.minikube import isolated
-
-    schema = extract_primary_schema(pg_dsn)
-    assert schema
-    monkeypatch.setenv("AGENTOS_DEPLOYMENT_MODE", "kubernetes")
-    from pg_harness import test_database_url
-
-    monkeypatch.setenv("AGENTOS_DB", test_database_url())
-    monkeypatch.setenv("AGENTOS_DB_SCHEMA", schema)
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    for key in ("AGENTOS_PASSWORD", "AGENTOS_USER", "AGENTOS_WORKER_ID", "AGENTOS_WORKER_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
-    if not Path("/proc/self/stat").exists():
-        # The macOS test host lacks procfs. The image drill runs the original
-        # Worker CLI and checks real process identity in the Linux container.
-        popen = subprocess.Popen
-
-        def host_process(args, **options):
-            if args == ["agentos", "worker"]:
-                args = [
-                    sys.executable,
-                    "-c",
-                    "from agentos import health, main; health.process_start = str; main.main()",
-                    "worker",
-                ]
-            return popen(args, **options)
-
-        monkeypatch.setattr(subprocess, "Popen", host_process)
-    with psycopg.connect(pg_dsn, autocommit=True) as conn:
-        isolated.imported(conn, schema)
-        assert conn.execute("SELECT state, attempts FROM runs").fetchall() == [("completed", 1)]
-        assert conn.execute("SELECT count(*) FROM model_connections").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("later", [False, True])

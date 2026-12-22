@@ -1,0 +1,774 @@
+"""Workspace access checks, member sessions, login/logout, and Agent catalog CRUD."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from contextlib import nullcontext
+
+from .db import (
+    TxConn,
+    jsonb,
+)
+from .execution_log import record
+from .general_tools import (
+    CAPABILITY_GROUP_TOOLS,
+    SYSTEM_TOOL_DEFINITIONS,
+    SYSTEM_TOOL_NAMES,
+    capability_groups_for_system_tools,
+    expand_capability_groups,
+    is_platform_search_id,
+    normalize_version_tools,
+    partial_capability_groups,
+)
+from .store_bootstrap import _StoreBootstrapMixin
+from .store_types import (
+    CURRENT_AGENTS,
+    DEFAULT_MAX_INPUT_TOKENS,
+    DEFAULT_MAX_MODEL_CALLS,
+    DEFAULT_MAX_RUN_SECONDS,
+    Problem,
+    Row,
+    _active_password_hash,
+    _active_tool_names,
+    _table_exists_in_current_schema,
+    agent_catalog_changed,
+    one,
+    salted_password,
+    uid,
+)
+
+
+class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
+    @staticmethod
+    def _authorized_channel_scope(user: Row) -> tuple[bool, tuple[str, ...]]:
+        from .channels import authorized_repos_for_user, is_workspace_admin, load_channel_map
+
+        if is_workspace_admin(user):
+            return True, ()
+        snap = load_channel_map()
+        return False, tuple(sorted(authorized_repos_for_user(snap, str(user["username"]))))
+
+    @staticmethod
+    def _channel_thread_repo(db: TxConn, task_id: str) -> str | None:
+        row = db.execute(
+            """SELECT ct.repo
+               FROM channel_threads ct
+               WHERE ct.task = %s
+                  OR ct.task IN (SELECT parent_task FROM delegation_links WHERE child_task = %s)
+               LIMIT 1""",
+            (task_id, task_id),
+        ).fetchone()
+        return str(row["repo"]) if row is not None else None
+
+    @staticmethod
+    def _can_access_task_row(
+        db: TxConn,
+        user: Row,
+        task_id: str,
+        task_ws: str,
+        task_owner: str,
+    ) -> bool:
+        from .channels import is_workspace_admin, load_channel_map, repo_authorized
+
+        if task_ws != user["ws"]:
+            return False
+        repo = _StoreAuthAgentsMixin._channel_thread_repo(db, task_id)
+        if repo is not None:
+            if is_workspace_admin(user) or user["id"] == task_owner:
+                return True
+            return repo_authorized(load_channel_map(), str(user["username"]), repo)
+        return (
+            db.execute(
+                "SELECT 1 FROM effective_task_members WHERE task = %s AND member = %s LIMIT 1",
+                (task_id, user["id"]),
+            ).fetchone()
+            is not None
+        )
+
+    def can_access_task(
+        self,
+        ws: str,
+        user_id: str,
+        task_id: str,
+        *,
+        db: TxConn | None = None,
+    ) -> bool:
+        with nullcontext(db) if db is not None else self.connection() as conn:
+            user = conn.execute(
+                "SELECT id, ws, username FROM users WHERE id = %s AND ws = %s",
+                (user_id, ws),
+            ).fetchone()
+            task = conn.execute(
+                "SELECT id, ws, owner FROM tasks WHERE id = %s AND ws = %s",
+                (task_id, ws),
+            ).fetchone()
+            if user is None or task is None:
+                return False
+            return self._can_access_task_row(
+                conn, dict(user), str(task["id"]), str(task["ws"]), str(task["owner"])
+            )
+
+    def session_can_deliver_live_frame(
+        self,
+        token_digest: str,
+        ws: str,
+        task_id: str,
+        run_id: str,
+        lease: str,
+    ) -> str:
+        """Re-verify live session, current task access, and active/winning Run lease at WebSocket send time."""
+        from .channels import is_workspace_admin
+
+        now = time.time()
+        with self.connection() as db:
+            sess = db.execute(
+                """SELECT u.id, u.ws, u.username
+                   FROM sessions s
+                   JOIN users u ON u.id = s."user"
+                   WHERE s.token = %s AND s.expires > %s""",
+                (token_digest, now),
+            ).fetchone()
+            if sess is None or str(sess["ws"]) != ws:
+                return "session_invalid"
+            task_row = db.execute(
+                "SELECT id, ws, owner FROM tasks WHERE id = %s AND ws = %s",
+                (task_id, ws),
+            ).fetchone()
+            if task_row is None:
+                return "task_denied"
+            user_obj: Row = dict(sess)
+            user_obj["admin"] = is_workspace_admin(user_obj)
+            if not self._can_access_task_row(
+                db,
+                user_obj,
+                str(task_row["id"]),
+                str(task_row["ws"]),
+                str(task_row["owner"]),
+            ):
+                return "task_denied"
+            run_row = db.execute(
+                "SELECT state, lease, lease_until, committed_lease FROM runs WHERE id = %s AND task = %s",
+                (run_id, task_id),
+            ).fetchone()
+            if run_row is None:
+                return "lease_superseded"
+            active_ok = (
+                run_row["state"] == "running"
+                and bool(lease)
+                and run_row["lease"] == lease
+                and run_row["lease_until"] is not None
+                and float(run_row["lease_until"]) > now
+            )
+            committed_ok = (
+                bool(lease)
+                and run_row["committed_lease"] is not None
+                and str(run_row["committed_lease"]) == lease
+            )
+            if active_ok or committed_ok:
+                return "ok"
+            return "lease_superseded"
+
+    def add_member(self, username: str, password: str) -> None:
+        if not username.strip() or len(username.strip()) > 180 or not 1 <= len(password) <= 1024:
+            raise ValueError(
+                "Use a login name of 1–180 characters and a password of 1–1024 characters."
+            )
+        encoded = salted_password(password)
+        with self.connection(True) as db:
+            inserted = db.execute(
+                """INSERT INTO users (id, ws, username, password)
+                   SELECT %s, ws, %s, %s FROM users WHERE id = 'owner'
+                   ON CONFLICT (username) DO NOTHING""",
+                (uid(), username.strip(), encoded),
+            )
+            if not inserted.rowcount:
+                raise ValueError("That login name already exists.")
+
+    def session_revisions(self, token_hashes: tuple[str, ...]) -> dict[str, int]:
+        from .channels import load_channel_map
+
+        if not token_hashes:
+            return {}
+        placeholders = ",".join("%s" for _ in token_hashes)
+        snap = load_channel_map()
+        with self.connection() as db:
+            sessions = db.execute(
+                f"""SELECT s.token, u.id AS user_id, u.ws, u.username,
+                           COALESCE(c.revision, 0) AS catalog_rev
+                    FROM sessions s
+                    JOIN users u ON u.id = s."user"
+                    LEFT JOIN agent_catalog_revisions c ON c.ws = u.ws
+                    WHERE s.token IN ({placeholders}) AND s.expires > %s""",
+                (*token_hashes, time.time()),
+            ).fetchall()
+            if not sessions:
+                return {}
+            ws_channel_digests: dict[str, str | None] = {}
+            revisions: dict[str, int] = {}
+            for row in sessions:
+                ws = str(row["ws"])
+                if ws not in ws_channel_digests:
+                    has_channels = (
+                        db.execute(
+                            "SELECT 1 FROM event_channels WHERE ws = %s LIMIT 1", (ws,)
+                        ).fetchone()
+                        is not None
+                        or db.execute(
+                            "SELECT 1 FROM channel_threads WHERE ws = %s LIMIT 1", (ws,)
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_channels:
+                        ch_rows = [
+                            [
+                                r["id"],
+                                r["name"],
+                                r["agent_id"],
+                                r["trigger_handle"],
+                                r["events"],
+                                r["repositories"],
+                                r["interval_seconds"],
+                                bool(r["enabled"]),
+                                r["error"],
+                                r["last_sync"],
+                            ]
+                            for r in db.execute(
+                                """SELECT id, name, agent_id, trigger_handle, events, repositories,
+                                          interval_seconds, enabled, error, last_sync
+                                   FROM event_channels WHERE ws = %s ORDER BY id""",
+                                (ws,),
+                            ).fetchall()
+                        ]
+                        ws_channel_digests[ws] = hashlib.sha256(
+                            json.dumps(
+                                {"map": snap.digest, "channels": ch_rows},
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest()
+                    else:
+                        ws_channel_digests[ws] = None
+                user_row: Row = {
+                    "id": str(row["user_id"]),
+                    "ws": ws,
+                    "username": str(row["username"]),
+                }
+                ord_row = db.execute(
+                    """SELECT COALESCE(MAX(e.seq), 0) AS max_seq
+                       FROM effective_task_members m
+                       JOIN runs r ON r.task = m.task
+                       JOIN run_events e ON e.run = r.id
+                       WHERE m.member = %s AND r.ws = %s
+                         AND r.task NOT IN (SELECT task FROM channel_threads)
+                         AND r.task NOT IN (
+                             SELECT l.child_task FROM delegation_links l
+                             JOIN channel_threads ct ON ct.task = l.parent_task
+                         )""",
+                    (user_row["id"], ws),
+                ).fetchone()
+                ordinary_seq = int(ord_row["max_seq"]) if ord_row is not None else 0
+                channel_seq = 0
+                if ws_channel_digests[ws] is not None:
+                    is_admin, allowed_repos = self._authorized_channel_scope(user_row)
+                    if allowed_repos:
+                        repo_ph = ",".join("%s" for _ in allowed_repos)
+                        repo_pred = f"ct.repo IN ({repo_ph})"
+                        repo_args: tuple[object, ...] = allowed_repos
+                    else:
+                        repo_pred = "FALSE"
+                        repo_args = ()
+                    admin_flag = bool(is_admin)
+                    ch_seq_row = db.execute(
+                        f"""SELECT COALESCE(MAX(e.seq), 0) AS max_seq
+                            FROM runs r
+                            JOIN run_events e ON e.run = r.id
+                            WHERE r.ws = %s AND (
+                                r.task IN (
+                                    SELECT t.id FROM tasks t
+                                    JOIN channel_threads ct ON ct.task = t.id
+                                    WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
+                                )
+                                OR r.task IN (
+                                    SELECT l.child_task FROM delegation_links l
+                                    JOIN tasks t ON t.id = l.parent_task
+                                    JOIN channel_threads ct ON ct.task = t.id
+                                    WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
+                                )
+                            )""",
+                        (
+                            ws,
+                            ws,
+                            admin_flag,
+                            user_row["id"],
+                            *repo_args,
+                            ws,
+                            admin_flag,
+                            user_row["id"],
+                            *repo_args,
+                        ),
+                    ).fetchone()
+                    channel_seq = int(ch_seq_row["max_seq"]) if ch_seq_row is not None else 0
+                base_rev = max(ordinary_seq, channel_seq) + int(row["catalog_rev"])
+                ch_digest = ws_channel_digests[ws]
+                if ch_digest is not None:
+                    revisions[str(row["token"])] = (
+                        (int(ch_digest[:8], 16) + 1) * 1_000_000 + base_rev
+                    )
+                else:
+                    revisions[str(row["token"])] = base_rev
+            return revisions
+
+    def invite(self, user: Row, thread: str, username: str) -> None:
+        with self.connection(True) as db:
+            task = one(
+                db,
+                "SELECT id, ws, owner FROM tasks WHERE thread_id = %s AND ws = %s FOR UPDATE",
+                (thread, user["ws"]),
+            )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+            if self._channel_thread_repo(db, str(task["id"])) is not None:
+                raise Problem(403, "channel_membership_managed")
+            if task["owner"] != user["id"]:
+                raise Problem(403, "access_denied")
+            member = db.execute(
+                "SELECT id FROM users WHERE username = %s AND ws = %s",
+                (username, user["ws"]),
+            ).fetchone()
+            if member is None:
+                raise Problem(404, "member_not_found")
+            added = db.execute(
+                "INSERT INTO task_members (member, task) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (member["id"], task["id"]),
+            )
+            if added.rowcount:
+                run = one(
+                    db,
+                    "SELECT id FROM runs WHERE task = %s ORDER BY seq DESC LIMIT 1",
+                    (task["id"],),
+                )
+                record(db, run["id"], "member_invited", {"username": username})
+
+    def login(self, username: str, password: str, locale: str | None) -> tuple[str, Row]:
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
+        salt, expected = (row["password"] if row else "00" * 16 + ":" + "00" * 64).split(":")
+        if not hmac.compare_digest(_active_password_hash(password, salt), expected) or not row:
+            raise Problem(401, "invalid_login")
+        token = secrets.token_urlsafe(32)
+        with self.connection(True) as db:
+            db.execute("DELETE FROM sessions WHERE expires <= %s", (time.time(),))
+            db.execute(
+                'INSERT INTO sessions (token, "user", expires) VALUES (%s, %s, %s)',
+                (self.digest(token), row["id"], time.time() + 7 * 86400),
+            )
+            if locale:
+                db.execute("UPDATE users SET locale = %s WHERE id = %s", (locale, row["id"]))
+        return token, self.identity(token)
+
+    @staticmethod
+    def digest(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def identity(self, token: str) -> Row:
+        with self.connection() as db:
+            row = db.execute(
+                'SELECT u.id, u.ws, u.username, u.locale FROM users u '
+                'JOIN sessions s ON s."user" = u.id WHERE s.token = %s AND s.expires > %s',
+                (self.digest(token), time.time()),
+            ).fetchone()
+            if not row:
+                raise Problem(401, "login_required")
+            return dict(row)
+
+    def logout(self, token: str) -> None:
+        with self.connection(True) as db:
+            db.execute("DELETE FROM sessions WHERE token = %s", (self.digest(token),))
+
+    def locale(self, user: Row, locale: str) -> Row:
+        with self.connection(True) as db:
+            db.execute("UPDATE users SET locale = %s WHERE id = %s", (locale, user["id"]))
+        return {**user, "locale": locale}
+
+    @staticmethod
+    def _format_agent(
+        row: Row,
+        effective_model: str | None = None,
+        *,
+        legacy_search_digest: str | None = None,
+    ) -> Row:
+        item = dict(row)
+        limits = {
+            "max_input_tokens": int(item.pop("max_input_tokens", DEFAULT_MAX_INPUT_TOKENS)),
+            "max_model_calls": int(item.pop("max_model_calls", DEFAULT_MAX_MODEL_CALLS)),
+            "max_run_seconds": int(item.pop("max_run_seconds", DEFAULT_MAX_RUN_SECONDS)),
+        }
+        raw_sys = item.get("system_tools")
+        parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
+        raw_tools = (
+            json.loads(item["tools"]) if isinstance(item["tools"], str) else list(item["tools"])
+        )
+        norm_sys, norm_ext = normalize_version_tools(
+            parsed_sys, raw_tools, legacy_search_digest=legacy_search_digest
+        )
+        item.pop("watchdog_mode", None)
+        result = item | {
+            "capability_groups": capability_groups_for_system_tools(norm_sys),
+            "capability_groups_partial": partial_capability_groups(norm_sys),
+            "system_tools": norm_sys,
+            "tools": norm_ext,
+            "skill_ids": (
+                json.loads(item["skill_ids"])
+                if isinstance(item["skill_ids"], str)
+                else list(item["skill_ids"])
+            ),
+            "api_compatibility": str(item.get("api_compatibility") or "openai"),
+            "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
+            "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
+            "fallback_model_connection": item.get("fallback_model_connection"),
+            "harness_limits": limits,
+        }
+        if effective_model is not None:
+            result["effective_model"] = effective_model
+        return result
+
+    def agents(self, user: Row) -> list[Row]:
+        from .model_connections import resolve
+
+        with self.connection() as db:
+            legacy_digest = self._resolve_legacy_search_digest(db)
+            rows = db.execute(
+                CURRENT_AGENTS + " ORDER BY a.seq",
+                (user["ws"],),
+            ).fetchall()
+            return [
+                self._format_agent(
+                    r,
+                    resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
+                    legacy_search_digest=legacy_digest,
+                )
+                for r in rows
+            ]
+
+    def rename_agent(self, user: Row, agent_id: str, name: str) -> Row:
+        with self.connection(True) as db:
+            current = one(db, CURRENT_AGENTS + " AND a.id = %s", (user["ws"], agent_id))
+            if name != current["name"]:
+                db.execute("UPDATE agents SET display_name = %s WHERE id = %s", (name, agent_id))
+                agent_catalog_changed(db, user["ws"])
+            return {"id": agent_id, "name": name, "version": current["version"]}
+
+    def save_agent(self, user: Row, data: Row, agent_id: str | None = None) -> Row:
+        with self.connection(True) as db:
+            if agent_id:
+                one(
+                    db,
+                    "SELECT id FROM agents WHERE ws = %s AND id = %s FOR UPDATE",
+                    (user["ws"], agent_id),
+                )
+            current = (
+                one(db, CURRENT_AGENTS + " AND a.id = %s", (user["ws"], agent_id))
+                if agent_id
+                else None
+            )
+            if current and "model" not in data:
+                data = data | {"model": current["model"]}
+            elif not current and "model" not in data:
+                data = data | {"model": ""}
+            connection = data.get("model_connection")
+            if current and "model_connection" not in data and current["model"] == data["model"]:
+                connection = current["model_connection"]
+            if connection:
+                linked = db.execute(
+                    """SELECT v.model
+                       FROM model_connections c
+                       JOIN model_connection_revisions v ON c.current_revision = v.revision
+                       WHERE c.id = %s AND c.ws = %s""",
+                    (connection, user["ws"]),
+                ).fetchone()
+                if linked is None:
+                    raise Problem(422, "invalid_model_connection")
+                data = data | {"model": linked["model"], "model_connection": connection}
+            if current and "fallback_model_connection" not in data:
+                fallback = current["fallback_model_connection"]
+            else:
+                fallback = data.get("fallback_model_connection")
+            if fallback:
+                exists = db.execute(
+                    "SELECT 1 FROM model_connections WHERE id = %s AND ws = %s",
+                    (fallback, user["ws"]),
+                ).fetchone()
+                if exists is None:
+                    raise Problem(422, "invalid_model_connection")
+            api_compat = str(
+                data["api_compatibility"]
+                if "api_compatibility" in data
+                else (current["api_compatibility"] if current else "openai")
+            )
+            reasoning_enabled = bool(
+                data["reasoning_enabled"]
+                if "reasoning_enabled" in data
+                else (current["reasoning_enabled"] if current else False)
+            )
+            if "watchdog_mode" in data or "visible_system_tools" in data:
+                raise Problem(422, "invalid_input")
+            reasoning_effort = str(
+                data["reasoning_effort"]
+                if "reasoning_effort" in data
+                else (current["reasoning_effort"] if current else "medium")
+            )
+            prior_limits = {
+                "max_input_tokens": int(current["max_input_tokens"])
+                if current
+                else DEFAULT_MAX_INPUT_TOKENS,
+                "max_model_calls": int(current["max_model_calls"])
+                if current
+                else DEFAULT_MAX_MODEL_CALLS,
+                "max_run_seconds": int(current["max_run_seconds"])
+                if current
+                else DEFAULT_MAX_RUN_SECONDS,
+            }
+            raw_limits = data.get("harness_limits")
+            limits = {
+                key: int(raw_limits[key])
+                if isinstance(raw_limits, dict) and raw_limits.get(key) is not None
+                else prior_limits[key]
+                for key in ("max_input_tokens", "max_model_calls", "max_run_seconds")
+            }
+            if "delegate_ids" in data:
+                if data["delegate_ids"] != []:
+                    raise Problem(422, "specialist_configuration_removed")
+                data = {k: v for k, v in data.items() if k != "delegate_ids"}
+            previous_skills = list(current["skill_ids"]) if current else []
+            skills = sorted(set(data.get("skill_ids", previous_skills)))
+            if skills:
+                chosen = db.execute(
+                    "SELECT DISTINCT name FROM skill_releases WHERE ws = %s AND id = ANY(%s)",
+                    (user["ws"], list(skills)),
+                ).fetchall()
+                if len(chosen) != len(skills):
+                    raise Problem(422, "invalid_skill_selection")
+            legacy_digest = self._resolve_legacy_search_digest(db)
+            current_norm_sys: list[str] = []
+            current_norm_ext: list[str] = []
+            if current is not None:
+                cur_raw_sys = current.get("system_tools")
+                cur_parsed_sys = json.loads(cur_raw_sys) if isinstance(cur_raw_sys, str) else cur_raw_sys
+                cur_raw_tools = (
+                    json.loads(current["tools"])
+                    if isinstance(current["tools"], str)
+                    else list(current["tools"])
+                )
+                current_norm_sys, current_norm_ext = normalize_version_tools(
+                    cur_parsed_sys, cur_raw_tools, legacy_search_digest=legacy_digest
+                )
+
+            if "capability_groups" in data and "system_tools" in data:
+                cg_val = data["capability_groups"]
+                st_val = data["system_tools"]
+                if (
+                    isinstance(cg_val, list)
+                    and all(isinstance(x, str) and x in CAPABILITY_GROUP_TOOLS for x in cg_val)
+                    and isinstance(st_val, list)
+                    and expand_capability_groups(cg_val) == list(st_val)
+                ):
+                    data = {k: v for k, v in data.items() if k != "capability_groups"}
+                else:
+                    raise Problem(422, "invalid_input")
+
+            cap_explicit = "capability_groups" in data
+            sys_explicit = "system_tools" in data
+            tools_explicit = "tools" in data
+            if cap_explicit:
+                raw_cg = data.pop("capability_groups")
+                if not isinstance(raw_cg, list) or any(not isinstance(x, str) for x in raw_cg):
+                    raise Problem(422, "invalid_input")
+                if len(set(raw_cg)) != len(raw_cg) or any(
+                    x not in CAPABILITY_GROUP_TOOLS for x in raw_cg
+                ):
+                    raise Problem(422, "invalid_tool")
+                if "files_write" in raw_cg and "files_read" not in raw_cg:
+                    raise Problem(422, "files_read_required")
+                chosen_sys_set = set(expand_capability_groups(raw_cg))
+            elif sys_explicit:
+                if not isinstance(data["system_tools"], list) or any(
+                    not isinstance(x, str) for x in data["system_tools"]
+                ):
+                    raise Problem(422, "invalid_input")
+                raw_sys_in = [str(x) for x in data["system_tools"]]
+                if len(set(raw_sys_in)) != len(raw_sys_in) or any(
+                    x not in SYSTEM_TOOL_DEFINITIONS for x in raw_sys_in
+                ):
+                    raise Problem(422, "invalid_tool")
+                chosen_sys_set = set(raw_sys_in)
+                groups = capability_groups_for_system_tools(raw_sys_in)
+                if (
+                    chosen_sys_set.intersection(CAPABILITY_GROUP_TOOLS["files_write"])
+                    and "files_read" not in groups
+                ):
+                    raise Problem(422, "files_read_required")
+                if chosen_sys_set != set(expand_capability_groups(groups)):
+                    raise Problem(422, "invalid_tool")
+            elif current is not None:
+                chosen_sys_set = set(current_norm_sys)
+            else:
+                chosen_sys_set = set(SYSTEM_TOOL_NAMES)
+
+            if tools_explicit and (
+                not isinstance(data["tools"], list)
+                or any(not isinstance(x, str) for x in data["tools"])
+            ):
+                raise Problem(422, "invalid_input")
+
+            if tools_explicit:
+                raw_tools_in = [str(x) for x in data["tools"]]
+                if len(set(raw_tools_in)) != len(raw_tools_in):
+                    raise Problem(422, "invalid_tool")
+                has_legacy_search_in_tools = any(
+                    is_platform_search_id(x, legacy_search_digest=legacy_digest)
+                    for x in raw_tools_in
+                )
+                if has_legacy_search_in_tools and "web_search" not in chosen_sys_set:
+                    # A legacy alias in external tools cannot change the system grant.
+                    raise Problem(422, "invalid_tool")
+                chosen_ext_tools = [
+                    x
+                    for x in raw_tools_in
+                    if not is_platform_search_id(x, legacy_search_digest=legacy_digest)
+                ]
+            elif current is not None:
+                chosen_ext_tools = list(current_norm_ext)
+            else:
+                chosen_ext_tools = []
+
+            norm_sys = [name for name in SYSTEM_TOOL_NAMES if name in chosen_sys_set]
+            available = set(_active_tool_names())
+            if user["ws"] == "workspace":
+                available.update(
+                    str(row["id"])
+                    for row in db.execute(
+                        "SELECT id FROM plugin_tools JOIN plugin_wheels USING (digest) WHERE published = TRUE"
+                    )
+                )
+            available.update(
+                str(r["id"])
+                for r in db.execute(
+                    """SELECT t.id
+                       FROM mcp_tools t
+                       JOIN mcp_servers s ON s.id = t.server
+                       WHERE t.active AND NOT s.deleted AND s.ws = %s""",
+                    (user["ws"],),
+                )
+            )
+            if _table_exists_in_current_schema(db, "mcp_server_resources"):
+                available.update(
+                    str(r["id"])
+                    for r in db.execute(
+                        """SELECT r.id
+                           FROM mcp_server_resources r
+                           JOIN mcp_servers s ON s.id = r.server
+                           WHERE r.active AND NOT s.deleted AND s.ws = %s""",
+                        (user["ws"],),
+                    )
+                )
+            if any(tool not in available for tool in chosen_ext_tools):
+                raise Problem(422, "invalid_tool")
+            cap_groups = capability_groups_for_system_tools(norm_sys)
+            data = data | {
+                "model_connection": connection,
+                "fallback_model_connection": fallback,
+                "api_compatibility": api_compat,
+                "reasoning_enabled": reasoning_enabled,
+                "reasoning_effort": reasoning_effort,
+                "harness_limits": limits,
+                "skill_ids": skills,
+                "capability_groups": cap_groups,
+                "capability_groups_partial": partial_capability_groups(norm_sys),
+                "system_tools": norm_sys,
+                "tools": chosen_ext_tools,
+            }
+            if current:
+                if data["name"] != current["name"]:
+                    db.execute(
+                        "UPDATE agents SET display_name = %s WHERE id = %s",
+                        (data["name"], agent_id),
+                    )
+                if (
+                    current["instructions"] == data["instructions"]
+                    and current["model"] == data["model"]
+                    and current["model_connection"] == connection
+                    and current["fallback_model_connection"] == fallback
+                    and current["api_compatibility"] == api_compat
+                    and bool(current["reasoning_enabled"]) == reasoning_enabled
+                    and current["reasoning_effort"] == reasoning_effort
+                    and prior_limits == limits
+                    and set(current_norm_sys) == set(norm_sys)
+                    and set(current_norm_ext) == set(chosen_ext_tools)
+                    and set(previous_skills) == set(skills)
+                ):
+                    if data["name"] != current["name"]:
+                        agent_catalog_changed(db, user["ws"])
+                    return {
+                        **data,
+                        "id": agent_id,
+                        "version": current["version"],
+                        "capability_groups": capability_groups_for_system_tools(current_norm_sys),
+                        "system_tools": current_norm_sys,
+                        "tools": current_norm_ext,
+                    }
+                version = int(current["version"]) + 1
+            else:
+                agent_id = uid()
+                version = 1
+                db.execute(
+                    "INSERT INTO agents (id, ws, owner, display_name) VALUES (%s, %s, %s, %s)",
+                    (agent_id, user["ws"], user["id"], data["name"]),
+                )
+            assert agent_id is not None
+            agent_catalog_changed(db, user["ws"])
+            db.execute(
+                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    agent_id,
+                    version,
+                    data["name"],
+                    data["instructions"],
+                    jsonb(norm_sys),
+                    jsonb(chosen_ext_tools),
+                    data["model"],
+                ),
+            )
+            if connection:
+                db.execute(
+                    "INSERT INTO version_model_connections (agent, version, connection) VALUES (%s, %s, %s)",
+                    (agent_id, version, connection),
+                )
+            db.execute(
+                """INSERT INTO version_reasoning_policy (
+                       agent, version, api_compatibility, reasoning_enabled, reasoning_effort,
+                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    agent_id,
+                    version,
+                    api_compat,
+                    bool(reasoning_enabled),
+                    reasoning_effort,
+                    fallback,
+                    limits["max_input_tokens"],
+                    limits["max_model_calls"],
+                    limits["max_run_seconds"],
+                ),
+            )
+            if skills:
+                db.executemany(
+                    "INSERT INTO version_skills (agent, version, release) VALUES (%s, %s, %s)",
+                    [(agent_id, version, release) for release in sorted(skills)],
+                )
+        return {**data, "id": agent_id, "version": version}

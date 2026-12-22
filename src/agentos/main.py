@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import json
 import os
 import signal
 import ssl
@@ -15,7 +14,6 @@ from . import deployment, health
 from .api import create_app
 from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
-from .sqlite_import import import_sqlite_workspace
 from .store import Settings, Store
 from .watchdog import parse_worker_watchdog_mode
 from .worker_plugins import WorkerPlugins, WorkerService, protect_worker_environment
@@ -124,7 +122,6 @@ def main() -> None:
     for flag in ("bootstrap", "require-ready", "check-only"):
         group.add_argument("--" + flag, action="store_const", const=flag, dest="mode")
     commands.add_parser("add-member").add_argument("username")
-    commands.add_parser("import-sqlite").add_argument("sqlite_path", type=Path)
     args = parser.parse_args()
     if args.command == "worker":
         parse_worker_watchdog_mode()
@@ -138,10 +135,6 @@ def main() -> None:
         parser.error("Initialization flags require deployment mode")
     store = Store(Settings.environment())
     try:
-        if args.command == "import-sqlite":
-            summary = import_sqlite_workspace(store, args.sqlite_path)
-            print(json.dumps(summary, sort_keys=True))
-            return
         if mode:
             store.initialize(bootstrap=mode == "bootstrap", check_only=mode == "check-only")
         else:

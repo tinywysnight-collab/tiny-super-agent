@@ -4,7 +4,9 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| slim-model-fenced-saver-and-store-modules | [Slim model facade, lease-fenced checkpoint saver, and modular Store](slim-model-fenced-saver-and-store-modules.md) | SL-01 through SL-05 cover direct `AgentOSChatOpenAI` + `ScopeModel` middleware execution and JSON-to-SSE gateway normalization, atomic `FencedAsyncPostgresSaver` lease fencing without `O(N)` branch cloning, `checkpoint_write_journal` rollback vs `POST /api/tasks/{task}/rerun` and legacy `branch_thread_id` resumption, `agentos import-sqlite` retirement with `origin = 'import'` compatibility, and 7-module `Store` decomposition |
 
 ## Archived changes
 

@@ -166,11 +166,11 @@ def claimed(pg_dsn):
 
 
 def _scope(claimed, http):
-    from agentos.deep_model import MeteredChatModel
+    from agentos.deep_model import ScopeModel
     from agentos.telemetry import RunTelemetry
 
     store, run = claimed
-    return MeteredChatModel(
+    return ScopeModel(
         http=http, base_url="https://test.invalid/v1", model_name=run["model"],
         store=store, run=run, telemetry=RunTelemetry.from_run(store, run),
     )

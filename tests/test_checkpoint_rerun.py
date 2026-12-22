@@ -542,3 +542,307 @@ def test_pending_write_promoted_to_uncertain_survives_outcome_unknown(pg_dsn, pr
             (run["task"], ck),
         ).fetchone()
     assert row is not None and row["state"] == "uncertain"
+
+
+async def test_fenced_saver_blocks_expired_or_replaced_leases_without_branch_cloning(pg_dsn):
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    from agentos import deep_execution
+    from agentos.deep_execution import FencedAsyncPostgresSaver
+    from agentos.deep_model import BusinessToolError
+
+    assert not hasattr(deep_execution, "clone_checkpoint_branch")
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+
+    responses = iter(
+        [
+            instruction("write_file", {"file_path": "/notes.md", "content": "v1"}, "w-1"),
+            {"content": "Saved v1."},
+            instruction(
+                "edit_file",
+                {"file_path": "/notes.md", "old_string": "v1", "new_string": "v2"},
+                "e-2",
+            ),
+            {"content": "Updated to v2."},
+            instruction("read_file", {"file_path": "/notes.md"}, "r-3"),
+            {"content": "Confirmed v2."},
+        ]
+    )
+
+    def transport(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        last = payload["messages"][-1]
+        if last["role"] == "tool" and last.get("tool_call_id") == "r-3":
+            assert "v2" in str(last.get("content") or "")
+        return reply(next(responses))
+
+    async def noop_tool(name, args):
+        return {}
+
+    t1 = store.enqueue(owner, "Turn 1", "fs-t1", agent="general")
+    tid = t1["thread_id"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        worker = Worker(store, ChatModel(http), noop_tool)
+        assert await worker.once()
+        store.enqueue(owner, "Turn 2", "fs-t2", thread=tid)
+        assert await worker.once()
+        store.enqueue(owner, "Turn 3", "fs-t3", thread=tid)
+        assert await worker.once()
+
+    with store.connection() as db:
+        distinct_tids = [
+            str(r["thread_id"])
+            for r in db.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
+        ]
+    assert distinct_tids == [f"{tid}:general"]
+
+    # Now test atomic lease fencing in FencedAsyncPostgresSaver.aput and aput_writes
+    store.enqueue(owner, "Fenced turn", "fs-fence", agent="general")
+    claimed = store.claim()
+    assert claimed is not None
+    stale_expired = dict(claimed)
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET lease_until = 1 WHERE id = %s", (claimed["id"],))
+
+    async with store.db.async_checkpointer_pool() as pg_pool:
+        expired_saver = FencedAsyncPostgresSaver(pg_pool, run=stale_expired)
+        cp = empty_checkpoint()
+        cp["channel_values"] = {"messages": ["zombie"]}
+        cp["channel_versions"] = {"messages": expired_saver.get_next_version(None, None)}
+        cfg = {"configurable": {"thread_id": "zombie:general", "checkpoint_ns": ""}}
+        with pytest.raises(BusinessToolError, match="superseded"):
+            await expired_saver.aput(
+                cfg,
+                cp,
+                {"source": "loop", "step": 1, "parents": {}},
+                cp["channel_versions"],
+            )
+        with pytest.raises(BusinessToolError, match="superseded"):
+            await expired_saver.aput_writes(
+                {"configurable": {"thread_id": "zombie:general", "checkpoint_ns": "", "checkpoint_id": cp["id"]}},
+                [("messages", "zombie-write")],
+                task_id="task-z1",
+            )
+
+        reclaimed = store.claim()
+        assert reclaimed is not None and reclaimed["lease"] != stale_expired["lease"]
+        replaced_saver = FencedAsyncPostgresSaver(pg_pool, run=stale_expired)
+        with pytest.raises(BusinessToolError, match="superseded"):
+            await replaced_saver.aput(
+                cfg,
+                cp,
+                {"source": "loop", "step": 1, "parents": {}},
+                cp["channel_versions"],
+            )
+        with pytest.raises(BusinessToolError, match="superseded"):
+            await replaced_saver.aput_writes(
+                {"configurable": {"thread_id": "zombie:general", "checkpoint_ns": "", "checkpoint_id": cp["id"]}},
+                [("messages", "zombie-write-2")],
+                task_id="task-z2",
+            )
+
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT 1 FROM checkpoints WHERE thread_id = 'zombie:general'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            db.execute(
+                "SELECT 1 FROM checkpoint_blobs WHERE thread_id = 'zombie:general'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            db.execute(
+                "SELECT 1 FROM checkpoint_writes WHERE thread_id = 'zombie:general'"
+            ).fetchone()
+            is None
+        )
+
+
+async def test_fenced_saver_rolls_back_aborted_resume_writes_and_resumes_legacy_branch_stream(
+    pg_dsn,
+):
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+
+    # Part A: In-place Command(resume=...) __resume__/__error__ writes on a prior-lease
+    # checkpoint roll back cleanly via checkpoint_write_journal when an attempt aborts!
+    import operator
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    from agentos.deep_execution import FencedAsyncPostgresSaver, prepare_checkpoint_stream
+
+    class _AskState(TypedDict):
+        log: Annotated[list[str], operator.add]
+
+    should_crash = True
+
+    def _ask_node(state: _AskState) -> dict[str, list[str]]:
+        ans = interrupt("Pick city")
+        if should_crash:
+            raise RuntimeError("crash after in-place __resume__ write")
+        return {"log": [f"city:{ans}"]}
+
+    builder = StateGraph(_AskState)
+    builder.add_node("ask", _ask_node)
+    builder.add_edge(START, "ask")
+    builder.add_edge("ask", END)
+
+    t_ask = store.enqueue(owner, "Book flight", "rb-ask-1", agent="general")
+    tid_ask = t_ask["thread_id"]
+    run_l1 = store.claim()
+    assert run_l1 is not None
+    stream_tid = prepare_checkpoint_stream(store, run_l1)
+    cfg_ask = {"configurable": {"thread_id": stream_tid}}
+
+    async with store.db.async_checkpointer_pool() as pg_pool:
+        saver_l1 = FencedAsyncPostgresSaver(pg_pool, run=run_l1)
+        g_l1 = builder.compile(checkpointer=saver_l1)
+        res_l1 = await g_l1.ainvoke({"log": ["start"]}, cfg_ask, durability="sync")
+        iid = res_l1["__interrupt__"][0].id
+        snap_l1 = await saver_l1.aget_tuple(cfg_ask)
+        assert snap_l1 is not None
+        ref_l1 = {
+            "lease": run_l1["lease"],
+            "checkpoint_id": snap_l1.checkpoint["id"],
+            "branch_thread_id": stream_tid,
+        }
+        store.finish(
+            run_l1,
+            "waiting",
+            "Pick city",
+            checkpoint_ref=ref_l1,
+            interrupt_id=iid,
+            pending_questions=[
+                {"question_id": "q-city", "interrupt_id": iid, "text": "Pick city", "options": []}
+            ],
+        )
+
+        # Claim Attempt 1 (L2) of answering q-city; it writes __resume__='WrongCity' in-place and crashes!
+        store.enqueue(owner, "WrongCity", "rb-ans-1", thread=tid_ask, question="q-city")
+        run_l2 = store.claim()
+        assert run_l2 is not None
+        prepare_checkpoint_stream(store, run_l2)
+        saver_l2 = FencedAsyncPostgresSaver(pg_pool, run=run_l2)
+        g_l2 = builder.compile(checkpointer=saver_l2)
+        with pytest.raises(RuntimeError, match="crash after in-place"):
+            await g_l2.ainvoke(Command(resume={iid: "WrongCity"}), cfg_ask, durability="sync")
+
+        # Expire L2 so Attempt 2 (L3) reclaims from ref_l1 and supplies 'RightCity'!
+        with store.connection(True) as db:
+            db.execute("UPDATE runs SET lease_until = 1 WHERE id = %s", (run_l2["id"],))
+        run_l3 = store.claim()
+        assert run_l3 is not None and run_l3["lease"] != run_l2["lease"]
+        prepare_checkpoint_stream(store, run_l3)
+        should_crash = False
+        saver_l3 = FencedAsyncPostgresSaver(pg_pool, run=run_l3)
+        g_l3 = builder.compile(checkpointer=saver_l3)
+        res_l3 = await g_l3.ainvoke(Command(resume={iid: "RightCity"}), cfg_ask, durability="sync")
+        assert res_l3["log"] == ["start", "city:RightCity"]
+        snap_l3 = await saver_l3.aget_tuple(cfg_ask)
+        assert snap_l3 is not None
+        store.finish(
+            run_l3,
+            "completed",
+            "Booked RightCity.",
+            checkpoint_ref={
+                "lease": run_l3["lease"],
+                "checkpoint_id": snap_l3.checkpoint["id"],
+                "branch_thread_id": stream_tid,
+            },
+        )
+
+    with store.connection() as db:
+        j_cnt = db.execute(
+            "SELECT COUNT(*) AS n FROM checkpoint_write_journal WHERE thread_id = %s",
+            (stream_tid,),
+        ).fetchone()
+        assert j_cnt is not None and j_cnt["n"] == 0
+
+    async def noop_tool(name, args):
+        return {}
+
+    # Part B: Aborted mid-turn virtual file write followed by a NEW follow-up message (not rerun)
+    # must resume from Turn 1's committed checkpoint without seeing Turn 2's aborted file!
+    turn_step = 0
+    read_results: list[str] = []
+
+    def abort_turn_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal turn_step
+        turn_step += 1
+        payload = json.loads(req.content)
+        last = payload["messages"][-1]
+        if turn_step == 1:
+            return reply(instruction("write_file", {"file_path": "/good.txt", "content": "good"}, "w-good"))
+        if turn_step == 2:
+            return reply({"content": "Turn 1 committed."})
+        if turn_step == 3:
+            return reply(instruction("write_file", {"file_path": "/aborted.txt", "content": "bad"}, "w-bad"))
+        if turn_step in (4, 5, 6):
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        if turn_step == 7:
+            return reply(instruction("ls", {"path": "/"}, "ls-after-abort"))
+        assert last["role"] == "tool" and last.get("tool_call_id") == "ls-after-abort"
+        read_results.append(str(last.get("content") or ""))
+        return reply({"content": "Turn 3 clean."})
+
+    t_ab = store.enqueue(owner, "Start clean", "rb-ab-1", agent="general")
+    tid_ab = t_ab["thread_id"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(abort_turn_transport)) as http:
+        worker = Worker(store, ChatModel(http), noop_tool)
+        assert await worker.once()
+        store.enqueue(owner, "Aborted turn", "rb-ab-2", thread=tid_ab)
+        assert await worker.once()
+        assert store.thread(owner, tid_ab)["status"] == "failed"
+        store.enqueue(owner, "Fresh follow-up", "rb-ab-3", thread=tid_ab)
+        assert await worker.once()
+
+    assert store.thread(owner, tid_ab)["status"] == "completed"
+    assert read_results and "good.txt" in read_results[0] and "aborted.txt" not in read_results[0]
+
+    # Part C: Legacy pre-upgrade `{thread_id}:{old_lease}` branch_thread_id resumes seamlessly!
+    leg_step = 0
+
+    def legacy_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal leg_step
+        leg_step += 1
+        if leg_step == 1:
+            return reply(instruction("ask_user", {"text": "Confirm legacy?"}, "ask-leg"))
+        return reply({"content": "Legacy resumed!"})
+
+    t_leg = store.enqueue(owner, "Legacy thread", "rb-leg-1", agent="general")
+    tid_leg = t_leg["thread_id"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(legacy_transport)) as http:
+        worker = Worker(store, ChatModel(http), noop_tool)
+        assert await worker.once()
+        w_leg = store.thread(owner, tid_leg)
+        assert w_leg["status"] == "waiting"
+        legacy_btid = f"{tid_leg}:legacy_preupgrade_lease"
+        with store.connection(True) as db:
+            for tbl in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                db.execute(
+                    f"UPDATE {tbl} SET thread_id = %s WHERE thread_id = %s",
+                    (legacy_btid, f"{tid_leg}:general"),
+                )
+            db.execute(
+                """UPDATE thread_checkpoints
+                   SET checkpoint_ref = jsonb_set(checkpoint_ref, '{branch_thread_id}', to_jsonb(%s::text))
+                   WHERE task = %s""",
+                (legacy_btid, t_leg["id"]),
+            )
+        store.enqueue(owner, "Yes", "rb-leg-2", thread=tid_leg, question=w_leg["question_id"])
+        assert await worker.once()
+
+    done_leg = store.thread(owner, tid_leg)
+    assert done_leg["status"] == "completed"
+    assert done_leg["messages"][-1]["text"] == "Legacy resumed!"

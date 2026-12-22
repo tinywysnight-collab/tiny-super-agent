@@ -1,6 +1,4 @@
 import json
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -670,47 +668,13 @@ def test_historical_execution_log(store, client):
 
 
 def test_upgrade_agent_names_from_latest_version_once(tmp_path: Path, pg_dsn_factory):
-    from agentos.sqlite_import import import_sqlite_workspace
+    del tmp_path
+    from agentos.execution_log import record
     from agentos.store import salted_password
 
-    old_db = tmp_path / "pre_display_name.db"
     agent_id = "agent-custom"
     task_id = "task-old"
     thread_id = "thread-old"
-    with closing(sqlite3.connect(old_db)) as raw, raw:
-        raw.executescript(
-            """
-            PRAGMA user_version=3;
-            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
-            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
-            CREATE TABLE task_members(member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(member, task));
-            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL);
-            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
-            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
-            INSERT INTO workspaces VALUES ('workspace');
-            INSERT INTO routers VALUES ('main', 'workspace', 'owner');
-            INSERT INTO agents VALUES ('general', 'workspace', 'owner');
-            INSERT INTO agents VALUES ('agent-custom', 'workspace', 'owner');
-            INSERT INTO versions VALUES ('general', 1, 'General Agent', 'Help the user with their request.', '["weather"]', 'test-model');
-            INSERT INTO versions VALUES ('agent-custom', 1, 'First', 'Read the README', '["github_readme"]', '');
-            INSERT INTO versions VALUES ('agent-custom', 2, 'Second', 'Second', '["github_readme"]', '');
-            INSERT INTO versions VALUES ('agent-custom', 3, 'Third', 'Third', '["github_readme"]', '');
-            INSERT INTO tasks VALUES ('task-old', 'thread-old', 'main', 'workspace', 'owner', 'agent-custom', 1, 'test-model', '@First hello', 'queued', NULL, 1700000000.0);
-            INSERT INTO task_members VALUES ('owner', 'task-old');
-            INSERT INTO runs VALUES (1, 'run-old', 'task-old', 'workspace', 'owner', 'old', '@First hello', 'queued', NULL, NULL);
-            INSERT INTO messages VALUES (1, 'task-old', 'run-old', 'user', '@First hello', 1700000000.0, 'sent');
-            INSERT INTO run_events VALUES (1, 'run-old', 1700000000.0, 'queued', '{"agent":"First","agent_id":"agent-custom","version":1}');
-            """
-        )
-        raw.execute(
-            "INSERT INTO users VALUES ('owner', 'workspace', 'owner', ?, 'en')",
-            (salted_password("testing-secret"),),
-        )
-
     store = Store(
         Settings(
             database=pg_dsn_factory(),
@@ -719,7 +683,48 @@ def test_upgrade_agent_names_from_latest_version_once(tmp_path: Path, pg_dsn_fac
             default_model="test-model",
         )
     )
-    import_sqlite_workspace(store, old_db)
+    store.initialize_schema()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO workspaces (id) VALUES ('workspace')")
+        db.execute(
+            """INSERT INTO users (id, ws, username, password, locale)
+               VALUES ('owner', 'workspace', 'owner', %s, 'en')""",
+            (salted_password("testing-secret"),),
+        )
+        db.execute("INSERT INTO routers (id, ws, owner) VALUES ('main', 'workspace', 'owner')")
+        db.execute(
+            """INSERT INTO agents (id, ws, owner, display_name)
+               VALUES ('general', 'workspace', 'owner', 'General Agent'),
+                      ('agent-custom', 'workspace', 'owner', 'Third')"""
+        )
+        db.execute(
+            """INSERT INTO versions (agent, version, name, instructions, tools, model)
+               VALUES ('general', 1, 'General Agent', 'Help the user with their request.', '["weather"]'::jsonb, 'test-model'),
+                      ('agent-custom', 1, 'First', 'Read the README', '["github_readme"]'::jsonb, ''),
+                      ('agent-custom', 2, 'Second', 'Second', '["github_readme"]'::jsonb, ''),
+                      ('agent-custom', 3, 'Third', 'Third', '["github_readme"]'::jsonb, '')"""
+        )
+        db.execute(
+            """INSERT INTO tasks (id, thread_id, router_id, ws, owner, agent_id, version, model, title, status, question_id, created)
+               VALUES ('task-old', 'thread-old', 'main', 'workspace', 'owner', 'agent-custom', 1, 'test-model', '@First hello', 'queued', NULL, 1700000000.0)"""
+        )
+        db.execute("INSERT INTO task_members (member, task) VALUES ('owner', 'task-old')")
+        db.execute(
+            """INSERT INTO runs (id, task, ws, author, request_id, input, state, agent_id, version)
+               VALUES ('run-old', 'task-old', 'workspace', 'owner', 'old', '@First hello', 'queued', 'agent-custom', 1)"""
+        )
+        db.execute(
+            """INSERT INTO messages (task, run, role, text, created, time_source)
+               VALUES ('task-old', 'run-old', 'user', '@First hello', 1700000000.0, 'sent')"""
+        )
+        record(
+            db,
+            "run-old",
+            "queued",
+            {"agent": "First", "agent_id": "agent-custom", "version": 1},
+            created=1700000000.0,
+        )
+    store.initialize()
     with store.connection(True) as db:
         assert (
             db.execute("SELECT display_name FROM agents WHERE id=%s", (agent_id,)).fetchone()[

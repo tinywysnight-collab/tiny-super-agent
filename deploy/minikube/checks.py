@@ -240,7 +240,7 @@ def redaction(t):
 def isolated(t, action, *paths):
     fixtures.controlled(t)
     t.preflight()
-    require(action in ("startup", "incompatible", "import"), "Invalid isolated check")
+    require(action in ("startup", "incompatible"), "Invalid isolated check")
     images = [node_manifest(Path(path))["image"] for path in paths] or [t.image]
     require(len(images) == (2 if action == "incompatible" else 1), "Incorrect release count")
     for image in images:

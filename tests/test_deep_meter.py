@@ -7,7 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from test_deep_worker import instruction, reply
 
 from agentos.deep_graph import build_graph
-from agentos.deep_model import BusinessToolError, MeteredChatModel
+from agentos.deep_model import BusinessToolError, ScopeModel
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
@@ -71,16 +71,16 @@ async def test_physical_requests_and_correlated_receipts(pg_dsn):
         },
     }
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
-        model = MeteredChatModel(
+        model = ScopeModel(
             http=http,
             base_url="https://model.test/v1",
             api_key="test-key",
             model_name="alias",
             store=store,
             run=run,
-        ).bind_tools([schema])
+        )
         prompt = HumanMessage("Weather in Shanghai")
-        reply = await model.ainvoke([prompt])
+        reply = await model.ainvoke([prompt], tools=[schema])
         assert reply.tool_calls == [
             {
                 "name": "weather",
@@ -102,7 +102,8 @@ async def test_physical_requests_and_correlated_receipts(pg_dsn):
         assert store.tool_call(*args)
         assert store.tool_call(*args)
         await model.ainvoke(
-            [prompt, reply, ToolMessage('{"degrees":18}', tool_call_id="call-weather")]
+            [prompt, reply, ToolMessage('{"degrees":18}', tool_call_id="call-weather")],
+            tools=[schema],
         )
     assert payloads[-1]["messages"][-2]["reasoning_content"] == "internal-thinking"
     detail = store.thread(owner, task["thread_id"])
@@ -175,7 +176,7 @@ async def test_superseded_model_attempt_is_metered_only_if_already_sent(pg_dsn):
         return httpx.Response(200, json={"choices": [{"message": {"content": "reply"}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
-        model = MeteredChatModel(
+        model = ScopeModel(
             http=http,
             base_url="https://model.test",
             api_key=None,
@@ -245,7 +246,7 @@ async def test_delegated_model_requests_belong_to_the_parent_run(pg_dsn):
         assert store.tool_call(*args, framework=True)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
-        model = MeteredChatModel(
+        model = ScopeModel(
             http=http,
             base_url="https://model.test",
             api_key=None,
@@ -419,7 +420,7 @@ async def test_atomic_run_budget_prevents_concurrent_overshoot(pg_dsn):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(delayed_provider)) as http:
         models = [
-            MeteredChatModel(
+            ScopeModel(
                 http=http,
                 base_url="https://model.test/v1",
                 api_key=None,

@@ -62,7 +62,7 @@ from langgraph.types import Command, interrupt
 
 from .apply_patch_tool import ScopeFileCoordinator
 from .context_tools import AgentOSCompactMiddleware, bind_parent_task_call
-from .deep_model import BusinessToolError, FatalRunError, MeteredChatModel, RunBudget, wire_tokens
+from .deep_model import BusinessToolError, FatalRunError, RunBudget, ScopeModel, wire_tokens
 from .general_tools import (
     MAIN_ONLY_SYSTEM_TOOLS,
     MCP_RESOURCE_GRANT_PREFIX,
@@ -429,70 +429,84 @@ class ToolLifecycleMiddleware(AgentMiddleware[Any, Any, Any]):
                 else None
             ),
         )
+        release_batch = False
         try:
             with bind_tool_lifecycle(st):
                 result = await handler(request)
+
+            if (
+                self._store is not None
+                and self._run is not None
+                and not st.already_receipted
+                and raw_name not in _FRAMEWORK_TOOLS
+            ):
+                if (
+                    raw_name == "compact_conversation"
+                    and isinstance(result, Command)
+                    and isinstance(result.update, Mapping)
+                ):
+                    upd = result.update
+                    msgs = upd.get("messages")
+                    last_tm = (
+                        msgs[-1]
+                        if isinstance(msgs, Sequence) and msgs and isinstance(msgs[-1], ToolMessage)
+                        else None
+                    )
+                    is_err = bool(last_tm is not None and last_tm.status == "error")
+                    if is_err:
+                        rec_payload: object = {"error": "compaction_failed"}
+                    elif SUMMARIZATION_EVENT_KEY in upd:
+                        m_match = (
+                            _COMPACT_COUNT_RE.search(str(last_tm.content))
+                            if last_tm is not None
+                            else None
+                        )
+                        rec_payload = {
+                            "compacted": True,
+                            **(
+                                {"summarized_messages": int(m_match.group(1))}
+                                if m_match is not None
+                                else {}
+                            ),
+                        }
+                    else:
+                        rec_payload = {"compacted": False}
+                else:
+                    is_err, rec_payload = extract_tool_outcome(result, st)
+
+                self_receipted = bool(tool_meta.get("self_receipted"))
+                if not (self_receipted and not is_err):
+                    logical_name = str(tool_meta.get("logical_name") or raw_name)
+                    is_framework = bool(
+                        tool_meta.get(
+                            "framework",
+                            raw_name not in MCP_RESOURCE_TOOL_NAMES
+                            and "logical_name" not in tool_meta,
+                        )
+                    )
+                    eff_args = st.receipt_args if st.receipt_args is not None else args_dict
+                    if not await asyncio.to_thread(
+                        self._store.tool_call,
+                        self._run,
+                        logical_name,
+                        eff_args,
+                        rec_payload,
+                        "failed" if is_err else "completed",
+                        owning_ai_id,
+                        call_id or None,
+                        framework=is_framework,
+                        server_name=st.server_name,
+                        remote_name=st.remote_name,
+                    ):
+                        raise FatalRunError("superseded")
+            release_batch = True
+            return result
+        except GraphBubbleUp:
+            release_batch = True
+            raise
         finally:
-            if self._batch_events is not None and owning_ai_id and call_id:
+            if release_batch and self._batch_events is not None and owning_ai_id and call_id:
                 self._batch_events.setdefault((owning_ai_id, call_id), asyncio.Event()).set()
-
-        if (
-            self._store is None
-            or self._run is None
-            or st.already_receipted
-            or raw_name in _FRAMEWORK_TOOLS
-        ):
-            return result
-
-        if raw_name == "compact_conversation" and isinstance(result, Command) and isinstance(result.update, Mapping):
-            upd = result.update
-            msgs = upd.get("messages")
-            last_tm = msgs[-1] if isinstance(msgs, Sequence) and msgs and isinstance(msgs[-1], ToolMessage) else None
-            is_err = bool(last_tm is not None and last_tm.status == "error")
-            if is_err:
-                rec_payload: object = {"error": "compaction_failed"}
-            elif SUMMARIZATION_EVENT_KEY in upd:
-                m_match = _COMPACT_COUNT_RE.search(str(last_tm.content)) if last_tm is not None else None
-                rec_payload = {
-                    "compacted": True,
-                    **(
-                        {"summarized_messages": int(m_match.group(1))}
-                        if m_match is not None
-                        else {}
-                    ),
-                }
-            else:
-                rec_payload = {"compacted": False}
-        else:
-            is_err, rec_payload = extract_tool_outcome(result, st)
-
-        self_receipted = bool(tool_meta.get("self_receipted"))
-        if self_receipted and not is_err:
-            return result
-
-        logical_name = str(tool_meta.get("logical_name") or raw_name)
-        is_framework = bool(
-            tool_meta.get(
-                "framework",
-                raw_name not in MCP_RESOURCE_TOOL_NAMES and "logical_name" not in tool_meta,
-            )
-        )
-        eff_args = st.receipt_args if st.receipt_args is not None else args_dict
-        if not await asyncio.to_thread(
-            self._store.tool_call,
-            self._run,
-            logical_name,
-            eff_args,
-            rec_payload,
-            "failed" if is_err else "completed",
-            owning_ai_id,
-            call_id or None,
-            framework=is_framework,
-            server_name=st.server_name,
-            remote_name=st.remote_name,
-        ):
-            raise FatalRunError("superseded")
-        return result
 
 
 class WatchdogState(AgentState[Any]):
@@ -2221,6 +2235,9 @@ def _business_tool(
             ):
                 return "\n".join(block["text"] for block in value)
             return json.dumps(value, ensure_ascii=False)
+        except GraphBubbleUp:
+            release_next = True
+            raise
         except RecoverableToolError:
             release_next = True
             raise
@@ -2507,7 +2524,7 @@ def configure_agent_scope(
 
 @dataclass(frozen=True)
 class GraderConfig:
-    model: BaseChatModel
+    model: BaseChatModel | ScopeModel
     tool_receipts_loader: Callable[[], list[Row]] | None = None
     async_tool_receipts_loader: Callable[[], Awaitable[list[Row]]] | None = None
     on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None
@@ -2521,7 +2538,7 @@ class ScopeConfig:
     stage: str
     mount_scope_name: str
     is_child: bool
-    model: BaseChatModel
+    model: BaseChatModel | ScopeModel
     backend: BackendProtocol
     tools: list[BaseTool]
     allowed_system_tools: frozenset[str]
@@ -2615,8 +2632,9 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
     # Replace stock `SummarizationMiddleware` so `self._summary_model` never wraps `FatalRunError` in `RunnableRetry`
     has_profile = isinstance(getattr(cfg.model, "profile", None), Mapping)
     if has_profile or ("compact_conversation" in cfg.allowed_system_tools and cfg.store is not None):
-        summ = create_summarization_middleware(cfg.model, cfg.backend)
-        summ._lc_helper._summary_model = cfg.model
+        raw_model = cfg.model.native_model if isinstance(cfg.model, ScopeModel) else cfg.model
+        summ = create_summarization_middleware(raw_model, cfg.backend)
+        summ._lc_helper._summary_model = cfg.model  # type: ignore[assignment]
         mw.append(summ)
         if (
             "compact_conversation" in cfg.allowed_system_tools
@@ -2694,13 +2712,15 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             ),
             BudgetNoticeMiddleware(cfg.budget, cfg.telemetry, include_watchdog=False),
         ]
-        grader_model = grader_cfg.model
-        if isinstance(grader_model, MeteredChatModel):
-            grader_mw.extend(grader_model.scope_middleware)
-            grader_model = grader_model.native_model
+        grader_raw_model: BaseChatModel
+        if isinstance(grader_cfg.model, ScopeModel):
+            grader_mw.extend(grader_cfg.model.scope_middleware)
+            grader_raw_model = grader_cfg.model.native_model
+        else:
+            grader_raw_model = grader_cfg.model
         mw.append(
             AgentOSRubricMiddleware(
-                model=grader_model,
+                model=grader_raw_model,
                 system_prompt=GRADER_SYSTEM_PROMPT + _GRADER_FS_HINT,
                 max_iterations=2,
                 tools=readonly_fs_tools,
@@ -2748,13 +2768,13 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
                 deferred_paths=deferred_paths,
             )
         )
-    if isinstance(cfg.model, MeteredChatModel):
+    if isinstance(cfg.model, ScopeModel):
         mw.extend(cfg.model.scope_middleware)
     return mw
 
 
 def build_graph(
-    model: BaseChatModel,
+    model: BaseChatModel | ScopeModel,
     instructions: str,
     enabled: list[str],
     plugins: dict[str, Row],
@@ -2767,7 +2787,7 @@ def build_graph(
     extra_routes: Mapping[str, BackendProtocol] | None = None,
     subagents: list[SubAgent] | None = None,
     budget: RunBudget | None = None,
-    grader_model: BaseChatModel | None = None,
+    grader_model: BaseChatModel | ScopeModel | None = None,
     tool_receipts_loader: Callable[[], list[Row]] | None = None,
     async_tool_receipts_loader: Callable[[], Awaitable[list[Row]]] | None = None,
     on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None,
@@ -2779,7 +2799,7 @@ def build_graph(
     system_tools_raw: Sequence[str] | None = SYSTEM_TOOL_NAMES,
     extra_system_tools: Sequence[BaseTool] = (),
     replay_only: frozenset[str] = frozenset(),
-    gp_model: BaseChatModel | None = None,
+    gp_model: BaseChatModel | ScopeModel | None = None,
     gp_extra_system_tools: Sequence[BaseTool] | None = None,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
@@ -2791,7 +2811,7 @@ def build_graph(
     compact_context: tuple[Store, Row] | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
-    if budget is None and isinstance(model, MeteredChatModel):
+    if budget is None and isinstance(model, ScopeModel):
         budget = model.budget
     main_sys = frozenset(SYSTEM_TOOL_NAMES if system_tools is None else system_tools)
     task_enabled = "task" in main_sys
@@ -2818,7 +2838,7 @@ def build_graph(
         )
     )
     deferred_wire_names = [t.name for t in deferred_mcp]
-    if isinstance(model, MeteredChatModel):
+    if isinstance(model, ScopeModel):
         model.run["deferred_mcp_wires"] = deferred_wire_names
 
     backend: BackendProtocol = (
@@ -2857,10 +2877,10 @@ def build_graph(
     gen_clean = generated_root.rstrip("/") or "/generated"
     shared_clean = shared_root.rstrip("/") or "/shared"
     main_store = compact_context[0] if compact_context is not None else (
-        model.store if isinstance(model, MeteredChatModel) else None
+        model.store if isinstance(model, ScopeModel) else None
     )
     main_run = compact_context[1] if compact_context is not None else (
-        model.run if isinstance(model, MeteredChatModel) else None
+        model.run if isinstance(model, ScopeModel) else None
     )
 
     def _scope_mounts_and_alts(
@@ -2968,16 +2988,16 @@ def build_graph(
     all_subagents: list[SubAgent | CompiledSubAgent] = []
     if task_enabled:
         gp_sys = frozenset(effective_scope_system_tools(list(main_sys), is_child=True))
-        eff_gp_model: BaseChatModel = (
+        eff_gp_model: BaseChatModel | ScopeModel = (
             gp_model
             if gp_model is not None
             else (
                 model.for_scope("sub:general-purpose")
-                if isinstance(model, MeteredChatModel)
+                if isinstance(model, ScopeModel)
                 else model
             )
         )
-        if isinstance(eff_gp_model, MeteredChatModel):
+        if isinstance(eff_gp_model, ScopeModel):
             eff_gp_model.run["deferred_mcp_wires"] = deferred_wire_names
         gp_mounts, gp_denied, gp_ro_set, gp_alts = _scope_mounts_and_alts(
             "main",
@@ -3035,7 +3055,7 @@ def build_graph(
         all_subagents.append(
             {
                 **GENERAL_PURPOSE_SUBAGENT,
-                "model": eff_gp_model.native_model if isinstance(eff_gp_model, MeteredChatModel) else eff_gp_model,
+                "model": eff_gp_model.native_model if isinstance(eff_gp_model, ScopeModel) else eff_gp_model,
                 "tools": gp_tools,
                 "middleware": gp_middleware,
             }
@@ -3054,7 +3074,7 @@ def build_graph(
             all_subagents.extend(subagents)
 
     return create_deep_agent(
-        model=model.native_model if isinstance(model, MeteredChatModel) else model,
+        model=model.native_model if isinstance(model, ScopeModel) else model,
         system_prompt=instructions,
         tools=tools,
         subagents=all_subagents,

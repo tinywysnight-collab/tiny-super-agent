@@ -42,13 +42,13 @@ async def test_model_receives_tool_specific_guidance(pg_dsn):
 
 async def test_scoped_server_metadata_replaced_on_refresh(pg_dsn):
     from agentos.deep_graph import _business_tool
-    from agentos.deep_model import MeteredChatModel
+    from agentos.deep_model import AgentOSChatOpenAI
 
     store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
     store.enqueue(user, "Check stock", "refresh-1", agent="general")
-    run = store.claim()
+    store.claim()
     with store.connection(True) as db:
         for name in ["East", "West"]:
             db.execute(
@@ -71,13 +71,11 @@ async def test_scoped_server_metadata_replaced_on_refresh(pg_dsn):
         assert all(e["description"] == "Stock lookup" or e["description"] == "Quote lookup" for e in east_tools)
         assert all(e["mcp_usage"] == hint for e in east_tools)
         async with httpx.AsyncClient() as http:
-            model = MeteredChatModel(
+            model = AgentOSChatOpenAI.create(
                 http=http,
                 base_url="http://localhost/v1",
                 api_key=None,
                 model_name="glm-5.4",
-                store=store,
-                run=run,
             )
             bound = model.bind_tools([_business_tool(e["id"], e, noop) for e in entries])
         bound_descs = [t["function"]["description"] for t in bound.kwargs["tools"]]

@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from legacy_delegation import historical_definition, historical_task, import_historical_pins
+from legacy_delegation import historical_definition, historical_task
 
 from agentos.observability_api import WORKER_STALE_SECONDS
 from agentos.store import Settings, Store
@@ -57,7 +57,7 @@ FAULTS = {
     "PW-10": {"queued_resume"},
     "PW-11": set(),
     "PW-12": set(),
-    "PW-13": {"upgrade", "import"},
+    "PW-13": {"upgrade"},
     "PW-14": {
         "answer_first",
         "peers_first",
@@ -606,12 +606,7 @@ class PeerScenarios:
         self.task = self.db.enqueue(self.alice, "Say ready.", uuid4().hex, agent=parent["id"])
         thread = self.task["thread_id"]
         if case == "PW-13":
-            if fault == "import":
-                import_historical_pins(
-                    self.db, self.task, parent, [notes, sibling], self.directory / "pins.sqlite3"
-                )
-            else:
-                historical_task(self.db, self.task, parent, [notes, sibling])
+            historical_task(self.db, self.task, parent, [notes, sibling])
             self.db.initialize()
             self.db.initialize()
             for _ in range(3):

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +28,6 @@ from agentos.general_tools import (
     resolve_persisted_call_target,
 )
 from agentos.runtime import Adapter, ChatModel, Worker
-from agentos.sqlite_import import import_sqlite_workspace
 from agentos.store import RESERVED_TOOL_NAMES, Settings, Store, salted_password
 
 EXPECTED_22_TOOLS = (
@@ -259,29 +256,25 @@ def test_agent_api_system_tools_defaults_omission_null_and_legacy_normalization(
             == 403
         )
 
-    # Verify legacy NULL row normalization & sqlite_import preservation of system_tools IS NULL
-    old_db = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(old_db)) as raw, raw:
-        raw.executescript(
-            """
-            PRAGMA user_version=2;
-            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL);
-            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
-            INSERT INTO workspaces VALUES ('ws_legacy');
-            INSERT INTO routers VALUES ('r_leg', 'ws_legacy', 'u_leg');
-            INSERT INTO agents VALUES ('a_leg', 'ws_legacy', 'u_leg', 'Legacy Agent');
-            INSERT INTO versions VALUES ('a_leg', 1, 'Legacy Agent', 'Old prompt', '["web_search"]', '');
-            """
-        )
-        raw.execute(
-            "INSERT INTO users VALUES ('u_leg', 'ws_legacy', 'leg_owner', ?, 'en')",
+    # Verify legacy NULL row normalization when versions.system_tools IS NULL
+    legacy_store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
+    legacy_store.initialize_schema()
+    with legacy_store.connection(True) as db:
+        db.execute("INSERT INTO workspaces (id) VALUES ('ws_legacy')")
+        db.execute(
+            """INSERT INTO users (id, ws, username, password, locale)
+               VALUES ('u_leg', 'ws_legacy', 'leg_owner', %s, 'en')""",
             (salted_password("secret"),),
         )
-    legacy_store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    import_sqlite_workspace(legacy_store, old_db)
+        db.execute("INSERT INTO routers (id, ws, owner) VALUES ('r_leg', 'ws_legacy', 'u_leg')")
+        db.execute(
+            """INSERT INTO agents (id, ws, owner, display_name)
+               VALUES ('a_leg', 'ws_legacy', 'u_leg', 'Legacy Agent')"""
+        )
+        db.execute(
+            """INSERT INTO versions (agent, version, name, instructions, tools, system_tools, model)
+               VALUES ('a_leg', 1, 'Legacy Agent', 'Old prompt', '["web_search"]'::jsonb, NULL, '')"""
+        )
     with legacy_store.connection() as db:
         raw_ver = db.execute(
             "SELECT system_tools, tools FROM versions WHERE agent = 'a_leg' AND version = 1"

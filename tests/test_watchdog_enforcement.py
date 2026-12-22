@@ -316,7 +316,8 @@ async def test_hard_budget_precedence_checkpoint_pending_decision_and_rerun_reco
                 assert r5_row["watchdog_summary"]["highest_action"] == "nudge"
                 async with store.db.async_checkpointer_pool() as pool:
                     saver = AsyncPostgresSaver(pool)
-                    cp_tid = f"{t5['thread_id']}:{r5_row['failed_checkpoint_ref']['lease']}"
+                    cp_tid = r5_row["failed_checkpoint_ref"]["branch_thread_id"]
+                    assert cp_tid == f"{t5['thread_id']}:{ag5['id']}"
                     tup = await saver.aget_tuple({"configurable": {"thread_id": cp_tid}})
                     assert tup is not None
                     saved_pending = tup.checkpoint["channel_values"].get("watchdog_pending")
@@ -369,7 +370,8 @@ async def test_hard_budget_precedence_checkpoint_pending_decision_and_rerun_reco
                 assert r6_row is not None and r6_row["watchdog_summary"]["paused"] is False
                 async with store.db.async_checkpointer_pool() as pool:
                     saver = AsyncPostgresSaver(pool)
-                    cp_tid6 = f"{t6['thread_id']}:{r6_row['failed_checkpoint_ref']['lease']}"
+                    cp_tid6 = r6_row["failed_checkpoint_ref"]["branch_thread_id"]
+                    assert cp_tid6 == f"{t6['thread_id']}:{ag6['id']}"
                     tup6 = await saver.aget_tuple({"configurable": {"thread_id": cp_tid6}})
                     assert tup6 is not None
                     saved_p6 = tup6.checkpoint["channel_values"].get("watchdog_pending")

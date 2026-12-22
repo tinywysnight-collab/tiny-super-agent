@@ -2260,7 +2260,7 @@ async def test_code_review_regressions_obs_c1_through_c8(
     assert sub_thread_b.live_queue.qsize() == 1
     store.finish(r_c8_b, "completed", "Done B")
 
-    # --- OBS-C5: Rubric Grader MeteredChatModel(stage="grader") has independent prior_message_count ---
+    # --- OBS-C5: Rubric Grader ScopeModel(stage="grader") has independent prior_message_count ---
     api_c5 = TestClient(create_app(store))
     c5_login_tok, _ = store.login("owner", "pw", None)
     api_c5.cookies.set("agentos_session", c5_login_tok)

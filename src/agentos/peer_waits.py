@@ -11,7 +11,8 @@ from .execution_log import record
 from .telemetry import run_trace_id
 
 if TYPE_CHECKING:
-    from .store import Store
+    from .store_execution import _StoreExecutionMixin
+    from .store_threads import _StoreThreadsMixin
 
 Row = dict[str, Any]
 
@@ -58,7 +59,7 @@ def _would_cycle(db: TxConn, task: str, caller: str, targets: list[str]) -> bool
     return False
 
 
-def park(store: Store, db: TxConn, run: Row, ref: Row, calls: list[Row]) -> None:
+def park(store: _StoreExecutionMixin, db: TxConn, run: Row, ref: Row, calls: list[Row]) -> None:
     from .store import uid
 
     task = run["task"]
@@ -182,7 +183,7 @@ def _freeze(db: TxConn, batch: str) -> list[Row] | None:
     return results if len(results) == len(rows) and rows else None
 
 
-def settle(store: Store, db: TxConn, task: str) -> None:
+def settle(store: _StoreThreadsMixin, db: TxConn, task: str) -> None:
     """Freeze outcomes even when another peer or a real question is outstanding."""
     barriers = db.execute(
         """SELECT b.run,b.answers,r.agent_id,r.human_turn_epoch,r.work_item_id,t.human_turn_epoch AS epoch,
@@ -328,7 +329,7 @@ def request_digest(key: str) -> str:
     return fingerprint(key)
 
 
-def replay(store: Store, db: TxConn, user: Row, key: str, fingerprint: str) -> Row | None:
+def replay(store: _StoreThreadsMixin, db: TxConn, user: Row, key: str, fingerprint: str) -> Row | None:
     from .store import Problem
 
     old = db.execute(
@@ -347,7 +348,7 @@ def replay(store: Store, db: TxConn, user: Row, key: str, fingerprint: str) -> R
 
 
 def answer(
-    store: Store,
+    store: _StoreThreadsMixin,
     db: TxConn,
     user: Row,
     task: Row,
@@ -477,7 +478,7 @@ def cancel(db: TxConn, caller: str, reason: str) -> None:
         stop_item(db, child, reason)
 
 
-def parent_stop_reason(store: Store, db: TxConn, run: Row) -> str | None:
+def parent_stop_reason(store: _StoreThreadsMixin, db: TxConn, run: Row) -> str | None:
     """Fence new work by an already claimed peer under the task lock."""
     if not run.get("batch_id"):
         return None
@@ -568,7 +569,7 @@ def stop_item(db: TxConn, item: Row, reason: str) -> None:
 
 
 def invalidate(
-    store: Store,
+    store: _StoreThreadsMixin,
     db: TxConn,
     task: str,
     reason: str,

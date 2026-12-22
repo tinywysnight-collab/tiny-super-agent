@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from . import web_search
 from .db import is_transient_db_error
-from .deep_model import FatalRunError, MeteredChatModel, RouterTurnEvaluation, RunBudget
+from .deep_model import FatalRunError, RouterTurnEvaluation, RunBudget, ScopeModel
 from .store import (
     BUILTIN_SEARCH_ALIAS,
     WEB_SEARCH,
@@ -148,14 +148,14 @@ class ChatModel:
         self.default_base = self.base
         self.default_key = self.key
 
-    async def _router_scope_model(self, store: Store, run: Row) -> MeteredChatModel:
+    async def _router_scope_model(self, store: Store, run: Row) -> ScopeModel:
         budget = await asyncio.to_thread(RunBudget.from_run, run, store)
         router_run = dict(run) | {
             "api_compatibility": "openai",
             "reasoning_enabled": False,
             "tools": [],
         }
-        return await MeteredChatModel.create_for_scope(
+        return await ScopeModel.create_for_scope(
             http=self.http,
             base_url=self.base,
             api_key=self.key,

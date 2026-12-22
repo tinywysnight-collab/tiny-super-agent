@@ -379,7 +379,7 @@ async def test_ask_user_attachment_reply_and_input_media_hydration_failover_and_
     # 1) Sees exact virtual paths in ask_user ToolMessage despite ls/glob/grep being OFF!
     # 2) Calls read_file on PNG and PDF
     # 3) On next model call: Primary receives ephemeral image_url + file blocks; first rejects PDF format with 400 ->
-    #    MeteredChatModel retries once without the rejected PDF binary block (keeping image_url + limitation note)!
+    #    ModelResilienceMiddleware retries once without the rejected PDF binary block (keeping image_url + limitation note)!
     model_payloads: list[tuple[str, dict[str, Any]]] = []
     pdf_rejected_once = False
 

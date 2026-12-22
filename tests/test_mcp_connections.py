@@ -623,66 +623,64 @@ async def test_session_reuse_single_guidance_and_three_way_write_safety(provider
 
 
 def test_legacy_mcp_servers_migration_and_name_reuse(tmp_path, pg_dsn, monkeypatch):
-    import sqlite3
-    from contextlib import closing
-
-    from agentos.sqlite_import import import_sqlite_workspace
+    del tmp_path
+    from agentos.execution_log import record
     from agentos.store import salted_password
 
     monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
-    db_path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(db_path)) as raw, raw:
-        raw.executescript(
-            """
-            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL);
-            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
-            CREATE TABLE mcp_servers(
-                id TEXT PRIMARY KEY, ws TEXT NOT NULL REFERENCES workspaces, name TEXT NOT NULL,
-                url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL,
-                client_id TEXT, client_secret BLOB, callback TEXT, UNIQUE(ws,name)
-            );
-            CREATE TABLE mcp_tools(id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL, read_only INTEGER NOT NULL, UNIQUE(server, name));
-            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
-            CREATE TABLE task_members(member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(member, task));
-            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL);
-            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
-            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
-            CREATE TABLE tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL);
-            CREATE TABLE mcp_waits(
-                question TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks,
-                server TEXT NOT NULL REFERENCES mcp_servers, member TEXT NOT NULL REFERENCES users
-            );
-            INSERT INTO workspaces VALUES ('workspace');
-            INSERT INTO routers VALUES ('main', 'workspace', 'owner');
-            INSERT INTO agents VALUES ('general', 'workspace', 'owner', 'General Agent');
-            INSERT INTO versions VALUES ('general', 1, 'General Agent', 'Help.', '[]', 'glm-5.4');
-            INSERT INTO mcp_servers VALUES ('srv-old', 'workspace', 'GitHub Shared', 'https://mcp.example/a', 'bearer', 1, '', NULL, '');
-            INSERT INTO mcp_tools VALUES ('mcp_old_read', 'srv-old', 'read_pr', 'Read PR', '{"type":"object"}', 1, 1);
-            INSERT INTO tasks VALUES ('task-h1', 'thread-h1', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Historical check', 'completed', NULL, 1700000000.0);
-            INSERT INTO task_members VALUES ('owner', 'task-h1');
-            INSERT INTO runs VALUES (1, 'run-h1', 'task-h1', 'workspace', 'owner', 'hist-1', 'Historical check', 'completed', NULL, NULL);
-            INSERT INTO messages VALUES (1, 'task-h1', 'run-h1', 'user', 'Historical check', 1700000000.0, 'sent');
-            INSERT INTO messages VALUES (2, 'task-h1', 'run-h1', 'assistant', 'Done', 1700000001.0, 'sent');
-            INSERT INTO run_events VALUES (1, 'run-h1', 1700000000.0, 'queued', '{"agent":"General Agent","agent_id":"general","version":1}');
-            INSERT INTO run_events VALUES (2, 'run-h1', 1700000001.0, 'completed', '{}');
-            INSERT INTO tool_calls VALUES (1, 'run-h1', 'mcp_old_read', '{"number":17}', '{"ok":true}', 'completed');
-            """
-        )
-        raw.execute(
-            "INSERT INTO users VALUES ('owner', 'workspace', 'owner', ?, 'en')",
-            (salted_password("testing-secret"),),
-        )
-        raw.execute(
-            "INSERT INTO users VALUES ('u2', 'workspace', 'teammate', ?, 'en')",
-            (salted_password("test"),),
-        )
-
     store = Store(Settings(pg_dsn, password="testing-secret"))
-    import_sqlite_workspace(store, db_path)
-    import_sqlite_workspace(store, db_path)
+    store.initialize_schema()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO workspaces (id) VALUES ('workspace')")
+        db.execute(
+            """INSERT INTO users (id, ws, username, password, locale)
+               VALUES ('owner', 'workspace', 'owner', %s, 'en'),
+                      ('u2', 'workspace', 'teammate', %s, 'en')""",
+            (salted_password("testing-secret"), salted_password("test")),
+        )
+        db.execute("INSERT INTO routers (id, ws, owner) VALUES ('main', 'workspace', 'owner')")
+        db.execute(
+            """INSERT INTO agents (id, ws, owner, display_name)
+               VALUES ('general', 'workspace', 'owner', 'General Agent')"""
+        )
+        db.execute(
+            """INSERT INTO versions (agent, version, name, instructions, tools, model)
+               VALUES ('general', 1, 'General Agent', 'Help.', '[]'::jsonb, 'glm-5.4')"""
+        )
+        db.execute(
+            """INSERT INTO mcp_servers (id, ws, name, url, auth, github, client_id, client_secret, callback)
+               VALUES ('srv-old', 'workspace', 'GitHub Shared', 'https://mcp.example/a', 'bearer', TRUE, '', NULL, '')"""
+        )
+        db.execute(
+            """INSERT INTO mcp_tools (id, server, name, description, schema, active, read_only)
+               VALUES ('mcp_old_read', 'srv-old', 'read_pr', 'Read PR', '{"type":"object"}'::jsonb, TRUE, TRUE)"""
+        )
+        db.execute(
+            """INSERT INTO tasks (id, thread_id, router_id, ws, owner, agent_id, version, model, title, status, question_id, created)
+               VALUES ('task-h1', 'thread-h1', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Historical check', 'completed', NULL, 1700000000.0)"""
+        )
+        db.execute("INSERT INTO task_members (member, task) VALUES ('owner', 'task-h1')")
+        db.execute(
+            """INSERT INTO runs (id, task, ws, author, request_id, input, state, agent_id, version)
+               VALUES ('run-h1', 'task-h1', 'workspace', 'owner', 'hist-1', 'Historical check', 'completed', 'general', 1)"""
+        )
+        db.execute(
+            """INSERT INTO messages (task, run, role, text, created, time_source)
+               VALUES ('task-h1', 'run-h1', 'user', 'Historical check', 1700000000.0, 'sent'),
+                      ('task-h1', 'run-h1', 'assistant', 'Done', 1700000001.0, 'sent')"""
+        )
+        record(
+            db,
+            "run-h1",
+            "queued",
+            {"agent": "General Agent", "agent_id": "general", "version": 1},
+            created=1700000000.0,
+        )
+        record(db, "run-h1", "completed", {}, created=1700000001.0)
+        db.execute(
+            """INSERT INTO tool_calls (run, name, args, result, status)
+               VALUES ('run-h1', 'mcp_old_read', '{"number":17}'::jsonb, '{"ok":true}'::jsonb, 'completed')"""
+        )
     store.initialize()
     owner = {"ws": "workspace", "id": "owner"}
     task = {"id": "task-h1", "thread_id": "thread-h1"}

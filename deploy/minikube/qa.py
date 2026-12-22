@@ -619,7 +619,6 @@ def main(action, *args):
         "check-redaction": lambda: checks.redaction(trial),
         "check-startup": lambda: checks.isolated(trial, "startup"),
         "check-incompatible": lambda a, b: checks.isolated(trial, "incompatible", a, b),
-        "check-import": lambda: checks.isolated(trial, "import"),
         "check-access": lambda: checks.access(trial),
         "check-proxy": lambda: checks.proxy(trial),
         "stall-worker": lambda: checks.replace(trial, action="stall"),

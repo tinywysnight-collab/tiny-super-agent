@@ -313,7 +313,7 @@ async def test_media_fallback_and_budget(workspace):
     import httpx
     from langchain_core.messages import AIMessage, ToolMessage
 
-    from agentos.deep_model import BusinessToolError, MeteredChatModel, RunBudget
+    from agentos.deep_model import BusinessToolError, RunBudget, ScopeModel
 
     store, api, _ = workspace
     primary = connect(api, "primary", ["pdf", "image"]).json()["id"]
@@ -391,7 +391,7 @@ async def test_media_fallback_and_budget(workspace):
         run = store.claim()
         messages = [AIMessage(content="", tool_calls=calls), *results]
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
-            model = MeteredChatModel(
+            model = ScopeModel(
                 http=http,
                 base_url="https://primary.example/v1",
                 model_name="primary",

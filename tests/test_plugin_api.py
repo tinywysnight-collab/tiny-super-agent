@@ -295,39 +295,26 @@ def test_retry_fences_previous_reports_and_replays_current_ack(pg_dsn, monkeypat
 
 
 def test_migrate_worker_attempt_preserves_existing_install(tmp_path, pg_dsn):
-    import sqlite3
-    from contextlib import closing
-
+    del tmp_path
     from agentos.rollouts import Rollouts
-    from agentos.sqlite_import import import_sqlite_workspace
 
     data = wheel()
     digest = hashlib.sha256(data).hexdigest()
-    old_db = tmp_path / "old.db"
-    with closing(sqlite3.connect(old_db)) as raw, raw:
-        raw.executescript(
-            """
-            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-            CREATE TABLE plugin_wheels(digest TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, version TEXT NOT NULL, filename TEXT NOT NULL, content BLOB NOT NULL, manifest TEXT, published INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE plugin_workers(worker_id TEXT PRIMARY KEY, instance TEXT NOT NULL, phase TEXT NOT NULL, last_seen REAL NOT NULL);
-            CREATE TABLE plugin_instances(worker_id TEXT NOT NULL, instance TEXT NOT NULL, PRIMARY KEY(worker_id, instance));
-            CREATE TABLE plugin_installs(digest TEXT NOT NULL, worker_id TEXT NOT NULL, instance TEXT NOT NULL, target INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT, PRIMARY KEY(digest, worker_id, instance));
-            INSERT INTO plugin_workers VALUES ('b', 'b1', 'active', 1700000000.0);
-            INSERT INTO plugin_instances VALUES ('b', 'b1');
-            """
-        )
-        raw.execute(
-            "INSERT INTO plugin_wheels VALUES (?, 'demo-clock', '1.0', ?, ?, NULL, 0)",
+    store = Store(Settings(pg_dsn, password="test"))
+    store.initialize_schema()
+    with store.connection(True) as db:
+        db.execute("INSERT INTO plugin_workers (worker_id, instance, phase, last_seen) VALUES ('b', 'b1', 'active', 1700000000.0)")
+        db.execute("INSERT INTO plugin_instances (worker_id, instance) VALUES ('b', 'b1')")
+        db.execute(
+            """INSERT INTO plugin_wheels (digest, name, version, filename, content, manifest, published)
+               VALUES (%s, 'demo-clock', '1.0', %s, %s, NULL, FALSE)""",
             (digest, FILENAME, data),
         )
-        raw.execute(
-            "INSERT INTO plugin_installs VALUES (?, 'b', 'b1', 1, 'failed', 'first failure')",
+        db.execute(
+            """INSERT INTO plugin_installs (digest, worker_id, instance, target, status, error, attempt)
+               VALUES (%s, 'b', 'b1', TRUE, 'failed', 'first failure', 1)""",
             (digest,),
         )
-
-    store = Store(Settings(pg_dsn, password="test"))
-    import_sqlite_workspace(store, old_db)
     store.initialize()
     releases = Rollouts(store)
     assert releases.list()[0]["workers"][0]["error"] == "first failure"

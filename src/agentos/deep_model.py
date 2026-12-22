@@ -26,8 +26,8 @@ from langchain.agents.middleware import (
     ModelRetryMiddleware as _LCModelRetryMiddleware,
 )
 from langchain.agents.structured_output import AutoStrategy, ToolStrategy
-from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
-from langchain_core.language_models import BaseChatModel, LanguageModelInput, ModelProfile
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.language_models import LangSmithParams, LanguageModelInput, ModelProfile
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -40,13 +40,13 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.ai import InputTokenDetails, OutputTokenDetails, UsageMetadata
 from langchain_core.messages.utils import convert_to_openai_messages
-from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphBubbleUp
-from pydantic import BaseModel, Field, PrivateAttr, SecretStr
+from pydantic import BaseModel, PrivateAttr, SecretStr
 
 from agentos import model_recovery
 from agentos.general_tools import sanitize_tool_diagnostic_args
@@ -803,6 +803,15 @@ class AgentOSChatOpenAI(ChatOpenAI):
         inst._first_seconds = first_seconds
         inst._stall_seconds = stall_seconds
         return inst
+
+    def _get_ls_params(
+        self,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> LangSmithParams:
+        params = super()._get_ls_params(stop=stop, **kwargs)
+        params["ls_provider"] = "agentos"
+        return params
 
     def bind_tools(
         self,
@@ -1954,20 +1963,19 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             active_target=self._initial_target,
         )
 
-        async def _record_failed_turn(
-            err_code: str,
+        async def _record_chat_span(
             *,
-            partial_content: str | None = None,
-            partial_reasoning: str | None = None,
-            cur_inp: int | None = None,
-            cur_out: int | None = None,
-            cur_cached: int | None = None,
+            status: str,
+            span_model: str,
+            cur_inp: int | None,
+            cur_out: int | None,
+            cur_cached: int | None,
+            content_val: str | None,
+            reasoning_val: str | None,
+            error_code: str | None = None,
+            include_full_timing: bool = False,
             extra_attributes: Mapping[str, Any] | None = None,
         ) -> None:
-            if turn_state.active_live_buf is not None:
-                buf_to_close = turn_state.active_live_buf
-                turn_state.active_live_buf = None
-                await buf_to_close.abort_and_drain(error_code=err_code)
             end_ts = time.time()
             actual = turn_state.active_target.run_meta
             eff_stage = (
@@ -1975,9 +1983,17 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 if turn_state.use_fallback and self._stage == "agent"
                 else self._stage
             )
-            span_status = "superseded" if err_code == "superseded" else "error"
             t_map = turn_state.last_timing
             rem_c, rem_t, rem_s = self._budget_getter().snapshot()
+            timing_attrs: dict[str, Any] = {
+                "agentos.timing.first_data_ms": t_map.get("first_data_ms"),
+                "agentos.timing.first_reasoning_ms": t_map.get("first_reasoning_ms"),
+                "agentos.timing.first_content_ms": t_map.get("first_content_ms"),
+                "agentos.timing.duration_ms": t_map.get("duration_ms"),
+            }
+            if include_full_timing:
+                timing_attrs["agentos.timing.first_output_ms"] = t_map.get("first_output_ms")
+                timing_attrs["agentos.timing.last_reasoning_ms"] = t_map.get("last_reasoning_ms")
             await asyncio.to_thread(
                 self._store.record_trace_span,
                 actual,
@@ -1985,9 +2001,9 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 parent_span_id=parent_span_id,
                 operation="chat",
                 stage=eff_stage,
-                name=f"chat {actual['model']}",
-                status=span_status,
-                error_code=None if span_status == "superseded" else err_code,
+                name=f"chat {span_model}",
+                status=status,
+                error_code=error_code,
                 started_at=turn_started_at,
                 ended_at=end_ts,
                 duration_ms=int(t_map["duration_ms"])
@@ -2001,10 +2017,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     "gen_ai.usage.cache_read_input_tokens": cur_cached,
                     "agentos.connection_id": actual.get("connection_id"),
                     "agentos.connection_name": actual.get("connection_name"),
-                    "agentos.timing.first_data_ms": t_map.get("first_data_ms"),
-                    "agentos.timing.first_reasoning_ms": t_map.get("first_reasoning_ms"),
-                    "agentos.timing.first_content_ms": t_map.get("first_content_ms"),
-                    "agentos.timing.duration_ms": t_map.get("duration_ms"),
+                    **timing_attrs,
                     "agentos.budget.remaining_calls": rem_c,
                     "agentos.budget.remaining_tokens": rem_t,
                     "agentos.budget.remaining_seconds": round(rem_s, 1),
@@ -2030,10 +2043,37 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 payload={
                     "prior_message_count": prev_msg_count,
                     "input_delta": turn_state.in_delta,
-                    "reasoning_content": partial_reasoning,
-                    "content": partial_content,
+                    "reasoning_content": reasoning_val,
+                    "content": content_val,
                     "truncated": turn_state.delta_trunc,
                 },
+            )
+
+        async def _record_failed_turn(
+            err_code: str,
+            *,
+            partial_content: str | None = None,
+            partial_reasoning: str | None = None,
+            cur_inp: int | None = None,
+            cur_out: int | None = None,
+            cur_cached: int | None = None,
+            extra_attributes: Mapping[str, Any] | None = None,
+        ) -> None:
+            if turn_state.active_live_buf is not None:
+                buf_to_close = turn_state.active_live_buf
+                turn_state.active_live_buf = None
+                await buf_to_close.abort_and_drain(error_code=err_code)
+            span_status = "superseded" if err_code == "superseded" else "error"
+            await _record_chat_span(
+                status=span_status,
+                span_model=str(turn_state.active_target.run_meta["model"]),
+                cur_inp=cur_inp,
+                cur_out=cur_out,
+                cur_cached=cur_cached,
+                content_val=partial_content,
+                reasoning_val=partial_reasoning,
+                error_code=None if span_status == "superseded" else err_code,
+                extra_attributes=extra_attributes,
             )
 
         token = _TURN_STATE_CTX.set(turn_state)
@@ -2272,78 +2312,26 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 turn_state.active_live_buf = None
                 await buf_ok.finish_and_drain(status="ok")
 
-            end_ok = time.time()
-            eff_ok_stage = (
-                "fallback"
-                if turn_state.use_fallback and self._stage == "agent"
-                else self._stage
-            )
-            rem_c, rem_t, rem_s = self._budget_getter().snapshot()
-            await asyncio.to_thread(
-                self._store.record_trace_span,
-                actual,
-                span_id=turn_span_id,
-                parent_span_id=parent_span_id,
-                operation="chat",
-                stage=eff_ok_stage,
-                name=f"chat {resp_model}",
+            await _record_chat_span(
                 status="ok",
-                started_at=turn_started_at,
-                ended_at=end_ok,
-                duration_ms=int(timing["duration_ms"])
-                if isinstance(timing.get("duration_ms"), int)
-                else max(0, round((end_ok - turn_started_at) * 1000)),
-                attributes={
-                    "gen_ai.system": "openai",
-                    "gen_ai.request.model": actual["model"],
+                span_model=resp_model,
+                cur_inp=inp,
+                cur_out=out,
+                cur_cached=cached,
+                content_val=(
+                    router_eval.span_content
+                    if router_eval is not None
+                    else (content_str or None)
+                ),
+                reasoning_val=reasoning_str,
+                include_full_timing=True,
+                extra_attributes={
                     "gen_ai.response.model": resp_model,
                     "gen_ai.response.id": str(provider_id or request_id),
                     "gen_ai.response.finish_reasons": [finish_reason] if finish_reason else [],
-                    "gen_ai.usage.input_tokens": inp,
-                    "gen_ai.usage.output_tokens": out,
-                    "gen_ai.usage.cache_read_input_tokens": cached,
-                    "agentos.connection_id": actual.get("connection_id"),
-                    "agentos.connection_name": actual.get("connection_name"),
                     "agentos.action": action,
                     "agentos.tool_call_count": len(calls),
-                    "agentos.timing.first_data_ms": timing.get("first_data_ms"),
-                    "agentos.timing.first_output_ms": timing.get("first_output_ms"),
-                    "agentos.timing.first_reasoning_ms": timing.get("first_reasoning_ms"),
-                    "agentos.timing.last_reasoning_ms": timing.get("last_reasoning_ms"),
-                    "agentos.timing.first_content_ms": timing.get("first_content_ms"),
-                    "agentos.timing.duration_ms": timing.get("duration_ms"),
-                    "agentos.budget.remaining_calls": rem_c,
-                    "agentos.budget.remaining_tokens": rem_t,
-                    "agentos.budget.remaining_seconds": round(rem_s, 1),
-                    "agentos.retry_count": len(turn_state.retry_records),
-                    **(
-                        {"agentos.retries": turn_state.retry_records}
-                        if turn_state.retry_records
-                        else {}
-                    ),
-                    **(
-                        {"agentos.fallback_from": turn_state.switched_from_model}
-                        if turn_state.switched_from_model
-                        else {}
-                    ),
-                    **({"agentos.watchdog.slow_call": True} if turn_state.turn_slow_call else {}),
-                    **(
-                        {"agentos.watchdog.delivered_action": turn_state.delivered_watchdog_action}
-                        if turn_state.delivered_watchdog_action
-                        else {}
-                    ),
                     **(dict(router_eval.span_attributes) if router_eval is not None else {}),
-                },
-                payload={
-                    "prior_message_count": prev_msg_count,
-                    "input_delta": turn_state.in_delta,
-                    "reasoning_content": reasoning_str,
-                    "content": (
-                        router_eval.span_content
-                        if router_eval is not None
-                        else (content_str or None)
-                    ),
-                    "truncated": turn_state.delta_trunc,
                 },
             )
 
@@ -2474,28 +2462,27 @@ def _make_endpoint_target(
     )
 
 
-class MeteredChatModel(BaseChatModel):
-    """Per-scope model facade composing `AgentOSChatOpenAI` with the 4 resilience/hydration/telemetry middlewares."""
+@dataclass
+class ScopeModel:
+    """Lightweight per-scope bundle of `AgentOSChatOpenAI` and its 4 model `AgentMiddleware` hooks."""
 
-    http: httpx.AsyncClient = Field(exclude=True, repr=False)
+    http: httpx.AsyncClient
     base_url: str
-    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     model_name: str
-    store: Store = Field(exclude=True, repr=False)
-    run: Row = Field(exclude=True, repr=False)
-    budget: RunBudget | None = Field(default=None, exclude=True, repr=False)
-    telemetry: Any = Field(default=None, exclude=True, repr=False)
+    store: Store
+    run: Row
+    api_key: SecretStr | str | None = None
+    budget: RunBudget | None = None
+    telemetry: Any = None
     stage: str = "agent"
     fallback_stage: str = "fallback"
-    resolved_fallback: tuple[Row, str, str | None] | None = Field(
-        default=None, exclude=True, repr=False
-    )
-    fallback_preloaded: bool = Field(default=False, exclude=True, repr=False)
-
-    _primary_target: _ScopeEndpointTarget = PrivateAttr()
-    _fallback_target: _ScopeEndpointTarget | None = PrivateAttr(default=None)
-    _resilience_mw: ModelResilienceMiddleware = PrivateAttr()
-    _middlewares: tuple[AgentMiddleware[Any, Any, Any], ...] = PrivateAttr()
+    resolved_fallback: tuple[Row, str, str | None] | None = None
+    fallback_preloaded: bool = False
+    profile: ModelProfile = field(init=False)
+    _primary_target: _ScopeEndpointTarget = field(init=False, repr=False)
+    _fallback_target: _ScopeEndpointTarget | None = field(default=None, init=False, repr=False)
+    _resilience_mw: ModelResilienceMiddleware = field(init=False, repr=False)
+    _middlewares: tuple[AgentMiddleware[Any, Any, Any], ...] = field(init=False, repr=False)
 
     @classmethod
     async def create_for_scope(
@@ -2511,17 +2498,12 @@ class MeteredChatModel(BaseChatModel):
         telemetry: RunTelemetry | None,
         stage: str,
         fallback_stage: str = "fallback",
-    ) -> "MeteredChatModel":
+    ) -> "ScopeModel":
         resolved_fb = await asyncio.to_thread(_resolve_fallback_sync, store, run, fallback_stage)
-        secret = (
-            api_key
-            if isinstance(api_key, SecretStr)
-            else (SecretStr(api_key) if api_key else None)
-        )
         return cls(
             http=http,
             base_url=base_url,
-            api_key=secret,
+            api_key=api_key,
             model_name=model_name,
             store=store,
             run=dict(run),
@@ -2533,10 +2515,10 @@ class MeteredChatModel(BaseChatModel):
             fallback_preloaded=True,
         )
 
-    def for_scope(self, stage: str, *, fallback_stage: str | None = None) -> "MeteredChatModel":
+    def for_scope(self, stage: str, *, fallback_stage: str | None = None) -> "ScopeModel":
         eff_fb_stage = self.fallback_stage if fallback_stage is None else fallback_stage
         preloaded = eff_fb_stage == self.fallback_stage and self.fallback_preloaded
-        return MeteredChatModel(
+        return ScopeModel(
             http=self.http,
             base_url=self.base_url,
             api_key=self.api_key,
@@ -2551,23 +2533,23 @@ class MeteredChatModel(BaseChatModel):
             fallback_preloaded=preloaded,
         )
 
-    def model_post_init(self, context: Any, /) -> None:
-        super().model_post_init(context)
+    def __post_init__(self) -> None:
+        self.run = dict(self.run)
+        if isinstance(self.api_key, str):
+            self.api_key = SecretStr(self.api_key) if self.api_key else None
         if self.budget is None:
             self.budget = RunBudget.from_run(self.run)
         window = int(self.run.get("context_window") or DEFAULT_CONTEXT_WINDOW)
         self.profile = _default_model_profile(window)
 
-        key_str = self.api_key.get_secret_value() if self.api_key else None
-        primary_run = self.run | {"model": self.model_name}
+        key_str = self.api_key.get_secret_value() if isinstance(self.api_key, SecretStr) else None
         self._primary_target = _make_endpoint_target(
             http=self.http,
             base_url=self.base_url,
             api_key=key_str,
-            run_meta=primary_run,
+            run_meta=self.run | {"model": self.model_name},
             context_window=window,
         )
-
         fb_tuple = (
             self.resolved_fallback
             if self.fallback_preloaded
@@ -2585,14 +2567,11 @@ class MeteredChatModel(BaseChatModel):
                 run_meta=self.run | fb_row,
                 context_window=fb_win,
             )
-        else:
-            self._fallback_target = None
 
         tel = self.telemetry if isinstance(self.telemetry, RunTelemetry) else None
         reasoning_enabled = bool(self.run.get("reasoning_enabled", False))
         override = self.run.get("reasoning_effort")
-        default_effort = str(self.run.get("default_reasoning_effort") or "medium")
-        effort = str(override) if override else default_effort
+        effort = str(override) if override else str(self.run.get("default_reasoning_effort") or "medium")
 
         def _get_budget() -> RunBudget:
             assert self.budget is not None
@@ -2600,6 +2579,8 @@ class MeteredChatModel(BaseChatModel):
 
         def _update_profile(new_prof: ModelProfile) -> None:
             self.profile = new_prof
+            self._primary_target.streaming_llm.profile = new_prof
+            self._primary_target.non_streaming_llm.profile = new_prof
 
         telemetry_mw = ModelTelemetryMiddleware(
             store=self.store,
@@ -2619,23 +2600,17 @@ class MeteredChatModel(BaseChatModel):
             reasoning_effort=effort,
             on_profile_switch=_update_profile,
         )
-        retry_mw = ModelRetryMiddleware(
-            store=self.store,
-            stage=self.stage,
-            budget_getter=_get_budget,
-        )
-        hydration_mw = MediaHydrationMiddleware(
-            store=self.store,
-            run=self.run,
-            stage=self.stage,
-            budget_getter=_get_budget,
-            telemetry=tel,
-        )
         self._middlewares = (
             telemetry_mw,
             self._resilience_mw,
-            retry_mw,
-            hydration_mw,
+            ModelRetryMiddleware(store=self.store, stage=self.stage, budget_getter=_get_budget),
+            MediaHydrationMiddleware(
+                store=self.store,
+                run=self.run,
+                stage=self.stage,
+                budget_getter=_get_budget,
+                telemetry=tel,
+            ),
         )
 
     @property
@@ -2658,6 +2633,52 @@ class MeteredChatModel(BaseChatModel):
     def context_window(self) -> int:
         return int((self.profile or {}).get("max_input_tokens") or DEFAULT_CONTEXT_WINDOW)
 
+    async def ainvoke(
+        self,
+        input_: LanguageModelInput,
+        *,
+        config: Any = None,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        del config
+        messages: list[BaseMessage] = self._primary_target.active_llm._convert_input(
+            input_
+        ).to_messages()
+        model_settings: dict[str, Any] = {}
+        raw_tools = kwargs.get("tools")
+        if raw_tools is not None:
+            model_settings["tools"] = [
+                t
+                if isinstance(t, dict) and t.get("type") == "function"
+                else convert_to_openai_tool(t)
+                for t in raw_tools
+            ]
+        for opt in (
+            "tool_choice",
+            "parallel_tool_calls",
+            "response_format",
+            "_agentos_structured_schema",
+            "_agentos_router_evaluator",
+        ):
+            if kwargs.get(opt) is not None:
+                model_settings[opt] = kwargs[opt]
+        if stop:
+            model_settings["stop"] = stop
+        any_msgs = cast("list[AnyMessage]", messages)
+        req = ModelRequest(
+            model=self._primary_target.active_llm,
+            messages=any_msgs,
+            system_message=None,
+            tool_choice=model_settings.get("tool_choice"),
+            tools=list(model_settings.get("tools") or ()),
+            response_format=model_settings.get("response_format"),
+            state={"messages": any_msgs},
+            runtime=None,
+            model_settings=model_settings,
+        )
+        return await _run_model_middleware_pipeline(req, self._middlewares)
+
     async def invoke_router_structured(
         self,
         messages: list[BaseMessage],
@@ -2676,88 +2697,3 @@ class MeteredChatModel(BaseChatModel):
             _agentos_router_evaluator=evaluator,
         )
         return reply.additional_kwargs.get("_agentos_router_value")
-
-    @property
-    def _llm_type(self) -> str:
-        return "agentos-chat-completions"
-
-    def _get_ls_params(
-        self,
-        stop: list[str] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        params = super()._get_ls_params(stop=stop, **kwargs)
-        params["ls_provider"] = "agentos"
-        return params
-
-    def bind_tools(
-        self,
-        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool],
-        *,
-        tool_choice: str | None = None,
-        **kwargs: Any,
-    ) -> Runnable[LanguageModelInput, AIMessage]:
-        formatted = [convert_to_openai_tool(tool) for tool in tools]
-        if not formatted:
-            clean_kwargs = {k: v for k, v in kwargs.items() if k != "tool_choice"}
-            return self.bind(**clean_kwargs)
-        seen: set[str] = set()
-        for tool, spec in zip(tools, formatted, strict=True):
-            meta = tool.metadata if isinstance(tool, BaseTool) else None
-            if not meta or not (server := meta.get("mcp_server")):
-                continue
-            if server not in seen and meta.get("mcp_usage"):
-                fn_copy = dict(spec.get("function") or {})
-                fn_copy["description"] = (
-                    str(fn_copy.get("description") or "")
-                    + f"\nUsage for all tools on {meta['server_name']}: {meta['mcp_usage']}"
-                )
-                spec["function"] = fn_copy
-                seen.add(str(server))
-        if tool_choice:
-            kwargs["tool_choice"] = "required" if tool_choice == "any" else tool_choice
-        return self.bind(tools=formatted, **kwargs)
-
-    def _generate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: CallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        raise NotImplementedError("The Worker invokes its chat model asynchronously")
-
-    async def _agenerate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: AsyncCallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        model_settings: dict[str, Any] = {}
-        for opt in (
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "response_format",
-            "_agentos_structured_schema",
-            "_agentos_router_evaluator",
-        ):
-            if kwargs.get(opt) is not None:
-                model_settings[opt] = kwargs[opt]
-        if stop:
-            model_settings["stop"] = stop
-        any_msgs = cast("list[AnyMessage]", list(messages))
-        req = ModelRequest(
-            model=self._primary_target.active_llm,
-            messages=any_msgs,
-            system_message=None,
-            tool_choice=model_settings.get("tool_choice"),
-            tools=list(model_settings.get("tools") or ()),
-            response_format=model_settings.get("response_format"),
-            state={"messages": any_msgs},
-            runtime=None,
-            model_settings=model_settings,
-        )
-        msg = await _run_model_middleware_pipeline(req, self._middlewares)
-        return ChatResult(generations=[ChatGeneration(message=msg)])

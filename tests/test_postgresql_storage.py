@@ -6,11 +6,9 @@ import asyncio
 import json
 import os
 import shutil
-import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,13 +19,11 @@ import psycopg
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import sql
 from test_deep_worker import instruction, reply
 
 from agentos.api import create_app
 from agentos.channels import ChannelPoller
-from agentos.crypto import cipher
 from agentos.db import (
     DEFAULT_DB_SCHEMA,
     Database,
@@ -47,11 +43,6 @@ from agentos.db import (
 )
 from agentos.main import main as cli_main
 from agentos.runtime import ChatModel, Worker
-from agentos.sqlite_import import (
-    ImportConflictError,
-    ImportPreFlightError,
-    import_sqlite_workspace,
-)
 from agentos.store import Settings, Store
 
 OWNED_SEQUENCE_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -133,6 +124,16 @@ def test_dsn_validation_rejects_sqlite_paths_and_guard_blocks_non_test_db() -> N
             pg_harness.temporary_test_schema(non_test),
         ):
             pass
+
+    # Confirm `agentos import-sqlite` CLI subcommand is retired (SL-04)
+    old_argv = sys.argv
+    try:
+        sys.argv = ["agentos", "import-sqlite", "/tmp/retired.sqlite3"]
+        with pytest.raises(SystemExit) as exc_cli:
+            cli_main()
+        assert exc_cli.value.code == 2
+    finally:
+        sys.argv = old_argv
 
 
 def test_pool_guardrails_idempotent_schema_and_all_12_owned_sequences() -> None:
@@ -900,659 +901,6 @@ async def test_out_of_order_parallel_questions_reclaim_and_stateless_cross_dir_w
     assert weather_calls == ["Singapore"]  # Tool ran ONCE across directory deletion & Rerun!
 
 
-def _export_pg_store_to_legacy_sqlite(pg_store: Store, sqlite_path: Path) -> None:
-    """Snapshot a PostgreSQL Store + PostgresSaver branches into a real SQLite + .checkpoints layout."""
-    ckpt_root = sqlite_path.parent / f"{sqlite_path.name}.checkpoints"
-    ckpt_root.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(sqlite_path)) as sq, sq, pg_store.connection() as pg:
-        sq.executescript(
-            """
-            PRAGMA user_version=4;
-            CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-            CREATE TABLE users(id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en');
-            CREATE TABLE sessions(token TEXT PRIMARY KEY, user TEXT NOT NULL, expires REAL NOT NULL);
-            CREATE TABLE routers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE agents(id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL);
-            CREATE TABLE agent_catalog_revisions(ws TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-            CREATE TABLE versions(agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(agent, version));
-            CREATE TABLE version_delegates(agent TEXT NOT NULL, version INTEGER NOT NULL, delegate TEXT NOT NULL, PRIMARY KEY(agent, version, delegate));
-            CREATE TABLE tasks(id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL, rubric TEXT);
-            CREATE TABLE task_members(member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(member, task));
-            CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL, reasoning_effort TEXT, mode TEXT NOT NULL DEFAULT 'normal');
-            CREATE TABLE messages(seq INTEGER PRIMARY KEY, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created REAL, time_source TEXT NOT NULL DEFAULT 'sent');
-            CREATE TABLE thread_checkpoints(task TEXT PRIMARY KEY, checkpoint_ref TEXT NOT NULL, interrupt_id TEXT, input_seq INTEGER NOT NULL);
-            CREATE TABLE model_connections(id TEXT PRIMARY KEY, ws TEXT NOT NULL, current_revision INTEGER NOT NULL);
-            CREATE TABLE model_connection_revisions(revision INTEGER PRIMARY KEY, connection TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, secret BLOB, context_window INTEGER NOT NULL DEFAULT 128000);
-            CREATE TABLE workspace_model_defaults(ws TEXT PRIMARY KEY, connection TEXT NOT NULL);
-            CREATE TABLE version_model_connections(agent TEXT NOT NULL, version INTEGER NOT NULL, connection TEXT NOT NULL, PRIMARY KEY(agent, version));
-            CREATE TABLE run_model_bindings(run TEXT NOT NULL, stage TEXT NOT NULL, revision INTEGER, model TEXT NOT NULL, PRIMARY KEY(run, stage));
-            CREATE TABLE model_revision_prices(revision INTEGER PRIMARY KEY, input_rate REAL, cached_rate REAL, output_rate REAL);
-            CREATE TABLE version_reasoning_policy(agent TEXT NOT NULL, version INTEGER NOT NULL, api_compatibility TEXT NOT NULL DEFAULT 'openai', reasoning_enabled INTEGER NOT NULL DEFAULT 0, reasoning_effort TEXT NOT NULL DEFAULT 'medium', fallback_connection TEXT, max_input_tokens INTEGER NOT NULL DEFAULT 2000000, max_model_calls INTEGER NOT NULL DEFAULT 80, max_run_seconds INTEGER NOT NULL DEFAULT 1800, PRIMARY KEY(agent, version));
-            CREATE TABLE tool_calls(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, result TEXT NOT NULL, status TEXT NOT NULL, model_turn TEXT, call_id TEXT, framework INTEGER NOT NULL DEFAULT 0, server_name TEXT, remote_name TEXT);
-            CREATE TABLE model_calls(id TEXT NOT NULL, run TEXT NOT NULL, model TEXT NOT NULL, input INTEGER, output INTEGER, cached_input INTEGER, price_revision INTEGER, PRIMARY KEY(run, id));
-            CREATE TABLE pending_routes(run TEXT PRIMARY KEY, task TEXT UNIQUE NOT NULL, candidates TEXT NOT NULL);
-            CREATE TABLE run_events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
-            CREATE TABLE event_channels(id TEXT PRIMARY KEY, ws TEXT NOT NULL, provider TEXT NOT NULL, name TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_handle TEXT NOT NULL, events TEXT NOT NULL, repositories TEXT NOT NULL, secret BLOB NOT NULL, secret_revision TEXT NOT NULL, interval_seconds INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, error TEXT, next_due REAL NOT NULL, last_sync REAL, lease TEXT, lease_until REAL, created REAL NOT NULL);
-            CREATE TABLE mcp_servers(id TEXT PRIMARY KEY, ws TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL DEFAULT 0, client_id TEXT, client_secret BLOB, callback TEXT, shared_secret BLOB, shared_revision TEXT, deleted INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE mcp_tools(id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, schema TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, read_only INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE mcp_credentials(server TEXT NOT NULL, member TEXT NOT NULL, secret BLOB NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(server, member));
-            CREATE TABLE mcp_consents(state TEXT PRIMARY KEY, server TEXT NOT NULL, member TEXT NOT NULL, verifier BLOB NOT NULL, token_url TEXT NOT NULL, resource TEXT NOT NULL, thread TEXT NOT NULL, question TEXT, expires REAL NOT NULL);
-            CREATE TABLE mcp_waits(question TEXT PRIMARY KEY, task TEXT NOT NULL, server TEXT NOT NULL, member TEXT NOT NULL, invalidated INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE task_delegate_versions(task TEXT NOT NULL, delegate TEXT NOT NULL, version INTEGER NOT NULL, subagent_name TEXT, PRIMARY KEY(task, delegate));
-            """
-        )
-
-        def copy_rows(
-            pg_query: str,
-            sq_insert: str,
-            transform: Any,
-        ) -> None:
-            for r in pg.execute(pg_query).fetchall():
-                sq.execute(sq_insert, transform(r))
-
-        copy_rows("SELECT id FROM workspaces", "INSERT INTO workspaces VALUES (?)", lambda r: (r["id"],))
-        copy_rows(
-            "SELECT id, ws, username, password, locale FROM users ORDER BY seq",
-            "INSERT INTO users VALUES (?,?,?,?,?)",
-            lambda r: (r["id"], r["ws"], r["username"], r["password"], r["locale"]),
-        )
-        copy_rows(
-            "SELECT id, ws, owner FROM routers",
-            "INSERT INTO routers VALUES (?,?,?)",
-            lambda r: (r["id"], r["ws"], r["owner"]),
-        )
-        copy_rows(
-            "SELECT id, ws, owner, display_name FROM agents ORDER BY seq",
-            "INSERT INTO agents VALUES (?,?,?,?)",
-            lambda r: (r["id"], r["ws"], r["owner"], r["display_name"]),
-        )
-        copy_rows(
-            "SELECT ws, revision FROM agent_catalog_revisions",
-            "INSERT INTO agent_catalog_revisions VALUES (?,?)",
-            lambda r: (r["ws"], r["revision"]),
-        )
-        copy_rows(
-            "SELECT agent, version, name, instructions, tools, model FROM versions ORDER BY agent, version",
-            "INSERT INTO versions VALUES (?,?,?,?,?,?)",
-            lambda r: (r["agent"], r["version"], r["name"], r["instructions"], json.dumps(r["tools"]), r["model"]),
-        )
-        copy_rows(
-            "SELECT agent, version, delegate FROM version_delegates",
-            "INSERT INTO version_delegates VALUES (?,?,?)",
-            lambda r: (r["agent"], r["version"], r["delegate"]),
-        )
-        copy_rows(
-            "SELECT id, thread_id, router_id, ws, owner, agent_id, version, model, title, status, question_id, created, rubric FROM tasks",
-            "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            lambda r: (
-                r["id"], r["thread_id"], r["router_id"], r["ws"], r["owner"],
-                r["agent_id"], r["version"], r["model"], r["title"], r["status"],
-                r["question_id"], r["created"], r["rubric"],
-            ),
-        )
-        copy_rows(
-            "SELECT member, task FROM task_members",
-            "INSERT INTO task_members VALUES (?,?)",
-            lambda r: (r["member"], r["task"]),
-        )
-        copy_rows(
-            "SELECT seq, id, task, ws, author, request_id, input, state, lease, lease_until, reasoning_effort, mode FROM runs ORDER BY seq",
-            "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            lambda r: (
-                r["seq"], r["id"], r["task"], r["ws"], r["author"], r["request_id"],
-                r["input"], r["state"], r["lease"], r["lease_until"], r["reasoning_effort"], r["mode"],
-            ),
-        )
-        copy_rows(
-            "SELECT seq, task, run, role, text, created, time_source FROM messages ORDER BY seq",
-            "INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
-            lambda r: (r["seq"], r["task"], r["run"], r["role"], r["text"], r["created"], r["time_source"]),
-        )
-        copy_rows(
-            "SELECT task, checkpoint_ref, interrupt_id, input_seq FROM thread_checkpoints",
-            "INSERT INTO thread_checkpoints VALUES (?,?,?,?)",
-            lambda r: (r["task"], json.dumps(r["checkpoint_ref"]), r["interrupt_id"], r["input_seq"]),
-        )
-        copy_rows(
-            "SELECT id, ws, current_revision FROM model_connections",
-            "INSERT INTO model_connections VALUES (?,?,?)",
-            lambda r: (r["id"], r["ws"], r["current_revision"]),
-        )
-        copy_rows(
-            "SELECT revision, connection, name, base_url, model, secret, context_window FROM model_connection_revisions ORDER BY revision",
-            "INSERT INTO model_connection_revisions VALUES (?,?,?,?,?,?,?)",
-            lambda r: (
-                r["revision"], r["connection"], r["name"], r["base_url"], r["model"],
-                bytes(r["secret"]) if r["secret"] is not None else None, r["context_window"],
-            ),
-        )
-        copy_rows(
-            "SELECT ws, connection FROM workspace_model_defaults",
-            "INSERT INTO workspace_model_defaults VALUES (?,?)",
-            lambda r: (r["ws"], r["connection"]),
-        )
-        copy_rows(
-            "SELECT agent, version, connection FROM version_model_connections",
-            "INSERT INTO version_model_connections VALUES (?,?,?)",
-            lambda r: (r["agent"], r["version"], r["connection"]),
-        )
-        copy_rows(
-            "SELECT run, stage, revision, model FROM run_model_bindings",
-            "INSERT INTO run_model_bindings VALUES (?,?,?,?)",
-            lambda r: (r["run"], r["stage"], r["revision"], r["model"]),
-        )
-        copy_rows(
-            "SELECT agent, version, api_compatibility, reasoning_enabled, reasoning_effort, fallback_connection, max_input_tokens, max_model_calls, max_run_seconds FROM version_reasoning_policy",
-            "INSERT INTO version_reasoning_policy VALUES (?,?,?,?,?,?,?,?,?)",
-            lambda r: (
-                r["agent"], r["version"], r["api_compatibility"], int(bool(r["reasoning_enabled"])),
-                r["reasoning_effort"], r["fallback_connection"], r["max_input_tokens"],
-                r["max_model_calls"], r["max_run_seconds"],
-            ),
-        )
-        copy_rows(
-            "SELECT seq, run, name, args, result, status, model_turn, call_id, framework, server_name, remote_name FROM tool_calls ORDER BY seq",
-            "INSERT INTO tool_calls VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            lambda r: (
-                r["seq"], r["run"], r["name"], json.dumps(r["args"]), json.dumps(r["result"]),
-                r["status"], r["model_turn"], r["call_id"], int(bool(r["framework"])),
-                r["server_name"], r["remote_name"],
-            ),
-        )
-        copy_rows(
-            "SELECT id, run, model, input, output, cached_input, price_revision FROM model_calls ORDER BY seq",
-            "INSERT INTO model_calls VALUES (?,?,?,?,?,?,?)",
-            lambda r: (r["id"], r["run"], r["model"], r["input"], r["output"], r["cached_input"], r["price_revision"]),
-        )
-        copy_rows(
-            "SELECT run, task, candidates FROM pending_routes",
-            "INSERT INTO pending_routes VALUES (?,?,?)",
-            lambda r: (r["run"], r["task"], json.dumps(r["candidates"])),
-        )
-        copy_rows(
-            "SELECT seq, run, created, kind, data FROM run_events ORDER BY seq",
-            "INSERT INTO run_events VALUES (?,?,?,?,?)",
-            lambda r: (r["seq"], r["run"], r["created"], r["kind"], json.dumps(r["data"])),
-        )
-        copy_rows(
-            "SELECT task, delegate, version, subagent_name FROM task_delegate_versions",
-            "INSERT INTO task_delegate_versions VALUES (?,?,?,?)",
-            lambda r: (r["task"], r["delegate"], r["version"], r["subagent_name"]),
-        )
-
-    # Export every PostgresSaver branch `<thread_id>:<lease>` into `.checkpoints/<thread_id>/<lease>.sqlite3`
-    with pg_store.db.autocommit_connection() as pg_auto:
-        saver = PostgresSaver(pg_auto)
-        branch_rows = pg_auto.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
-        for br in branch_rows:
-            full_tid = str(br["thread_id"])
-            if ":" not in full_tid:
-                continue
-            th_id, lease = full_tid.split(":", 1)
-            ns_rows = pg_auto.execute(
-                "SELECT DISTINCT checkpoint_ns FROM checkpoints WHERE thread_id = %s",
-                (full_tid,),
-            ).fetchall()
-            t_dir = ckpt_root / th_id
-            t_dir.mkdir(parents=True, exist_ok=True)
-            ck_file = t_dir / f"{lease}.sqlite3"
-            with closing(sqlite3.connect(ck_file)) as ck_sq, ck_sq:
-                ck_sq.executescript(
-                    """
-                    CREATE TABLE checkpoints(
-                        thread_id TEXT NOT NULL,
-                        checkpoint_ns TEXT NOT NULL DEFAULT '',
-                        checkpoint_id TEXT NOT NULL,
-                        parent_checkpoint_id TEXT,
-                        type TEXT,
-                        checkpoint BLOB,
-                        metadata BLOB,
-                        PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
-                    );
-                    CREATE TABLE writes(
-                        thread_id TEXT NOT NULL,
-                        checkpoint_ns TEXT NOT NULL DEFAULT '',
-                        checkpoint_id TEXT NOT NULL,
-                        task_id TEXT NOT NULL,
-                        idx INTEGER NOT NULL,
-                        channel TEXT NOT NULL,
-                        type TEXT,
-                        value BLOB,
-                        task_path TEXT NOT NULL DEFAULT '',
-                        PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
-                    );
-                    """
-                )
-                for nsr in ns_rows:
-                    ns = str(nsr["checkpoint_ns"])
-                    for tup in saver.list(
-                        {"configurable": {"thread_id": full_tid, "checkpoint_ns": ns}}
-                    ):
-                        cp_type, cp_bytes = saver.serde.dumps_typed(tup.checkpoint)
-                        meta_bytes = json.dumps(dict(tup.metadata)).encode("utf-8")
-                        parent_cid = (
-                            tup.parent_config["configurable"]["checkpoint_id"]
-                            if tup.parent_config
-                            else None
-                        )
-                        ck_sq.execute(
-                            "INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?)",
-                            (
-                                th_id,
-                                ns,
-                                tup.checkpoint["id"],
-                                parent_cid,
-                                cp_type,
-                                cp_bytes,
-                                meta_bytes,
-                            ),
-                        )
-                for wr in pg_auto.execute(
-                    """SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type, blob, task_path
-                       FROM checkpoint_writes WHERE thread_id = %s""",
-                    (full_tid,),
-                ).fetchall():
-                    ck_sq.execute(
-                        "INSERT INTO writes VALUES (?,?,?,?,?,?,?,?,?)",
-                        (
-                            th_id,
-                            wr["checkpoint_ns"],
-                            wr["checkpoint_id"],
-                            wr["task_id"],
-                            wr["idx"],
-                            wr["channel"],
-                            wr["type"],
-                            bytes(wr["blob"]),
-                            wr["task_path"],
-                        ),
-                    )
-
-
-def test_sqlite_import_preflight_secrets_conflicts_active_leases_and_sequence_rollback(
-    tmp_path: Path, pg_dsn_factory: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    key_good = Fernet.generate_key()
-    key_wrong = Fernet.generate_key()
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", key_good.decode())
-
-    src_pg = Store(
-        Settings(
-            pg_dsn_factory(),
-            username="custom_owner",
-            password="custom-password-123",
-            default_model="custom-default",
-        )
-    )
-    src_pg.initialize()
-    owner = {"id": "owner", "ws": "workspace"}
-    # Customize `owner` locale and `general` v1 instructions (PG-01)!
-    src_pg.locale(owner, "zh-CN")
-    with src_pg.connection(True) as db:
-        db.execute(
-            "UPDATE versions SET instructions = 'Custom general v1 prompt' WHERE agent = 'general' AND version = 1"
-        )
-        db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES ('mc1', 'workspace', 7)")
-        db.execute(
-            """INSERT INTO model_connection_revisions (revision, connection, name, base_url, model, secret, context_window)
-               VALUES (7, 'mc1', 'Primary', 'https://p.example/v1', 'glm-5.4', %s, 128000)""",
-            (cipher().encrypt(b"super-secret-api-key"),),
-        )
-
-    snap_dir = tmp_path / "snap1"
-    snap_dir.mkdir()
-    sq_file = snap_dir / "workspace.sqlite3"
-    _export_pg_store_to_legacy_sqlite(src_pg, sq_file)
-
-    # Populate all 6 BYTEA secret columns + an empty X'' invalidated consent verifier (PG-13)
-    secret_marker = "TOP_SECRET_PAT_DO_NOT_LEAK_9911"
-    enc_good = Fernet(key_good).encrypt(secret_marker.encode())
-    with closing(sqlite3.connect(sq_file)) as sq, sq:
-        sq.execute(
-            """INSERT INTO event_channels VALUES (
-                   'ch1','workspace','github','GH','general','@agent','["pr_mention"]','["demo/r"]',
-                   ?,'rev1',60,1,NULL,0,NULL,NULL,NULL,1700000000.0
-               )""",
-            (enc_good,),
-        )
-        sq.execute(
-            """INSERT INTO mcp_servers VALUES (
-                   'srv1','workspace','MCP1','https://m.example/mcp','oauth',1,'cid',?,'http://localhost/cb',?,'srev',0
-               )""",
-            (enc_good, enc_good),
-        )
-        sq.execute(
-            "INSERT INTO mcp_credentials VALUES ('srv1','owner',?,'crev')",
-            (enc_good,),
-        )
-        # Active encrypted PKCE verifier AND invalidated empty X'' verifier!
-        sq.execute(
-            "INSERT INTO mcp_consents VALUES ('st-live','srv1','owner',?,'https://t','https://r','th1',NULL,9999999999.0)",
-            (enc_good,),
-        )
-        sq.execute(
-            "INSERT INTO mcp_consents VALUES ('st-inv','srv1','owner',X'','','','th1',NULL,0.0)"
-        )
-
-    # 1. Mixed-key / wrong-key ciphertext across any of the 6 secret columns is rejected WITHOUT leaking secrets (PG-13)
-    target_bad_key = Store(Settings(pg_dsn_factory(), password="other"))
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", key_wrong.decode())
-    with pytest.raises(ImportPreFlightError) as key_err:
-        import_sqlite_workspace(target_bad_key, sq_file)
-    err_msg = str(key_err.value)
-    assert "credential_key_mismatch" in err_msg
-    assert "table=" in err_msg and "pk=" in err_msg and "column=" in err_msg
-    assert secret_marker not in err_msg
-    assert key_good.decode() not in err_msg and key_wrong.decode() not in err_msg
-    with target_bad_key.connection() as db:
-        assert db.execute("SELECT COUNT(*) AS c FROM workspaces").fetchone()["c"] == 0  # type: ignore[index]
-
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", key_good.decode())
-
-    # 2. Active Channel lease or running Run lease rejected pre-flight with zero writes
-    active_sq = tmp_path / "active_lease.sqlite3"
-    shutil.copy2(sq_file, active_sq)
-    with closing(sqlite3.connect(active_sq)) as sq, sq:
-        sq.execute("UPDATE event_channels SET lease = 'live-lease', lease_until = 9999999999.0")
-    target_active = Store(Settings(pg_dsn_factory(), password="other"))
-    with pytest.raises(ImportPreFlightError, match="event_channels hold active leases"):
-        import_sqlite_workspace(target_active, active_sq)
-
-    # 3. Conflict rollback against pre-seeded `agentos init` target (`Store.initialize()` ran before import, PG-01)
-    pre_seeded_dsn = pg_dsn_factory()
-    pre_seeded = Store(Settings(pre_seeded_dsn, username="default_admin", password="default-password"))
-    pre_seeded.initialize()
-    with pytest.raises(ImportConflictError):
-        import_sqlite_workspace(pre_seeded, sq_file)
-    # Pre-seeded target remains untouched (rolled back cleanly)
-    _, still_default = pre_seeded.login("default_admin", "default-password", None)
-    assert still_default["locale"] == "en"
-
-    # 4. Mid-sequence-sync injected failure rolls back BOTH rows AND sequence watermarks atomically (PG-14)!
-    rollback_dsn = pg_dsn_factory()
-    rollback_store = Store(Settings(rollback_dsn, password="other"))
-
-    def fail_on_last_sequence(tbl: str, col: str) -> None:
-        if (tbl, col) == ("mcp_waits", "seq"):
-            raise RuntimeError("injected mid-sequence failure")
-
-    with pytest.raises(RuntimeError, match="injected mid-sequence failure"):
-        import_sqlite_workspace(
-            rollback_store, sq_file, _after_sequence_hook=fail_on_last_sequence
-        )
-    with rollback_store.connection() as db:
-        assert db.execute("SELECT COUNT(*) AS c FROM workspaces").fetchone()["c"] == 0  # type: ignore[index]
-        assert db.execute("SELECT COUNT(*) AS c FROM model_connection_revisions").fetchone()["c"] == 0  # type: ignore[index]
-        # Verify transactional ALTER SEQUENCE RESTART rolled back model_connection_revisions.revision to 1 (NOT 8)!
-        rev_next = db.execute(
-            "SELECT nextval(pg_get_serial_sequence('model_connection_revisions', 'revision')) AS nv"
-        ).fetchone()
-        assert rev_next is not None and int(rev_next["nv"]) == 1
-
-    # 5. Clean import into empty target preserves customized `owner` & `general` v1, advances sequence watermarks, and is CLI-idempotent (PG-01, PG-04, PG-09)!
-    clean_dsn = pg_dsn_factory()
-    clean_store = Store(Settings(clean_dsn, password="other"))
-    summary1 = import_sqlite_workspace(clean_store, sq_file)
-    assert summary1["verified_secrets"] == 6  # 5 encrypted + 1 model_connection_revision; X'' skipped!
-    assert summary1["sequence_next_values"]["model_connection_revisions.revision"] == 8
-
-    # Customized owner login + locale + customized general v1 survived intact!
-    _, imported_owner = clean_store.login("custom_owner", "custom-password-123", None)
-    assert imported_owner["locale"] == "zh-CN"
-    (gen_agent,) = clean_store.agents(owner)
-    assert gen_agent["instructions"] == "Custom general v1 prompt"
-
-    # Re-running `agentos import-sqlite <path>` via CLI main() is idempotent and inserts 0 duplicates
-    monkeypatch.setenv("AGENTOS_DB", clean_dsn)
-    monkeypatch.setattr(sys, "argv", ["agentos", "import-sqlite", str(sq_file)])
-    cli_main()
-
-    # Post-import model connection edit via API increments revision cleanly to 8 without PK collision (PG-09)!
-    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "custom_owner")
-    with TestClient(create_app(clean_store), headers={"X-Workspace-Request": "1"}) as api:
-        api.post(
-            "/api/login",
-            json={"username": "custom_owner", "password": "custom-password-123"},
-        ).raise_for_status()
-        api.put(
-            "/api/model-connections/mc1",
-            json={
-                "name": "Primary Edited",
-                "base_url": "https://p.example/v1",
-                "model": "glm-5.4-new",
-                "default": True,
-            },
-        ).raise_for_status()
-    with clean_store.connection() as db:
-        mc_row = db.execute(
-            "SELECT current_revision FROM model_connections WHERE id = 'mc1'"
-        ).fetchone()
-        assert mc_row is not None and int(mc_row["current_revision"]) == 8
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        pytest.param("UPDATE checkpoints SET checkpoint_ns='child:1'", id="subgraph-only"),
-        pytest.param("UPDATE checkpoints SET thread_id='other'", id="wrong-thread"),
-        pytest.param(
-            """UPDATE checkpoints SET checkpoint=(
-                   SELECT checkpoint FROM checkpoints WHERE checkpoint_ns=''
-                   ORDER BY checkpoint_id LIMIT 1
-               )""",
-            id="wrong-payload-id",
-        ),
-    ],
-)
-async def test_import_rejects_mismatched_wait_checkpoint(
-    tmp_path: Path, pg_dsn_factory: Any, mutation: str
-) -> None:
-    source = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    source.initialize()
-    owner = {"id": "owner", "ws": "workspace"}
-    task = source.enqueue(owner, "Ask before lookup", "wait", agent="general")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: reply(instruction("ask_user", {"text": "Which city?"}, "ask"))
-        )
-    ) as http:
-        assert await Worker(source, ChatModel(http), None).once()
-    snapshot = tmp_path / "workspace.sqlite3"
-    _export_pg_store_to_legacy_sqlite(source, snapshot)
-    source.close()
-    with closing(sqlite3.connect(snapshot)) as db:
-        ref = json.loads(db.execute("SELECT checkpoint_ref FROM thread_checkpoints").fetchone()[0])
-    branch = tmp_path / "workspace.sqlite3.checkpoints" / task["thread_id"]
-    with closing(sqlite3.connect(branch / f"{ref['lease']}.sqlite3")) as ck, ck:
-        changed = ck.execute(
-            mutation + " WHERE checkpoint_ns='' AND checkpoint_id=?", (ref["checkpoint_id"],)
-        )
-        assert changed.rowcount == 1
-
-    target = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    with pytest.raises(ImportPreFlightError, match=ref["checkpoint_id"]):
-        import_sqlite_workspace(target, snapshot)
-    with target.connection() as pg:
-        assert pg.execute("SELECT 1 FROM tasks").fetchone() is None
-        assert pg.execute("SELECT 1 FROM checkpoints").fetchone() is None
-
-
-async def test_sqlite_import_checkpoints_queued_reruns_and_post_cutover_execution(
-    tmp_path: Path, pg_dsn_factory: Any, monkeypatch: pytest.MonkeyPatch, demo_tools: None
-) -> None:
-    del demo_tools
-    key = Fernet.generate_key()
-    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", key.decode())
-
-    # Build a synthetic SQLite workspace containing THREE in-flight scenarios (PG-02, PGM-05):
-    #   (A) A paused `ask_user` thread waiting for user answer
-    #   (B) A pre-graph router `503` task with an already-queued `mode = 'rerun'` run (`failed_checkpoint_ref = NULL`)
-    #   (C) A 2-turn thread where Turn 1 completed at checkpoint A (`thread_checkpoints` = A), Turn 2 executed a tool
-    #       then failed at `/verify` rubric checkpoint B (`failed_checkpoint_ref` = B), and the user ALREADY clicked
-    #       `Rerun` (`mode = 'rerun'`, `state = 'queued'`) before SQLite cutover!
-    src_store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    src_store.initialize()
-    owner = {"id": "owner", "ws": "workspace"}
-    reviewer = src_store.save_agent(
-        owner,
-        {
-            "name": "CutoverReviewer",
-            "instructions": "Fetch weather once.",
-            "model": "",
-            "tools": ["weather"],
-            "harness_limits": {"max_model_calls": 2},
-        },
-    )
-
-    tool_executions: list[str] = []
-
-    async def weather_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        tool_executions.append(args["city"])
-        return {"city": args["city"], "temp_c": 24}
-
-    # (A) Paused `ask_user` thread
-    task_wait = src_store.enqueue(owner, "Ask before lookup", "cut-wait-1", agent="general")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: reply(instruction("ask_user", {"text": "Which city?"}, "cut-ask"))
-        )
-    ) as http:
-        assert await Worker(src_store, ChatModel(http), weather_tool).once()
-    wait_qid = src_store.thread(owner, task_wait["thread_id"])["question_id"]
-    assert wait_qid is not None
-
-    # (B) Pre-graph router 503 failure -> queued Rerun (`failed_checkpoint_ref = NULL`)
-    task_router = src_store.enqueue(owner, "Route me automatically", "cut-route-1")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(503, headers={"Retry-After": "0"})
-        )
-    ) as http:
-        assert await Worker(src_store, ChatModel(http), weather_tool).once()
-    assert src_store.thread(owner, task_router["thread_id"])["status"] == "failed"
-
-    # (C) Turn 1 completes (creating checkpoint A on `thread_checkpoints`), Turn 2 runs tool + fails at rubric (checkpoint B), user queues Rerun!
-    task_mid = src_store.enqueue(owner, "Hello turn 1", "cut-mid-1", agent=reviewer["id"])
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: reply({"content": "Turn 1 done."}))
-    ) as http:
-        assert await Worker(src_store, ChatModel(http), weather_tool).once()
-
-    src_store.enqueue(
-        owner,
-        "Check Singapore.",
-        "cut-mid-2",
-        thread=task_mid["thread_id"],
-    )
-    mid_calls = 0
-
-    def mid_transport(req: httpx.Request) -> httpx.Response:
-        nonlocal mid_calls
-        mid_calls += 1
-        if mid_calls == 1:
-            return reply(instruction("weather", {"city": "Singapore"}, "wx-cut-sg"))
-        return httpx.Response(503, headers={"Retry-After": "0"})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(mid_transport)) as http:
-        assert await Worker(src_store, ChatModel(http), weather_tool).once()
-
-    assert tool_executions == ["Singapore"]
-    assert src_store.thread(owner, task_mid["thread_id"])["status"] == "failed"
-    with src_store.connection() as db:
-        cp_a = db.execute(
-            "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s",
-            (task_mid["id"],),
-        ).fetchone()
-        failed_b = db.execute(
-            "SELECT failed_checkpoint_ref FROM runs WHERE task = %s AND state = 'failed' ORDER BY seq DESC LIMIT 1",
-            (task_mid["id"],),
-        ).fetchone()
-        assert cp_a is not None and failed_b is not None
-        lease_b = str(failed_b["failed_checkpoint_ref"]["lease"])
-        assert cp_a["checkpoint_ref"]["lease"] != lease_b
-
-    # Queue BOTH Reruns BEFORE exporting to SQLite!
-    src_store.rerun(owner, task_router["id"], "cut-route-rerun")
-    src_store.rerun(owner, task_mid["id"], "cut-mid-rerun")
-
-    sqlite_dir = tmp_path / "legacy_cutover"
-    sqlite_dir.mkdir()
-    sqlite_db = sqlite_dir / "workspace.sqlite3"
-    _export_pg_store_to_legacy_sqlite(src_store, sqlite_db)
-    src_store.close()
-
-    # Negative check (PG-02 Round-3): if checkpoint B's `.sqlite3` file is missing while checkpoint A exists, pre-flight rejects!
-    broken_dir = tmp_path / "broken_cutover"
-    shutil.copytree(sqlite_dir, broken_dir)
-    broken_ckpt_b = (
-        broken_dir
-        / "workspace.sqlite3.checkpoints"
-        / task_mid["thread_id"]
-        / f"{lease_b}.sqlite3"
-    )
-    assert broken_ckpt_b.is_file()
-    broken_ckpt_b.unlink()
-    rejected_target = Store(Settings(pg_dsn_factory(), password="other"))
-    with pytest.raises(ImportPreFlightError, match=lease_b):
-        import_sqlite_workspace(rejected_target, broken_dir / "workspace.sqlite3")
-    with rejected_target.connection() as db:
-        assert db.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"] == 0  # type: ignore[index]
-
-    # Positive cutover import into fresh PostgreSQL target, then DELETE the entire SQLite directory!
-    target_store = Store(Settings(pg_dsn_factory(), password="other"))
-    result = import_sqlite_workspace(target_store, sqlite_db)
-    assert result["reachable_checkpoint_branches"] >= 3  # wait branch + cp_A + failed_B!
-    shutil.rmtree(sqlite_dir)
-    assert not sqlite_dir.exists()
-
-    # 1) Queued pre-graph router Rerun + queued mid-graph checkpoint B Rerun both execute cleanly from PostgreSQL!
-    tool_executions.clear()
-
-    def post_cutover_transport(req: httpx.Request) -> httpx.Response:
-        payload = json.loads(req.content)
-        sys_prompt = str(payload["messages"][0]["content"])
-        if "Choose the best available agent" in sys_prompt:
-            return reply({"content": "general"})
-        if any(m.get("role") == "tool" and "Singapore" in str(m.get("content")) for m in payload["messages"]):
-            return reply({"content": "Singapore is 24C."})
-        return reply({"content": "Routed and answered post-import."})
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(post_cutover_transport)
-    ) as http:
-        worker = Worker(target_store, ChatModel(http), weather_tool)
-        assert await worker.once()
-        assert await worker.once()
-        assert not await worker.once()
-
-    assert target_store.thread(owner, task_router["thread_id"])["status"] == "completed"
-    mid_recovered = target_store.thread(owner, task_mid["thread_id"])
-    assert mid_recovered["status"] == "completed"
-    assert mid_recovered["messages"][-1]["text"] == "Singapore is 24C."
-    assert tool_executions == []  # Zero tool re-executions: resumed directly at rubric checkpoint B!
-
-    # 2) Answer the imported `ask_user` thread and verify seamless continuation from PostgresSaver!
-    target_store.enqueue(
-        owner, "Shanghai", "cut-wait-ans", thread=task_wait["thread_id"], question=wait_qid
-    )
-    wait_turns = iter(
-        [
-            instruction("weather", {"city": "Shanghai"}, "wx-post-wait"),
-            {"content": "Shanghai is 24C post-import."},
-        ]
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: reply(next(wait_turns)))
-    ) as http:
-        assert await Worker(target_store, ChatModel(http), weather_tool).once()
-
-    wait_done = target_store.thread(owner, task_wait["thread_id"])
-    assert wait_done["status"] == "completed"
-    assert wait_done["messages"][-1]["text"] == "Shanghai is 24C post-import."
-    assert tool_executions == ["Shanghai"]
-
-    # Wait brief moment for any background async tasks
-    await asyncio.sleep(0.01)
-
 
 def test_code_review_edge_cases_jsonb_null_concurrent_versioning_and_branch_cleanup(
     tmp_path: Path, pg_dsn_factory: Any
@@ -1626,57 +974,17 @@ def test_code_review_edge_cases_jsonb_null_concurrent_versioning_and_branch_clea
 
     assert sorted(int(r["version"]) for r in skill_rels) == [1, 2, 3, 4]
     assert sorted(int(a["version"]) for a in agent_vers) == [2, 3, 4, 5]
-
-    # 4) SQLite importer preserves `'null'::jsonb` write results AND multi-turn chronological answered_interrupt_id
-    sq_file = tmp_path / "review_edge.sqlite3"
-    with closing(sqlite3.connect(sq_file)) as sq:
-        sq.executescript(
-            """
-            CREATE TABLE workspaces (id TEXT PRIMARY KEY);
-            CREATE TABLE users (id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, locale TEXT);
-            CREATE TABLE routers (id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-            CREATE TABLE agents (id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT);
-            CREATE TABLE versions (agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, tools TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY (agent, version));
-            CREATE TABLE tasks (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, router_id TEXT NOT NULL, ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
-            CREATE TABLE runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, lease TEXT, lease_until REAL);
-            CREATE TABLE run_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
-            CREATE TABLE pending_tool_writes (task TEXT NOT NULL, call_key TEXT NOT NULL, run TEXT NOT NULL, tool TEXT NOT NULL, idempotency_key TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT, updated_at REAL NOT NULL, args_hash TEXT, PRIMARY KEY (task, call_key));
-            INSERT INTO workspaces VALUES ('workspace');
-            INSERT INTO users VALUES ('owner', 'workspace', 'owner', '00:00', 'en');
-            INSERT INTO routers VALUES ('main', 'workspace', 'owner');
-            INSERT INTO agents VALUES ('general', 'workspace', 'owner', 'General');
-            INSERT INTO versions VALUES ('general', 1, 'General', 'Help', '[]', 'glm-5.4');
-            INSERT INTO tasks VALUES ('t1', 'th1', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Title', 'completed', NULL, 100.0);
-            INSERT INTO runs (seq, id, task, ws, author, request_id, input, state) VALUES
-                (1, 'r1', 't1', 'workspace', 'owner', 'req1', 'hi', 'waiting'),
-                (2, 'r2', 't1', 'workspace', 'owner', 'req2', 'ans0', 'waiting'),
-                (3, 'r3', 't1', 'workspace', 'owner', 'req3', 'ans2', 'completed');
-            INSERT INTO run_events (seq, run, created, kind, data) VALUES
-                (1, 'r1', 101.0, 'queued', '{}'),
-                (2, 'r1', 102.0, 'waiting', '{"question_id":"q0","pending_questions":[{"question_id":"q0","interrupt_id":"intr-0","text":"Q0?"}]}'),
-                (3, 'r2', 103.0, 'queued', '{"question_id":"q0"}'),
-                (4, 'r2', 104.0, 'waiting', '{"question_id":"q1","pending_questions":[{"question_id":"q1","interrupt_id":"intr-1","text":"Q1?"},{"question_id":"q2","interrupt_id":"intr-2","text":"Q2?"}]}'),
-                (5, 'r3', 105.0, 'queued', '{"question_id":"q2"}'),
-                (6, 'r3', 106.0, 'completed', '{}');
-            INSERT INTO pending_tool_writes VALUES ('t1', 'ck1', 'r3', 'tool_a', 'idem1', 'completed', 'null', 106.0, 'h1');
-            """
+    del tmp_path
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO tool_calls (run, name, args, result, status, model_turn, call_id, framework)
+               VALUES (%s, 'null_returning_tool', '{}'::jsonb, 'null'::jsonb, 'completed', 'mt-null', 'cid-null', FALSE)""",
+            (claimed["id"],),
         )
-        sq.commit()
-
-    imp_store = Store(Settings(pg_dsn_factory(), password="other"))
-    import_sqlite_workspace(imp_store, sq_file)
-    # Second run confirms idempotency on `'null'::jsonb` comparison too!
-    import_sqlite_workspace(imp_store, sq_file)
-
-    with imp_store.connection() as db:
-        r2 = db.execute("SELECT answered_interrupt_id FROM runs WHERE id = 'r2'").fetchone()
-        r3 = db.execute("SELECT answered_interrupt_id FROM runs WHERE id = 'r3'").fetchone()
-        ptw = db.execute(
-            "SELECT state, result_json, (result_json IS NOT NULL) AS has_res FROM pending_tool_writes WHERE task = 't1' AND call_key = 'ck1'"
-        ).fetchone()
-        assert r2 is not None and r2["answered_interrupt_id"] == "intr-0"
-        assert r3 is not None and r3["answered_interrupt_id"] == "intr-2"
-        assert ptw is not None and ptw["state"] == "completed" and ptw["has_res"] is True and ptw["result_json"] is None
+    assert any(
+        r["tool"] == "null_returning_tool" and r["result"] is None
+        for r in store.task_business_receipts(str(claimed["task"]))
+    )
 
 
 async def test_external_review_p1_p2_lease_race_checkpoint_integrity_idempotency_and_partition_rollback(
@@ -1882,121 +1190,10 @@ async def test_external_review_p1_p2_lease_race_checkpoint_integrity_idempotency
         assert gone is None
 
     # Immediate retry succeeds cleanly and promotes `(fut_y, fut_m)` on commit!
+    del tmp_path
     with store.connection(True) as db:
         record(db, str(claimed_old["id"]), "custom_probe", {"step": 2}, created=fut_ts)
     assert (fut_y, fut_m) in store.db.provisioned_months
-
-    # ------------------------------------------------------------------
-    # P1-2a & P1-2b: Importer rejects existing `.sqlite3` checkpoint file missing
-    # the referenced `checkpoint_id`, and rejects target DB with altered same-ID checkpoint!
-    # ------------------------------------------------------------------
-    cp_src = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    cp_src.initialize()
-    cp_owner = {"id": "owner", "ws": "workspace"}
-    cp_task = cp_src.enqueue(cp_owner, "Pause for checkpoint test", "cp-int-1", agent="general")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: reply(instruction("ask_user", {"text": "Confirm?"}, "ask-cp-int"))
-        )
-    ) as http:
-        assert await Worker(cp_src, ChatModel(http), None).once()
-
-    with cp_src.connection() as db:
-        tc = db.execute(
-            "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s",
-            (cp_task["id"],),
-        ).fetchone()
-        assert tc is not None
-        cp_lease = str(tc["checkpoint_ref"]["lease"])
-        cp_id = str(tc["checkpoint_ref"]["checkpoint_id"])
-
-    exp_dir = tmp_path / "cp_integrity"
-    exp_dir.mkdir()
-    exp_sq = exp_dir / "workspace.sqlite3"
-    _export_pg_store_to_legacy_sqlite(cp_src, exp_sq)
-    cp_src.close()
-
-    # P1-2a: File exists on disk and has OTHER checkpoints (or bogus ID), but lacks `cp_id`!
-    missing_id_dir = tmp_path / "cp_missing_id"
-    shutil.copytree(exp_dir, missing_id_dir)
-    ck_file = (
-        missing_id_dir
-        / "workspace.sqlite3.checkpoints"
-        / cp_task["thread_id"]
-        / f"{cp_lease}.sqlite3"
-    )
-    assert ck_file.is_file()
-    with closing(sqlite3.connect(ck_file)) as ck_sq:
-        ck_sq.execute(
-            "UPDATE checkpoints SET checkpoint_id = 'different-cp-id' WHERE checkpoint_id = ?",
-            (cp_id,),
-        )
-        ck_sq.commit()
-
-    bad_id_target = Store(Settings(pg_dsn_factory(), password="other"))
-    with pytest.raises(ImportPreFlightError, match=cp_id):
-        import_sqlite_workspace(bad_id_target, missing_id_dir / "workspace.sqlite3")
-    with bad_id_target.connection() as db:
-        assert db.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"] == 0  # type: ignore[index]
-
-    # P1-2a(ii): File exists on disk with matching `checkpoint_id`, but wrong `thread_id`!
-    wrong_tid_dir = tmp_path / "cp_wrong_thread"
-    shutil.copytree(exp_dir, wrong_tid_dir)
-    wrong_ck_file = (
-        wrong_tid_dir
-        / "workspace.sqlite3.checkpoints"
-        / cp_task["thread_id"]
-        / f"{cp_lease}.sqlite3"
-    )
-    with closing(sqlite3.connect(wrong_ck_file)) as ck_sq:
-        ck_sq.execute("UPDATE checkpoints SET thread_id = 'wrong-thread-id'")
-        ck_sq.commit()
-    wrong_tid_target = Store(Settings(pg_dsn_factory(), password="other"))
-    with pytest.raises(ImportPreFlightError, match="Unexpected checkpoint thread"):
-        import_sqlite_workspace(wrong_tid_target, wrong_tid_dir / "workspace.sqlite3")
-    with wrong_tid_target.connection() as db:
-        assert db.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"] == 0  # type: ignore[index]
-
-    # P1-3 (tool_calls.result = 'null' in SQLite): inject a legacy tool_calls row returning None (`'null'`)
-    with closing(sqlite3.connect(exp_sq)) as main_sq:
-        run_for_tc = main_sq.execute("SELECT id FROM runs LIMIT 1").fetchone()[0]
-        main_sq.execute(
-            """INSERT INTO tool_calls (run, name, args, result, status, model_turn, call_id, framework)
-               VALUES (?, 'null_returning_tool', '{}', 'null', 'completed', 'mt-null', 'cid-null', 0)""",
-            (run_for_tc,),
-        )
-        main_sq.commit()
-
-    # P1-2b: Valid import succeeds (including `tool_calls.result = 'null'`) & is idempotent,
-    # then mutating same-ID checkpoint in PG triggers ImportConflictError!
-    good_target = Store(Settings(pg_dsn_factory(), password="other"))
-    first_imp = import_sqlite_workspace(good_target, exp_sq)
-    assert first_imp["imported_checkpoints"] >= 1
-    second_imp = import_sqlite_workspace(good_target, exp_sq)
-    assert second_imp["imported_checkpoints"] == 0
-
-    with good_target.connection() as db:
-        null_tc = db.execute(
-            """SELECT result, (result IS NOT NULL) AS not_null
-               FROM tool_calls WHERE name = 'null_returning_tool'"""
-        ).fetchone()
-        assert null_tc is not None
-        assert null_tc["not_null"] is True
-        assert null_tc["result"] is None
-    assert any(
-        r["tool"] == "null_returning_tool" and r["result"] is None
-        for r in good_target.task_business_receipts(str(cp_task["id"]))
-    )
-
-    branch_tid = f"{cp_task['thread_id']}:{cp_lease}"
-    with good_target.connection(True) as db:
-        db.execute(
-            "UPDATE checkpoints SET metadata = metadata || '{\"tampered\": true}'::jsonb "
-            "WHERE thread_id = %s AND checkpoint_id = %s",
-            (branch_tid, cp_id),
-        )
-    with pytest.raises(ImportConflictError, match="Checkpoint content conflict"):
-        import_sqlite_workspace(good_target, exp_sq)
 
 
 def test_peer_wait_storage_upgrade(pg_dsn: str) -> None:
@@ -2102,30 +1299,25 @@ def test_peer_receipts_survive_postgres_copy_and_reinitialization(pg_dsn: str) -
     assert not store.claim()
 
 
-def test_sqlite_import_retains_only_pinned_task_and_repeated_channel_has_no_pin(
+def test_reinitialize_retains_only_pinned_task_and_repeated_channel_has_no_pin(
     pg_dsn_factory, tmp_path, monkeypatch
 ):
     from legacy_delegation import historical_task
 
     from agentos.channels import ensure_channel_thread, load_channel_map
 
-    source = Store(Settings(pg_dsn_factory(), password="testing-secret"))
-    source.initialize()
+    store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
+    store.initialize()
     owner = {"id": "owner", "ws": "workspace", "username": "owner"}
-    parent = source.save_agent(
+    parent = store.save_agent(
         owner, {"name": "Project Assistant", "instructions": "Plan", "tools": []}
     )
-    notes = source.save_agent(owner, {"name": "Notes", "instructions": "v1", "tools": []})
-    pinned = source.enqueue(owner, "Original", "pinned", agent=parent["id"])
-    historical_task(source, pinned, parent, [notes])
-    source.enqueue(owner, "Unpinned", "without-pin", agent=parent["id"])
-    source.save_agent(owner, {"name": "Notes", "instructions": "v2", "tools": []}, notes["id"])
-    snapshot = tmp_path / "legacy.db"
-    _export_pg_store_to_legacy_sqlite(source, snapshot)
-    source.close()
-    store = Store(Settings(pg_dsn_factory(), password="testing-secret"))
+    notes = store.save_agent(owner, {"name": "Notes", "instructions": "v1", "tools": []})
+    pinned = store.enqueue(owner, "Original", "pinned", agent=parent["id"])
+    historical_task(store, pinned, parent, [notes])
+    store.enqueue(owner, "Unpinned", "without-pin", agent=parent["id"])
+    store.save_agent(owner, {"name": "Notes", "instructions": "v2", "tools": []}, notes["id"])
     for _ in range(2):
-        import_sqlite_workspace(store, snapshot)
         store.initialize()
     old = store.claim()
     assert old["task"] == pinned["id"]

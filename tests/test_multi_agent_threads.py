@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 from collections.abc import Mapping
@@ -24,7 +23,6 @@ from agentos.mentions import allocate_handle, resolve_mentions
 from agentos.pending_writes import mark_uncertain, reserve_write, write_keys
 from agentos.runtime import ChatModel, Worker
 from agentos.shared_store import SharedThreadBackend, resolve_shared_mount_prefix
-from agentos.sqlite_import import import_sqlite_workspace
 from agentos.store import Problem, Settings, Store, salted_password, uid
 
 
@@ -113,7 +111,7 @@ def _create_agent(
 # ---------------------------------------------------------------------------
 
 
-def test_schema_upgrade_and_sqlite_import(tmp_path: Path) -> None:
+def test_schema_upgrade_and_mention_resolution(tmp_path: Path) -> None:
     # 1. Verify collision-proof handle allocation (reserved words + colliding 6-char ID prefixes)
     taken: set[str] = set()
     h_all = allocate_handle("All", "abcdef111111", taken)
@@ -153,90 +151,57 @@ def test_schema_upgrade_and_sqlite_import(tmp_path: Path) -> None:
         )
     assert exc_span.value.status == 422 and exc_span.value.code == "invalid_mention_span"
 
-    # 3. Verify two-pass idempotent SQLite import into fresh PG schema
-    sqlite_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(sqlite_path))
-    conn.executescript(
-        """
-        CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
-        CREATE TABLE routers (id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL);
-        CREATE TABLE users (id TEXT PRIMARY KEY, ws TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0, locale TEXT NOT NULL DEFAULT 'en');
-        CREATE TABLE agents (id TEXT PRIMARY KEY, ws TEXT NOT NULL, owner TEXT NOT NULL, display_name TEXT NOT NULL, created REAL NOT NULL);
-        CREATE TABLE versions (agent TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL, model TEXT NOT NULL, tools TEXT NOT NULL, PRIMARY KEY (agent, version));
-        CREATE TABLE tasks (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, router_id TEXT NOT NULL DEFAULT 'main', ws TEXT NOT NULL, owner TEXT NOT NULL, agent_id TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, question_id TEXT, created REAL NOT NULL);
-        CREATE TABLE task_members (member TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (member, task));
-        CREATE TABLE runs (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, task TEXT NOT NULL, ws TEXT NOT NULL, author TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, request_id TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'normal', question_id TEXT, lease TEXT, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, run TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
-        CREATE TABLE pending_routes (run TEXT PRIMARY KEY, task TEXT NOT NULL UNIQUE, candidates TEXT NOT NULL);
-        CREATE TABLE thread_checkpoints (task TEXT PRIMARY KEY, checkpoint_ref TEXT NOT NULL, input_seq INTEGER NOT NULL, interrupt_id TEXT, question_id TEXT, question_options TEXT, pending_questions TEXT);
-        CREATE TABLE task_delegate_versions (task TEXT NOT NULL, delegate TEXT NOT NULL, version INTEGER NOT NULL, subagent_name TEXT NOT NULL, PRIMARY KEY (task, delegate));
-        CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, ws TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, auth TEXT NOT NULL, github INTEGER NOT NULL DEFAULT 0, client_id TEXT, client_secret BLOB, callback TEXT, deleted INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE mcp_waits (question TEXT PRIMARY KEY, task TEXT NOT NULL, server TEXT NOT NULL, member TEXT NOT NULL, invalidated INTEGER NOT NULL DEFAULT 0);
-
-        INSERT INTO workspaces VALUES ('workspace', 'Workspace');
-        INSERT INTO routers VALUES ('main', 'workspace', 'owner');
-        INSERT INTO users VALUES ('owner', 'workspace', 'owner', 'hash', 1, 'en');
-        INSERT INTO agents VALUES ('general', 'workspace', 'owner', 'General Agent', 100.0);
-        INSERT INTO agents VALUES ('spec1', 'workspace', 'owner', 'Specialist One', 101.0);
-        INSERT INTO versions VALUES ('general', 1, 'General Agent', 'Help', 'glm-5.4', '[]');
-        INSERT INTO versions VALUES ('spec1', 1, 'Specialist One', 'Specialize', 'glm-5.4', '[]');
-        INSERT INTO mcp_servers VALUES ('srv1', 'workspace', 'Srv1', 'https://example.test/mcp', 'oauth', 0, NULL, NULL, NULL, 0);
-
-        -- Assigned waiting task with delegate + checkpoint + mcp_wait
-        INSERT INTO tasks VALUES ('t-assigned', 'th-assigned', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Assigned', 'waiting', 'q-1', 200.0);
-        INSERT INTO task_members VALUES ('owner', 't-assigned');
-        INSERT INTO runs VALUES ('r-assigned', 1, 't-assigned', 'workspace', 'owner', 'Hello', 'waiting', 'req-1', 'normal', 'q-1', NULL, NULL, 1);
-        INSERT INTO messages (task, run, role, text) VALUES ('t-assigned', 'r-assigned', 'user', 'Hello');
-        INSERT INTO messages (task, run, role, text) VALUES ('t-assigned', 'r-assigned', 'assistant', 'Need auth');
-        INSERT INTO thread_checkpoints VALUES ('t-assigned', '{"lease":"l1","checkpoint_id":"cp1","file":"l1.sqlite"}', 1, 'intr-1', 'q-1', '[]', NULL);
-        INSERT INTO task_delegate_versions VALUES ('t-assigned', 'spec1', 1, 'specialist-one');
-        INSERT INTO mcp_waits VALUES ('q-1', 't-assigned', 'srv1', 'owner', 0);
-
-        -- Unassigned task with active pending_routes -> must NOT seed task_agents!
-        INSERT INTO tasks VALUES ('t-unassigned', 'th-unassigned', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Route me', 'failed', NULL, 201.0);
-        INSERT INTO task_members VALUES ('owner', 't-unassigned');
-        INSERT INTO runs VALUES ('r-unassigned', 2, 't-unassigned', 'workspace', 'owner', 'Route me', 'failed', 'req-2', 'normal', NULL, NULL, NULL, 1);
-        INSERT INTO messages (task, run, role, text) VALUES ('t-unassigned', 'r-unassigned', 'user', 'Route me');
-        INSERT INTO pending_routes VALUES ('r-unassigned', 't-unassigned', '[{"id":"general","version":1,"name":"General Agent","instructions":"Help"}]');
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    cp_dir = tmp_path / f"{sqlite_path.name}.checkpoints" / "th-assigned"
-    cp_dir.mkdir(parents=True, exist_ok=True)
-    cp_file = cp_dir / "l1.sqlite3"
-    cp_conn = sqlite3.connect(str(cp_file))
-    cp_payload = json.dumps(
-        {
-            "v": 1,
-            "id": "cp1",
-            "ts": "2026-01-01T00:00:00+00:00",
-            "channel_values": {},
-            "channel_versions": {},
-            "versions_seen": {},
-        }
-    ).encode("utf-8")
-    cp_meta = json.dumps({"source": "loop", "step": 0, "writes": {}}).encode("utf-8")
-    cp_conn.executescript(
-        """
-        CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata BLOB);
-        CREATE TABLE writes (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, task_id TEXT, idx INTEGER, channel TEXT, type TEXT, value BLOB);
-        """
-    )
-    cp_conn.execute(
-        "INSERT INTO checkpoints VALUES ('th-assigned', '', 'cp1', NULL, 'json', ?, ?)",
-        (cp_payload, cp_meta),
-    )
-    cp_conn.commit()
-    cp_conn.close()
-
-    with temporary_test_schema(prefix="mat01_imp") as (_schema, dsn):
+    # 3. Verify two-pass idempotent schema upgrade backfill in fresh PG schema
+    del tmp_path
+    with temporary_test_schema(prefix="mat01_upg") as (_schema, dsn):
         store = Store(Settings(dsn, password="testing-secret"))
         try:
-            # Pass 1 & Pass 2 idempotency
-            import_sqlite_workspace(store, sqlite_path)
-            import_sqlite_workspace(store, sqlite_path)
+            store.initialize_schema()
+            with store.connection(True) as db:
+                db.execute("DROP TABLE thread_checkpoints")
+                db.execute(
+                    """CREATE TABLE thread_checkpoints (
+                           task TEXT PRIMARY KEY REFERENCES tasks(id),
+                           checkpoint_ref JSONB NOT NULL,
+                           interrupt_id TEXT,
+                           input_seq BIGINT NOT NULL,
+                           question_id TEXT,
+                           question_options JSONB,
+                           pending_questions JSONB
+                       )"""
+                )
+                db.execute("DROP TABLE task_delegate_versions")
+                db.execute(
+                    """CREATE TABLE task_delegate_versions (
+                           task TEXT NOT NULL REFERENCES tasks(id),
+                           delegate TEXT NOT NULL REFERENCES agents(id),
+                           version INTEGER NOT NULL,
+                           subagent_name TEXT NOT NULL,
+                           PRIMARY KEY (task, delegate)
+                       )"""
+                )
+                db.execute("ALTER TABLE mcp_waits DROP COLUMN agent_id, DROP COLUMN run")
+                db.execute("INSERT INTO workspaces (id) VALUES ('workspace')")
+                db.execute("INSERT INTO users (id, ws, username, password, locale) VALUES ('owner', 'workspace', 'owner', 'hash', 'en')")
+                db.execute("INSERT INTO routers (id, ws, owner) VALUES ('main', 'workspace', 'owner')")
+                db.execute("INSERT INTO agents (id, ws, owner, display_name) VALUES ('general', 'workspace', 'owner', 'General Agent'), ('spec1', 'workspace', 'owner', 'Specialist One')")
+                db.execute("INSERT INTO versions (agent, version, name, instructions, model, tools) VALUES ('general', 1, 'General Agent', 'Help', 'glm-5.4', '[]'::jsonb), ('spec1', 1, 'Specialist One', 'Specialize', 'glm-5.4', '[]'::jsonb)")
+                db.execute("INSERT INTO mcp_servers (id, ws, name, url, auth, github, client_id, client_secret, callback) VALUES ('srv1', 'workspace', 'Srv1', 'https://example.test/mcp', 'oauth', FALSE, '', NULL, '')")
+                db.execute("INSERT INTO tasks (id, thread_id, router_id, ws, owner, agent_id, version, model, title, status, question_id, created) VALUES ('t-assigned', 'th-assigned', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Assigned', 'waiting', 'q-1', 200.0)")
+                db.execute("INSERT INTO task_members (member, task) VALUES ('owner', 't-assigned')")
+                db.execute("INSERT INTO runs (id, task, ws, author, input, state, request_id, mode, question_id, attempts) VALUES ('r-assigned', 't-assigned', 'workspace', 'owner', 'Hello', 'waiting', 'req-1', 'normal', 'q-1', 1)")
+                db.execute("INSERT INTO messages (task, run, role, text) VALUES ('t-assigned', 'r-assigned', 'user', 'Hello'), ('t-assigned', 'r-assigned', 'assistant', 'Need auth')")
+                db.execute("INSERT INTO thread_checkpoints (task, checkpoint_ref, input_seq, interrupt_id, question_id, question_options) VALUES ('t-assigned', '{\"lease\":\"l1\",\"checkpoint_id\":\"cp1\"}'::jsonb, 1, 'intr-1', 'q-1', '[]'::jsonb)")
+                db.execute("INSERT INTO task_delegate_versions (task, delegate, version, subagent_name) VALUES ('t-assigned', 'spec1', 1, 'specialist-one')")
+                db.execute("INSERT INTO mcp_waits (question, task, server, member) VALUES ('q-1', 't-assigned', 'srv1', 'owner')")
+                db.execute("INSERT INTO tasks (id, thread_id, router_id, ws, owner, agent_id, version, model, title, status, question_id, created) VALUES ('t-unassigned', 'th-unassigned', 'main', 'workspace', 'owner', 'general', 1, 'glm-5.4', 'Route me', 'failed', NULL, 201.0)")
+                db.execute("INSERT INTO task_members (member, task) VALUES ('owner', 't-unassigned')")
+                db.execute("INSERT INTO runs (id, task, ws, author, input, state, request_id, mode, attempts) VALUES ('r-unassigned', 't-unassigned', 'workspace', 'owner', 'Route me', 'failed', 'req-2', 'normal', 1)")
+                db.execute("INSERT INTO messages (task, run, role, text) VALUES ('t-unassigned', 'r-unassigned', 'user', 'Route me')")
+                db.execute("INSERT INTO pending_routes (run, task, candidates, route_scope) VALUES ('r-unassigned', 't-unassigned', '[{\"id\":\"general\",\"version\":1,\"name\":\"General Agent\",\"instructions\":\"Help\"}]'::jsonb, 'task_assign')")
+            # Pass 1 & Pass 2 idempotent PostgreSQL DDL upgrade + multi-agent backfill!
+            store.initialize_schema()
+            store.initialize_schema()
             with store.connection() as db:
                 ta_assigned = db.execute(
                     "SELECT agent_id, version, handle FROM task_agents WHERE task = 't-assigned'"
@@ -1282,7 +1247,8 @@ async def test_per_agent_rerun_uncertain_and_watchdog(
     assert r_wd_fail is not None and isinstance(r_wd_fail["failed_checkpoint_ref"], dict)
     async with store.db.async_checkpointer_pool() as pool:
         saver = AsyncPostgresSaver(pool)
-        cp_tid = f"{t_wd['thread_id']}:{wd_cap['id']}:{r_wd_fail['failed_checkpoint_ref']['lease']}"
+        cp_tid = r_wd_fail["failed_checkpoint_ref"]["branch_thread_id"]
+        assert cp_tid == f"{t_wd['thread_id']}:{wd_cap['id']}"
         tup = await saver.aget_tuple({"configurable": {"thread_id": cp_tid}})
         assert tup is not None
         saved_pending = tup.checkpoint["channel_values"].get("watchdog_pending")

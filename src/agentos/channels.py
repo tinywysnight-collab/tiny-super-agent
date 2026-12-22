@@ -26,6 +26,7 @@ from .crypto import cipher
 from .db import TxConn, run_with_db_retry
 from .execution_log import record
 from .store import Problem, Row, Store, one, uid
+from .store_execution import _StoreExecutionMixin
 from .telemetry import emit_otlp_log, run_trace_id
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", re.ASCII)
@@ -558,7 +559,7 @@ def ensure_channel_thread(
 
 
 def reconcile_revoked_channel_waits(
-    store: Store, *, db: TxConn | None = None
+    store: _StoreExecutionMixin, *, db: TxConn | None = None
 ) -> int:
     with nullcontext(db) if db is not None else store.connection(True) as conn:
         if conn.execute("SELECT 1 FROM channel_threads LIMIT 1").fetchone() is None:

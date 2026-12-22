@@ -1,14 +1,14 @@
-"""Run a bound Agent version on a lease-private branch of its thread checkpoint."""
+"""Run a bound Agent version on its lease-fenced per-Agent thread checkpoint stream."""
 
 import asyncio
 import inspect
 import json
 import threading
 import time
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from deepagents.middleware.rubric import RubricEvaluation
@@ -17,11 +17,21 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.channels.delta import DeltaChannel
+from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+)
+from langgraph.checkpoint.postgres import _ainternal
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import _messages_delta_reducer
 from langgraph.types import Command, interrupt
+from psycopg import AsyncCursor
+from psycopg.rows import DictRow, dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from . import mcp_connections as mcp
 from . import skills, web_fetch, web_search
@@ -47,7 +57,7 @@ from .deep_graph import (
     ConversationMiddleware,
     build_graph,
 )
-from .deep_model import BusinessToolError, MeteredChatModel, RunBudget
+from .deep_model import BusinessToolError, RunBudget, ScopeModel
 from .general_tools import (
     SYSTEM_TOOL_NAMES,
     can_mention_peers_for_system_tools,
@@ -118,67 +128,240 @@ _DEFINITE_REJECTION_CODES = {
 _DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
 
 
-def _branch_thread_id(run: Row) -> str:
-    agent_id = run.get("agent_id")
-    roster = run.get("active_roster") or ()
+def _checkpoint_thread_id(run: Row) -> str:
     previous = run.get("checkpoint_ref")
-    prev_btid = previous.get("branch_thread_id") if isinstance(previous, Mapping) else None
-    is_per_agent_prev = isinstance(prev_btid, str) and prev_btid.count(":") >= 2
-    if agent_id and (len(roster) >= 2 or is_per_agent_prev):
-        return f"{run['thread_id']}:{agent_id}:{run['lease']}"
-    return f"{run['thread_id']}:{run['lease']}"
+    if isinstance(previous, Mapping):
+        prev_btid = previous.get("branch_thread_id")
+        if isinstance(prev_btid, str) and prev_btid:
+            return prev_btid
+        if previous.get("lease"):
+            return f"{run['thread_id']}:{previous['lease']}"
+    eff_agent = str(run.get("agent_id") or "general")
+    return f"{run['thread_id']}:{eff_agent}"
 
 
-def clone_checkpoint_branch(store: Store, run: Row) -> str:
-    """Clone prior lease's checkpoint branch into this lease's isolated PostgreSQL branch."""
-    dst_tid = _branch_thread_id(run)
+def prepare_checkpoint_stream(store: Store, run: Row) -> str:
+    """Rewind any uncommitted/aborted attempt mutations on `stream_tid` to `run['checkpoint_ref']` in O(1)."""
+    stream_tid = _checkpoint_thread_id(run)
     previous = run.get("checkpoint_ref")
-    if not previous or not isinstance(previous, dict) or not previous.get("lease"):
-        return dst_tid
-    prev_btid = previous.get("branch_thread_id")
-    src_tid = (
-        str(prev_btid)
-        if isinstance(prev_btid, str) and prev_btid
-        else f"{run['thread_id']}:{previous['lease']}"
-    )
-    if src_tid == dst_tid:
-        return dst_tid
     with store.connection(True) as db:
-        db.execute(
-            """INSERT INTO checkpoints (
-                   thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                   type, checkpoint, metadata
-               )
-               SELECT %s, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                      type, checkpoint, metadata
-               FROM checkpoints
+        if not isinstance(previous, Mapping) or not previous.get("checkpoint_id"):
+            db.execute("DELETE FROM checkpoint_write_journal WHERE thread_id = %s", (stream_tid,))
+            db.execute("DELETE FROM checkpoint_writes WHERE thread_id = %s", (stream_tid,))
+            db.execute("DELETE FROM checkpoint_blobs WHERE thread_id = %s", (stream_tid,))
+            db.execute("DELETE FROM checkpoints WHERE thread_id = %s", (stream_tid,))
+            return stream_tid
+
+        target_cp_id = str(previous["checkpoint_id"])
+        target_lease = str(previous.get("lease") or "")
+        eff_root_row = db.execute(
+            """SELECT GREATEST(
+                   %s::text,
+                   COALESCE(
+                       (SELECT MAX(checkpoint_id)
+                        FROM checkpoints
+                        WHERE thread_id = %s
+                          AND checkpoint_ns = ''
+                          AND metadata->>'agentos_lease' = %s),
+                       %s::text
+                   )
+               ) AS eff_root""",
+            (target_cp_id, stream_tid, target_lease, target_cp_id),
+        ).fetchone()
+        eff_root_cid = str(eff_root_row["eff_root"]) if eff_root_row else target_cp_id
+
+        kept_leases = {
+            str(r["lease_val"])
+            for r in db.execute(
+                """SELECT DISTINCT metadata->>'agentos_lease' AS lease_val
+                   FROM checkpoints
+                   WHERE thread_id = %s
+                     AND metadata->>'agentos_lease' IS NOT NULL
+                     AND (
+                         (checkpoint_ns = '' AND checkpoint_id <= %s)
+                         OR (checkpoint_ns != '' AND COALESCE(metadata->'parents'->>'', '') < %s)
+                     )""",
+                (stream_tid, eff_root_cid, eff_root_cid),
+            ).fetchall()
+            if r.get("lease_val")
+        }
+        if target_lease:
+            kept_leases.add(target_lease)
+        kept_list = sorted(kept_leases)
+
+        j_rows = db.execute(
+            """SELECT * FROM checkpoint_write_journal
                WHERE thread_id = %s
-               ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id) DO NOTHING""",
-            (dst_tid, src_tid),
+               ORDER BY seq DESC""",
+            (stream_tid,),
+        ).fetchall()
+        aborted_journal = [r for r in j_rows if str(r["lease"]) not in kept_leases]
+        if aborted_journal:
+            store._rollback_journal_entries(db, aborted_journal)
+            aborted_seqs = [int(r["seq"]) for r in aborted_journal]
+            db.execute(
+                "DELETE FROM checkpoint_write_journal WHERE seq = ANY(%s)",
+                (aborted_seqs,),
+            )
+
+        aborted_cps = [
+            (str(r["checkpoint_ns"]), str(r["checkpoint_id"]))
+            for r in db.execute(
+                """SELECT checkpoint_ns, checkpoint_id
+                   FROM checkpoints
+                   WHERE thread_id = %s
+                     AND (
+                         (checkpoint_ns = '' AND checkpoint_id > %s)
+                         OR (checkpoint_ns != '' AND COALESCE(metadata->'parents'->>'', '') > %s)
+                         OR (
+                             metadata->>'agentos_lease' IS NOT NULL
+                             AND NOT (metadata->>'agentos_lease' = ANY(%s))
+                         )
+                     )""",
+                (stream_tid, eff_root_cid, eff_root_cid, kept_list),
+            ).fetchall()
+        ]
+        for c_ns, c_id in aborted_cps:
+            db.execute(
+                "DELETE FROM checkpoint_writes WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id = %s",
+                (stream_tid, c_ns, c_id),
+            )
+            db.execute(
+                "DELETE FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id = %s",
+                (stream_tid, c_ns, c_id),
+            )
+    return stream_tid
+
+
+class FencedAsyncPostgresSaver(AsyncPostgresSaver):
+    """`AsyncPostgresSaver` enforcing active Run lease ownership transactionally on every write."""
+
+    def __init__(self, conn: Any, *, run: Row) -> None:
+        super().__init__(conn)
+        self._run_id = str(run.get("id") or "")
+        self._expected_lease = str(run.get("lease") or "")
+        self._own_checkpoints: set[tuple[str, str]] = set()
+        self._pending_journal_slots: list[tuple[str, str, str, str, int]] | None = None
+
+    async def _verify_active_lease(self, cur: AsyncCursor[DictRow]) -> float:
+        if not self._run_id or not self._expected_lease:
+            raise BusinessToolError("superseded")
+        await cur.execute(
+            "SELECT state, lease, lease_until FROM runs WHERE id = %s FOR SHARE",
+            (self._run_id,),
+            binary=False,
         )
-        db.execute(
-            """INSERT INTO checkpoint_blobs (
-                   thread_id, checkpoint_ns, channel, version, type, blob
-               )
-               SELECT %s, checkpoint_ns, channel, version, type, blob
-               FROM checkpoint_blobs
-               WHERE thread_id = %s
-               ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING""",
-            (dst_tid, src_tid),
+        row = await cur.fetchone()
+        if (
+            row is None
+            or row["state"] != "running"
+            or row["lease"] != self._expected_lease
+            or row["lease_until"] is None
+            or float(row["lease_until"]) <= time.time()
+        ):
+            raise BusinessToolError("superseded")
+        return float(row["lease_until"])
+
+    async def _record_write_preimages(
+        self,
+        cur: AsyncCursor[DictRow],
+        slots: Sequence[tuple[str, str, str, str, int]],
+    ) -> None:
+        for t_id, c_ns, c_id, task_id, idx in slots:
+            await cur.execute(
+                """SELECT channel, type, blob, task_path
+                   FROM checkpoint_writes
+                   WHERE thread_id = %s AND checkpoint_ns = %s
+                     AND checkpoint_id = %s AND task_id = %s AND idx = %s""",
+                (t_id, c_ns, c_id, task_id, idx),
+            )
+            prev = await cur.fetchone()
+            await cur.execute(
+                """INSERT INTO checkpoint_write_journal (
+                       thread_id, lease, checkpoint_ns, checkpoint_id, task_id, idx,
+                       existed, channel, type, blob, task_path
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (thread_id, lease, checkpoint_ns, checkpoint_id, task_id, idx)
+                   DO NOTHING""",
+                (
+                    t_id,
+                    self._expected_lease,
+                    c_ns,
+                    c_id,
+                    task_id,
+                    idx,
+                    prev is not None,
+                    prev["channel"] if prev is not None else None,
+                    prev["type"] if prev is not None else None,
+                    prev["blob"] if prev is not None else None,
+                    str(prev["task_path"] or "") if prev is not None else "",
+                ),
+            )
+
+    @asynccontextmanager
+    async def _cursor(
+        self, *, pipeline: bool = False
+    ) -> AsyncGenerator[AsyncCursor[DictRow], None]:
+        if not pipeline:
+            async with super()._cursor(pipeline=False) as cur:
+                yield cur
+            return
+        lock = nullcontext() if isinstance(self.conn, AsyncConnectionPool) else self.lock
+        slots = self._pending_journal_slots
+        self._pending_journal_slots = None
+        async with (
+            lock,
+            _ainternal.get_connection(self.conn) as conn,
+            conn.transaction(),
+            conn.cursor(binary=True, row_factory=dict_row) as cur,
+        ):
+            lease_until = await self._verify_active_lease(cur)
+            if slots:
+                await self._record_write_preimages(cur, slots)
+            yield cur
+            if time.time() >= lease_until:
+                raise BusinessToolError("superseded")
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        stamped = cast(
+            "CheckpointMetadata",
+            {
+                **metadata,
+                "agentos_lease": self._expected_lease,
+                "agentos_run_id": self._run_id,
+            },
         )
-        db.execute(
-            """INSERT INTO checkpoint_writes (
-                   thread_id, checkpoint_ns, checkpoint_id, task_id, idx,
-                   channel, type, blob, task_path
-               )
-               SELECT %s, checkpoint_ns, checkpoint_id, task_id, idx,
-                      channel, type, blob, task_path
-               FROM checkpoint_writes
-               WHERE thread_id = %s
-               ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING""",
-            (dst_tid, src_tid),
-        )
-    return dst_tid
+        out = await super().aput(config, checkpoint, stamped, new_versions)
+        c_ns = str(config["configurable"].get("checkpoint_ns", ""))
+        self._own_checkpoints.add((c_ns, str(checkpoint["id"])))
+        return out
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        cfg = config["configurable"]
+        t_id = str(cfg["thread_id"])
+        c_ns = str(cfg.get("checkpoint_ns", ""))
+        c_id = str(cfg["checkpoint_id"])
+        if (c_ns, c_id) not in self._own_checkpoints:
+            self._pending_journal_slots = [
+                (t_id, c_ns, c_id, task_id, WRITES_IDX_MAP.get(ch, idx))
+                for idx, (ch, _) in enumerate(writes)
+            ]
+        try:
+            await super().aput_writes(config, writes, task_id, task_path)
+        finally:
+            self._pending_journal_slots = None
 
 
 def _peer_update_message(
@@ -1365,7 +1548,7 @@ async def execute_graph(
 
         return business_call
 
-    branch_tid = _branch_thread_id(run)
+    branch_tid = _checkpoint_thread_id(run)
     config: RunnableConfig = {"configurable": {"thread_id": branch_tid}}
     telemetry = RunTelemetry.from_run(store, run)
     if telemetry.watchdog is not None:
@@ -1373,7 +1556,7 @@ async def execute_graph(
             store.update_watchdog_summary, run, telemetry.watchdog.summary()
         )
 
-    model = await MeteredChatModel.create_for_scope(
+    model = await ScopeModel.create_for_scope(
         http=chat.http,
         base_url=chat.base,
         api_key=chat.key,
@@ -1385,10 +1568,10 @@ async def execute_graph(
         stage="agent",
         fallback_stage="fallback",
     )
-    gp_model: MeteredChatModel | None = (
+    gp_model: ScopeModel | None = (
         model.for_scope("sub:general-purpose") if task_enabled else None
     )
-    grader_model: MeteredChatModel | None = (
+    grader_model: ScopeModel | None = (
         model.for_scope("grader") if run.get("rubric") else None
     )
     rubric_evaluations: list[Row] = []
@@ -1416,9 +1599,9 @@ async def execute_graph(
     failed_ref: Row | None = None
     candidate_draft: str | None = None
     try:
-        await asyncio.to_thread(clone_checkpoint_branch, store, run)
+        await asyncio.to_thread(prepare_checkpoint_stream, store, run)
         async with mcp.run_sessions(), store.db.async_checkpointer_pool() as pg_pool:
-            saver = AsyncPostgresSaver(pg_pool)
+            saver = FencedAsyncPostgresSaver(pg_pool, run=run)
             initial_snap = await saver.aget_tuple(config)
             existing_state_paths: set[str] = set()
             if initial_snap is not None:

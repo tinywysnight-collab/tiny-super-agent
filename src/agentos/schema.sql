@@ -1074,3 +1074,21 @@ CREATE TABLE IF NOT EXISTS barrier_requests (
     PRIMARY KEY(ws, author, request_digest),
     UNIQUE(caller, question)
 );
+
+CREATE TABLE IF NOT EXISTS checkpoint_write_journal (
+    seq BIGSERIAL UNIQUE NOT NULL,
+    thread_id TEXT NOT NULL,
+    lease TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    existed BOOLEAN NOT NULL,
+    channel TEXT,
+    type TEXT,
+    blob BYTEA,
+    task_path TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (thread_id, lease, checkpoint_ns, checkpoint_id, task_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoint_write_journal_thread_seq
+    ON checkpoint_write_journal (thread_id, seq DESC);
