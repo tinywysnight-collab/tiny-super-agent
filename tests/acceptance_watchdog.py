@@ -265,7 +265,6 @@ def run_watchdog_harness(
                     "instructions": "Inspect assigned evidence.",
                     "tools": ["read_repo_file", "poll_ci_status"],
                     "skill_ids": [spec_skill["id"]],
-                    "watchdog_mode": "inherit",
                 },
             )
             .raise_for_status()
@@ -278,7 +277,6 @@ def run_watchdog_harness(
                     "name": "QA Polling Specialist",
                     "instructions": "Poll assigned status checks.",
                     "tools": ["read_repo_file", "poll_ci_status"],
-                    "watchdog_mode": "observe",
                 },
             )
             .raise_for_status()
@@ -291,7 +289,6 @@ def run_watchdog_harness(
                     "name": "QA OAuth Sibling",
                     "instructions": "Read OAuth protected checklist.",
                     "tools": [oauth_tool_id],
-                    "watchdog_mode": "inherit",
                 },
             )
             .raise_for_status()
@@ -312,7 +309,6 @@ def run_watchdog_harness(
                     ],
                     "skill_ids": [main_skill["id"]],
                     "fallback_model_connection": fb_conn["id"],
-                    "watchdog_mode": "inherit",
                 },
             )
             .raise_for_status()
@@ -323,9 +319,8 @@ def run_watchdog_harness(
                 "/api/agents",
                 json={
                     "name": "QA Observer Parent",
-                    "instructions": "Coordinate specialists in observe mode.",
+                    "instructions": "Coordinate helpers cleanly.",
                     "tools": ["read_repo_file"],
-                    "watchdog_mode": "observe",
                 },
             )
             .raise_for_status()
@@ -338,7 +333,6 @@ def run_watchdog_harness(
                     "name": "QA Limited",
                     "instructions": "Review with limited virtual tools only.",
                     "tools": [],
-                    "watchdog_mode": "inherit",
                 },
             )
             .raise_for_status()
@@ -487,7 +481,7 @@ def run_watchdog_harness(
             "root_dsn": root_dsn,
             "api_url": api_base,
             "provider_url": provider_url,
-            "mode": mode or "observe (default unset)",
+            "mode": mode or "enforce (default unset)",
             "accounts": accounts,
             "agents": agents,
             "channel_id": channel["id"],
@@ -511,7 +505,7 @@ def main() -> None:
     parser.add_argument("--serve", action="store_true", help="Run interactive Watchdog fixture")
     parser.add_argument(
         "--mode",
-        choices=("observe", "nudge", "enforce"),
+        choices=("observe", "enforce"),
         default=None,
         help="Optional AGENTOS_WATCHDOG_MODE; omit to test unset default",
     )

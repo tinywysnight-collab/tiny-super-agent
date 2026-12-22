@@ -116,14 +116,10 @@ def fixture_worker(directory):
         if current() == "before_park_commit":
             crash(run["id"])
 
-    def interrupt_write(store, task, key, result):
+    def interrupt_write(store, run, key, result):
         if current() in {"unknown_write", "uncertain_write"}:
-            with store.connection() as db:
-                row = db.execute(
-                    "SELECT run FROM pending_tool_writes WHERE task=%s AND call_key=%s", (task, key)
-                ).fetchone()
-            crash(row["run"])
-        complete(store, task, key, result)
+            crash(run["id"])
+        complete(store, run, key, result)
 
     class FixtureStore(Store):
         def model_call(self, run, call_id, model, inp, out, *args, **kwargs):
@@ -580,8 +576,8 @@ class PeerScenarios:
                     "instructions": security["instructions"],
                     "tools": [],
                     "model_connection": self.seeded["text_connection"],
-                    "visible_system_tools": [
-                        "read_file", "write_file", "search_history", "send_update", "ask_user"
+                    "capability_groups": [
+                        "files_read", "files_write", "collaboration", "conversation"
                     ],
                 },
                 security["id"],
@@ -597,7 +593,7 @@ class PeerScenarios:
                     "instructions": parent["instructions"],
                     "model_connection": self.seeded["multimodal_connection"],
                     "tools": [self.seeded[tool]],
-                    "system_tools": ["current_time", "sleep", "ask_user", "search_history"],
+                    "capability_groups": ["conversation", "collaboration"],
                     "harness_limits": {
                         "max_model_calls": 80,
                         "max_run_seconds": 30 if fault == "takeover" else 1800,
@@ -634,7 +630,7 @@ class PeerScenarios:
                 {
                     "name": "General Agent",
                     "tools": [],
-                    "visible_system_tools": ["current_time", "read_file", "search_history"],
+                    "capability_groups": ["files_read", "collaboration", "conversation"],
                     "instructions": "Review the callback plan.",
                     "model_connection": self.seeded["text_connection"],
                 },
@@ -841,11 +837,11 @@ class PeerScenarios:
             )
         if case == "PW-13":
             request[:] = [
-                call("task", "legacy", subagent_type="notes", description="Ask which city."),
+                call("task", "legacy", subagent_type="general-purpose", description="Ask which city."),
                 call(
                     "task",
                     "sibling",
-                    subagent_type="checklist",
+                    subagent_type="general-purpose",
                     description="Prepare the checklist.",
                 ),
             ]

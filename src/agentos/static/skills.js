@@ -23,9 +23,10 @@ export function skillChoices(releases, selected, t, esc) {
   return `<fieldset id="skill-choices"><legend>${t("skills")}</legend>` +
     ([...groups].map(([name, versions]) => {
       const pinned = versions.find(v => selected.includes(v.id));
-      return `<div class="skill-choice"><label class="check"><input type="checkbox" data-skill ${pinned ? "checked" : ""}>
+      return `<div class="skill-choice" data-skill-name="${esc(name)}"><label class="check"><input type="checkbox" data-skill ${pinned ? "checked" : ""}>
         ${esc(name)}</label><select aria-label="${esc(name)} · ${t("releaseVersion")}">` +
         versions.map(v => `<option value="${esc(v.id)}" ${v.id === (pinned || versions[0]).id ? "selected" : ""}>v${v.version}</option>`).join("") +
         `</select><small>${esc((pinned || versions[0]).description)}</small></div>`;
-    }).join("") || t("noSkills")) + "</fieldset>";
+    }).join("") || t("noSkills")) +
+    `<p class="tool-dep-notice is-warn" data-skill-files-read-warn hidden>${esc(t("skillNeedsFilesRead"))}</p></fieldset>`;
 }

@@ -4,8 +4,10 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import ipaddress
 import json
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -21,14 +23,99 @@ from langgraph.errors import GraphBubbleUp
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
+from . import deployment
 from .crypto import cipher as _cipher
 from .db import TxConn, jsonb
+from .deep_model import FatalRunError
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
 from .thread_files import MAX_UPLOAD_BYTES, validate_file_bytes
+from .web_fetch import (
+    _BLOCKED_HOST_EXACT,
+    _BLOCKED_HOST_SUFFIXES,
+    PinnedAsyncTransport,
+    PinnedPublicNetworkBackend,
+    is_allowed_public_ip,
+)
 
 RPC_TIMEOUT = timedelta(seconds=30)
 MAX_MCP_IMAGE_BLOCKS = 2
 MAX_MCP_IMAGE_B64_CHARS = ((MAX_UPLOAD_BYTES * 4) // 3) + 128
+NETWORK_BACKEND: PinnedPublicNetworkBackend | None = None
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _normalize_host_key(raw_host: str) -> str:
+    cleaned = raw_host.strip().rstrip(".").lower()
+    try:
+        return ipaddress.ip_address(cleaned).compressed
+    except ValueError:
+        return cleaned
+
+
+def _parse_allowed_mcp_hosts() -> set[tuple[str, int | None]]:
+    raw = os.getenv("AGENTOS_MCP_ALLOWED_HOSTS", "")
+    allowed: set[tuple[str, int | None]] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        host_part = item
+        port_val: int | None = None
+        if item.startswith("["):
+            end_bracket = item.find("]")
+            if end_bracket <= 1:
+                continue
+            host_part = item[1:end_bracket]
+            rest = item[end_bracket + 1 :]
+            if rest.startswith(":"):
+                if not rest[1:].isdigit():
+                    continue
+                port_val = int(rest[1:])
+            elif rest:
+                continue
+        elif item.count(":") == 1:
+            left, right = item.rsplit(":", 1)
+            if right.isdigit():
+                host_part = left
+                port_val = int(right)
+        if port_val is not None and not (1 <= port_val <= 65535):
+            continue
+        norm = _normalize_host_key(host_part)
+        if norm:
+            allowed.add((norm, port_val))
+    return allowed
+
+
+def _is_deployed_mcp() -> bool:
+    return bool(deployment.deployed() or os.getenv("AGENTOS_HTTPS") == "1")
+
+
+def _is_allowlisted_mcp_target(norm_host: str, port: int) -> bool:
+    allowed = _parse_allowed_mcp_hosts()
+    return (norm_host, None) in allowed or (norm_host, port) in allowed
+
+
+def _validate_public_mcp_host(norm_host: str) -> None:
+    try:
+        ip_obj = ipaddress.ip_address(norm_host)
+    except ValueError:
+        pass
+    else:
+        if not is_allowed_public_ip(ip_obj):
+            raise Problem(422, "invalid_mcp_url")
+        return
+    try:
+        idna = norm_host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise Problem(422, "invalid_mcp_url") from exc
+    if (
+        not idna
+        or len(idna) > 253
+        or "." not in idna
+        or idna in _BLOCKED_HOST_EXACT
+        or idna.endswith(_BLOCKED_HOST_SUFFIXES)
+    ):
+        raise Problem(422, "invalid_mcp_url")
 
 
 def _timed_out(error: BaseException) -> bool:
@@ -37,17 +124,94 @@ def _timed_out(error: BaseException) -> bool:
     )
 
 
-def endpoint(value: str) -> str:
+def _classify_mcp_url(value: str, *, allow_loopback_redirect: bool = False) -> tuple[str, bool]:
+    """Validate an MCP/OAuth URL and return `(value, use_direct_transport)`."""
+    if not isinstance(value, str) or not value or any(
+        ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value
+    ):
+        raise Problem(422, "invalid_mcp_url")
     try:
         url = urlsplit(value)
-        valid = url.scheme == "https" or (
-            url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
+        explicit_port = url.port
+    except ValueError as exc:
+        raise Problem(422, "invalid_mcp_url") from exc
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or "@" in url.netloc
+        or url.fragment
+    ):
+        raise Problem(422, "invalid_mcp_url")
+    eff_port = explicit_port if explicit_port is not None else (443 if url.scheme == "https" else 80)
+    norm_host = _normalize_host_key(url.hostname)
+    allowlisted = _is_allowlisted_mcp_target(norm_host, eff_port)
+    is_loopback = norm_host in _LOOPBACK_HOSTS
+    if is_loopback:
+        if allow_loopback_redirect or not _is_deployed_mcp() or allowlisted:
+            return value, True
+        raise Problem(422, "invalid_mcp_url")
+    if url.scheme != "https":
+        raise Problem(422, "invalid_mcp_url")
+    if allowlisted:
+        return value, True
+    _validate_public_mcp_host(norm_host)
+    return value, False
+
+
+def endpoint(value: str) -> str:
+    checked, _ = _classify_mcp_url(value, allow_loopback_redirect=False)
+    return checked
+
+
+def callback_endpoint(value: str) -> str:
+    checked, _ = _classify_mcp_url(value, allow_loopback_redirect=True)
+    return checked
+
+
+class _McpRoutingTransport(httpx.AsyncBaseTransport):
+    """Route allowlisted/dev-loopback MCP requests directly and pin all other HTTPS targets to verified public IPs."""
+
+    def __init__(self, *, network_backend: PinnedPublicNetworkBackend | None = None) -> None:
+        self._direct = httpx.AsyncHTTPTransport(trust_env=False)
+        self._pinned = PinnedAsyncTransport(
+            network_backend=network_backend,
+            allow_any_port=True,
         )
-        if valid and url.hostname and not url.username and not url.password and not url.fragment:
-            return value
-    except ValueError:
-        pass
-    raise Problem(422, "invalid_mcp_url")
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        _, use_direct = _classify_mcp_url(str(request.url))
+        try:
+            if use_direct:
+                return await self._direct.handle_async_request(request)
+            return await self._pinned.handle_async_request(request)
+        except Problem as exc:
+            if exc.code in ("fetch_destination_denied", "fetch_invalid_url"):
+                raise Problem(422, "invalid_mcp_url") from exc
+            if exc.code == "fetch_timeout":
+                raise Problem(504, "mcp_request_timeout") from exc
+            if exc.code == "fetch_network_error":
+                raise Problem(502, "mcp_request_failed") from exc
+            raise
+
+    async def aclose(self) -> None:
+        await self._direct.aclose()
+        await self._pinned.aclose()
+
+
+def mcp_http_client(
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers=headers,
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+        transport=_McpRoutingTransport(network_backend=NETWORK_BACKEND),
+    )
 
 
 def _translate_mcp_error(exc: Exception) -> Problem:
@@ -55,6 +219,12 @@ def _translate_mcp_error(exc: Exception) -> Problem:
     while pending:
         error = pending.pop()
         if isinstance(error, Problem):
+            if error.code in ("fetch_destination_denied", "fetch_invalid_url"):
+                return Problem(422, "invalid_mcp_url")
+            if error.code == "fetch_timeout":
+                return Problem(504, "mcp_request_timeout")
+            if error.code == "fetch_network_error":
+                return Problem(502, "mcp_request_failed")
             return error
         if _timed_out(error):
             return Problem(504, "mcp_request_timeout")
@@ -77,11 +247,12 @@ def _translate_mcp_error(exc: Exception) -> Problem:
 async def session_with_capabilities(
     url: str, token: str | None
 ) -> AsyncIterator[tuple[ClientSession, str | None, bool, bool]]:
+    checked_url = endpoint(url)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with (
-            httpx.AsyncClient(headers=headers, timeout=30, follow_redirects=False) as http,
-            streamable_http_client(url, http_client=http) as (read, write, _),
+            mcp_http_client(headers=headers, timeout=30.0) as http,
+            streamable_http_client(checked_url, http_client=http) as (read, write, _),
             ClientSession(read, write, read_timeout_seconds=RPC_TIMEOUT) as client,
         ):
             initialized = await client.initialize()
@@ -89,6 +260,8 @@ async def session_with_capabilities(
             supports_res = bool(caps is not None and getattr(caps, "resources", None) is not None)
             supports_tools = bool(caps is None or getattr(caps, "tools", None) is not None)
             yield client, initialized.instructions, supports_res, supports_tools
+    except (Problem, GraphBubbleUp, FatalRunError):
+        raise
     except Exception as exc:
         raise _translate_mcp_error(exc) from exc
 
@@ -225,7 +398,7 @@ async def execution_client(
     failed = False
     try:
         yield client
-    except (Problem, GraphBubbleUp):
+    except (Problem, GraphBubbleUp, FatalRunError):
         raise
     except Exception as exc:
         failed = True

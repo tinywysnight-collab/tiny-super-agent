@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 import pg_harness
 import pytest
 from cryptography.fernet import Fernet
-from legacy_delegation import historical_task
 
 from agentos.db import (
     Database,
@@ -458,7 +457,11 @@ async def test_telemetry_contextvar_otlp_dual_file_rotation_fault_safety_and_sse
     import httpx
     import mcp_fixture
 
-    from agentos.model_stream import timed_completion
+    from agentos.deep_model import (
+        AgentOSChatOpenAI,
+        AttemptStreamContext,
+        bind_attempt_stream_context,
+    )
 
     log_dir = Path(str(tmp_path)) / "otel-logs"
     monkeypatch.setenv("AGENTOS_OTEL_LOG_DIR", str(log_dir))
@@ -724,33 +727,20 @@ async def test_telemetry_contextvar_otlp_dual_file_rotation_fault_safety_and_sse
                 },
             },
         )
-        t_step1: dict[str, object] = {}
-        r1 = await timed_completion(
-            client,
-            "http://fixture.local/v1/primary/chat/completions",
-            {},
-            {"model": "glm-primary", "messages": [{"role": "user", "content": "hi"}], "stream": True},
-            t_step1,
-            stream_receipt={},
+        llm = AgentOSChatOpenAI.create(
+            http=client, base_url="http://fixture.local/v1/primary",
+            api_key=None, model_name="glm-primary",
         )
-        msg1 = r1["choices"][0]["message"]
-        assert msg1["reasoning_content"] == "思考第一段思考第二段"
-        assert msg1["tool_calls"][0]["function"]["name"] == "grep"
-        assert r1["usage"]["prompt_tokens_details"]["cached_tokens"] == 60
-        assert isinstance(t_step1.get("first_reasoning_ms"), int)
+        with bind_attempt_stream_context(AttemptStreamContext()) as first:
+            msg1 = await llm.ainvoke("hi")
+        assert msg1.additional_kwargs["reasoning_content"] == "思考第一段思考第二段"
+        assert msg1.tool_calls[0]["name"] == "grep"
+        assert msg1.usage_metadata["input_token_details"]["cache_read"] == 60
+        assert isinstance(first.timing.get("first_reasoning_ms"), int)
 
-        t_step2: dict[str, object] = {}
-        r2 = await timed_completion(
-            client,
-            "http://fixture.local/v1/primary/chat/completions",
-            {},
-            {"model": "glm-primary", "messages": [{"role": "user", "content": "next"}], "stream": True},
-            t_step2,
-            stream_receipt={},
-        )
-        msg2 = r2["choices"][0]["message"]
-        assert msg2["reasoning_content"] == "汇总结论"
-        assert msg2["content"] == "最终答复"
+        msg2 = await llm.ainvoke("next")
+        assert msg2.additional_kwargs["reasoning_content"] == "汇总结论"
+        assert msg2.content == "最终答复"
 
 
 @pytest.mark.asyncio
@@ -840,7 +830,6 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
     transport = httpx.ASGITransport(app=mcp_fixture.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:5190") as http:
 
-        # Create 2 specialist SubAgents and 1 LeadReviewer Agent with reasoning enabled
         spec_agent = store.save_agent(
             owner,
             {
@@ -867,7 +856,6 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                 "name": "LeadReviewer",
                 "instructions": "Coordinate repository review.",
                 "tools": [read_pr_tool],
-
                 "model_connection": conn_primary["id"],
                 "reasoning_enabled": True,
             },
@@ -875,10 +863,10 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
 
         # Script multi-turn SSE execution:
         # 1. Lead Turn 1: SSE reasoning with split CJK-adjacent secrets + VFS grep (empty) + MCP read_pr
-        # 2. Lead Turn 2: parallel `task` calls to `specreviewer` and `secreviewer`
-        # 3. SpecReviewer Turn 1: calls MCP read_pr
-        # 4. SecReviewer Turn 1: finishes directly
-        # 5. SpecReviewer Turn 2: finishes after read_pr
+        # 2. Lead Turn 2: two parallel `task` calls to built-in `general-purpose`
+        # 3. Subagent 1 Turn 1: calls MCP read_pr
+        # 4. Subagent 2 Turn 1: finishes directly
+        # 5. Subagent 1 Turn 2: finishes after read_pr
         # 6. Lead Turn 3: synthesizes final answer
         # 7. Rubric Grader Turn: returns PASS JSON
         await http.post(
@@ -929,7 +917,7 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                                     "name": "task",
                                     "args": {
                                         "description": "Check PR 18 spec",
-                                        "subagent_type": "specreviewer",
+                                        "subagent_type": "general-purpose",
                                     },
                                 },
                                 {
@@ -937,7 +925,7 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                                     "name": "task",
                                     "args": {
                                         "description": "Check PR 18 security",
-                                        "subagent_type": "secreviewer",
+                                        "subagent_type": "general-purpose",
                                     },
                                 },
                             ],
@@ -953,6 +941,11 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                                     "args": {"repo": "demo/billing", "number": 18},
                                 }
                             ],
+                        },
+                        {
+                            "stream": True,
+                            "reasoning_chunks": ["子代理二完成安全检查"],
+                            "content_chunks": ["Security check passed."],
                         },
                         {
                             "stream": True,
@@ -972,15 +965,6 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
                         },
                     ]
                 },
-                "fallback": {
-                    "script": [
-                        {
-                            "stream": True,
-                            "reasoning_chunks": ["子代理二完成安全检查"],
-                            "content_chunks": ["Security check passed."],
-                        }
-                    ]
-                },
             },
         )
 
@@ -990,7 +974,6 @@ async def test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_
             "req-obs-tree-1",
             agent=lead_agent["id"],
         )
-        historical_task(store, task, lead_agent, [spec_agent, sec_agent])
         worker = Worker(store, ChatModel(http, plugin_defs), _tool_exec)
         assert await worker.once() is True
 

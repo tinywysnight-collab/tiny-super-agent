@@ -1,32 +1,99 @@
 """Browser consent is durable across API requests and Worker leases."""
 
 import asyncio
-import base64
-import hashlib
 import json
 import re
 import secrets
 import time
+from typing import Literal
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+from mcp.client.auth import OAuthFlowError, PKCEParameters
+from mcp.client.auth.oauth2 import OAuthContext
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
     build_protected_resource_metadata_discovery_urls,
+    issuers_match,
+    validate_metadata_issuer,
 )
+from mcp.shared.auth import (
+    OAuthClientInformationFull,
+    OAuthMetadata,
+    OAuthToken,
+    ProtectedResourceMetadata,
+)
+from mcp.shared.auth_utils import (
+    calculate_token_expiry,
+    check_resource_allowed,
+    resource_url_from_server_url,
+)
+from pydantic import AnyUrl, ValidationError
 
 from .crypto import cipher as _cipher
-from .mcp_connections import assert_server_unchanged, endpoint, server_fingerprint, session
+from .mcp_connections import (
+    assert_server_unchanged,
+    endpoint,
+    mcp_http_client,
+    server_fingerprint,
+    session,
+)
 from .store import Problem, Row, Store, one, uid
+
+TokenAuthMethod = Literal["none", "client_secret_post", "client_secret_basic"]
+
+
+class _NoopTokenStorage:
+    async def get_tokens(self) -> OAuthToken | None:
+        return None
+
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        return None
+
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        return None
+
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        return None
+
+
+_NOOP_STORAGE = _NoopTokenStorage()
 
 
 async def metadata(client: httpx.AsyncClient, urls: list[str]) -> Row:
     for url in urls:
-        response = await client.get(endpoint(url))
+        checked = endpoint(url)
+        try:
+            response = await client.get(checked)
+        except Problem:
+            raise
+        except httpx.TimeoutException as exc:
+            raise Problem(504, "mcp_request_timeout") from exc
+        except httpx.HTTPError as exc:
+            raise Problem(502, "mcp_request_failed") from exc
         if response.is_success:
-            body: Row = response.json()
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise Problem(502, "mcp_oauth_discovery_invalid") from exc
+            if not isinstance(body, dict):
+                raise Problem(502, "mcp_oauth_discovery_invalid")
             return body
     raise Problem(422, "mcp_discovery_failed")
+
+
+def _select_token_auth_method(
+    has_secret: bool, supported: list[str] | None
+) -> TokenAuthMethod | None:
+    if not has_secret:
+        return "none"
+    if supported is None:
+        return None
+    if "client_secret_basic" in supported:
+        return "client_secret_basic"
+    if "client_secret_post" in supported:
+        return "client_secret_post"
+    raise Problem(502, "mcp_oauth_discovery_invalid")
 
 
 async def start(store: Store, srv: Row, user: Row, thread: str, question: str | None) -> str:
@@ -70,25 +137,55 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
                     raise Problem(409, "stale_question")
 
         await asyncio.to_thread(_validate_thread_wait)
-    root = srv["url"]
+    root = endpoint(srv["url"])
     origin = urlsplit(root)
-    async with httpx.AsyncClient(timeout=15) as client:
-        resource = await metadata(
+    pinned = str(srv.get("issuer") or "").strip()
+    if pinned:
+        endpoint(pinned)
+
+    async with mcp_http_client(timeout=15.0) as client:
+        raw_resource = await metadata(
             client, build_protected_resource_metadata_discovery_urls(None, root)
         )
-        issuer = endpoint(resource["authorization_servers"][0])
-        discovery = await metadata(
+        try:
+            prm = ProtectedResourceMetadata.model_validate(raw_resource)
+        except ValidationError as exc:
+            raise Problem(502, "mcp_oauth_discovery_invalid") from exc
+        if not check_resource_allowed(
+            requested_resource=resource_url_from_server_url(root),
+            configured_resource=str(prm.resource),
+        ):
+            raise Problem(502, "mcp_oauth_discovery_invalid")
+        raw_servers = raw_resource.get("authorization_servers")
+        raw_issuer = (
+            raw_servers[0].strip()
+            if isinstance(raw_servers, list) and raw_servers and isinstance(raw_servers[0], str)
+            else str(prm.authorization_servers[0])
+        )
+        if pinned and not issuers_match(raw_issuer, pinned):
+            raise Problem(502, "mcp_oauth_discovery_invalid")
+        if origin.hostname == "api.githubcopilot.com" and urlsplit(raw_issuer).hostname != "github.com":
+            raise Problem(502, "mcp_oauth_discovery_invalid")
+        issuer = endpoint(raw_issuer)
+
+        raw_discovery = await metadata(
             client, build_oauth_authorization_server_metadata_discovery_urls(issuer, root)
         )
-    if discovery["issuer"].rstrip("/") != issuer.rstrip("/"):
-        raise Problem(422, "mcp_discovery_failed")
-    if str(resource.get("resource", root)).rstrip("/") != root.rstrip("/"):
-        raise Problem(422, "mcp_discovery_failed")
-    token_url = endpoint(discovery["token_endpoint"])
-    auth_url = endpoint(discovery["authorization_endpoint"])
-    pinned = srv.get("issuer")
-    if pinned and issuer.rstrip("/") != pinned.rstrip("/"):
-        raise Problem(422, "mcp_discovery_failed")
+        try:
+            oauth_meta = OAuthMetadata.model_validate(raw_discovery)
+            validate_metadata_issuer(oauth_meta, issuer)
+        except (ValidationError, OAuthFlowError) as exc:
+            raise Problem(502, "mcp_oauth_discovery_invalid") from exc
+        raw_disc_issuer = raw_discovery.get("issuer")
+        if isinstance(raw_disc_issuer, str) and not issuers_match(raw_disc_issuer.strip(), issuer):
+            raise Problem(502, "mcp_oauth_discovery_invalid")
+
+    raw_tok = raw_discovery.get("token_endpoint")
+    raw_auth = raw_discovery.get("authorization_endpoint")
+    token_url = endpoint(raw_tok.strip() if isinstance(raw_tok, str) else str(oauth_meta.token_endpoint))
+    auth_url = endpoint(
+        raw_auth.strip() if isinstance(raw_auth, str) else str(oauth_meta.authorization_endpoint)
+    )
     trusted_origin = urlsplit(pinned) if pinned else origin
     if origin.hostname == "api.githubcopilot.com":
         trusted_origin = urlsplit("https://github.com")
@@ -96,15 +193,15 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         (urlsplit(token_url).scheme, urlsplit(token_url).netloc)
         != (trusted_origin.scheme, trusted_origin.netloc)
         or urlsplit(token_url).netloc != urlsplit(issuer).netloc
-        or (
-            origin.hostname == "api.githubcopilot.com" and urlsplit(issuer).hostname != "github.com"
-        )
     ):
-        raise Problem(422, "mcp_discovery_failed")
-    state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        raise Problem(502, "mcp_oauth_discovery_invalid")
+
+    token_auth_method = _select_token_auth_method(
+        bool(srv.get("client_secret")), oauth_meta.token_endpoint_auth_methods_supported
     )
+    pkce = PKCEParameters.generate()
+    state = secrets.token_urlsafe(32)
+    consent_secret = json.dumps({"v": pkce.code_verifier, "m": token_auth_method})
 
     def persist() -> None:
         with store.connection(True) as db:
@@ -145,7 +242,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
                     state,
                     srv["id"],
                     user["id"],
-                    _cipher().encrypt(verifier.encode()),
+                    _cipher().encrypt(consent_secret.encode()),
                     token_url,
                     root,
                     thread,
@@ -160,7 +257,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         "client_id": srv["client_id"],
         "redirect_uri": srv["callback"],
         "state": state,
-        "code_challenge": challenge,
+        "code_challenge": pkce.code_challenge,
         "code_challenge_method": "S256",
         "resource": root,
     }
@@ -169,22 +266,115 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
     return auth_url + "?" + urlencode(params)
 
 
-async def exchange(srv: Row, url: str, data: dict[str, str]) -> Row:
-    data = data | {"client_id": srv["client_id"]}
-    if srv["client_secret"]:
-        data["client_secret"] = _cipher().decrypt(bytes(srv["client_secret"])).decode()
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(url, data=data, headers={"Accept": "application/json"})
+def _prepare_token_request(
+    srv: Row,
+    base_data: dict[str, str],
+    method: TokenAuthMethod,
+    decrypted_secret: str | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    cb_raw = str(srv.get("callback") or "").strip()
+    redirect_uris = [AnyUrl(cb_raw)] if cb_raw else [AnyUrl("https://localhost/api/mcp/callback")]
+    client_info = OAuthClientInformationFull(
+        client_id=str(srv["client_id"]),
+        client_secret=decrypted_secret if method != "none" else None,
+        token_endpoint_auth_method=method,
+        redirect_uris=redirect_uris,
+    )
+    ctx = OAuthContext(
+        server_url=str(srv["url"]),
+        client_metadata=client_info,
+        storage=_NOOP_STORAGE,
+        redirect_handler=None,
+        callback_handler=None,
+        client_info=client_info,
+    )
+    return ctx.prepare_token_auth(
+        base_data | {"client_id": str(srv["client_id"])},
+        {"Accept": "application/json"},
+    )
+
+
+async def exchange(
+    srv: Row,
+    url: str,
+    data: dict[str, str],
+    *,
+    token_auth_method: str | None = None,
+) -> Row:
+    checked_url = endpoint(url)
+    raw_secret = srv.get("client_secret")
+    decrypted_secret = (
+        _cipher().decrypt(bytes(raw_secret)).decode() if raw_secret else None
+    )
+    requested_method = token_auth_method or srv.get("_token_auth_method")
+    methods_to_try: list[TokenAuthMethod]
+    if not decrypted_secret:
+        methods_to_try = ["none"]
+    elif requested_method == "client_secret_basic":
+        methods_to_try = ["client_secret_basic"]
+    elif requested_method == "client_secret_post":
+        methods_to_try = ["client_secret_post"]
+    else:
+        methods_to_try = ["client_secret_basic", "client_secret_post"]
+
+    response: httpx.Response | None = None
+    used_method: TokenAuthMethod = methods_to_try[0]
+    async with mcp_http_client(timeout=20.0) as client:
+        for idx, candidate_method in enumerate(methods_to_try):
+            used_method = candidate_method
+            req_data, req_headers = _prepare_token_request(
+                srv, data, candidate_method, decrypted_secret
+            )
+            try:
+                response = await client.post(checked_url, data=req_data, headers=req_headers)
+            except Problem:
+                raise
+            except httpx.TimeoutException as exc:
+                raise Problem(504, "mcp_request_timeout") from exc
+            except httpx.HTTPError as exc:
+                raise Problem(502, "mcp_request_failed") from exc
+            if (
+                response.status_code in (400, 401)
+                and idx + 1 < len(methods_to_try)
+            ):
+                continue
+            break
+
+    assert response is not None
     if response.status_code >= 500 or response.status_code == 429:
         raise Problem(502, "mcp_request_failed")
     if not response.is_success:
         raise Problem(409, "mcp_connection_required")
-    grant: Row = response.json()
-    if not grant.get("access_token"):
+    try:
+        raw_grant = response.json()
+    except ValueError as exc:
+        raise Problem(502, "mcp_request_failed") from exc
+    if not isinstance(raw_grant, dict):
+        raise Problem(502, "mcp_request_failed")
+    try:
+        parsed_tok = OAuthToken.model_validate(raw_grant)
+    except ValidationError as exc:
+        raise Problem(409, "mcp_connection_required") from exc
+    if not parsed_tok.access_token:
         raise Problem(409, "mcp_connection_required")
-    if "expires_in" in grant:
-        grant["expires_at"] = time.time() + int(grant["expires_in"])
-    return grant | {"token_url": url}
+    grant: Row = dict(raw_grant)
+    grant["access_token"] = parsed_tok.access_token
+    grant["token_type"] = parsed_tok.token_type
+    expires_at = calculate_token_expiry(parsed_tok.expires_in)
+    if expires_at is not None:
+        grant["expires_at"] = expires_at
+    if used_method != "none":
+        grant["token_auth_method"] = used_method
+    return grant | {"token_url": checked_url}
+
+
+def _unpack_consent_verifier(raw_decrypted: str) -> tuple[str, str | None]:
+    if raw_decrypted.startswith("{"):
+        parsed = json.loads(raw_decrypted)
+        if isinstance(parsed, dict) and isinstance(parsed.get("v"), str):
+            method = parsed.get("m")
+            return parsed["v"], method if isinstance(method, str) else None
+    return raw_decrypted, None
 
 
 async def complete(store: Store, user: Row, state: str, code: str) -> str:
@@ -214,13 +404,18 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
     ):
         raise Problem(409, "mcp_server_changed")
     snapshot = server_fingerprint(srv)
+    raw_verifier = _cipher().decrypt(bytes(attempt["verifier"])).decode()
+    code_verifier, saved_method = _unpack_consent_verifier(raw_verifier)
+    srv_for_exchange = (
+        srv | {"_token_auth_method": saved_method} if saved_method else srv
+    )
     grant = await exchange(
-        srv,
+        srv_for_exchange,
         attempt["token_url"],
         {
             "grant_type": "authorization_code",
             "code": code,
-            "code_verifier": _cipher().decrypt(bytes(attempt["verifier"])).decode(),
+            "code_verifier": code_verifier,
             "redirect_uri": srv["callback"],
             "resource": attempt["resource"],
         },
@@ -298,8 +493,14 @@ async def refresh(
     if not grant.get("refresh_token"):
         raise Problem(409, "mcp_connection_required")
     snapshot = expected if expected is not None else server_fingerprint(srv)
+    saved_method = grant.get("token_auth_method")
+    srv_for_exchange = (
+        srv | {"_token_auth_method": saved_method}
+        if isinstance(saved_method, str) and saved_method
+        else srv
+    )
     updated = await exchange(
-        srv,
+        srv_for_exchange,
         grant["token_url"],
         {
             "grant_type": "refresh_token",

@@ -19,6 +19,8 @@ from pydantic import BaseModel, Field
 from .rollouts import Rollouts
 from .store import Problem, Row
 
+MAX_WHEEL_BYTES = 25 * 1024 * 1024
+
 
 def wheel_identity(filename: str, content: bytes) -> tuple[str, str]:
     try:
@@ -77,6 +79,7 @@ _INSTALL_ERRORS = {
     "worker_install_exit": _INSTALL_STAGE + r"\(exit (?P<status>-?\d+)\)",
     "worker_incompatible_wheel": _INSTALL_STAGE + r"\(incompatible wheel for this Python or platform\)",
     "worker_dependency_unavailable": _INSTALL_STAGE + r"\(a required distribution is unavailable\)",
+    "worker_install_timeout": _INSTALL_STAGE + r"\(timeout\)",
 }
 
 
@@ -158,7 +161,19 @@ def mount_plugin_routes(app: FastAPI, rollouts: Rollouts, auth: Callable[[Reques
 
     @app.post("/api/plugins", dependencies=[Depends(administrator)])
     async def upload(request: Request, filename: str) -> Row:
-        content = await request.body()
+        cl_raw = request.headers.get("content-length")
+        if cl_raw is not None:
+            try:
+                if int(cl_raw.split(",", 1)[0].strip()) > MAX_WHEEL_BYTES:
+                    raise Problem(413, "wheel_too_large")
+            except ValueError:
+                pass
+        buf = bytearray()
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > MAX_WHEEL_BYTES:
+                raise Problem(413, "wheel_too_large")
+            buf.extend(chunk)
+        content = bytes(buf)
 
         def persist() -> Row:
             name, version = wheel_identity(filename, content)

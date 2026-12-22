@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -8,7 +9,7 @@ from demo_tools import Adapter, WeatherObservation
 from fastapi.testclient import TestClient
 
 from agentos.api import create_app
-from agentos.runtime import ModelReply, Worker
+from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
 
 pytestmark = pytest.mark.usefixtures("demo_tools")
@@ -93,14 +94,46 @@ def submit(client, agent, text, key):
     return res.json()
 
 
-class ScriptModel:
-    def __init__(self, actions):
-        self.actions = iter(actions)
-        self.inputs = []
+def _chat_response(
+    message: dict[str, object],
+    *,
+    model: str = "glm-5.4",
+    prompt_tokens: int = 10,
+    completion_tokens: int = 3,
+    call_id: str = "resp-1",
+) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": call_id,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", **message},
+                    "finish_reason": "tool_calls" if message.get("tool_calls") else "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        },
+    )
 
-    async def decide(self, model, instructions, history, tools):
-        self.inputs.append((model, instructions, history, tools))
-        return ModelReply(next(self.actions), model, 10, 3)
+
+def _tool_msg(name: str, arguments: dict[str, object], call_id: str) -> dict[str, object]:
+    return {
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }
+        ],
+    }
 
 
 async def test_interleaving_and_pinned_version(store, client):
@@ -108,15 +141,27 @@ async def test_interleaving_and_pinned_version(store, client):
     reader = make_agent(client)
     a = submit(client, "general", "天气？", "a")
     assert submit(client, "general", "天气？", "a")["thread_id"] == a["thread_id"]
-    model = ScriptModel(
+    replies = iter(
         [
-            {"action": "ask", "text": "Which city?"},
-            {"action": "tool", "name": "github_readme", "arguments": {"repo": "octo/repo"}},
-            {"action": "finish", "text": "Run make."},
-            {"action": "tool", "name": "weather", "arguments": {"city": "Shanghai"}},
-            {"action": "finish", "text": "Sunny at 12:00."},
+            _tool_msg("ask_user", {"text": "Which city?"}, "ask-city-1"),
+            _tool_msg("github_readme", {"repo": "octo/repo"}, "read-octo-1"),
+            {"content": "Run make."},
+            _tool_msg("weather", {"city": "Shanghai"}, "wx-sh-1"),
+            {"content": "Sunny at 12:00."},
         ]
     )
+    seen_models: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen_models.append(payload["model"])
+        return _chat_response(
+            next(replies),
+            model=payload["model"],
+            prompt_tokens=10,
+            completion_tokens=3,
+            call_id=f"turn-{len(seen_models)}",
+        )
 
     async def tool(name, args):
         return (
@@ -125,37 +170,38 @@ async def test_interleaving_and_pinned_version(store, client):
             else {"city": "Shanghai", "time": "12:00", "temperature": 16}
         )
 
-    worker = Worker(store, model, tool)
-    assert await worker.once()
-    assert not await worker.once()
-    b = submit(client, reader["id"], "read octo/repo", "b")
-    assert await worker.once()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        worker = Worker(store, ChatModel(http), tool)
+        assert await worker.once()
+        assert not await worker.once()
+        b = submit(client, reader["id"], "read octo/repo", "b")
+        assert await worker.once()
 
-    def detail(task):
-        return client.get("/api/threads/" + task["thread_id"]).json()
+        def detail(task):
+            return client.get("/api/threads/" + task["thread_id"]).json()
 
-    assert detail(b)["status"] == "completed"
-    ad = detail(a)
-    assert ad["status"] == "waiting" and ad["question_id"]
-    update = client.put(
-        "/api/agents/general",
-        json={"name": "Weather v2", "instructions": "changed", "tools": [], "model": "other"},
-    )
-    assert update.json()["version"] == 2
-    payload = {"text": "上海", "request_id": "reply1", "question_id": ad["question_id"]}
-    url = "/api/threads/" + a["thread_id"] + "/messages"
-    assert client.post(url, json=payload).is_success
-    assert client.post(url, json=payload).is_success
-    assert client.post(url, json={**payload, "request_id": "stale"}).status_code == 409
-    assert await worker.once()
-    assert not await worker.once()
+        assert detail(b)["status"] == "completed"
+        ad = detail(a)
+        assert ad["status"] == "waiting" and ad["question_id"]
+        update = client.put(
+            "/api/agents/general",
+            json={"name": "Weather v2", "instructions": "changed", "tools": [], "model": "other"},
+        )
+        assert update.json()["version"] == 2
+        payload = {"text": "上海", "request_id": "reply1", "question_id": ad["question_id"]}
+        url = "/api/threads/" + a["thread_id"] + "/messages"
+        assert client.post(url, json=payload).is_success
+        assert client.post(url, json=payload).is_success
+        assert client.post(url, json={**payload, "request_id": "stale"}).status_code == 409
+        assert await worker.once()
+        assert not await worker.once()
     result = detail(a)
     assert result["status"] == "completed" and result["version"] == 1
     assert result["usage"]["total"] == 39
     assert len(result["calls"]) == 1 and result["calls"][0]["name"] == "weather"
     assert all("make." not in m["text"] for m in result["messages"])
     assert len(client.get("/api/tasks").json()) == 2
-    assert model.inputs[-1][0] == "other"
+    assert seen_models[-1] == "other"
     assert client.post("/api/logout").is_success
     login(client)
     assert detail(a)["usage"] == result["usage"]
@@ -164,12 +210,15 @@ async def test_interleaving_and_pinned_version(store, client):
 async def test_forbidden_tool(store, client):
     login(client)
     task = submit(client, "general", "write repo", "x")
-    model = ScriptModel([{"action": "tool", "name": "github_write", "arguments": {}}])
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return _chat_response(_tool_msg("github_write", {}, "forbid-1"))
 
     async def forbidden(*args):
         pytest.fail("disallowed tool was called")
 
-    await Worker(store, model, forbidden).once()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        await Worker(store, ChatModel(http), forbidden).once()
     assert client.get("/api/threads/" + task["thread_id"]).json()["status"] == "failed"
 
 
@@ -370,81 +419,61 @@ async def test_weather_reuses_observation_for_the_resolved_place():
 
 
 @pytest.mark.parametrize(
-    ("text", "kind"), [("请告诉我您想查询哪个城市的天气？", "ask"), ("Result.", "finish")]
+    ("ask", "expected_status"), [(True, "waiting"), (False, "completed")]
 )
-async def test_glm_text_action(text, kind):
-    from agentos.runtime import ChatModel
+async def test_glm_text_action(store, client, ask, expected_status):
+    login(client)
+    task = submit(client, "general", "天气", f"glm-{expected_status}")
 
-    async def respond(request):
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": text}}],
-                "model": "glm-5.4",
-                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
-            },
+    def respond(_request: httpx.Request) -> httpx.Response:
+        msg = (
+            _tool_msg("ask_user", {"text": "请告诉我您想查询哪个城市的天气？"}, "ask-1")
+            if ask
+            else {"content": "Result."}
         )
+        return _chat_response(msg, model="glm-5.4", prompt_tokens=8, completion_tokens=2)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        reply = await ChatModel(http).decide(
-            "glm-5.4", "help", [{"role": "user", "text": "天气"}], ["weather"]
-        )
-        assert reply.action == {"action": kind, "text": text}
-        assert reply.input_tokens == 8
+        assert await Worker(store, ChatModel(http), None).once()
+    detail = client.get("/api/threads/" + task["thread_id"]).json()
+    assert detail["status"] == expected_status
+    assert detail["usage"]["models"][0]["input"] == 8
 
 
-async def test_chat_adapter_tool_exchange_and_receipt():
-    import json
+async def test_chat_adapter_tool_exchange_and_receipt(store, client):
+    login(client)
+    reader = make_agent(client)
+    task = submit(client, reader["id"], "Read pallets/flask", "flask-read")
 
-    from agentos.runtime import ChatModel
-
-    async def respond(request):
+    def respond(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
-        functions = [tool["function"]["name"] for tool in payload["tools"]]
-        assert functions == ["github_readme", "ask_user"]
+        functions = {tool["function"]["name"] for tool in payload["tools"]}
+        assert {"github_readme", "ask_user"} <= functions and "weather" not in functions
         if payload["messages"][-1]["role"] == "tool":
             assert payload["messages"][-1]["tool_call_id"] == "read-1"
-            msg = {"content": "Use flask run."}
+            msg: dict[str, object] = {"content": "Use flask run."}
+            cid = "response-2"
         else:
-            msg = {
-                "tool_calls": [
-                    {
-                        "id": "read-1",
-                        "function": {
-                            "name": "github_readme",
-                            "arguments": '{"repo":"pallets/flask"}',
-                        },
-                    }
-                ]
-            }
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": msg}],
-                "id": "response-1",
-                "model": "glm-5.4",
-                "usage": {"prompt_tokens": 12, "completion_tokens": 4},
-            },
-        )
+            msg = _tool_msg("github_readme", {"repo": "pallets/flask"}, "read-1")
+            cid = "response-1"
+        return _chat_response(msg, model="glm-5.4", prompt_tokens=12, completion_tokens=4, call_id=cid)
+
+    async def readme_tool(name, args):
+        assert name == "github_readme" and args == {"repo": "pallets/flask"}
+        return {"text": "Use flask run."}
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        adapter = ChatModel(http)
-        history = [{"role": "user", "text": "Read pallets/flask"}]
-        first = await adapter.decide("glm-5.4", "read only", history, ["github_readme"])
-        assert first.action["name"] == "github_readme"
-        assert first.action["arguments"] == {"repo": "pallets/flask"}
-        history.append(
-            {
-                "role": "tool",
-                "id": first.action["id"],
-                "args": first.action["arguments"],
-                "name": "github_readme",
-                "text": "Use flask run.",
-            }
-        )
-        final = await adapter.decide("glm-5.4", "read only", history, ["github_readme"])
-        assert final.action == {"action": "finish", "text": "Use flask run."}
-        assert (final.call_id, final.input_tokens, final.output_tokens) == ("response-1", 12, 4)
+        assert await Worker(store, ChatModel(http), readme_tool).once()
+    detail = client.get("/api/threads/" + task["thread_id"]).json()
+    assert detail["status"] == "completed"
+    assert detail["messages"][-1]["text"] == "Use flask run."
+    assert detail["calls"][0]["name"] == "github_readme"
+    assert detail["calls"][0]["args"] == {"repo": "pallets/flask"}
+    assert detail["usage"]["model_calls"] == 2
+    assert (
+        detail["usage"]["models"][0]["input"],
+        detail["usage"]["models"][0]["output"],
+    ) == (24, 8)
 
 
 def test_usage_cost(store, client):
@@ -509,18 +538,38 @@ async def test_router_inference_and_mention(store, client):
     first = dispatch("Read the Flask repository", "auto")
     assert first.status_code == 200
     task = first.json()
+    agent_offered_tools: list[set[str]] = []
 
-    class RoutingModel(ScriptModel):
-        async def route(self, model, text, agents):
-            assert reader["id"] in [a["id"] for a in agents]
-            return ModelReply({"agent_id": reader["id"]}, model, 8, 1)
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        blob = json.dumps(body["messages"], ensure_ascii=False)
+        if "Choose the best available agent" in blob:
+            payload = json.loads(body["messages"][-1]["content"])
+            assert reader["id"] in [a["id"] for a in payload["agents"]]
+            assert body.get("tools"), "Expected function_calling structured output tools on route"
+            fn_name = body["tools"][0]["function"]["name"]
+            return _chat_response(
+                _tool_msg(fn_name, {"agent_id": reader["id"]}, "route-sel-1"),
+                prompt_tokens=8,
+                completion_tokens=1,
+                call_id="route-resp-1",
+            )
+        agent_offered_tools.append({t["function"]["name"] for t in body.get("tools", [])})
+        return _chat_response({"content": "done"}, prompt_tokens=10, completion_tokens=3, call_id="ag-resp-1")
 
-    model = RoutingModel([{"action": "finish", "text": "done"}])
-    await Worker(store, model, None).once()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert await Worker(store, ChatModel(http), None).once()
     result = client.get("/api/threads/" + task["thread_id"]).json()
     assert result["agent_id"] == reader["id"]
     assert result["usage"]["model_calls"] == 2
-    assert model.inputs[0][-1] == ["github_readme"]
+    assert "github_readme" in agent_offered_tools[0] and "weather" not in agent_offered_tools[0]
+    with store.connection() as db:
+        r_span = db.execute(
+            "SELECT stage, status, attributes FROM trace_spans WHERE task = %s AND operation = 'chat' AND stage = 'router'",
+            (task["id"],),
+        ).fetchone()
+        assert r_span is not None and r_span["status"] == "ok"
+        assert r_span["attributes"]["agentos.router.selected_id"] == reader["id"]
     assert dispatch("Read the Flask repository", "auto").json()["id"] == task["id"]
     assert dispatch("@" + reader["name"] + " hello", "direct").json()["agent_id"] == reader["id"]
     assert dispatch("@missing hello", "missing").status_code == 422
@@ -777,3 +826,208 @@ def test_rename_dispatch_and_historical_labels(store, client):
     assert after["execution_log"] == before["execution_log"]
     row = next(t for t in client.get("/api/tasks").json() if t["thread_id"] == tid)
     assert (row["agent_name"], row["version"]) == ("Current", 1)
+
+
+async def test_login_sliding_window_rate_limit_and_scrypt_concurrency_bound(pg_dsn, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from agentos import api as api_mod
+    from agentos import store as store_mod
+
+    store = Store(Settings(pg_dsn, username="owner", password="testing-secret"))
+    store.initialize()
+    store.add_member("alice", "alice-secret")
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(api_mod, "LOGIN_CLOCK", lambda: fake_now[0], raising=False)
+
+    scrypt_calls = 0
+    real_pw_hash = store_mod.password_hash
+
+    def counted_pw_hash(password: str, salt: str) -> str:
+        nonlocal scrypt_calls
+        scrypt_calls += 1
+        return real_pw_hash(password, salt)
+
+    monkeypatch.setattr(store_mod, "password_hash", counted_pw_hash)
+    app = create_app(store)
+
+    # 1. Existing and nonexistent accounts produce identical 401 responses until threshold,
+    #    then 429 with Retry-After BEFORE invoking scrypt.
+    with (
+        TestClient(app, headers={"X-Workspace-Request": "1"}, client=("198.51.100.10", 50000)) as c1,
+        TestClient(app, headers={"X-Workspace-Request": "1"}, client=("198.51.100.20", 50000)) as c2,
+        TestClient(app, headers={"X-Workspace-Request": "1"}, client=("127.0.0.1", 50000)) as proxy_c,
+    ):
+        r_exist = c1.post("/api/login", json={"username": "alice", "password": "wrong"})
+        r_ghost = c1.post("/api/login", json={"username": "nonexistent", "password": "wrong"})
+        assert r_exist.status_code == 401 and r_ghost.status_code == 401
+        assert r_exist.json() == r_ghost.json() == {"error": "invalid_login"}
+
+        max_acct = getattr(api_mod, "LOGIN_MAX_ACCOUNT_FAILURES", 5)
+        for _ in range(max_acct - 1):
+            r = c1.post("/api/login", json={"username": "alice", "password": "wrong"})
+            assert r.status_code == 401
+
+        calls_before_limit = scrypt_calls
+        throttled = c1.post("/api/login", json={"username": "alice", "password": "alice-secret"})
+        assert throttled.status_code == 429
+        assert throttled.json() == {"error": "login_rate_limited"}
+        assert int(throttled.headers["Retry-After"]) >= 1
+        # Must NOT run scrypt when rate-limited!
+        assert scrypt_calls == calls_before_limit
+
+        # Spoofed X-Forwarded-For from untrusted client 198.51.100.10 cannot bypass rate limit.
+        spoofed = c1.post(
+            "/api/login",
+            json={"username": "alice", "password": "alice-secret"},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert spoofed.status_code == 429
+
+        # Unthrottled client IP 198.51.100.20 (and trusted loopback proxy forwarding 203.0.113.55) signs in normally!
+        ok_other_ip = c2.post("/api/login", json={"username": "owner", "password": "testing-secret"})
+        assert ok_other_ip.status_code == 200
+        ok_proxied = proxy_c.post(
+            "/api/login",
+            json={"username": "alice", "password": "alice-secret"},
+            headers={"X-Forwarded-For": "203.0.113.55"},
+        )
+        assert ok_proxied.status_code == 200
+
+        # Advancing clock past sliding window allows c1 to sign in and clears (ip, username) failures.
+        window = getattr(api_mod, "LOGIN_WINDOW_SECONDS", 60.0)
+        fake_now[0] += window + 1.0
+        recovered = c1.post("/api/login", json={"username": "alice", "password": "alice-secret"})
+        assert recovered.status_code == 200
+
+    # 2. Concurrent burst exceeding semaphore capacity bounds active scrypt calls and returns 429 Retry-After.
+    monkeypatch.setattr(api_mod, "LOGIN_MAX_CONCURRENT", 2, raising=False)
+    monkeypatch.setattr(api_mod, "LOGIN_SEMAPHORE_TIMEOUT_SECONDS", 0.1, raising=False)
+
+    active_lock = threading.Lock()
+    active_logins = 0
+    peak_logins = 0
+    real_store_login = store.login
+
+    def slow_login(username: str, password: str, locale: str | None):
+        nonlocal active_logins, peak_logins
+        with active_lock:
+            active_logins += 1
+            peak_logins = max(peak_logins, active_logins)
+        try:
+            time.sleep(0.35)
+            return real_store_login(username, password, locale)
+        finally:
+            with active_lock:
+                active_logins -= 1
+
+    monkeypatch.setattr(store, "login", slow_login)
+    burst_app = create_app(store)
+
+    async def one_burst(idx: int) -> httpx.Response:
+        transport = httpx.ASGITransport(app=burst_app, client=(f"198.51.100.{100 + idx}", 50000))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"X-Workspace-Request": "1"},
+        ) as ac:
+            return await ac.post(
+                "/api/login", json={"username": "owner", "password": "testing-secret"}
+            )
+
+    responses = await asyncio.gather(*(one_burst(i) for i in range(10)))
+    assert peak_logins <= 2
+    throttled_burst = [r for r in responses if r.status_code == 429]
+    assert len(throttled_burst) >= 1
+    for r in throttled_burst:
+        assert r.json() == {"error": "login_rate_limited"}
+        assert int(r.headers["Retry-After"]) >= 1
+
+    # Once burst completes, normal sign-in succeeds immediately.
+    monkeypatch.setattr(store, "login", real_store_login)
+    after_res = await one_burst(250)
+    assert after_res.status_code == 200
+
+
+
+async def test_concurrent_wrong_password_burst_cannot_exceed_account_failure_cap(
+    pg_dsn, monkeypatch
+):
+    import asyncio
+    import threading
+    import time
+
+    from agentos import api as api_mod
+    from agentos import store as store_mod
+
+    store = Store(Settings(pg_dsn, username="owner", password="testing-secret"))
+    store.initialize()
+    store.add_member("alice", "alice-secret")
+
+    calls = 0
+    calls_lock = threading.Lock()
+    real_pw_hash = store_mod.password_hash
+
+    def slow_pw_hash(password: str, salt: str) -> str:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.15)
+        return real_pw_hash(password, salt)
+
+    monkeypatch.setattr(store_mod, "password_hash", slow_pw_hash)
+    app = create_app(store)
+    transport = httpx.ASGITransport(app=app, client=("198.51.100.77", 50000))
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", headers={"X-Workspace-Request": "1"}
+    ) as ac:
+
+        async def attempt() -> httpx.Response:
+            return await ac.post("/api/login", json={"username": "alice", "password": "wrong"})
+
+        responses = await asyncio.gather(*(attempt() for _ in range(20)))
+
+    cap = api_mod.LOGIN_MAX_ACCOUNT_FAILURES
+    assert calls <= cap
+    statuses = [r.status_code for r in responses]
+    assert statuses.count(401) == calls
+    assert statuses.count(429) == 20 - calls
+    for r in responses:
+        if r.status_code == 429:
+            assert r.json() == {"error": "login_rate_limited"}
+            assert int(r.headers["Retry-After"]) >= 1
+
+
+def test_login_limiter_buckets_ipv6_clients_by_slash_64():
+    from agentos.store import LoginRateLimiter
+
+    limiter = LoginRateLimiter()
+    window = 60.0
+    for i in range(3):
+        limiter.record_failure(f"2001:db8:1:2::{i + 1}", f"user{i}", now=100.0, window_seconds=window)
+    assert (
+        limiter.check(
+            "2001:db8:1:2:ffff::9",
+            "fresh",
+            now=101.0,
+            window_seconds=window,
+            max_account_failures=5,
+            max_ip_failures=3,
+        )
+        is not None
+    )
+    assert (
+        limiter.check(
+            "2001:db8:1:3::1",
+            "fresh",
+            now=101.0,
+            window_seconds=window,
+            max_account_failures=5,
+            max_ip_failures=3,
+        )
+        is None
+    )

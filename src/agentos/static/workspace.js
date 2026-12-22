@@ -1,11 +1,11 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=54b1f33a533d";
+import { copy } from "./strings.js?v=ab12c7411a0f";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=6d34a4786848";
+import { modelPage, modelSelector, modelPolicy } from "./models.js?v=719887eb6b64";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
-import { skillPage, previewContents, skillChoices } from "./skills.js?v=3c3a79cf0a57";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=89bb35600b67";
+import { skillPage, previewContents, skillChoices } from "./skills.js?v=85de22df98a6";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=6c75021a2228";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -13,7 +13,6 @@ let threadTraces = null;
 const liveTracesByTask = new Map();
 const traceOpenByThread = new Map();
 const showSupersededRuns = new Set();
-const watchdogReplaysByRun = new Map();
 let discovery = {};
 let skillReleases = [];
 
@@ -1916,50 +1915,100 @@ function toolLabel(id) {
 function domSafeId(prefix, raw) {
   return prefix + "-" + String(raw).replace(/[^A-Za-z0-9_-]/g, "_");
 }
-function visibleSystemTools() {
-  return (catalog.system_definitions || []).filter(d => d.show_in_agent_ui === true).map(d => d.id);
+const DEFAULT_CAPABILITY_GROUPS = [
+  { id: "files_read", tools: ["ls", "read_file", "glob", "grep"], source: "Deep Agents & AgentOS", depends_on: [] },
+  { id: "files_write", tools: ["write_file", "edit_file", "delete", "apply_patch", "export_file"], source: "Deep Agents & AgentOS", depends_on: ["files_read"] },
+  { id: "web", tools: ["web_search", "web_fetch"], source: "AgentOS", depends_on: [] },
+  { id: "collaboration", tools: ["task"], source: "Deep Agents & AgentOS", depends_on: [] },
+  { id: "conversation", tools: ["ask_user", "current_time", "search_history", "send_update", "rename_thread", "sleep"], source: "AgentOS", depends_on: [] },
+];
+function capabilityGroupDefs() {
+  return Array.isArray(catalog.capability_groups) && catalog.capability_groups.length
+    ? catalog.capability_groups
+    : DEFAULT_CAPABILITY_GROUPS;
 }
-function systemSelectionChanged(form) {
-  return [...form.querySelectorAll('input[name="system_tools"]')].some(el => el.checked !== el.defaultChecked);
+function capabilityGroupLabel(gid) {
+  return (copy[locale] || copy.en)["capGroup_" + gid] || gid;
 }
-function systemToolCheckbox(name, checked, activeSysSet) {
-  const sdef = catalog.system_definitions?.find((d) => d.id === name);
-  const desc = systemToolDesc(name) || t("missingToolDesc");
-  const source = sdef?.source || t("scopeSystem");
-  const deps = (sdef?.depends_on || []).filter(id => visibleSystemTools().includes(id));
-  const missingDeps = deps.filter((d) => !activeSysSet.has(d));
-  const descId = domSafeId("sys-tool-help", name);
-  let depHtml = "";
-  if (deps.length) {
-    const depNames = deps.map(systemToolLabel).join(", ");
-    const missingNames = missingDeps.map(systemToolLabel).join(", ");
-    depHtml = '<span class="tool-dep-notice' + (missingDeps.length ? ' is-warn' : '') + '" data-tool-deps="' + esc(deps.join(",")) + '">' +
-      esc(missingDeps.length
-        ? t("depDisabledWarn").replace("{deps}", () => missingNames)
-        : t("depRequires").replace("{deps}", () => depNames)) +
-      '</span>';
-  }
-  return '<div class="tool-option-row" data-system-tool-row="' + esc(name) + '">' +
-    '<label class="check" title="' + esc(desc) + '"><input type="checkbox" name="system_tools" value="' + esc(name) + '"' +
-    (checked ? " checked" : "") + ' aria-describedby="' + esc(descId) + '"><span>' + esc(systemToolLabel(name)) + '</span></label>' +
-    '<div class="tool-option-meta" id="' + esc(descId) + '"><span class="tool-source-badge">' + esc(source) + '</span>' +
-    '<span class="tool-option-desc">' + esc(desc) + '</span>' + depHtml + '</div></div>';
+function capabilityGroupDesc(gid) {
+  return (copy[locale] || copy.en)["capDesc_" + gid] || t("missingToolDesc");
 }
-function syncSystemToolDependencyHints(form) {
+function capabilityGroupOps(gdef) {
+  return (copy[locale] || copy.en)["capOps_" + gdef.id] || (gdef.tools || []).join(", ");
+}
+const CORE_SYSTEM_TOOLS = ["write_todos", "tool_search", "context_info", "compact_conversation"];
+function agentCapabilityGroups(agent) {
+  const defs = capabilityGroupDefs();
+  if (!agent) return defs.map((g) => g.id);
+  if (Array.isArray(agent.capability_groups)) return agent.capability_groups;
+  const sysSet = new Set(agent.system_tools ?? []);
+  return defs.filter((g) => (g.tools || []).every((tool) => sysSet.has(tool))).map((g) => g.id);
+}
+function hasLegacySystemGrants(agent) {
+  if (!agent) return false;
+  if (agent.capability_groups_partial?.length) return true;
+  const groups = agentCapabilityGroups(agent);
+  if (groups.includes("files_write") && !groups.includes("files_read")) return true;
+  const sys = Array.isArray(agent.system_tools) ? agent.system_tools : [];
+  if (!groups.length) return sys.length > 0;
+  const sysSet = new Set(sys);
+  return CORE_SYSTEM_TOOLS.some((tool) => !sysSet.has(tool));
+}
+function capabilitySelectionChanged(form) {
+  if (!form) return false;
+  if (form.dataset.partialTouched === "1" && form.querySelector("[data-legacy-system-grants]")) return true;
+  return [...form.querySelectorAll('input[name="capability_groups"]')].some((el) => el.checked !== el.defaultChecked);
+}
+function capabilityGroupCheckbox(gdef, checked, activeGroupSet, partial) {
+  const gid = gdef.id;
+  const desc = capabilityGroupDesc(gid);
+  const source = gdef.source || t("scopeSystem");
+  const ops = capabilityGroupOps(gdef);
+  const descId = domSafeId("cap-group-help", gid);
+  const lockedByWrite = gid === "files_read" && activeGroupSet.has("files_write");
+  const lockHtml = gid === "files_read"
+    ? '<span class="tool-dep-notice" data-files-read-lock' + (lockedByWrite ? "" : " hidden") + ">" + esc(t("filesReadLockedByWrite")) + "</span>"
+    : "";
+  const deps = gdef.depends_on || [];
+  const depHtml = deps.length
+    ? '<span class="tool-dep-notice" data-cap-deps="' + esc(deps.join(",")) + '">' +
+      esc(t("depRequires").replace("{deps}", () => deps.map(capabilityGroupLabel).join(", "))) +
+      "</span>"
+    : "";
+  return '<div class="tool-option-row" data-capability-group-row="' + esc(gid) + '">' +
+    '<label class="check" title="' + esc(desc) + '"><input type="checkbox" name="capability_groups" value="' + esc(gid) + '"' +
+    (partial ? " data-partial" : "") + (checked ? " checked" : "") + (lockedByWrite ? " disabled" : "") + ' aria-describedby="' + esc(descId) + '"><span>' + esc(capabilityGroupLabel(gid)) + "</span></label>" +
+    '<div class="tool-option-meta" id="' + esc(descId) + '"><span class="tool-source-badge">' + esc(source) + "</span>" +
+    '<span class="tool-option-desc">' + esc(desc) + "</span>" +
+    '<span class="tool-option-ops">' + esc(t("capCoversOps").replace("{ops}", () => ops)) + "</span>" +
+    (partial ? '<span class="tool-dep-notice">' + esc(t("partialGrant")) + "</span>" : "") +
+    depHtml + lockHtml + "</div></div>";
+}
+function syncCapabilityGroupState(form) {
   if (!form) return;
-  const checkedSys = new Set(
-    Array.from(form.querySelectorAll('input[name="system_tools"]:checked'), (el) => el.value)
+  for (const box of form.querySelectorAll("input[data-partial]")) {
+    box.indeterminate = !box.checked && !capabilitySelectionChanged(form);
+  }
+  const filesWriteBox = form.querySelector('input[name="capability_groups"][value="files_write"]');
+  const filesReadBox = form.querySelector('input[name="capability_groups"][value="files_read"]');
+  if (filesWriteBox?.checked && filesReadBox) {
+    filesReadBox.indeterminate = false;
+    filesReadBox.checked = true;
+    filesReadBox.disabled = true;
+  } else if (filesReadBox) {
+    filesReadBox.disabled = false;
+  }
+  const lockNotice = form.querySelector("[data-files-read-lock]");
+  if (lockNotice) lockNotice.hidden = !filesWriteBox?.checked;
+  const checkedGroups = new Set(
+    Array.from(form.querySelectorAll('input[name="capability_groups"]:checked'), (el) => el.value)
   );
   const warning = form.querySelector("[data-clear-system]");
-  if (warning) warning.hidden = checkedSys.size > 0 || !systemSelectionChanged(form);
-  for (const noticeEl of form.querySelectorAll("[data-tool-deps]")) {
-    const deps = String(noticeEl.dataset.toolDeps || "").split(",").filter(Boolean);
-    if (!deps.length) continue;
-    const missing = deps.filter((d) => !checkedSys.has(d));
-    noticeEl.classList.toggle("is-warn", missing.length > 0);
-    noticeEl.textContent = missing.length
-      ? t("depDisabledWarn").replace("{deps}", () => missing.map(systemToolLabel).join(", "))
-      : t("depRequires").replace("{deps}", () => deps.map(systemToolLabel).join(", "));
+  if (warning) warning.hidden = checkedGroups.size > 0 || !capabilitySelectionChanged(form);
+  const skillWarn = form.querySelector("[data-skill-files-read-warn]");
+  if (skillWarn) {
+    const anySkillChecked = Boolean(form.querySelector("[data-skill]:checked"));
+    skillWarn.hidden = !anySkillChecked || checkedGroups.has("files_read");
   }
 }
 function toolCheckbox(id, checked) {
@@ -1989,16 +2038,18 @@ function externalToolGroupInfo(id) {
   if (def?.package) return { kind: "plugin", legend: def.package + (def.version ? " " + def.version : "") };
   return { kind: "plugin", legend: "" };
 }
-function toolChoices(selected = [], selectedSystem = null) {
+function toolChoices(selected = [], agent = null) {
   const parts = [];
-  const visible = visibleSystemTools();
-  if (visible.length) {
-    const activeSet = new Set(selectedSystem ?? visible);
-    const sysRows = visible.map((sname) =>
-      systemToolCheckbox(sname, activeSet.has(sname), activeSet)
+  const capDefs = capabilityGroupDefs();
+  if (capDefs.length) {
+    const activeSet = new Set(agentCapabilityGroups(agent));
+    if (activeSet.has("files_write")) activeSet.add("files_read");
+    const capRows = capDefs.map((gdef) =>
+      capabilityGroupCheckbox(gdef, activeSet.has(gdef.id), activeSet, agent?.capability_groups_partial?.includes(gdef.id))
     );
-    parts.push('<fieldset data-tool-group="system"><legend>' + esc(t("systemToolsGroup")) + '</legend>' +
-      sysRows.join("") + '<p role="alert" data-clear-system hidden>' + esc(t("clearSystemWarning")) + '</p></fieldset>');
+    const legacyAttr = hasLegacySystemGrants(agent) ? " data-legacy-system-grants" : "";
+    parts.push('<fieldset data-tool-group="system"' + legacyAttr + '><legend>' + esc(t("systemToolsGroup")) + '</legend>' +
+      capRows.join("") + '<p role="alert" data-clear-system hidden>' + esc(t("clearSystemWarning")) + '</p></fieldset>');
   }
   const mcpGroups = new Map();
   const pluginGroups = new Map();
@@ -2022,19 +2073,22 @@ function toolChoices(selected = [], selectedSystem = null) {
   return parts.join("");
 }
 function readonlyToolGroups(a) {
-  const sysNames = visibleSystemTools();
-  const active = new Set(a.system_tools ?? sysNames);
+  const capDefs = capabilityGroupDefs();
+  const active = new Set(agentCapabilityGroups(a));
   const extIds = Array.isArray(a.tools) ? a.tools : [];
-  if (!sysNames.length && !extIds.length) return "<p>" + esc(t("noTools")) + "</p>";
+  if (!capDefs.length && !extIds.length) return "<p>" + esc(t("noTools")) + "</p>";
   const sections = [];
-  if (sysNames.length) {
-    const items = sysNames.map((sname) => {
-      const desc = systemToolDesc(sname) || t("missingToolDesc");
-      const source = catalog.system_definitions.find(d => d.id === sname)?.source || t("scopeSystem");
-      const state = t(active.has(sname) ? "toolEnabled" : "toolDisabled");
-      return '<li data-system-tool-detail="' + esc(sname) + '"><strong>' + esc(systemToolLabel(sname)) + '</strong> · ' + esc(state) +
+  if (capDefs.length) {
+    const items = capDefs.map((gdef) => {
+      const gid = gdef.id;
+      const desc = capabilityGroupDesc(gid);
+      const source = gdef.source || t("scopeSystem");
+      const ops = capabilityGroupOps(gdef);
+      const state = t(a.capability_groups_partial?.includes(gid) ? "partialGrant" : active.has(gid) ? "toolEnabled" : "toolDisabled");
+      return '<li data-capability-group-detail="' + esc(gid) + '"><strong>' + esc(capabilityGroupLabel(gid)) + '</strong> · ' + esc(state) +
         '<div class="tool-option-meta"><span class="tool-source-badge">' + esc(source) + '</span>' +
-        '<span class="tool-option-desc">' + esc(desc) + '</span></div></li>';
+        '<span class="tool-option-desc">' + esc(desc) + '</span>' +
+        '<span class="tool-option-ops">' + esc(t("capCoversOps").replace("{ops}", () => ops)) + '</span></div></li>';
     }).join("");
     sections.push('<div class="readonly-tool-group"><h3>' + esc(t("systemToolsGroup")) + '</h3><ul class="readonly-tool-list">' + items + '</ul></div>');
   }
@@ -2173,8 +2227,6 @@ function body() {
       readonlyToolGroups(a) +
       "<h2>" + t("skills") + "</h2><p>" +
       esc(skillReleases.filter(r => a.skill_ids?.includes(r.id)).map(r => r.name + " v" + r.version).join(", ") || t("noSkills")) +
-      "</p><h2>" + t("watchdogMode") + "</h2><p>" +
-      esc(t("watchdogMode_" + (a.watchdog_mode || "inherit"))) +
       '</p><a class="btn" id="start-agent" href="#start/' +
       esc(id) +
       '">' +
@@ -2202,7 +2254,7 @@ function body() {
       "</label>" + modelPolicy(a, catalog, t, esc) + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
-      toolChoices(a?.tools || [], a ? a.system_tools : null) +
+      toolChoices(a?.tools || [], a || null) +
       "</fieldset>" + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
       '<button id="save-agent">' +
       icon("check") + t("save") +
@@ -2262,7 +2314,6 @@ function body() {
         showSuperseded: showSupersededRuns,
         linkedRun: linkedRun(),
         linkedDecision: linkedDecision(),
-        replayByRun: watchdogReplaysByRun,
         openSet: traceOpenByThread.get(d.thread_id),
         t,
         esc,
@@ -2528,6 +2579,7 @@ function draw() {
       if (!childEditing && !pendingEditing) suggestions();
     }
   }
+  syncCapabilityGroupState($("#definition"));
 }
 async function readThread(p) {
   if (!p.startsWith("thread/")) return null;
@@ -2914,8 +2966,11 @@ root.addEventListener("change", async (e) => {
     e.target.value = "";
     return;
   }
-  if (e.target.matches('#definition input[name="system_tools"]')) {
-    syncSystemToolDependencyHints(e.target.form);
+  if (e.target.matches('#definition input[name="capability_groups"], #definition [data-skill]')) {
+    if (e.target.matches('input[name="capability_groups"]') && e.target.form?.querySelector("[data-legacy-system-grants]")) {
+      e.target.form.dataset.partialTouched = "1";
+    }
+    syncCapabilityGroupState(e.target.form);
     return;
   }
   if (e.target.id === "plugin-wheel") {
@@ -2930,7 +2985,40 @@ root.addEventListener("change", async (e) => {
   if (!["locale", "settings-locale"].includes(e.target.id)) return;
   const next = e.target.value,
     form = $("#definition"),
-    saved = form ? new FormData(form) : null;
+    savedDef = form
+      ? {
+          policyOpen: Boolean(form.querySelector("details.panel")?.open),
+          partialTouched: form.dataset.partialTouched === "1",
+          fields: new Map(
+            Array.from(form.elements)
+              .filter((el) => el.name && el.type !== "checkbox")
+              .map((el) => [el.name, el.value]),
+          ),
+          capGroups: new Set(
+            Array.from(form.querySelectorAll('input[name="capability_groups"]:checked'), (el) => el.value),
+          ),
+          tools: new Set(
+            Array.from(form.querySelectorAll('input[name="tools"]:checked'), (el) => el.value),
+          ),
+          booleans: new Map(
+            Array.from(
+              form.querySelectorAll(
+                'input[type="checkbox"][name]:not([name="capability_groups"]):not([name="tools"])',
+              ),
+              (el) => [el.name, el.checked],
+            ),
+          ),
+          skills: new Map(
+            Array.from(form.querySelectorAll(".skill-choice"), (row) => [
+              row.dataset.skillName || "",
+              {
+                checked: Boolean(row.querySelector("[data-skill]")?.checked),
+                releaseId: row.querySelector("select")?.value || "",
+              },
+            ]),
+          ),
+        }
+      : null;
   const modelForms = new Map([...root.querySelectorAll("form.model-connection")].map(el => [el.dataset.id, el]));
   try {
     if (user) await api("preferences", "POST", { locale: next });
@@ -2952,13 +3040,32 @@ root.addEventListener("change", async (e) => {
         else field.value = old.value;
       }
     }
-    if (saved) {
-      for (const el of $("#definition").elements) {
-        if (el.type === "checkbox")
-          el.checked = saved.getAll(el.name).includes(el.value);
-        else if (el.name) el.value = saved.get(el.name) || "";
+    const nextDef = $("#definition");
+    if (savedDef && nextDef) {
+      const policyPanel = nextDef.querySelector("details.panel");
+      if (policyPanel) policyPanel.open = savedDef.policyOpen;
+      if (savedDef.partialTouched) nextDef.dataset.partialTouched = "1";
+      for (const el of nextDef.elements) {
+        if (el.type === "checkbox") {
+          if (el.name === "capability_groups") el.checked = savedDef.capGroups.has(el.value);
+          else if (el.name === "tools") el.checked = savedDef.tools.has(el.value);
+          else if (el.name && savedDef.booleans.has(el.name)) el.checked = savedDef.booleans.get(el.name);
+        } else if (el.name && savedDef.fields.has(el.name)) {
+          el.value = savedDef.fields.get(el.name);
+        }
       }
-      syncSystemToolDependencyHints($("#definition"));
+      if (nextDef.elements.reasoning_effort && nextDef.elements.reasoning_enabled) {
+        nextDef.elements.reasoning_effort.disabled = !nextDef.elements.reasoning_enabled.checked;
+      }
+      for (const row of nextDef.querySelectorAll(".skill-choice")) {
+        const prevSkill = savedDef.skills.get(row.dataset.skillName || "");
+        if (!prevSkill) continue;
+        const box = row.querySelector("[data-skill]");
+        const sel = row.querySelector("select");
+        if (box) box.checked = prevSkill.checked;
+        if (sel && prevSkill.releaseId) sel.value = prevSkill.releaseId;
+      }
+      syncCapabilityGroupState(nextDef);
     }
   } catch (err) {
     report(err);
@@ -3176,29 +3283,6 @@ root.addEventListener("click", async (e) => {
     log.open = true;
     log.querySelector("summary").focus({ preventScroll: true });
     log.scrollIntoView();
-    return;
-  }
-  const replayBtn = e.target.closest("[data-watchdog-replay]");
-  if (replayBtn && detail && path() === "thread/" + detail.thread_id) {
-    const runId = replayBtn.dataset.watchdogReplay;
-    replayBtn.disabled = true;
-    notice.hidden = true;
-    try {
-      const replayRes = await api(
-        "threads/" +
-          encodeURIComponent(detail.thread_id) +
-          "/runs/" +
-          encodeURIComponent(runId) +
-          "/watchdog-replay?mode=enforce",
-      );
-      watchdogReplaysByRun.set(runId, replayRes);
-      rememberTraceOpenState(detail.thread_id, "turn-trace-inspector", true);
-      draw();
-    } catch (err) {
-      report(err);
-    } finally {
-      if (replayBtn.isConnected) replayBtn.disabled = false;
-    }
     return;
   }
   const supToggle = e.target.closest("[data-toggle-superseded]");
@@ -3772,7 +3856,11 @@ root.addEventListener("submit", async (e) => {
       v.tools = fd.getAll("tools");
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
+      const selectedCapGroups = Array.from(f.querySelectorAll('input[name="capability_groups"]:checked'), el => el.value);
       const boundAgent = agents.find(a => a.id === id);
+      const legacyGrants = hasLegacySystemGrants(boundAgent);
+      const capChanged = capabilitySelectionChanged(f);
+      if (legacyGrants && capChanged && !window.confirm(t("confirmPartialGrants"))) return;
       const bound = boundAgent?.skill_ids || [];
       v.model = v.model_connection === "legacy" ? boundAgent?.model : "";
       if (!v.model_connection || v.model_connection === "legacy") v.model_connection = null;
@@ -3780,20 +3868,17 @@ root.addEventListener("submit", async (e) => {
       const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
       const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
       const apiCompat = v.api_compatibility || "openai";
-      const wdMode = v.watchdog_mode || boundAgent?.watchdog_mode || "inherit";
       const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
-      const supportsWatchdog = !boundAgent || Object.hasOwn(boundAgent, "watchdog_mode");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
         ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
-        ...(supportsWatchdog || wdMode !== "inherit" ? { watchdog_mode: wdMode } : {}),
-        ...(systemSelectionChanged(f) ? { visible_system_tools: fd.getAll("system_tools") } : {}),
+        ...(!id || capChanged ? { capability_groups: selectedCapGroups } : {}),
         tools: v.tools, skill_ids: v.skill_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=watchdog_mode], [name=system_tools], [name=tools]"))
+      const configChanged = skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -4060,7 +4145,6 @@ function endSession() {
   observabilityState = null;
   threadTraces = null;
   liveTracesByTask.clear();
-  watchdogReplaysByRun.clear();
   traceOpenByThread.clear();
   showSupersededRuns.clear();
   skillReleases = [];

@@ -13,8 +13,7 @@ from agentos.store import Settings, Store
 pytestmark = pytest.mark.usefixtures("demo_tools")
 
 
-@pytest.mark.parametrize("graph", [False, True])
-async def test_model_receives_tool_specific_guidance(pg_dsn, graph):
+async def test_model_receives_tool_specific_guidance(pg_dsn):
     store = Store(Settings(pg_dsn, password="test"))
     store.initialize()
     user = {"ws": "workspace", "id": "owner"}
@@ -31,10 +30,7 @@ async def test_model_receives_tool_specific_guidance(pg_dsn, graph):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
         model = ChatModel(http)
-        if graph:
-            assert await Worker(store, model, None).once()
-        else:
-            await model.decide("local", "Include a closing.", [], ["weather"])
+        assert await Worker(store, model, None).once()
     prompt = payloads[0]["messages"][0]["content"]
     assert "Include a closing." in prompt
     assert "Weather and GitHub tools are read-only" not in prompt

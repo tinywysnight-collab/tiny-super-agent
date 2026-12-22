@@ -321,11 +321,18 @@ async def test_pinned_skill_preserved_while_read_file_disabled_and_restored_when
         json={
             "name": "NoRead Skill Agent",
             "instructions": "Work without file reads.",
-            "system_tools": ["ls", "glob", "grep"],
+            "capability_groups": [],
             "tools": [],
             "skill_ids": [rel["id"]],
         },
     ).raise_for_status().json()
+    # Simulate an existing snapshot that predates the file-reading group.
+    with store.connection(True) as db:
+        db.execute(
+            """UPDATE versions SET system_tools = '["ls","glob","grep"]'::jsonb WHERE agent = %s""",
+            (agent_v1["id"],),
+        )
+    agent_v1 = next(a for a in api.get("/api/agents").json() if a["id"] == agent_v1["id"])
     assert agent_v1["skill_ids"] == [rel["id"]]
     assert "read_file" not in agent_v1["system_tools"]
 
@@ -368,7 +375,7 @@ async def test_pinned_skill_preserved_while_read_file_disabled_and_restored_when
         json={
             "name": "NoRead Skill Agent",
             "instructions": "Work with file reads.",
-            "system_tools": ["ls", "read_file"],
+            "capability_groups": ["files_read"],
         },
     ).raise_for_status().json()
     assert agent_v2["version"] == 2
@@ -397,3 +404,29 @@ async def test_pinned_skill_preserved_while_read_file_disabled_and_restored_when
     msgs_v2 = {m.tool_call_id: m for m in res_v2["messages"] if isinstance(m, ToolMessage)}
     assert "Secret skill body 771" in str(msgs_v2["read-restored"].content)
 
+    # Also verify via capability_groups API: disabling `files_read` preserves `skill_ids`,
+    # and re-enabling `files_read` restores `capability_groups` + `read_file`!
+    cap_disabled = api.put(
+        f"/api/agents/{agent_v1['id']}",
+        json={
+            "name": "NoRead Skill Agent",
+            "instructions": "Disabled via capability_groups.",
+            "capability_groups": ["conversation"],
+            "skill_ids": [rel["id"]],
+        },
+    ).raise_for_status().json()
+    assert cap_disabled["skill_ids"] == [rel["id"]]
+    assert "files_read" not in cap_disabled["capability_groups"]
+    assert "read_file" not in cap_disabled["system_tools"]
+
+    cap_restored = api.put(
+        f"/api/agents/{agent_v1['id']}",
+        json={
+            "name": "NoRead Skill Agent",
+            "instructions": "Restored via capability_groups.",
+            "capability_groups": ["files_read", "conversation"],
+        },
+    ).raise_for_status().json()
+    assert cap_restored["skill_ids"] == [rel["id"]]
+    assert "files_read" in cap_restored["capability_groups"]
+    assert "read_file" in cap_restored["system_tools"]

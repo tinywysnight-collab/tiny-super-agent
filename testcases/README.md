@@ -4,7 +4,9 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| refactor-native-deepagent-runtime | [Native DeepAgents runtime, security hardening, and capability groups](refactor-native-deepagent-runtime.md) | ND-01 through ND-10 cover wheel upload limits and isolated plugin subprocesses, dial-pinned MCP/OAuth SSRF and RFC 8414 validation, login rate limiting, lease-fenced write reservations, native `ChatOpenAI` streaming and per-scope middlewares, unified tool lifecycle and MCP web search, `peer_waits`-aware `stage_plan`, five system capability groups, single-mode active Watchdog, and bilingual localization |
 
 ## Archived changes
 

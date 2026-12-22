@@ -9,7 +9,6 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from legacy_delegation import historical_task
 from PIL import Image
 from pypdf import PdfWriter
 
@@ -299,7 +298,7 @@ async def test_ask_user_attachment_reply_and_input_media_hydration_failover_and_
         json={
             "name": "Minimal Media Reader",
             "instructions": "Ask for files and read them.",
-            "system_tools": ["read_file", "ask_user"],
+            "capability_groups": ["files_read", "conversation"],
             "tools": [],
             "model_connection": prim.json()["id"],
             "fallback_model_connection": fb.json()["id"],
@@ -844,46 +843,18 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
         *,
         case_tag: str,
         main_read: bool,
-        alpha_read: bool,
-        beta_read: bool,
         asking_sub: str,
         also_main_ask: bool,
     ) -> tuple[list[str], list[str]]:
-        alpha = admin_c.post(
-            "/api/agents",
-            json={
-                "name": f"Alpha {case_tag}",
-                "instructions": f"ROLE_ALPHA_{case_tag}",
-                "system_tools": (["read_file", "ask_user"] if alpha_read else ["ask_user"]),
-                "tools": [],
-            },
-        ).json()
-        beta = admin_c.post(
-            "/api/agents",
-            json={
-                "name": f"Beta {case_tag}",
-                "instructions": f"ROLE_BETA_{case_tag}",
-                "system_tools": (["read_file", "ask_user"] if beta_read else ["ask_user"]),
-                "tools": [],
-            },
-        ).json()
         parent = admin_c.post(
             "/api/agents",
             json={
                 "name": f"Parent {case_tag}",
                 "instructions": f"ROLE_PARENT_{case_tag}",
-                "system_tools": (
-                    ["read_file", "task", "ask_user"] if main_read else ["task", "ask_user"]
-                ),
+                "capability_groups": ["collaboration", "conversation"] + (["files_read"] if main_read else []),
                 "tools": [],
             },
         ).json()
-
-        from agentos.deep_graph import specialist_subagent_names
-
-        sub_names = specialist_subagent_names([alpha, beta])
-        alpha_sub = sub_names[alpha["id"]]
-        beta_sub = sub_names[beta["id"]]
 
         sub_resumed_tools: list[str] = []
         main_resumed_tools: list[str] = []
@@ -891,11 +862,10 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
         def model_fn(req: httpx.Request) -> httpx.Response:
             body = json.loads(req.content.decode("utf-8"))
             msgs = body["messages"]
-            sys_txt = " ".join(
-                str(m.get("content") or "") for m in msgs if m.get("role") == "system"
-            )
-            is_alpha = f"ROLE_ALPHA_{case_tag}" in sys_txt
-            is_beta = f"ROLE_BETA_{case_tag}" in sys_txt
+            user_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
+            prompt0 = user_texts[0] if user_texts else ""
+            is_alpha = prompt0.startswith("run alpha")
+            is_beta = prompt0.startswith("run beta")
             if is_alpha or is_beta:
                 who = "alpha" if is_alpha else "beta"
                 if who != asking_sub:
@@ -971,7 +941,7 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
                         "function": {
                             "name": "task",
                             "arguments": json.dumps(
-                                {"subagent_type": alpha_sub, "description": "run alpha"}
+                                {"subagent_type": "general-purpose", "description": "run alpha"}
                             ),
                         },
                     },
@@ -981,7 +951,7 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
                         "function": {
                             "name": "task",
                             "arguments": json.dumps(
-                                {"subagent_type": beta_sub, "description": "run beta"}
+                                {"subagent_type": "general-purpose", "description": "run beta"}
                             ),
                         },
                     },
@@ -1034,7 +1004,6 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
             "/api/tasks",
             json={"text": f"Start {case_tag}", "request_id": f"req-{case_tag}-1", "agent_id": parent["id"]},
         ).json()
-        historical_task(store, t_resp, parent, [alpha, beta])
         tid = t_resp["thread_id"]
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(model_fn)) as h1:
@@ -1087,39 +1056,33 @@ async def test_parallel_delegation_and_main_interrupt_attachment_manifest_permis
         assert d_done["status"] == "completed"
         return sub_resumed_tools, main_resumed_tools
 
-    # Case 1: Only Alpha has read_file; Alpha finishes, Beta asks -> Beta MUST NOT receive manifest/filename!
+    # Case 1: Parent lacks read_file -> inherited general-purpose helper MUST NOT receive attachment manifest/filename!
     sub_1, _ = await _run_case(
         case_tag="c1",
-        main_read=True,
-        alpha_read=True,
-        beta_read=False,
+        main_read=False,
         asking_sub="beta",
         also_main_ask=False,
     )
     assert sub_1 == ["Answer for beta"]
 
-    # Case 2: Only Beta has read_file; Alpha finishes, Beta asks -> Beta MUST receive attachment manifest!
+    # Case 2: Parent grants read_file -> inherited general-purpose helper MUST receive attachment manifest!
     sub_2, _ = await _run_case(
         case_tag="c2",
-        main_read=False,
-        alpha_read=False,
-        beta_read=True,
+        main_read=True,
         asking_sub="beta",
         also_main_ask=False,
     )
     assert len(sub_2) == 1
     assert "[Attached files:" in sub_2[0] and "sub_c2.txt" in sub_2[0]
 
-    # Case 3: Swapped completion order + simultaneous main ask_user (main read_file=False, Alpha read_file=True, Beta read_file=False)
+    # Case 3: Simultaneous main ask_user + subagent ask_user when read_file is enabled vs disabled
     sub_3, main_3 = await _run_case(
         case_tag="c3",
-        main_read=False,
-        alpha_read=True,
-        beta_read=False,
+        main_read=True,
         asking_sub="alpha",
         also_main_ask=True,
     )
-    assert main_3 == ["Answer for main"]
+    assert len(main_3) == 1 and "[Attached files:" in main_3[0]
     assert len(sub_3) == 1
     assert "[Attached files:" in sub_3[0] and "sub_c3.txt" in sub_3[0]
 
@@ -1160,7 +1123,7 @@ async def test_media_hydration_with_live_supplement_and_text_only_error_recovery
         json={
             "name": "Media Supplement Agent",
             "instructions": "Inspect media and time.",
-            "system_tools": ["read_file", "current_time"],
+            "capability_groups": ["files_read", "conversation"],
             "tools": [],
         },
     ).json()

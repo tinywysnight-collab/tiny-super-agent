@@ -3,8 +3,11 @@
 import asyncio
 import inspect
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -13,10 +16,12 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.errors import GraphRecursionError
+from langgraph.graph.message import _messages_delta_reducer
 from langgraph.types import Command, interrupt
-from pydantic import SecretStr
 
 from . import mcp_connections as mcp
 from . import skills, web_fetch, web_search
@@ -29,7 +34,6 @@ from .apply_patch_tool import (
 from .context_tools import (
     build_context_info_tool,
     build_mention_agent_tool,
-    build_read_todos_tool,
     build_rename_thread_tool,
     build_search_history_tool,
     build_send_update_tool,
@@ -41,14 +45,17 @@ from .deep_graph import (
     LAZY_MCP_THRESHOLD,
     BusinessCall,
     ConversationMiddleware,
-    SpecialistDefinition,
     build_graph,
-    specialist_subagent_names,
 )
 from .deep_model import BusinessToolError, MeteredChatModel, RunBudget
-from .general_tools import SYSTEM_TOOL_NAMES, current_time_lookup, effective_scope_system_tools
+from .general_tools import (
+    SYSTEM_TOOL_NAMES,
+    can_mention_peers_for_system_tools,
+    current_time_lookup,
+    effective_scope_system_tools,
+)
 from .mcp_resources import build_mcp_resource_tools
-from .model_connections import DEFAULT_CONTEXT_WINDOW, provider
+from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import (
     TERMINAL_WRITE_ERROR_KEY,
     RecoverableToolError,
@@ -82,6 +89,12 @@ from .thread_files import (
     format_attachment_manifest,
     resolve_task_mount_prefixes,
 )
+from .tool_lifecycle import (
+    ToolProblem,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
+from .worker_plugins import PLUGIN_DEADLINE, PluginQueueTimeout
 
 _FATAL_SHARED_MCP_CODES = {
     "invalid_tool",
@@ -397,63 +410,148 @@ def _extract_tool_messages(obj: Any) -> list[ToolMessage]:
     return found
 
 
-async def _checkpoint_finished_calls(
+def _distinct_subagent_checkpoint_namespaces(store: Store, thread_id: str) -> list[str]:
+    with store.connection() as db:
+        rows = db.execute(
+            """SELECT DISTINCT checkpoint_ns
+               FROM checkpoints
+               WHERE thread_id = %s AND checkpoint_ns <> ''""",
+            (thread_id,),
+        ).fetchall()
+    return [str(r["checkpoint_ns"]) for r in rows if r.get("checkpoint_ns")]
+
+
+def _unwrap_delta_messages(raw: Any) -> Sequence[Any]:
+    if isinstance(raw, _DeltaSnapshot):
+        raw = raw.value
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return raw
+    return ()
+
+
+def _tuple_messages(tup: Any) -> Sequence[Any]:
+    if tup is None:
+        return ()
+    chan_vals = (
+        tup.checkpoint.get("channel_values")
+        if isinstance(getattr(tup, "checkpoint", None), Mapping)
+        else None
+    )
+    if not isinstance(chan_vals, Mapping):
+        return ()
+    return _unwrap_delta_messages(chan_vals.get("messages"))
+
+
+def _pending_tool_messages(pending_writes: Any) -> list[ToolMessage]:
+    found: list[ToolMessage] = []
+    for item in pending_writes or ():
+        if not isinstance(item, (tuple, list)) or len(item) < 3:
+            continue
+        channel, value = item[1], item[2]
+        if channel == "messages" or isinstance(
+            value, (ToolMessage, Command, dict, list, tuple)
+        ):
+            found.extend(_extract_tool_messages(value))
+    return found
+
+
+def _settle_scope_messages(
+    messages: Sequence[Any],
+    extra_tool_messages: Sequence[ToolMessage],
+    settled: set[tuple[str, str]],
+) -> None:
+    local_call_to_turn: dict[str, str] = {}
+    for msg in messages:
+        if isinstance(msg, AIMessage) and msg.id:
+            turn_id = str(msg.id)
+            for call in msg.tool_calls:
+                cid = call.get("id")
+                if cid:
+                    local_call_to_turn[str(cid)] = turn_id
+        elif isinstance(msg, ToolMessage) and msg.tool_call_id:
+            owner = local_call_to_turn.get(str(msg.tool_call_id))
+            if owner:
+                settled.add((owner, str(msg.tool_call_id)))
+    for tm in extra_tool_messages:
+        if tm.tool_call_id:
+            owner = local_call_to_turn.get(str(tm.tool_call_id))
+            if owner:
+                settled.add((owner, str(tm.tool_call_id)))
+
+
+async def _reconstruct_delta_messages(
+    saver: AsyncPostgresSaver,
+    config: RunnableConfig,
+) -> Sequence[Any]:
+    history = await saver.aget_delta_channel_history(config=config, channels=["messages"])
+    entry = history.get("messages")
+    if not entry:
+        return ()
+    channel: DeltaChannel[list[Any]] = DeltaChannel(
+        lambda cur, batch: _messages_delta_reducer(cur, list(batch)),
+        list,
+    )
+    restored = channel.from_checkpoint(entry.get("seed"))
+    restored.replay_writes(entry.get("writes", ()))
+    return _unwrap_delta_messages(restored.get())
+
+
+def _checkpoint_finished_calls(
     prior_state: Any,
     snap: Any,
-    saver: AsyncPostgresSaver,
-    thread_id: str,
+    subagent_snaps: Sequence[Any] = (),
 ) -> set[tuple[str, str]]:
-    call_to_turn: dict[str, str] = {}
-    finished_ids: set[str] = set()
+    """Extract settled `(model_turn_id, call_id)` pairs per isolated scope and turn without `saver.alist()` scans."""
+    settled: set[tuple[str, str]] = set()
 
-    def scan_messages(messages: Any) -> None:
-        for msg in messages or ():
-            if isinstance(msg, AIMessage) and msg.id:
-                for call in msg.tool_calls:
-                    if call.get("id"):
-                        call_to_turn[str(call["id"])] = msg.id
-            elif isinstance(msg, ToolMessage) and msg.tool_call_id:
-                finished_ids.add(msg.tool_call_id)
+    def scan_state_snapshot(st: Any, *, root_snap: Any = None) -> None:
+        if st is None:
+            if root_snap is not None:
+                _settle_scope_messages(
+                    _tuple_messages(root_snap),
+                    _pending_tool_messages(getattr(root_snap, "pending_writes", ())),
+                    settled,
+                )
+            return
+        values = getattr(st, "values", None)
+        scope_messages = (
+            _unwrap_delta_messages(values.get("messages"))
+            if isinstance(values, Mapping)
+            else ()
+        )
+        if not scope_messages and root_snap is not None:
+            scope_messages = _tuple_messages(root_snap)
+        scope_extra: list[ToolMessage] = []
+        for task in getattr(st, "tasks", ()) or ():
+            scope_extra.extend(_extract_tool_messages(getattr(task, "result", None)))
+            child_state = getattr(task, "state", None)
+            if child_state is not None and not isinstance(child_state, Mapping):
+                scan_state_snapshot(child_state)
+        if root_snap is not None:
+            scope_extra.extend(
+                _pending_tool_messages(getattr(root_snap, "pending_writes", ()))
+            )
+        _settle_scope_messages(scope_messages, scope_extra, settled)
 
-    def scan_pending(pending_writes: Any) -> None:
-        for _, channel, value in pending_writes or ():
-            if channel == "messages" or isinstance(
-                value, (ToolMessage, Command, dict, list, tuple)
-            ):
-                for tm in _extract_tool_messages(value):
-                    if tm.tool_call_id:
-                        finished_ids.add(tm.tool_call_id)
+    scan_state_snapshot(prior_state, root_snap=snap)
+    for sub_entry in subagent_snaps:
+        if (
+            isinstance(sub_entry, tuple)
+            and len(sub_entry) == 2
+            and not hasattr(sub_entry, "checkpoint")
+        ):
+            raw_msgs, sub_tup = sub_entry
+            sub_msgs = _unwrap_delta_messages(raw_msgs) or _tuple_messages(sub_tup)
+        else:
+            sub_tup = sub_entry
+            sub_msgs = _tuple_messages(sub_tup)
+        _settle_scope_messages(
+            sub_msgs,
+            _pending_tool_messages(getattr(sub_tup, "pending_writes", ())),
+            settled,
+        )
 
-    values = getattr(prior_state, "values", None)
-    if isinstance(values, dict):
-        scan_messages(values.get("messages", ()))
-    for task in getattr(prior_state, "tasks", ()) or ():
-        for tm in _extract_tool_messages(getattr(task, "result", None)):
-            if tm.tool_call_id:
-                finished_ids.add(tm.tool_call_id)
-    if snap is not None:
-        scan_pending(getattr(snap, "pending_writes", ()))
-
-    seen_ns: set[str] = set()
-    async for tup in saver.alist({"configurable": {"thread_id": thread_id}}):
-        ns = str(tup.config.get("configurable", {}).get("checkpoint_ns", ""))
-        if ns in seen_ns:
-            continue
-        seen_ns.add(ns)
-        chan_vals = tup.checkpoint.get("channel_values") if isinstance(tup.checkpoint, dict) else None
-        if isinstance(chan_vals, dict):
-            scan_messages(chan_vals.get("messages", ()))
-        scan_pending(tup.pending_writes)
-
-    return {(call_to_turn[cid], cid) for cid in finished_ids if cid in call_to_turn}
-
-
-def _owning_ai_id(runtime: ToolRuntime[None, Any]) -> str | None:
-    msgs = runtime.state.get("messages", ()) if isinstance(runtime.state, dict) else ()
-    for msg in reversed(msgs):
-        if isinstance(msg, AIMessage) and msg.id:
-            return str(msg.id)
-    return None
+    return settled
 
 
 def _build_builtin_web_search_tool(store: Store, run: Row) -> BaseTool:
@@ -463,22 +561,12 @@ def _build_builtin_web_search_tool(store: Store, run: Row) -> BaseTool:
         runtime: ToolRuntime[None, Any],
         **kwargs: Any,
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _owning_ai_id(runtime)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        del runtime
+        set_tool_receipt_meta(args=dict(kwargs))
         missing = missing_required_fields(schema, kwargs)
         if missing:
             err = {"error": "missing_required_arguments", "missing": missing}
-            await asyncio.to_thread(
-                store.tool_call, run, "web_search", kwargs, err, "failed", model_id, call_id, framework=True
-            )
-            return ToolMessage(
-                content=json.dumps(err, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="web_search",
-                status="error",
-            )
+            raise ToolProblem("missing_required_arguments", payload=err, receipt=err)
         try:
             result = await web_search.search(kwargs)
         except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
@@ -487,24 +575,18 @@ def _build_builtin_web_search_tool(store: Store, run: Row) -> BaseTool:
                 if isinstance(exc, httpx.HTTPStatusError)
                 else exc.code if isinstance(exc, Problem) else "search_unavailable"
             )
-            err_body = {"error": code}
-            await asyncio.to_thread(
-                store.tool_call, run, "web_search", kwargs, err_body, "failed", model_id, call_id, framework=True
-            )
-            return ToolMessage(
-                content=json.dumps({"error": code, "message": str(exc)}, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="web_search",
-                status="error",
-            )
-        if not await asyncio.to_thread(
-            store.tool_call, run, "web_search", kwargs, result, "completed", model_id, call_id, framework=True
-        ):
-            raise BusinessToolError("superseded")
+            raise ToolProblem(code, str(exc), receipt={"error": code}) from exc
+        set_tool_receipt_meta(result=result)
         return json.dumps(result, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_web_search,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="web_search",
+            framework=True,
+            fn=invoke_web_search,
+        ),
         name="web_search",
         description=str(web_search.DEFINITION["description"]),
         args_schema=schema,
@@ -529,38 +611,27 @@ def _build_current_time_tool(store: Store, run: Row) -> BaseTool:
         runtime: ToolRuntime[None, Any],
         zone: str = "UTC",
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _owning_ai_id(runtime)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
-        raw_args = {"zone": zone}
+        del runtime
+        set_tool_receipt_meta(args={"zone": zone})
         try:
             result = await current_time_lookup(zone)
-        except (ValueError, TypeError):
-            err = {"error": "invalid_timezone", "zone": str(zone)[:128]}
-            await asyncio.to_thread(
-                store.tool_call, run, "current_time", raw_args, err, "failed", model_id, call_id, framework=True
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "invalid_timezone",
-                        "message": f"Invalid IANA time zone: {str(zone)[:128]}",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="current_time",
-                status="error",
-            )
-        if not await asyncio.to_thread(
-            store.tool_call, run, "current_time", raw_args, result, "completed", model_id, call_id, framework=True
-        ):
-            raise BusinessToolError("superseded")
+        except (ValueError, TypeError) as exc:
+            raise ToolProblem(
+                "invalid_timezone",
+                f"Invalid IANA time zone: {str(zone)[:128]}",
+                receipt={"error": "invalid_timezone", "zone": str(zone)[:128]},
+            ) from exc
+        set_tool_receipt_meta(result=result)
         return json.dumps(result, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_current_time,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="current_time",
+            framework=True,
+            fn=invoke_current_time,
+        ),
         name="current_time",
         description="Read the current time in UTC or a named IANA time zone using the local Worker clock without network access.",
         args_schema=schema,
@@ -576,57 +647,33 @@ def _build_web_fetch_tool(store: Store, run: Row, budget: RunBudget) -> BaseTool
         runtime: ToolRuntime[None, Any],
         url: str = "",
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _owning_ai_id(runtime)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        del runtime
+        set_tool_receipt_meta(args={"url": url})
         remaining = budget.deadline - time.monotonic()
         if remaining <= 0:
             raise BusinessToolError("run_deadline")
-        raw_args = {"url": url}
         try:
             page = await web_fetch.fetch_public_page(
                 url,
                 remaining_budget_seconds=remaining,
             )
         except Problem as exc:
-            err_body = {"error": exc.code}
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "web_fetch",
-                raw_args,
-                err_body,
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {"error": exc.code, "message": f"Web fetch rejected ({exc.code})."},
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="web_fetch",
-                status="error",
-            )
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "web_fetch",
-            raw_args,
-            page,
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
+            raise ToolProblem(
+                exc.code,
+                f"Web fetch rejected ({exc.code}).",
+                receipt={"error": exc.code},
+            ) from exc
+        set_tool_receipt_meta(result=page)
         return json.dumps(page, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_web_fetch,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="web_fetch",
+            framework=True,
+            fn=invoke_web_fetch,
+        ),
         name="web_fetch",
         description=str(web_fetch.DEFINITION["description"]),
         args_schema=schema,
@@ -664,187 +711,187 @@ def _compute_scope_virtual_roots(
     return sorted(set(roots))
 
 
-def _build_scope_extra_system_tools(
-    store: Store,
-    run: Row,
-    system_tools: Sequence[str],
-    *,
-    scope_name: str,
-    agent_id: str,
-    agent_name: str,
-    agent_version: int,
-    is_child: bool,
-    model_name: str,
-    connection_name: str | None,
-    model_inherited: bool,
-    context_window: int,
-    input_media: Sequence[str],
-    enabled_external_tools: Sequence[str],
-    plugins: Mapping[str, Row],
-    bound_skills: Sequence[Row],
-    delegates: Sequence[Mapping[str, Any]],
-    budget: RunBudget,
-    coordinator: ScopeFileCoordinator,
-    attachments_root: str,
-    generated_root: str,
-    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]],
-    is_main: bool = False,
-    completed_calls: Collection[tuple[str, str]] = (),
-    raw_version_tools: Sequence[str] = (),
-    delivered_input_seqs: Collection[int] | None = None,
-    shared_backend: SharedThreadBackend | None = None,
-    shared_root: str = "/shared",
-    main_gen_scope: str = "main",
-    mention_agent_enabled: bool = False,
-    peer_agents: Sequence[Mapping[str, Any]] = (),
-    hop_index: int = 0,
-    max_hops: int = 3,
-    staged_handoffs: list[dict[str, Any]] | None = None,
-) -> list[BaseTool]:
-    chosen = set(system_tools)
+@dataclass(frozen=True)
+class ScopeExtraToolsConfig:
+    store: Store
+    run: Row
+    system_tools: Sequence[str]
+    scope_name: str
+    agent_id: str
+    agent_name: str
+    agent_version: int
+    is_child: bool
+    model_name: str
+    connection_name: str | None
+    model_inherited: bool
+    context_window: int
+    input_media: Sequence[str]
+    enabled_external_tools: Sequence[str]
+    plugins: Mapping[str, Row]
+    bound_skills: Sequence[Row]
+    delegates: Sequence[Mapping[str, Any]]
+    budget: RunBudget
+    coordinator: ScopeFileCoordinator
+    attachments_root: str
+    generated_root: str
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]]
+    is_main: bool = False
+    completed_calls: Collection[tuple[str, str]] = ()
+    raw_version_tools: Sequence[str] = ()
+    delivered_input_seqs: Collection[int] | None = None
+    shared_backend: SharedThreadBackend | None = None
+    shared_root: str = "/shared"
+    main_gen_scope: str = "main"
+    mention_agent_enabled: bool = False
+    peer_agents: Sequence[Mapping[str, Any]] = ()
+    hop_index: int = 0
+    max_hops: int = 3
+    staged_handoffs: list[dict[str, Any]] | None = None
+
+
+def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]:
+    chosen = set(cfg.system_tools)
     mcp_tool_count = sum(
         1
-        for tid in enabled_external_tools
-        if tid in plugins
-        and "server" in plugins[tid]
+        for tid in cfg.enabled_external_tools
+        if tid in cfg.plugins
+        and "server" in cfg.plugins[tid]
         and not tid.startswith("builtin:mcp_resources:")
     )
     lazy_mcp_active = ("read_file" in chosen) and (mcp_tool_count >= LAZY_MCP_THRESHOLD)
     v_roots = _compute_scope_virtual_roots(
-        scope_name=scope_name,
+        scope_name=cfg.scope_name,
         allowed_system_tools=chosen,
-        has_skills=bool(bound_skills),
+        has_skills=bool(cfg.bound_skills),
         lazy_mcp_active=lazy_mcp_active,
-        attachments_root=attachments_root,
-        generated_root=generated_root,
-        shared_root=shared_root,
-        main_gen_scope=main_gen_scope,
+        attachments_root=cfg.attachments_root,
+        generated_root=cfg.generated_root,
+        shared_root=cfg.shared_root,
+        main_gen_scope=cfg.main_gen_scope,
     )
     built: list[BaseTool] = []
     if "web_search" in chosen:
-        built.append(_build_builtin_web_search_tool(store, run))
+        built.append(_build_builtin_web_search_tool(cfg.store, cfg.run))
     if "web_fetch" in chosen:
-        built.append(_build_web_fetch_tool(store, run, budget))
+        built.append(_build_web_fetch_tool(cfg.store, cfg.run, cfg.budget))
     if "current_time" in chosen:
-        built.append(_build_current_time_tool(store, run))
+        built.append(_build_current_time_tool(cfg.store, cfg.run))
     if "apply_patch" in chosen:
         built.append(
             build_apply_patch_tool(
-                store=store,
-                run=run,
+                store=cfg.store,
+                run=cfg.run,
                 allowed_system_tools=chosen,
-                coordinator=coordinator,
-                attachments_root=attachments_root,
-                generated_root=generated_root,
-                shared_backend=shared_backend,
-                shared_root=shared_root,
-                get_active_checkpoint_ref=get_active_checkpoint_ref,
+                coordinator=cfg.coordinator,
+                attachments_root=cfg.attachments_root,
+                generated_root=cfg.generated_root,
+                shared_backend=cfg.shared_backend,
+                shared_root=cfg.shared_root,
+                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
             )
         )
     if "tool_search" in chosen:
         built.append(
             build_tool_search_tool(
-                store=store,
-                run=run,
-                scope_name=scope_name,
+                store=cfg.store,
+                run=cfg.run,
+                scope_name=cfg.scope_name,
                 allowed_system_tools=chosen,
-                enabled_external_tools=enabled_external_tools,
-                plugins=plugins,
-                bound_skills=bound_skills,
-                delegates=delegates if not is_child else (),
+                enabled_external_tools=cfg.enabled_external_tools,
+                plugins=cfg.plugins,
+                bound_skills=cfg.bound_skills,
+                delegates=cfg.delegates if not cfg.is_child else (),
                 lazy_mcp_active=lazy_mcp_active,
-                mention_agent_enabled=bool(is_main and mention_agent_enabled),
+                mention_agent_enabled=bool(cfg.is_main and cfg.mention_agent_enabled),
             )
         )
     if "context_info" in chosen:
         built.append(
             build_context_info_tool(
-                store=store,
-                run=run,
-                scope_name=scope_name,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                agent_version=agent_version,
-                is_child=is_child,
-                model_name=model_name,
-                connection_name=connection_name,
-                model_inherited=model_inherited,
-                context_window=context_window,
-                input_media=input_media,
+                store=cfg.store,
+                run=cfg.run,
+                scope_name=cfg.scope_name,
+                agent_id=cfg.agent_id,
+                agent_name=cfg.agent_name,
+                agent_version=cfg.agent_version,
+                is_child=cfg.is_child,
+                model_name=cfg.model_name,
+                connection_name=cfg.connection_name,
+                model_inherited=cfg.model_inherited,
+                context_window=cfg.context_window,
+                input_media=cfg.input_media,
                 virtual_roots=v_roots,
-                delegates=delegates,
+                delegates=cfg.delegates,
                 allowed_system_tools=chosen,
-                budget=budget,
-                peer_agents=peer_agents,
-                hop_index=hop_index,
-                max_hops=max_hops,
+                budget=cfg.budget,
+                peer_agents=cfg.peer_agents,
+                hop_index=cfg.hop_index,
+                max_hops=cfg.max_hops,
             )
         )
-    if "read_todos" in chosen:
-        built.append(build_read_todos_tool(store=store, run=run))
     if "sleep" in chosen:
         built.append(
             build_sleep_tool(
-                store=store,
-                run=run,
-                scope_name=scope_name,
-                budget=budget,
-                get_active_checkpoint_ref=get_active_checkpoint_ref,
-                is_child=is_child,
-                delivered_input_seqs=delivered_input_seqs,
+                store=cfg.store,
+                run=cfg.run,
+                scope_name=cfg.scope_name,
+                budget=cfg.budget,
+                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
+                is_child=cfg.is_child,
+                delivered_input_seqs=cfg.delivered_input_seqs,
             )
         )
-    if is_main:
+    if cfg.is_main:
         if "export_file" in chosen:
             built.append(
                 build_export_file_tool(
-                    store=store,
-                    run=run,
+                    store=cfg.store,
+                    run=cfg.run,
                     allowed_system_tools=chosen,
-                    coordinator=coordinator,
-                    get_active_checkpoint_ref=get_active_checkpoint_ref,
-                    completed_calls=completed_calls,
-                    budget=budget,
-                    attachments_root=attachments_root,
-                    generated_root=generated_root,
-                    shared_backend=shared_backend,
-                    shared_root=shared_root,
-                    main_gen_scope=main_gen_scope,
+                    coordinator=cfg.coordinator,
+                    get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
+                    completed_calls=cfg.completed_calls,
+                    budget=cfg.budget,
+                    attachments_root=cfg.attachments_root,
+                    generated_root=cfg.generated_root,
+                    shared_backend=cfg.shared_backend,
+                    shared_root=cfg.shared_root,
+                    main_gen_scope=cfg.main_gen_scope,
                 )
             )
         if "search_history" in chosen:
             built.append(
                 build_search_history_tool(
-                    store=store, run=run, read_file_enabled="read_file" in chosen
+                    store=cfg.store, run=cfg.run, read_file_enabled="read_file" in chosen
                 )
             )
         if "send_update" in chosen:
             built.append(
                 build_send_update_tool(
-                    store=store,
-                    run=run,
-                    get_active_checkpoint_ref=get_active_checkpoint_ref,
+                    store=cfg.store,
+                    run=cfg.run,
+                    get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
                 )
             )
         if "rename_thread" in chosen:
-            built.append(build_rename_thread_tool(store=store, run=run))
-        if (mention_agent_enabled or run.get("peer_calls")) and staged_handoffs is not None:
+            built.append(build_rename_thread_tool(store=cfg.store, run=cfg.run))
+        if (cfg.mention_agent_enabled or cfg.run.get("peer_calls")) and cfg.staged_handoffs is not None:
             built.append(
                 build_mention_agent_tool(
-                    store=store,
-                    run=run,
-                    staged_handoffs=staged_handoffs,
-                    get_active_checkpoint_ref=get_active_checkpoint_ref,
+                    store=cfg.store,
+                    run=cfg.run,
+                    staged_handoffs=cfg.staged_handoffs,
+                    get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
                 )
             )
     built.extend(
         build_mcp_resource_tools(
-            store=store,
-            run=run,
-            scope_name=scope_name,
-            version_tools=raw_version_tools or enabled_external_tools,
-            catalog_map=plugins,
-            budget=budget,
+            store=cfg.store,
+            run=cfg.run,
+            scope_name=cfg.scope_name,
+            version_tools=cfg.raw_version_tools or cfg.enabled_external_tools,
+            catalog_map=cfg.plugins,
+            budget=cfg.budget,
         )
     )
     return built
@@ -933,17 +980,27 @@ async def execute_graph(
             raise BusinessToolError("superseded")
 
     main_system_tools = list(run.get("system_tools", SYSTEM_TOOL_NAMES))
+    task_enabled = "task" in main_system_tools
     main_system_tools_raw = run.get("system_tools_raw", SYSTEM_TOOL_NAMES)
-    candidates = (
-        await asyncio.to_thread(store.delegate_candidates, run)
-        if "task" in main_system_tools
-        else []
-    )
-    all_selected_tools = set(run["tools"]).union(*(c["tools"] for c in candidates))
+    all_selected_tools = set(run["tools"])
     catalog = await asyncio.to_thread(mcp.catalog, store, run["ws"], include_removed=True)
     remote = {entry["id"]: entry for entry in catalog if entry["id"] in all_selected_tools}
     enabled = [name for name in run["tools"] if name not in remote or remote[name]["active"]]
     plugins = chat.plugins | remote
+
+    async def _record_business_receipt(
+        name: str,
+        args: Row,
+        result_obj: object,
+        status: str,
+        model_id: str | None,
+        call_id: str,
+    ) -> None:
+        set_tool_receipt_meta(already_receipted=True)
+        if not await asyncio.to_thread(
+            store.tool_call, run, name, args, result_obj, status, model_id, call_id
+        ):
+            raise BusinessToolError("superseded")
 
     def make_business_call(
         allowed_tools: set[str],
@@ -967,9 +1024,7 @@ async def execute_graph(
             missing = missing_required_fields(definition.get("parameters"), args)
             if missing:
                 err = {"error": "missing_required_arguments", "missing": missing}
-                await asyncio.to_thread(
-                    store.tool_call, run, name, args, err, "failed", model_id, call_id
-                )
+                await _record_business_receipt(name, args, err, "failed", model_id, call_id)
                 raise RecoverableToolError(
                     "missing_required_arguments",
                     "Missing required arguments: " + ", ".join(missing),
@@ -983,10 +1038,7 @@ async def execute_graph(
             if not read_only:
                 call_key, idempotency_key = write_keys(run, name, call_id, model_id, args)
                 args_hash = args_digest(args)
-                cached, cached_result = await asyncio.to_thread(
-                    check_existing_write, store, run, call_key
-                )
-                if not cached and run.get("resumed_from_run"):
+                if run.get("resumed_from_run"):
                     cached, cached_result = await asyncio.to_thread(
                         check_existing_write_across_rerun_chain,
                         store,
@@ -996,20 +1048,17 @@ async def execute_graph(
                         model_id,
                         args,
                     )
+                else:
+                    cached, cached_result = await asyncio.to_thread(
+                        check_existing_write, store, run, call_key
+                    )
                 if cached:
                     if isinstance(cached_result, Mapping) and cached_result.get(
                         TERMINAL_WRITE_ERROR_KEY
                     ):
                         term_err = str(cached_result[TERMINAL_WRITE_ERROR_KEY])
-                        await asyncio.to_thread(
-                            store.tool_call,
-                            run,
-                            name,
-                            args,
-                            {"error": term_err},
-                            "failed",
-                            model_id,
-                            call_id,
+                        await _record_business_receipt(
+                            name, args, {"error": term_err}, "failed", model_id, call_id
                         )
                         raise BusinessToolError(term_err)
                     await asyncio.to_thread(
@@ -1022,11 +1071,10 @@ async def execute_graph(
                         call_id,
                         model_id,
                     )
+                    set_tool_receipt_meta(already_receipted=True)
                     return cached_result
                 if (name, args_hash) in prior_writes or name in prior_unhashed_tools:
-                    await asyncio.to_thread(
-                        store.tool_call,
-                        run,
+                    await _record_business_receipt(
                         name,
                         args,
                         {"error": "write_replay_ambiguous"},
@@ -1043,24 +1091,88 @@ async def execute_graph(
             await asyncio.to_thread(store.trace, run, "tool_request", {"name": name, "id": call_id})
             reserved = False
             cached_hit = False
+            state_lock = threading.Lock()
+            abort_unsent = False
+            dispatched = False
+            reserved_by_worker = False
+            released_unsent = False
+            active_reserve_task: asyncio.Task[tuple[bool, object | None]] | None = None
 
-            async def reserve_before_send() -> tuple[bool, object | None] | None:
-                nonlocal reserved, cached_hit
+            def _mark_dispatched() -> None:
+                nonlocal dispatched
+                with state_lock:
+                    dispatched = True
+
+            async def _cleanup_unsent_reservation() -> None:
+                nonlocal abort_unsent, released_unsent, reserved
+                need_loop_release = False
+                with state_lock:
+                    if dispatched:
+                        return
+                    abort_unsent = True
+                    if reserved_by_worker and not released_unsent:
+                        released_unsent = True
+                        need_loop_release = True
+                if active_reserve_task is not None and not active_reserve_task.done():
+                    with suppress(BaseException):
+                        await asyncio.shield(active_reserve_task)
+                if need_loop_release and call_key is not None:
+                    reserved = False
+                    rel_task = asyncio.create_task(
+                        asyncio.to_thread(release_write, store, run, call_key)
+                    )
+                    with suppress(BaseException):
+                        await asyncio.shield(rel_task)
+
+            async def reserve_before_send(
+                *, mark_dispatched_on_ready: bool = False
+            ) -> tuple[bool, object | None] | None:
+                nonlocal reserved, cached_hit, active_reserve_task, reserved_by_worker, released_unsent
                 if budget.deadline - time.monotonic() <= 0:
                     raise BusinessToolError("run_deadline")
                 if call_key is not None and idempotency_key is not None and not reserved:
-                    is_new, existing_val = await asyncio.to_thread(
-                        reserve_write, store, run, call_key, name, idempotency_key, args_hash
-                    )
+                    ck = call_key
+                    ik = idempotency_key
+
+                    def _reserve_on_worker() -> tuple[bool, object | None]:
+                        nonlocal reserved_by_worker, released_unsent
+                        is_new, existing_val = reserve_write(
+                            store, run, ck, name, ik, args_hash
+                        )
+                        if is_new:
+                            do_worker_release = False
+                            with state_lock:
+                                if abort_unsent and not dispatched and not released_unsent:
+                                    released_unsent = True
+                                    do_worker_release = True
+                                else:
+                                    reserved_by_worker = True
+                            if do_worker_release:
+                                with suppress(BusinessToolError):
+                                    release_write(store, run, ck)
+                                return False, None
+                        return is_new, existing_val
+
+                    res_task = asyncio.create_task(asyncio.to_thread(_reserve_on_worker))
+                    active_reserve_task = res_task
+                    try:
+                        is_new, existing_val = await asyncio.shield(res_task)
+                    except BaseException:
+                        await _cleanup_unsent_reservation()
+                        raise
                     if not is_new:
                         cached_hit = True
                         return True, existing_val
                     reserved = True
                     if budget.deadline - time.monotonic() <= 0:
-                        await asyncio.to_thread(release_write, store, run["task"], call_key)
-                        reserved = False
+                        await _cleanup_unsent_reservation()
                         raise BusinessToolError("run_deadline")
+                if mark_dispatched_on_ready:
+                    _mark_dispatched()
                 return None
+
+            async def reserve_before_mcp_rpc() -> tuple[bool, object | None] | None:
+                return await reserve_before_send(mark_dispatched_on_ready=True)
 
             try:
                 result: object
@@ -1068,7 +1180,9 @@ async def execute_graph(
                     if run.get("declined_mcp_server") == remote[name]["server"] or remote[name][
                         "server"
                     ] in run.get("declined_mcp_servers", ()):
+                        set_tool_receipt_meta(already_receipted=True)
                         return {"status": "declined"}
+
                     async def call_mcp() -> object:
                         params = inspect.signature(mcp.invoke).parameters
                         cur_gen_root = gen_root_fn() if gen_root_fn is not None else "/generated"
@@ -1084,12 +1198,13 @@ async def execute_graph(
                                 remote[name],
                                 args,
                                 idempotency_key=idempotency_key,
-                                before_call=reserve_before_send,
+                                before_call=reserve_before_mcp_rpc,
                                 **extra_kw,
                             )
                         cached_res = await reserve_before_send()
                         if cached_res is not None:
                             return cached_res[1]
+                        _mark_dispatched()
                         return await mcp.invoke(store, scoped_run, remote[name], args)
 
                     try:
@@ -1098,8 +1213,13 @@ async def execute_graph(
                         if exc.code != "mcp_connection_required":
                             raise
                         if reserved and call_key is not None:
-                            await asyncio.to_thread(release_write, store, run["task"], call_key)
+                            await asyncio.to_thread(release_write, store, run, call_key)
                             reserved = False
+                        with state_lock:
+                            abort_unsent = False
+                            dispatched = False
+                            reserved_by_worker = False
+                            released_unsent = False
                         if run.get("mode") == "channel" and not await asyncio.to_thread(
                             store.can_access_task, run["ws"], run["author"], run["task"]
                         ):
@@ -1112,6 +1232,7 @@ async def execute_graph(
                             }
                         )
                         if answer != "Connection authorized":
+                            set_tool_receipt_meta(already_receipted=True)
                             return {"status": "declined"}
                         result = await call_mcp()
                 else:
@@ -1120,19 +1241,17 @@ async def execute_graph(
                     cached_res = await reserve_before_send()
                     if cached_res is not None:
                         return cached_res[1]
-                    result = await tool(name, args)
+                    deadline_token = PLUGIN_DEADLINE.set(budget.deadline)
+                    _mark_dispatched()
+                    try:
+                        result = await tool(name, args)
+                    finally:
+                        PLUGIN_DEADLINE.reset(deadline_token)
                 if cached_hit:
                     if isinstance(result, Mapping) and result.get(TERMINAL_WRITE_ERROR_KEY):
                         term_err_c = str(result[TERMINAL_WRITE_ERROR_KEY])
-                        await asyncio.to_thread(
-                            store.tool_call,
-                            run,
-                            name,
-                            args,
-                            {"error": term_err_c},
-                            "failed",
-                            model_id,
-                            call_id,
+                        await _record_business_receipt(
+                            name, args, {"error": term_err_c}, "failed", model_id, call_id
                         )
                         raise BusinessToolError(term_err_c)
                     await asyncio.to_thread(
@@ -1145,9 +1264,17 @@ async def execute_graph(
                         call_id,
                         model_id,
                     )
+                    set_tool_receipt_meta(already_receipted=True)
                     return result
                 if call_key is not None:
-                    await asyncio.to_thread(complete_write, store, run["task"], call_key, result)
+                    try:
+                        await asyncio.to_thread(complete_write, store, run, call_key, result)
+                    except BusinessToolError as fence_exc:
+                        if fence_exc.code == "superseded":
+                            await _record_business_receipt(
+                                name, args, result, "completed", model_id, call_id
+                            )
+                        raise
             except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
                 code = (
                     f"tool_http_{exc.response.status_code}"
@@ -1159,7 +1286,7 @@ async def execute_graph(
                         await asyncio.to_thread(
                             complete_write,
                             store,
-                            run["task"],
+                            run,
                             call_key,
                             {
                                 TERMINAL_WRITE_ERROR_KEY: "mcp_invalid_image_output",
@@ -1167,9 +1294,7 @@ async def execute_graph(
                             },
                         )
                         reserved = False
-                    await asyncio.to_thread(
-                        store.tool_call,
-                        run,
+                    await _record_business_receipt(
                         name,
                         args,
                         {"error": "mcp_invalid_image_output"},
@@ -1179,19 +1304,13 @@ async def execute_graph(
                     )
                     raise BusinessToolError("mcp_invalid_image_output") from exc
                 if read_only and code not in _FATAL_SHARED_MCP_CODES:
-                    await asyncio.to_thread(
-                        store.tool_call,
-                        run,
-                        name,
-                        args,
-                        {"error": code},
-                        "failed",
-                        model_id,
-                        call_id,
+                    await _record_business_receipt(
+                        name, args, {"error": code}, "failed", model_id, call_id
                     )
                     raise RecoverableToolError(code, str(exc)) from exc
                 definite = (
-                    (
+                    isinstance(exc, PluginQueueTimeout)
+                    or (
                         isinstance(exc, Problem)
                         and exc.definite
                         and exc.code in _DEFINITE_REJECTION_CODES
@@ -1202,10 +1321,20 @@ async def execute_graph(
                     )
                 )
                 if reserved and call_key is not None and not definite:
-                    await asyncio.to_thread(mark_uncertain, store, run["task"], call_key)
-                    await asyncio.to_thread(
-                        store.tool_call,
-                        run,
+                    try:
+                        await asyncio.to_thread(mark_uncertain, store, run, call_key)
+                    except BusinessToolError as fence_exc:
+                        if fence_exc.code == "superseded":
+                            await _record_business_receipt(
+                                name,
+                                args,
+                                {"error": "tool_outcome_unknown"},
+                                "failed",
+                                model_id,
+                                call_id,
+                            )
+                        raise
+                    await _record_business_receipt(
                         name,
                         args,
                         {"error": "tool_outcome_unknown"},
@@ -1215,16 +1344,23 @@ async def execute_graph(
                     )
                     raise BusinessToolError("tool_outcome_unknown") from exc
                 if reserved and call_key is not None:
-                    await asyncio.to_thread(release_write, store, run["task"], call_key)
-                await asyncio.to_thread(
-                    store.tool_call, run, name, args, {"error": code}, "failed", model_id, call_id
+                    try:
+                        await asyncio.to_thread(release_write, store, run, call_key)
+                    except BusinessToolError as fence_exc:
+                        if fence_exc.code == "superseded":
+                            await _record_business_receipt(
+                                name, args, {"error": code}, "failed", model_id, call_id
+                            )
+                        raise
+                await _record_business_receipt(
+                    name, args, {"error": code}, "failed", model_id, call_id
                 )
                 raise BusinessToolError(code) from exc
+            except BaseException:
+                await _cleanup_unsent_reservation()
+                raise
 
-            if not await asyncio.to_thread(
-                store.tool_call, run, name, args, result, "completed", model_id, call_id
-            ):
-                raise BusinessToolError("superseded")
+            await _record_business_receipt(name, args, result, "completed", model_id, call_id)
             return result
 
         return business_call
@@ -1236,53 +1372,36 @@ async def execute_graph(
         await asyncio.to_thread(
             store.update_watchdog_summary, run, telemetry.watchdog.summary()
         )
-    main_ctx_win = int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW)
-    model = MeteredChatModel(
+
+    model = await MeteredChatModel.create_for_scope(
         http=chat.http,
         base_url=chat.base,
-        api_key=SecretStr(chat.key) if chat.key else None,
+        api_key=chat.key,
         model_name=run["model"],
         store=store,
         run=run,
         budget=budget,
         telemetry=telemetry,
-        profile={"max_input_tokens": main_ctx_win},
+        stage="agent",
+        fallback_stage="fallback",
     )
-    grader_model: MeteredChatModel | None = None
+    gp_model: MeteredChatModel | None = (
+        model.for_scope("sub:general-purpose") if task_enabled else None
+    )
+    grader_model: MeteredChatModel | None = (
+        model.for_scope("grader") if run.get("rubric") else None
+    )
     rubric_evaluations: list[Row] = []
-    if run.get("rubric"):
-        grader_model = MeteredChatModel(
-            http=chat.http,
-            base_url=chat.base,
-            api_key=SecretStr(chat.key) if chat.key else None,
-            model_name=run["model"],
-            store=store,
-            run=run,
-            budget=budget,
-            telemetry=telemetry,
-            stage="grader",
-            fallback_stage="fallback",
-            profile={"max_input_tokens": main_ctx_win},
-        )
 
-    def on_rubric_eval(evaluation: RubricEvaluation) -> None:
+    async def async_on_rubric_eval(evaluation: RubricEvaluation) -> None:
         ev = dict(evaluation)
         rubric_evaluations.append(ev)
-        store.trace(run, "rubric_evaluation", ev)
+        await asyncio.to_thread(store.trace, run, "rubric_evaluation", ev)
 
     main_read_ok = "read_file" in main_system_tools
     instructions = execution_instructions(run["instructions"])
     selected_skills = await asyncio.to_thread(skills.bound, store, run)
     skill_mount = SkillBackend(store, run, selected_skills) if selected_skills else None
-    subagent_names = specialist_subagent_names(candidates)
-    if candidates and "task" in main_system_tools:
-        listed = ", ".join(
-            f"{c['name']} (`{subagent_names[str(c['id'])]}`)" for c in candidates
-        )
-        instructions += (
-            f"\nConfigured workspace specialists (delegate via `task` with `subagent_type`, "
-            f"dispatching independent work in parallel when helpful): {listed}."
-        )
 
     main_sys_raw_seq: Sequence[str] | None = (
         None
@@ -1332,7 +1451,9 @@ async def execute_graph(
                 if (is_multi_agent and run.get("agent_id"))
                 else "main"
             )
-            mention_agent_enabled = bool(is_multi_agent and main_system_tools)
+            mention_agent_enabled = is_multi_agent and can_mention_peers_for_system_tools(
+                main_system_tools
+            )
             max_hops = team_max_hops()
             hop_index = int(run.get("hop_index") or 0)
             staged_handoffs: list[dict[str, Any]] = []
@@ -1422,7 +1543,9 @@ async def execute_graph(
                 conversation.poll_live_supplements = poll_live_supplements
 
             main_file_coordinator = ScopeFileCoordinator()
-            gp_file_coordinator = ScopeFileCoordinator()
+            gp_file_coordinator: ScopeFileCoordinator | None = (
+                ScopeFileCoordinator() if task_enabled else None
+            )
             gp_sys_tools = effective_scope_system_tools(main_system_tools, is_child=True)
             subagent_read_ok: dict[str, bool] = {
                 "general-purpose": ("read_file" in gp_sys_tools)
@@ -1436,116 +1559,77 @@ async def execute_graph(
                     "description": "Built-in general-purpose subagent inheriting parent non-main tools.",
                 }
             ]
-            for cand_meta in candidates:
-                c_id_m = str(cand_meta["id"])
-                c_bind_m = cand_meta["model_binding"]
-                c_summary_m = str(cand_meta["instructions"]).strip().splitlines()[0][:240]
-                delegate_descriptors.append(
-                    {
-                        "subagent_type": subagent_names[c_id_m],
-                        "name": str(cand_meta["name"]),
-                        "model": str(c_bind_m["model"]),
-                        "model_inherited": not bool(
-                            cand_meta.get("model") or cand_meta.get("model_connection")
-                        ),
-                        "description": c_summary_m,
-                    }
-                )
 
-            specialists: list[SpecialistDefinition] = []
-            for candidate in candidates:
-                cid = str(candidate["id"])
-                cver = int(candidate["version"])
-                sub_bind = candidate["model_binding"]
-                if sub_bind.get("revision") is not None:
-                    sub_base, sub_key = await asyncio.to_thread(
-                        provider, store, sub_bind["revision"]
-                    )
-                else:
-                    sub_base, sub_key = chat.default_base, chat.default_key
-                sub_run = {
-                    **run,
-                    "agent_id": cid,
-                    "version": cver,
-                    "tools": list(candidate["tools"]),
-                    "model": sub_bind["model"],
-                    "revision": sub_bind.get("revision"),
-                    "context_window": sub_bind.get("context_window"),
-                    "input_media": sub_bind.get("input_media", []),
-                    "connection_id": sub_bind.get("connection_id"),
-                    "connection_name": sub_bind.get("connection_name"),
-                    "api_compatibility": candidate["api_compatibility"],
-                    "reasoning_enabled": candidate["reasoning_enabled"],
-                    "default_reasoning_effort": candidate["reasoning_effort"],
-                    "fallback_model_connection": candidate["fallback_model_connection"],
-                }
-                sub_ctx_win = int(sub_bind.get("context_window") or DEFAULT_CONTEXT_WINDOW)
-                sub_model = MeteredChatModel(
-                    http=chat.http,
-                    base_url=sub_base,
-                    api_key=SecretStr(sub_key) if sub_key else None,
-                    model_name=sub_bind["model"],
+            main_agent_name = str(run.get("agent_name") or run.get("agent_id") or "Agent")
+            main_extra_sys = build_scope_extra_system_tools(
+                ScopeExtraToolsConfig(
                     store=store,
-                    run=sub_run,
+                    run=run,
+                    system_tools=main_system_tools,
+                    scope_name="main",
+                    agent_id=str(run.get("agent_id") or "general"),
+                    agent_name=main_agent_name,
+                    agent_version=int(run.get("version") or 1),
+                    is_child=False,
+                    model_name=str(run["model"]),
+                    connection_name=(
+                        str(run["connection_name"]) if run.get("connection_name") else None
+                    ),
+                    model_inherited=(run.get("revision") is None),
+                    context_window=int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW),
+                    input_media=list(run.get("input_media") or ()),
+                    enabled_external_tools=enabled,
+                    plugins=plugins,
+                    bound_skills=selected_skills,
+                    delegates=delegate_descriptors if task_enabled else (),
                     budget=budget,
-                    telemetry=telemetry,
-                    stage=f"sub:{cid}",
-                    fallback_stage=f"sub_fallback:{cid}",
-                    profile={"max_input_tokens": sub_ctx_win},
+                    coordinator=main_file_coordinator,
+                    attachments_root=attachments_root,
+                    generated_root=generated_root,
+                    get_active_checkpoint_ref=get_active_checkpoint_ref,
+                    is_main=True,
+                    completed_calls=prior_completed_calls,
+                    raw_version_tools=list(run["tools"]),
+                    delivered_input_seqs=live_delivered_seqs,
+                    shared_backend=shared_backend,
+                    shared_root=shared_root,
+                    main_gen_scope=main_gen_scope,
+                    mention_agent_enabled=mention_agent_enabled,
+                    peer_agents=active_roster,
+                    hop_index=hop_index,
+                    max_hops=max_hops,
+                    staged_handoffs=staged_handoffs,
                 )
-                sub_skills = await asyncio.to_thread(skills.bound, store, sub_run)
-                sub_skill_mount = (
-                    SkillBackend(store, sub_run, sub_skills) if sub_skills else None
-                )
-                sub_enabled = [
-                    name
-                    for name in candidate["tools"]
-                    if name not in remote or remote[name]["active"]
-                ]
-                sub_sys_tools = tuple(
-                    str(x) for x in candidate.get("system_tools", SYSTEM_TOOL_NAMES)
-                )
-                eff_sub_sys = effective_scope_system_tools(list(sub_sys_tools), is_child=True)
-                subagent_read_ok[subagent_names[cid]] = "read_file" in eff_sub_sys
-                raw_sub_sys = candidate.get("system_tools_raw", SYSTEM_TOOL_NAMES)
-                sub_sys_raw_tuple = (
-                    None if raw_sub_sys is None else tuple(str(x) for x in raw_sub_sys)
-                )
-                sub_coord = ScopeFileCoordinator()
-                sub_extra_sys = tuple(
-                    _build_scope_extra_system_tools(
-                        store,
-                        sub_run,
-                        eff_sub_sys,
-                        scope_name=f"sub-{cid}",
-                        agent_id=cid,
-                        agent_name=str(candidate["name"]),
-                        agent_version=cver,
+            )
+            gp_extra_sys: list[BaseTool] | None = (
+                build_scope_extra_system_tools(
+                    ScopeExtraToolsConfig(
+                        store=store,
+                        run=run,
+                        system_tools=gp_sys_tools,
+                        scope_name="main",
+                        agent_id="general-purpose",
+                        agent_name="general-purpose",
+                        agent_version=int(run.get("version") or 1),
                         is_child=True,
-                        model_name=str(sub_bind["model"]),
+                        model_name=str(run["model"]),
                         connection_name=(
-                            str(sub_bind["connection_name"])
-                            if sub_bind.get("connection_name")
-                            else None
+                            str(run["connection_name"]) if run.get("connection_name") else None
                         ),
-                        model_inherited=not bool(
-                            candidate.get("model") or candidate.get("model_connection")
-                        ),
-                        context_window=int(
-                            sub_bind.get("context_window") or DEFAULT_CONTEXT_WINDOW
-                        ),
-                        input_media=list(sub_bind.get("input_media") or ()),
-                        enabled_external_tools=sub_enabled,
+                        model_inherited=True,
+                        context_window=int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW),
+                        input_media=list(run.get("input_media") or ()),
+                        enabled_external_tools=enabled,
                         plugins=plugins,
-                        bound_skills=sub_skills,
+                        bound_skills=selected_skills,
                         delegates=(),
                         budget=budget,
-                        coordinator=sub_coord,
+                        coordinator=gp_file_coordinator or main_file_coordinator,
                         attachments_root=attachments_root,
                         generated_root=generated_root,
                         get_active_checkpoint_ref=get_active_checkpoint_ref,
                         is_main=False,
-                        raw_version_tools=list(candidate["tools"]),
+                        raw_version_tools=list(run["tools"]),
                         delivered_input_seqs=live_delivered_seqs,
                         shared_backend=shared_backend,
                         shared_root=shared_root,
@@ -1556,109 +1640,8 @@ async def execute_graph(
                         max_hops=max_hops,
                     )
                 )
-                summary = str(candidate["instructions"]).strip().splitlines()[0][:240]
-                specialists.append(
-                    SpecialistDefinition(
-                        agent_id=cid,
-                        subagent_name=subagent_names[cid],
-                        display_name=str(candidate["name"]),
-                        description=(
-                            f"{candidate['name']}: {summary}"
-                            if summary
-                            else str(candidate["name"])
-                        ),
-                        instructions=execution_instructions(str(candidate["instructions"])),
-                        model=sub_model,
-                        enabled=sub_enabled,
-                        call=make_business_call(
-                            set(sub_enabled),
-                            scope_name=f"sub-{cid}",
-                            gen_root_fn=lambda: generated_root,
-                        ),
-                        skill_mount=sub_skill_mount,
-                        watchdog_mode=str(candidate.get("watchdog_mode") or "inherit"),
-                        system_tools=sub_sys_tools,
-                        system_tools_raw=sub_sys_raw_tuple,
-                        extra_base_tools=sub_extra_sys,
-                        file_coordinator=sub_coord,
-                        compact_context=(store, sub_run),
-                    )
-                )
-
-            main_agent_name = str(run.get("agent_name") or run.get("agent_id") or "Agent")
-            main_extra_sys = _build_scope_extra_system_tools(
-                store,
-                run,
-                main_system_tools,
-                scope_name="main",
-                agent_id=str(run.get("agent_id") or "general"),
-                agent_name=main_agent_name,
-                agent_version=int(run.get("version") or 1),
-                is_child=False,
-                model_name=str(run["model"]),
-                connection_name=(
-                    str(run["connection_name"]) if run.get("connection_name") else None
-                ),
-                model_inherited=(run.get("revision") is None),
-                context_window=int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW),
-                input_media=list(run.get("input_media") or ()),
-                enabled_external_tools=enabled,
-                plugins=plugins,
-                bound_skills=selected_skills,
-                delegates=delegate_descriptors if "task" in main_system_tools else (),
-                budget=budget,
-                coordinator=main_file_coordinator,
-                attachments_root=attachments_root,
-                generated_root=generated_root,
-                get_active_checkpoint_ref=get_active_checkpoint_ref,
-                is_main=True,
-                completed_calls=prior_completed_calls,
-                raw_version_tools=list(run["tools"]),
-                delivered_input_seqs=live_delivered_seqs,
-                shared_backend=shared_backend,
-                shared_root=shared_root,
-                main_gen_scope=main_gen_scope,
-                mention_agent_enabled=mention_agent_enabled,
-                peer_agents=active_roster,
-                hop_index=hop_index,
-                max_hops=max_hops,
-                staged_handoffs=staged_handoffs,
-            )
-            gp_extra_sys = _build_scope_extra_system_tools(
-                store,
-                run,
-                gp_sys_tools,
-                scope_name="main",
-                agent_id="general-purpose",
-                agent_name="general-purpose",
-                agent_version=int(run.get("version") or 1),
-                is_child=True,
-                model_name=str(run["model"]),
-                connection_name=(
-                    str(run["connection_name"]) if run.get("connection_name") else None
-                ),
-                model_inherited=True,
-                context_window=int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW),
-                input_media=list(run.get("input_media") or ()),
-                enabled_external_tools=enabled,
-                plugins=plugins,
-                bound_skills=selected_skills,
-                delegates=(),
-                budget=budget,
-                coordinator=gp_file_coordinator,
-                attachments_root=attachments_root,
-                generated_root=generated_root,
-                get_active_checkpoint_ref=get_active_checkpoint_ref,
-                is_main=False,
-                raw_version_tools=list(run["tools"]),
-                delivered_input_seqs=live_delivered_seqs,
-                shared_backend=shared_backend,
-                shared_root=shared_root,
-                main_gen_scope=main_gen_scope,
-                mention_agent_enabled=False,
-                peer_agents=active_roster,
-                hop_index=hop_index,
-                max_hops=max_hops,
+                if task_enabled
+                else None
             )
             extra_routes = {
                 f"{attachments_root}/": ThreadAttachmentsBackend(
@@ -1684,12 +1667,15 @@ async def execute_graph(
                 saved_result=saved_result,
                 skill_mount=skill_mount,
                 extra_routes=extra_routes,
-                specialists=specialists,
                 budget=budget,
                 conversation=conversation,
                 grader_model=grader_model,
-                tool_receipts_loader=lambda: store.task_business_receipts(run["task"]),
-                on_rubric_evaluation=on_rubric_eval if grader_model is not None else None,
+                async_tool_receipts_loader=lambda: asyncio.to_thread(
+                    store.task_business_receipts, run["task"]
+                ),
+                async_on_rubric_evaluation=(
+                    async_on_rubric_eval if grader_model is not None else None
+                ),
                 completed_calls=prior_completed_calls,
                 telemetry=telemetry,
                 is_rerun=is_checkpoint_resume,
@@ -1697,6 +1683,7 @@ async def execute_graph(
                 system_tools_raw=main_sys_raw_seq,
                 extra_system_tools=main_extra_sys,
                 replay_only=frozenset() if mention_agent_enabled else frozenset({"mention_agent"}),
+                gp_model=gp_model,
                 gp_extra_system_tools=gp_extra_sys,
                 attachments_root=attachments_root,
                 generated_root=generated_root,
@@ -1708,7 +1695,7 @@ async def execute_graph(
                 compact_context=(store, run),
                 get_active_checkpoint_ref=get_active_checkpoint_ref,
             )
-            prior_state = await graph.aget_state(config)
+            prior_state = await graph.aget_state(config, subgraphs=is_checkpoint_resume)
             last_prior_ai_id: str | None = None
             for p_msg in prior_state.values.get("messages", ()):
                 if isinstance(p_msg, AIMessage) and p_msg.id:
@@ -1721,10 +1708,23 @@ async def execute_graph(
                     getattr(prior_snap, "pending_writes", None),
                     owning_turn_id=last_prior_ai_id,
                 )
-            prior_completed_calls.update(
-                await _checkpoint_finished_calls(
-                    prior_state, prior_snap, saver, branch_tid
+            subagent_snaps: list[Any] = []
+            if is_checkpoint_resume:
+                sub_namespaces = await asyncio.to_thread(
+                    _distinct_subagent_checkpoint_namespaces, store, branch_tid
                 )
+                for sub_ns in sub_namespaces:
+                    sub_cfg: RunnableConfig = {
+                        "configurable": {"thread_id": branch_tid, "checkpoint_ns": sub_ns}
+                    }
+                    sub_snap = await saver.aget_tuple(sub_cfg)
+                    if sub_snap is not None:
+                        sub_msgs = _tuple_messages(sub_snap)
+                        if not sub_msgs:
+                            sub_msgs = await _reconstruct_delta_messages(saver, sub_snap.config)
+                        subagent_snaps.append((sub_msgs, sub_snap))
+            prior_completed_calls.update(
+                _checkpoint_finished_calls(prior_state, prior_snap, subagent_snaps)
             )
             interrupt_read_map = _resolve_interrupt_read_file_map(
                 prior_state,
@@ -1800,7 +1800,6 @@ async def execute_graph(
             ):
                 from langgraph.checkpoint.base import empty_checkpoint
 
-                # Materialize completed parallel siblings but schedule no graph nodes.
                 snapshot = await graph.aget_state(config)
                 clean = empty_checkpoint()
                 values = dict(snapshot.values)
@@ -1866,7 +1865,6 @@ async def execute_graph(
             for item in pending:
                 val = item.value
                 if isinstance(val, dict) and val.get("kind") == "peer_wait":
-                    # Preserve model order even if parallel sibling receipts finish out of order.
                     order = next(
                         (
                             [str(c["id"]) for c in msg.tool_calls]

@@ -401,19 +401,38 @@ async def test_offline_current_time_and_independent_fetch_search_selection(
         with pytest.raises((ValueError, TypeError)):
             await current_time_lookup(bad_zone, now_override=fixed)
 
-    # Verify independent selection of web_fetch vs web_search in Worker
+    # Verify new saves reject arbitrary granular system_tools subsets while pre-upgrade snapshots run unmodified
     store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
+    with pytest.raises(Problem) as exc_info:
+        store.save_agent(
+            owner,
+            {
+                "name": "Fetch Only Rejected",
+                "instructions": "Fetch pages.",
+                "system_tools": ["web_fetch", "current_time"],
+                "tools": [],
+            },
+        )
+    assert exc_info.value.status == 422 and str(exc_info.value) == "invalid_tool"
+
     fetch_only = store.save_agent(
         owner,
         {
             "name": "Fetch Only",
             "instructions": "Fetch pages.",
-            "system_tools": ["web_fetch", "current_time"],
+            "capability_groups": ["web", "conversation"],
             "tools": [],
         },
     )
+    with store.connection(True) as db:
+        db.execute(
+            """UPDATE versions
+               SET system_tools = '["web_fetch", "current_time"]'::jsonb
+               WHERE agent = %s AND version = %s""",
+            (fetch_only["id"], fetch_only["version"]),
+        )
 
     def _assert_parallel_fetch_and_time_receipts(calls: list[dict[str, Any]]) -> None:
         expected = Counter(

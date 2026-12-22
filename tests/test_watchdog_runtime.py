@@ -9,8 +9,8 @@ from typing import Any
 
 import httpx
 import pytest
+from fake_clock import FakeMonotonicClock
 from fastapi.testclient import TestClient
-from legacy_delegation import historical_task
 from pg_harness import temporary_test_schema
 from test_deep_worker import instruction, reply
 
@@ -18,7 +18,7 @@ from agentos.api import create_app
 from agentos.observability_api import OPENMETRICS_CONTENT_TYPE, render_metrics_exposition
 from agentos.runtime import ChatModel, Worker
 from agentos.store import Settings, Store
-from agentos.watchdog import FakeMonotonicClock, InFlightSlowCallMonitor, RunWatchdogCollector
+from agentos.watchdog import InFlightSlowCallMonitor, RunWatchdogCollector
 
 
 @pytest.mark.asyncio
@@ -122,31 +122,12 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                     .json()
                 )
 
-            # Two distinct specialists sharing the same display name "QA Specialist"
-            spec_a = store.save_agent(
-                owner,
-                {
-                    "name": "QA Specialist",
-                    "instructions": "Inspect module A.",
-                    "tools": ["web_search"],
-                    "model_connection": primary_conn["id"],
-                },
-            )
-            spec_b = store.save_agent(
-                owner,
-                {
-                    "name": "QA Specialist",
-                    "instructions": "Inspect module B.",
-                    "tools": ["web_search"],
-                    "model_connection": primary_conn["id"],
-                },
-            )
             reviewer = store.save_agent(
                 owner,
                 {
                     "name": "PR Reviewer",
                     "instructions": "Review PR thoroughly.",
-                    "tools": ["web_search"],
+                    "tools": [],
                     "model_connection": primary_conn["id"],
                     "fallback_model_connection": fallback_conn["id"],
                 },
@@ -159,7 +140,6 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                 call_counter += 1
                 body = json.loads(request.content.decode("utf-8"))
                 msgs = body["messages"]
-                sys_text = str(msgs[0].get("content") or "")
                 user_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
                 prompt0 = user_texts[0] if user_texts else ""
 
@@ -175,10 +155,10 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                     ))
 
                 # Subagent calls -> complete in 1 tool call + 1 answer
-                if "Inspect module" in sys_text:
+                if prompt0.startswith("Inspect module "):
                     has_tool = any(m.get("role") == "tool" for m in msgs)
                     if not has_tool:
-                        city = "Shanghai" if "module A" in sys_text else "Singapore"
+                        city = "Shanghai" if "module A" in prompt0 else "Singapore"
                         return httpx.Response(
                             200,
                             json={
@@ -195,15 +175,7 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                                                     "id": f"sub_tc_{call_counter}",
                                                     "type": "function",
                                                     "function": {
-                                                        "name": "agentos_wheel_"
-                                                        + __import__("hashlib")
-                                                        .sha256(b"web_search")
-                                                        .hexdigest()[:48]
-                                                        if any(
-                                                            t["function"]["name"].startswith("agentos_wheel_")
-                                                            for t in (body.get("tools") or [])
-                                                        )
-                                                        else "web_search",
+                                                        "name": "web_search",
                                                         "arguments": json.dumps({"query": city}),
                                                     },
                                                 }
@@ -243,17 +215,12 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                             json={"error": {"code": "insufficient_quota", "message": "quota exhausted"}},
                         )
                     if turn_idx == 1:
-                        # Parallel batch of two distinct specialist calls + two weather calls
                         t_specs = [
                             (t["function"]["name"])
                             for t in (body.get("tools") or [])
                             if t["function"]["name"] == "task"
                         ]
                         assert t_specs
-                        # Extract specialist subagent names from system prompt
-                        import re as _re
-
-                        found_subs = _re.findall(r"`(qa-specialist[^`]*)`", sys_text)
                         return httpx.Response(
                             200,
                             json={
@@ -273,8 +240,8 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                                                         "name": "task",
                                                         "arguments": json.dumps(
                                                             {
-                                                                "subagent_type": found_subs[0],
-                                                                "description": "Check A",
+                                                                "subagent_type": "general-purpose",
+                                                                "description": "Inspect module A",
                                                             }
                                                         ),
                                                     },
@@ -286,8 +253,8 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                                                         "name": "task",
                                                         "arguments": json.dumps(
                                                             {
-                                                                "subagent_type": found_subs[1],
-                                                                "description": "Check B",
+                                                                "subagent_type": "general-purpose",
+                                                                "description": "Inspect module B",
                                                             }
                                                         ),
                                                     },
@@ -383,7 +350,6 @@ async def test_graph_parallel_order_retries_fallback_grading_and_long_productive
                     "req-wd02",
                     agent=reviewer["id"],
                 )
-                historical_task(store, task, reviewer, [spec_a, spec_b])
                 assert await worker.once()
                 detail = store.thread(owner, task["thread_id"])
                 assert detail["status"] == "completed"
@@ -686,8 +652,8 @@ def test_fenced_watchdog_summary_24h_metrics_pruning_and_redaction(
             from agentos.observability_api import build_observability_snapshot
 
             snap = build_observability_snapshot(store, owner, now=now)
-            assert snap["workers"]["watchdog_modes"] == {"observe": 1, "nudge": 0, "enforce": 1}
-            assert snap["workers"]["mixed_modes"] is True
+            assert snap["workers"]["watchdog_modes"] == {"observe": 1, "enforce": 1}
+            assert "mixed_modes" not in snap["workers"]
             # waiting_tasks = 2 (t3 + t_ask), watchdog_waiting_tasks = 1 (t3 only!)
             assert snap["queue"]["waiting_tasks"] == 2
             assert snap["queue"]["watchdog_waiting_tasks"] == 1
@@ -701,7 +667,7 @@ def test_fenced_watchdog_summary_24h_metrics_pruning_and_redaction(
 
             prom_text = render_metrics_exposition(store, openmetrics=False, now=now)
             assert 'agentos_watchdog_workers{mode="observe"} 1' in prom_text
-            assert 'agentos_watchdog_workers{mode="nudge"} 0' in prom_text
+            assert 'agentos_watchdog_workers{mode="nudge"}' not in prom_text
             assert 'agentos_watchdog_workers{mode="enforce"} 1' in prom_text
             assert "agentos_watchdog_waiting_tasks 1" in prom_text
             assert 'agentos_watchdog_runs_24h{disposition="paused"} 2' in prom_text

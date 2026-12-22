@@ -18,10 +18,13 @@ from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
 from .sqlite_import import import_sqlite_workspace
 from .store import Settings, Store
 from .watchdog import parse_worker_watchdog_mode
-from .worker_plugins import WorkerPlugins, WorkerService
+from .worker_plugins import WorkerPlugins, WorkerService, protect_worker_environment
 
 
 async def work(store: Store) -> None:
+    from langchain.agents.middleware import TracePolicy, configure_trace_policy, omit_payload
+
+    configure_trace_policy(TracePolicy(process_inputs=omit_payload))
     worker_watchdog_mode = parse_worker_watchdog_mode()
     draining = asyncio.Event()
     stop = asyncio.Event()
@@ -34,6 +37,7 @@ async def work(store: Store) -> None:
         service = None
         plugins = None
         if worker_id or token:
+            protect_worker_environment()
             plugins = WorkerPlugins(
                 Path(os.getenv("AGENTOS_PLUGIN_DIR", f".agentos/plugins/{worker_id}")),
                 legacy_search_digest=store.legacy_search_digest,

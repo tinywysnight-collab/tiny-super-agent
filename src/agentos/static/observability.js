@@ -57,7 +57,7 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, 
       const hostCell = admin
         ? `<td>${esc(item.hostname || "—")}${item.pid != null ? ` <small>PID ${esc(item.pid)}</small>` : ""}</td>`
         : "";
-      const wdMode = item.watchdog_mode || "observe";
+      const wdMode = item.watchdog_mode || "enforce";
       return `<tr data-obs-worker-row="${esc(item.worker_id)}">
         <td><strong>${esc(item.worker_id)}</strong><small>#${esc(String(item.instance || "").slice(0, 12))}</small></td>
         <td><span class="scope-badge ${item.managed ? "scope-system" : "scope-personal"}">${esc(t(item.managed ? "obsWorkerManaged" : "obsWorkerStandalone"))}</span></td>
@@ -124,20 +124,6 @@ export function observabilityPage({ state, admin, t, esc, icon, fmt, errorText, 
     </div>
 
     <h2 class="connection-list-title">${esc(t("obsWorkersSection"))} <small>${esc(w.live ?? 0)} / ${esc(w.total ?? 0)}</small></h2>
-    ${
-      w.mixed_modes
-        ? `<div class="wd-mixed-banner" data-watchdog-mixed-alert role="status">${esc(
-            t("obsWatchdogMixedModes").replace(
-              "{summary}",
-              () =>
-                Object.entries(w.watchdog_modes || {})
-                  .filter(([, cnt]) => cnt > 0)
-                  .map(([m, cnt]) => `${m}: ${cnt}`)
-                  .join(" · "),
-            ),
-          )}</div>`
-        : ""
-    }
     <div class="tablewrap" data-obs-workers>
       ${
         workerRows
@@ -549,7 +535,7 @@ export function traceRunStatus(state, taskStatus, latest) {
   return state === "waiting" && (!latest || taskStatus !== "waiting") ? "teWaited" : state;
 }
 
-function renderRunWatchdogTimeline(r, curSpans, linkedDecision, replayData, t, esc, fmt) {
+function renderRunWatchdogTimeline(r, curSpans, linkedDecision, t, esc, fmt) {
   const wdSummary = r.watchdog_summary;
   const wdSpans = curSpans.filter((s) => s.operation === "watchdog" && s.status !== "superseded");
   const blocks = [];
@@ -611,42 +597,6 @@ function renderRunWatchdogTimeline(r, curSpans, linkedDecision, replayData, t, e
       </div>`,
     );
   }
-
-  if (replayData) {
-    const covText = t("wdCoverage_" + (replayData.coverage || "unavailable"));
-    const note = t("wdReplaySimulatedNote")
-      .replace("{mode}", String(replayData.simulate_mode || "enforce"))
-      .replace("{version}", String(replayData.rule_version || "v1"))
-      .replace("{coverage}", covText);
-    const div = replayData.first_divergence;
-    const divHtml = div
-      ? `<p><strong>${esc(
-          t("wdReplayDivergence")
-            .replace("{turn}", String(div.turn_index ?? "?"))
-            .replace("{would}", t("wdAction_" + (div.would_apply || "observe")))
-            .replace("{recorded}", div.recorded_action ? t("wdAction_" + div.recorded_action) : "—"),
-        )}</strong></p>`
-      : "";
-    const findings = Array.isArray(replayData.findings) ? replayData.findings : [];
-    const findingsHtml = findings.length
-      ? `<ul>${findings
-          .map(
-            (f) =>
-              `<li><strong>#${esc(String(f.turn_index ?? "?"))}</strong> · ${esc(t("wdReason_" + (f.reason || "no_progress")))} → <span class="wd-badge" data-wd-level="intervened">${esc(t("wdAction_" + (f.proposed_action || "observe")))}</span>${
-                f.conditional ? ` <small>(${esc(t("wdReplayConditional"))})</small>` : ""
-              }</li>`,
-          )
-          .join("")}</ul>`
-      : `<p class="trace-empty-note">${esc(t("wdReplayEmpty"))}</p>`;
-    blocks.push(
-      `<div class="wd-replay-panel" data-watchdog-replay-panel="${esc(r.run_id)}">
-        <h4>${esc(t("wdReplayHeading"))}</h4>
-        <small>${esc(note)}</small>
-        ${divHtml}
-        ${findingsHtml}
-      </div>`,
-    );
-  }
   return blocks.join("");
 }
 
@@ -657,7 +607,6 @@ export function traceInspector({
   showSuperseded,
   linkedRun,
   linkedDecision,
-  replayByRun,
   openSet,
   t,
   esc,
@@ -697,7 +646,6 @@ export function traceInspector({
                   )
                   .join("")}</div>`
               : "";
-          const replayBtn = `<button type="button" class="trace-superseded-toggle" data-watchdog-replay="${esc(r.run_id)}">${esc(t("wdReplayButton"))}</button>`;
           const execKind = r.executor_kind || (r.agent_id ? "agent" : "router");
           const execLabel = execKind === "router"
             ? t("router")
@@ -706,10 +654,9 @@ export function traceInspector({
             <div class="trace-run-header">
               <h3>Run ${idx + 1} <span class="scope-badge ${execKind === "router" ? "scope-system" : "scope-personal"}">${esc(execLabel)}</span> <small>${esc(t(traceRunStatus(r.state, traceData.status, idx === runs.length - 1)))} · ${esc(attText)}</small></h3>
               <code class="trace-id-badge" title="W3C Trace ID">${esc(r.trace_id)}</code>
-              ${replayBtn}
               ${supToggle}
             </div>
-            ${renderRunWatchdogTimeline(r, curSpans, linkedDecision, replayByRun?.get(r.run_id), t, esc, fmt)}
+            ${renderRunWatchdogTimeline(r, curSpans, linkedDecision, t, esc, fmt)}
             ${stepReport(curSpans, r.receipt_steps, t, esc, fmt)}
             ${
               curSpans.length

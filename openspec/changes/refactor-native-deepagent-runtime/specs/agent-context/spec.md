@@ -1,0 +1,69 @@
+# agent-context Specification Delta
+
+## MODIFIED Requirements
+
+### Requirement: Discover authorized tools and procedures
+
+An Agent with at least one enabled capability group (automatically granting `tool_search`) SHALL list or filter its enabled tools, plugins, pinned skills, the `general-purpose` helper (when `collaboration` is enabled on the main Agent), and active multi-Agent `mention_agent` coordination. Results MUST report the source, callable name or discovery path, and availability without unlocking schemas or widening access.
+
+#### Scenario: Discover a deferred operation and a skill
+
+- **WHEN** an Agent with `files_read`, eight MCP operations, a wheel and a skill searches for a matching operation and procedure
+- **THEN** it receives the correct `/mcp-tools/main/...` and `/skills/main/...` paths and source names. The MCP operation becomes callable only after the metadata read and a later model turn (remaining unlocked across subsequent turns even if the model reuses sequential tool call IDs). Reading a skill does not change grants.
+
+#### Scenario: Separate a specialist catalog from its parent
+
+- **WHEN** a main Agent with `collaboration` runs inside a multi-Agent thread alongside another enrolled workspace peer and delegates to its built-in `general-purpose` helper, and each invokes `tool_search`
+- **THEN** the main Agent discovers `task` (`general-purpose`) and `mention_agent`, the `general-purpose` child discovers only inherited non-main tools without `task` or `mention_agent`, neither scope discovers workspace specialists under `task`, and no scope receives another thread peer's private tools, secrets or mounts.
+
+#### Scenario: Discover mention_agent only in multi-Agent threads with system tools enabled
+
+- **WHEN** a main Agent with `collaboration` runs first in a single-Agent thread and then in a multi-Agent thread alongside an invited peer (and delegates to its `general-purpose` child), versus an Agent whose `collaboration` group or all `capability_groups` (`[]`) is disabled
+- **THEN** `mention_agent` is absent in the single-Agent thread, inside the `general-purpose` subagent, and on any Agent lacking `collaboration`, and appears as an active AgentOS thread-coordination tool only for a `collaboration`-enabled main Agent in a multi-Agent thread.
+
+### Requirement: Inspect working context and the local clock
+
+Automatic `context_info` (enabled whenever any capability group is active) and `conversation`-grouped `current_time` SHALL return a bounded view of the executing scope and a timestamp in UTC or a requested IANA zone respectively. Context reports the active Agent, visible virtual roots (including `/shared/`), effective model, helper availability, active peer `@handle`s with hop budget, and remaining limits without credentials.
+
+#### Scenario: Check context before delegating
+
+- **WHEN** the Agent checks its context after one model turn and before `general-purpose` delegation
+- **THEN** it sees the current model, built-in helper availability, remaining calls, time and token estimates labeled as estimates. The `general-purpose` child sees its child scope without `task` or `mention_agent`. Inspection changes no model or grant.
+
+#### Scenario: Check time without a network connection
+
+- **WHEN** an Agent with `conversation` enabled and `web` disabled requests UTC, `Asia/Shanghai` and `Invalid/Zone` via `current_time`
+- **THEN** the first two results contain the zone and offset at the current instant, the third reports an invalid zone, and no HTTP lookup occurs.
+
+#### Scenario: Inspect thread Agent roster, /shared/ root, and remaining hop allowance
+
+- **WHEN** `@architect` executes at `hop_index = 1` (`max_hops = 3`) in a thread shared with active `@security-reviewer` and removed `@perf-reviewer` and invokes `context_info`
+- **THEN** the result lists `/shared/` among visible virtual roots, discloses active peer `@security-reviewer` (excluding removed `@perf-reviewer` from active handoff targets and omitting peer private tools or secrets), and reports `hop_index = 1`, `max_hops = 3`, and `remaining_hops = 2`.
+
+### Requirement: Recover the plan and published history
+
+`write_todos` SHALL echo the current invocation's updated checklist in its tool result without a separate `read_todos` tool, and `conversation`-grouped `search_history` SHALL return bounded speaker-attributed `public` conversation excerpts visible within the Run's `snapshot_msg_seq` (plus merged inputs) in the current thread, excluding post-snapshot peer messages, non-public scopes, reasoning, other threads, and drafts.
+
+#### Scenario: Find an earlier decision after a pause
+
+- **WHEN** the Agent updates a two-item plan via `write_todos`, asks a question, resumes after a restart, updates one item via `write_todos`, and searches history for `violet-92`
+- **THEN** `write_todos` returns the preserved checklist items with their latest statuses, `read_todos` is absent from the tool catalog, and `search_history` returns the matching published message with a stable reference while tokens present only in another thread, a draft or a trace yield no hit.
+
+#### Scenario: Search speaker-attributed public messages across participating thread Agents
+
+- **WHEN** member `alice` posts one note containing `amber-41`, `@architect` and `@security-reviewer` each assemble and publish `amber-41` in their replies (without literal `amber-41` in their trigger prompts) while `@architect` writes `amber-41` in private `/scratch.md`, and a parallel peer later publishes `late-peer-88` after a slow peer's `snapshot_msg_seq`
+- **THEN** a post-stage `search_history` for `amber-41` returns exactly three `public` excerpts attributed to `alice`, `Architect`, and `Security Reviewer` (omitting `/scratch.md`), while the slow peer's in-stage `search_history` (including paginated cursors) returns zero hits for `late-peer-88` until a subsequent stage or turn.
+
+### Requirement: Distinguish peer consultation from internal delegation
+
+Discovery, context inspection and instructions SHALL agree with actual tool exposure. A `collaboration`-enabled main Agent in a multi-Agent thread can discover `mention_agent`, its optional `wait` behavior, active peer handles and remaining hop allowance, while `task` exposes only `general-purpose`. Workspace peers MUST NOT appear as `task` choices. Discovery MUST NOT expand grants or expose private peer context.
+
+#### Scenario: Discover the correct collaboration options for the current scope
+
+- **WHEN** Architect has `collaboration` enabled in a new single-Agent thread, then Security is invited and later removed
+- **THEN** only while the peer is active can Architect discover `mention_agent`. Its schema describes the handoff default and the result of waiting. The context lists active handles and remaining hops without peer tools, hidden prompts or credentials. The `task` helper remains `general-purpose` throughout. Delivering an already accepted result after removal does not expose the tool or grant permission to submit another call.
+
+#### Scenario: Exclude coordination from child and zero-tool scopes
+
+- **WHEN** a built-in `general-purpose` helper or a main Agent with `collaboration` disabled (or `capability_groups: []`) attempts to discover or invoke `mention_agent` in a multi-Agent thread
+- **THEN** none receives or can invoke `mention_agent`, and no scope discovers workspace Agents under `task`.

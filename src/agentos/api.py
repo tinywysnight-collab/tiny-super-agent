@@ -1,4 +1,10 @@
+import asyncio
+import ipaddress
 import os
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -10,7 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import mcp_connections, model_connections
 from .channel_api import mount_channel_routes
-from .general_tools import SYSTEM_TOOL_DEFINITIONS, SYSTEM_TOOL_NAMES, VISIBLE_SYSTEM_TOOLS
+from .general_tools import (
+    CAPABILITY_GROUP_DEFINITIONS,
+    CAPABILITY_GROUP_NAMES,
+    SYSTEM_TOOL_DEFINITIONS,
+    SYSTEM_TOOL_NAMES,
+)
 from .health import Readiness
 from .mcp_api import mount_mcp_routes
 from .media_policy import MediaProblem
@@ -19,15 +30,137 @@ from .observability_api import mount_observability_routes
 from .plugin_api import mount_plugin_routes
 from .rollouts import Rollouts
 from .skills import mount_skills
-from .store import TOOL_NAMES, Problem, Row, Store
+from .store import TOOL_NAMES, LoginRateLimiter, Problem, Row, Store
 from .thread_files import mount_thread_file_routes
 from .trace_explorer import mount_trace_explorer
 from .workspace_events import WorkspaceEvents
 
+LOGIN_WINDOW_SECONDS = 60.0
+LOGIN_MAX_ACCOUNT_FAILURES = 5
+LOGIN_MAX_IP_FAILURES = 10
+LOGIN_MAX_TRACKED_KEYS = 4096
+LOGIN_MAX_CONCURRENT = 4
+LOGIN_SEMAPHORE_TIMEOUT_SECONDS = 2.0
+LOGIN_CLOCK: Callable[[], float] = time.monotonic
+
+
+class _ProcessLoginSemaphore:
+    """Event-loop-agnostic process-wide concurrency bound for scrypt verifications."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
+
+    def _wake_next_locked(self) -> None:
+        while self._waiters and self._active < max(1, int(LOGIN_MAX_CONCURRENT)):
+            w_loop, w_fut = self._waiters.popleft()
+            if w_fut.done():
+                continue
+            self._active += 1
+            w_loop.call_soon_threadsafe(self._resolve_waiter, w_fut)
+            return
+
+    def _resolve_waiter(self, fut: asyncio.Future[None]) -> None:
+        if not fut.done():
+            fut.set_result(None)
+        else:
+            self.release()
+
+    async def acquire(self, timeout: float) -> bool:
+        cap = max(1, int(LOGIN_MAX_CONCURRENT))
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._active < cap and not self._waiters:
+                self._active += 1
+                return True
+            fut: asyncio.Future[None] = loop.create_future()
+            entry = (loop, fut)
+            self._waiters.append(entry)
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.001, float(timeout)))
+            return True
+        except BaseException:
+            should_release = False
+            with self._lock:
+                if fut.done():
+                    should_release = True
+                else:
+                    fut.cancel()
+                    try:
+                        self._waiters.remove(entry)
+                    except ValueError:
+                        pass
+            if should_release:
+                self.release()
+            raise
+
+    async def try_acquire(self, timeout: float) -> bool:
+        try:
+            return await self.acquire(timeout)
+        except TimeoutError:
+            return False
+
+    def release(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            self._wake_next_locked()
+
+
+_LOGIN_SEMAPHORE = _ProcessLoginSemaphore()
+
+
+def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1").split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    return any(addr in net for net in nets)
+
+
+def _resolve_client_ip(request: Request) -> str:
+    direct = (request.client.host if request.client else "") or "unknown"
+    try:
+        direct_ip = ipaddress.ip_address(direct)
+    except ValueError:
+        return direct
+    trusted = _trusted_proxy_networks()
+    if _is_trusted_proxy_ip(direct_ip, trusted):
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            hops: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+            valid_chain = True
+            for part in xff.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                try:
+                    hops.append(ipaddress.ip_address(item))
+                except ValueError:
+                    valid_chain = False
+                    break
+            if valid_chain and hops:
+                for hop in reversed(hops):
+                    if not _is_trusted_proxy_ip(hop, trusted):
+                        return hop.compressed
+                return hops[0].compressed
+    return direct_ip.compressed
+
 Locale = Literal["en", "zh-CN"]
 ApiCompatibility = Literal["openai", "claude"]
 ReasoningEffort = Literal["low", "medium", "high", "max"]
-WatchdogMode = Literal["inherit", "observe", "nudge", "enforce"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
@@ -62,10 +195,9 @@ class Definition(AgentName):
     api_compatibility: ApiCompatibility = "openai"
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
-    watchdog_mode: WatchdogMode = "inherit"
     harness_limits: HarnessLimits | None = None
     instructions: Text
-    visible_system_tools: list[str] = Field(default_factory=list)
+    capability_groups: list[str] = Field(default_factory=lambda: list(CAPABILITY_GROUP_NAMES))
     system_tools: list[str] = Field(default_factory=lambda: list(SYSTEM_TOOL_NAMES))
     tools: list[str] = Field(default_factory=list)
     model: str = Field(default="", max_length=180)
@@ -156,7 +288,11 @@ def create_app(store: Store) -> FastAPI:
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem) -> JSONResponse:
         details = exc.details if isinstance(exc, MediaProblem) else {}
-        return JSONResponse({"error": exc.code, **details}, status_code=exc.status)
+        return JSONResponse(
+            {"error": exc.code, **details},
+            status_code=exc.status,
+            headers=exc.headers,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -192,9 +328,44 @@ def create_app(store: Store) -> FastAPI:
     mount_trace_explorer(app, store, auth)
     mount_thread_file_routes(app, store, auth)
 
+    login_limiter = LoginRateLimiter(max_tracked_keys=LOGIN_MAX_TRACKED_KEYS)
+
     @app.post("/api/login", dependencies=[Depends(guarded)])
-    def login(body: Login, response: Response) -> Row:
-        token, user = store.login(body.username, body.password, body.locale)
+    async def login(request: Request, body: Login, response: Response) -> Row:
+        client_ip = _resolve_client_ip(request)
+        if not await _LOGIN_SEMAPHORE.try_acquire(float(LOGIN_SEMAPHORE_TIMEOUT_SECONDS)):
+            raise Problem(429, "login_rate_limited", headers={"Retry-After": "1"})
+
+        def verify_login() -> tuple[str, Row]:
+            try:
+                retry_after = login_limiter.check(
+                    client_ip,
+                    body.username,
+                    now=LOGIN_CLOCK(),
+                    window_seconds=LOGIN_WINDOW_SECONDS,
+                    max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
+                    max_ip_failures=LOGIN_MAX_IP_FAILURES,
+                    reserve=True,
+                )
+                if retry_after is not None:
+                    raise Problem(429, "login_rate_limited", headers={"Retry-After": str(retry_after)})
+                try:
+                    result = store.login(body.username, body.password, body.locale)
+                    login_limiter.clear_account(client_ip, body.username)
+                    return result
+                except Problem as exc:
+                    if exc.status == 401:
+                        login_limiter.record_failure(
+                            client_ip, body.username, now=LOGIN_CLOCK(), window_seconds=LOGIN_WINDOW_SECONDS
+                        )
+                    raise
+                finally:
+                    login_limiter.release(client_ip, body.username)
+            finally:
+                _LOGIN_SEMAPHORE.release()
+
+        # Cancellation must not release the slot while the hash is still running.
+        token, user = await asyncio.shield(asyncio.to_thread(verify_login))
         response.set_cookie(
             "agentos_session",
             token,
@@ -230,13 +401,20 @@ def create_app(store: Store) -> FastAPI:
         system_defs = [
             {
                 **SYSTEM_TOOL_DEFINITIONS[name],
-                "show_in_agent_ui": name in VISIBLE_SYSTEM_TOOLS,
                 "depends_on": list(SYSTEM_TOOL_DEFINITIONS[name]["depends_on"]),
             }
             for name in SYSTEM_TOOL_NAMES
         ]
         return {
             "model_connections": choices,
+            "capability_groups": [
+                {
+                    **group,
+                    "tools": list(group["tools"]),
+                    "depends_on": list(group["depends_on"]),
+                }
+                for group in CAPABILITY_GROUP_DEFINITIONS
+            ],
             "system_tools": list(SYSTEM_TOOL_NAMES),
             "system_definitions": system_defs,
             "tools": [*TOOL_NAMES, *(tool["id"] for tool in definitions)],
@@ -250,7 +428,9 @@ def create_app(store: Store) -> FastAPI:
 
     @app.post("/api/agents")
     def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
-        omitted = {"system_tools", "visible_system_tools", "tools"} - body.model_fields_set
+        if {"capability_groups", "system_tools"} <= body.model_fields_set:
+            raise Problem(422, "invalid_input")
+        omitted = {"capability_groups", "system_tools", "tools"} - body.model_fields_set
         payload = body.model_dump(exclude=omitted)
         return store.save_agent(user, payload)
 
@@ -260,9 +440,11 @@ def create_app(store: Store) -> FastAPI:
 
     @app.put("/api/agents/{agent}")
     def modify(agent: str, body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
+        if {"capability_groups", "system_tools"} <= body.model_fields_set:
+            raise Problem(422, "invalid_input")
         omitted = {
+            "capability_groups",
             "system_tools",
-            "visible_system_tools",
             "tools",
             "delegate_ids",
             "skill_ids",
@@ -272,7 +454,6 @@ def create_app(store: Store) -> FastAPI:
             "api_compatibility",
             "reasoning_enabled",
             "reasoning_effort",
-            "watchdog_mode",
             "harness_limits",
         } - body.model_fields_set
         payload = body.model_dump(exclude=omitted)

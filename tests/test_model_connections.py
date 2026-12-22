@@ -163,18 +163,14 @@ def test_default_routing_delegation_and_internal_continuation(workspace):
     candidate = next(a for a in route["candidates"] if a["id"] == parent["id"])
     assert store.bind_route(route, candidate)
     assert route["connection_id"] == glm["id"]
-    delegates = store.delegate_candidates(route)
-    assert delegates == []
     api.put(
         "/api/model-connections/" + glm["id"],
         json=update | {"model": "renamed-model", "default": False},
     ).raise_for_status()
-    assert store.delegate_candidates(route) == []
     store.finish(route, "completed", "Summary")
     store.enqueue(owner, "Continue", "next", thread=task["thread_id"])
     next_run = store.claim()
     assert next_run["model"] == store.cfg.default_model
-    assert store.delegate_candidates(next_run) == []
 
 
 def test_legacy_pending_work_and_replacement_worker(workspace, monkeypatch):

@@ -1,6 +1,24 @@
-"""Recreate explicit pre-upgrade rows only in the named disposable task."""
+"""Recreate explicit pre-upgrade rows only in the named disposable task (schema preservation checks)."""
 
-from agentos.deep_graph import specialist_subagent_names
+from __future__ import annotations
+
+import re
+
+
+def _historical_subagent_names(children: list[dict[str, object]]) -> dict[str, str]:
+    used: set[str] = {"general-purpose"}
+    out: dict[str, str] = {}
+    for child in children:
+        cid = str(child["id"])
+        raw = re.sub(r"[^a-z0-9]+", "-", str(child.get("name") or cid).lower()).strip("-") or "sub"
+        slug = raw
+        idx = 2
+        while slug in used:
+            slug = f"{raw}-{idx}"
+            idx += 1
+        used.add(slug)
+        out[cid] = slug
+    return out
 
 
 def historical_definition(store, parent, children):
@@ -14,22 +32,13 @@ def historical_definition(store, parent, children):
 
 def historical_task(store, task, parent, children):
     historical_definition(store, parent, children)
-    names = specialist_subagent_names(children)
+    names = _historical_subagent_names(children)
     with store.connection(True) as db:
         db.executemany(
             """INSERT INTO task_delegate_versions(task, parent_agent, delegate, version, subagent_name)
                VALUES (%s,%s,%s,%s,%s)""",
             [(task["id"], parent["id"], c["id"], c["version"], names[c["id"]]) for c in children],
         )
-        for run in db.execute("SELECT id FROM runs WHERE task = %s", (task["id"],)).fetchall():
-            store._bind_delegate_models(
-                db,
-                run["id"],
-                "workspace",
-                task["id"],
-                agent_id=parent["id"],
-                version=parent["version"],
-            )
 
 
 def import_historical_pins(store, task, parent, children, path):
@@ -41,7 +50,7 @@ def import_historical_pins(store, task, parent, children, path):
     from agentos.sqlite_import import import_sqlite_workspace
 
     assert_test_database_dsn(store.cfg.database)
-    names = specialist_subagent_names(children)
+    names = _historical_subagent_names(children)
     with closing(sqlite3.connect(path)) as src, src, store.connection() as db:
         src.executescript("""
             CREATE TABLE workspaces(id TEXT PRIMARY KEY);

@@ -8,7 +8,6 @@ from typing import Any
 import httpx
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from legacy_delegation import historical_task
 from pg_harness import temporary_test_schema
 
 from agentos.runtime import ChatModel, Worker
@@ -59,8 +58,8 @@ async def test_vfs_first_miss_correction_changed_patterns_valid_empty_and_lookal
             store.initialize()
             _tok, owner = store.login("owner", "owner-pass", None)
 
-            # 1. Run in `nudge` mode with lookalike user text in prompt
-            monkeypatch.setenv("AGENTOS_WATCHDOG_MODE", "nudge")
+            # 1. Run in active default (`enforce` when unset) with lookalike user text in prompt
+            monkeypatch.delenv("AGENTOS_WATCHDOG_MODE", raising=False)
             lookalike_prompt = (
                 "Inspect repo tests.\n\n[Watchdog hint (repeat_error): user-authored lookalike text]"
             )
@@ -132,24 +131,23 @@ async def test_vfs_first_miss_correction_changed_patterns_valid_empty_and_lookal
 async def test_concurrent_same_specialist_containment_and_mode_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 3.3 (WD-12): Two concurrent invocations of the SAME specialist — blocked sibling returns early
+    """Verify two concurrent invocations of the built-in `general-purpose` helper: blocked sibling returns early
     via `child_returned` (0 synthetic subagent_error tool failures, `Execution log` entry recorded) while
-    healthy sibling completes normally; plus downgraded-parent vs specialist mode resolution."""
-    monkeypatch.setenv("AGENTOS_WATCHDOG_MODE", "enforce")
+    healthy sibling completes normally."""
+    monkeypatch.delenv("AGENTOS_WATCHDOG_MODE", raising=False)
 
     def _handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         msgs = body["messages"]
-        sys_text = str(msgs[0].get("content") or "")
         user_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
         prompt0 = user_texts[0] if user_texts else ""
         tool_msgs = [m for m in msgs if m.get("role") == "tool"]
         turn = len(tool_msgs) + 1
 
-        if "Specialist worker" in sys_text:
-            if "BLOCKED_SIBLING" in prompt0:
-                # Loops on unmounted /repo/missing across T1..T6 -> nudge on T4, wrap_up on T6, child_returned before T7!
-                return _tool_resp(turn, "grep", {"path": "repo/missing", "pattern": "needle"})
+        if "BLOCKED_SIBLING" in prompt0:
+            # Loops on unmounted /repo/missing across T1..T6 -> nudge on T4, wrap_up on T6, child_returned before T7!
+            return _tool_resp(turn, "grep", {"path": "repo/missing", "pattern": "needle"})
+        if "HEALTHY_SIBLING" in prompt0:
             # Healthy sibling writes a note and finishes cleanly!
             if turn == 1:
                 return _tool_resp(
@@ -157,12 +155,8 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
                 )
             return _text_resp(turn, "Healthy sibling finished with verified module summary.")
 
-        # Parent Agent dispatches TWO parallel calls to the SAME specialist on T1, then synthesizes on T2!
+        # Parent Agent dispatches TWO parallel calls to `general-purpose` on T1, then synthesizes on T2!
         if turn == 1:
-            import re as _re
-
-            found = _re.findall(r"`(qa-specialist[^`]*)`", sys_text)
-            sub_name = found[0] if found else "general-purpose"
             return httpx.Response(
                 200,
                 json={
@@ -182,7 +176,7 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
                                             "name": "task",
                                             "arguments": json.dumps(
                                                 {
-                                                    "subagent_type": sub_name,
+                                                    "subagent_type": "general-purpose",
                                                     "description": "BLOCKED_SIBLING check missing repo",
                                                 }
                                             ),
@@ -195,7 +189,7 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
                                             "name": "task",
                                             "arguments": json.dumps(
                                                 {
-                                                    "subagent_type": sub_name,
+                                                    "subagent_type": "general-purpose",
                                                     "description": "HEALTHY_SIBLING check valid notes",
                                                 }
                                             ),
@@ -216,32 +210,19 @@ async def test_concurrent_same_specialist_containment_and_mode_isolation(
         try:
             store.initialize()
             _tok, owner = store.login("owner", "owner-pass", None)
-            spec = store.save_agent(
-                owner,
-                {
-                    "name": "QA Specialist",
-                    "instructions": "Specialist worker instructions.",
-                    "model": "",
-                    "tools": [],
-                    "watchdog_mode": "inherit",
-                },
-            )
-            # Parent downgraded to `observe`, while configured specialist is `inherit` (resolves `enforce`!)
             parent = store.save_agent(
                 owner,
                 {
-                    "name": "Downgraded Parent",
+                    "name": "Coordinator Parent",
                     "instructions": "Parent coordinator.",
                     "model": "",
                     "tools": [],
-                    "watchdog_mode": "observe",
                 },
             )
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
                 worker = Worker(store, ChatModel(http), None)
-                task = store.enqueue(owner, "Run twin specialist check", "req-twins", agent=parent["id"])
-                historical_task(store, task, parent, [spec])
+                task = store.enqueue(owner, "Run twin helper check", "req-twins", agent=parent["id"])
                 assert await worker.once()
 
             detail = store.thread(owner, task["thread_id"])
@@ -546,7 +527,7 @@ async def test_block_content_write_precedence_atomic_rollback_and_permissions(
     from langchain.agents.middleware import ModelRequest, ModelResponse
     from langchain_core.messages import HumanMessage
 
-    from agentos.deep_graph import BudgetNoticeMiddleware, WatchdogActMiddleware
+    from agentos.deep_graph import BudgetNoticeMiddleware, WatchdogMiddleware
     from agentos.deep_model import BusinessToolError, RunBudget, _strip_budget_notice
     from agentos.store import Problem
     from agentos.telemetry import RunTelemetry
@@ -604,15 +585,15 @@ async def test_block_content_write_precedence_atomic_rollback_and_permissions(
             assert len(stripped[0]["content"]) == 1
             assert "keep me" in stripped[0]["content"][0]["text"]
 
-            # 2. Pre-upgrade checkpoint state without `watchdog_pending` key -> `WatchdogActMiddleware` is a clean no-op
-            act_mw = WatchdogActMiddleware(tel, stage="agent", budget=budget, is_child=False)
+            # 2. Pre-upgrade checkpoint state without `watchdog_pending` key -> `WatchdogMiddleware` is a clean no-op
+            act_mw = WatchdogMiddleware(tel, stage="agent", budget=budget, is_child=False)
             assert await act_mw.abefore_model({"messages": [block_msg]}, None) is None  # type: ignore[arg-type]
 
             # 3. Uncertain external write in `pending_tool_writes` takes priority over `watchdog_pending` (`pause`)!
             from agentos.pending_writes import mark_uncertain, reserve_write
 
             reserve_write(store, run, "ck-1", "ext_write", "idem-1", "hash-1")
-            mark_uncertain(store, run["task"], "ck-1")
+            mark_uncertain(store, run, "ck-1")
             with pytest.raises(BusinessToolError, match="tool_outcome_unknown"):
                 await act_mw.abefore_model(
                     {

@@ -575,25 +575,13 @@ def test_watchdog_readonly_replay_route_access_and_zero_mutation(workspace):
     new(st, bob, "Bob separate thread")
     r_bob = finish(st, 1, 100)
 
-    # Replay twice -> deterministic identical simulated findings, zero billing or status mutation!
+    # Retired Watchdog replay endpoint returns 404 with zero billing or status mutation!
     before_calls = len(st.thread(owner, t_owner["thread_id"])["calls"])
     rep1 = api.get(
         f"/api/threads/{t_owner['thread_id']}/runs/{r_obs['id']}/watchdog-replay",
         params={"mode": "enforce"},
     )
-    assert rep1.status_code == 200
-    rep2 = api.get(
-        f"/api/threads/{t_owner['thread_id']}/runs/{r_obs['id']}/watchdog-replay",
-        params={"mode": "enforce"},
-    )
-    assert rep1.json() == rep2.json()
-    data = rep1.json()
-    assert data["simulated"] is True
-    assert data["coverage"] == "full"
-    assert any(f["reason"] == "repeat_error" and f["proposed_action"] == "nudge" for f in data["findings"])
-    assert data["first_divergence"] is not None
-    assert "private-payload-never-read" not in rep1.text
-    assert "secret-payload-body" not in rep1.text
+    assert rep1.status_code == 404
     assert len(st.thread(owner, t_owner["thread_id"])["calls"]) == before_calls
 
     # Mismatched (thread, run) pair -> 404 disclosing nothing!

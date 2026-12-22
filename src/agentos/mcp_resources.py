@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from langchain.tools import ToolRuntime
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
 from pydantic import AnyUrl
@@ -22,6 +22,12 @@ from . import mcp_connections as mcp
 from .deep_model import BusinessToolError, RunBudget
 from .general_tools import parse_mcp_resource_grant
 from .store import Problem, Row, Store, mcp_execution_member
+from .tool_lifecycle import (
+    ToolProblem,
+    locate_owning_ai_id,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
 
 MAX_RESOURCE_PAGE_SIZE = 20
 MAX_RESOURCE_READ_BYTES = 65_536  # 64 KiB
@@ -45,19 +51,6 @@ class _ScopedResourceCache:
     templates: set[str] = field(default_factory=set)
     resource_items: list[dict[str, Any]] | None = None
     template_items: list[dict[str, Any]] | None = None
-
-
-def _locate_owning_ai_id(state: Any, call_id: str) -> str | None:
-    if not isinstance(state, Mapping):
-        return None
-    msgs = state.get("messages", ())
-    if isinstance(msgs, Sequence):
-        for m in reversed(msgs):
-            if isinstance(m, AIMessage) and (
-                not call_id or any(c.get("id") == call_id for c in m.tool_calls)
-            ):
-                return m.id or None
-    return None
 
 
 def _principal_tag(
@@ -146,7 +139,6 @@ def _validate_and_expand_rfc6570_scalar(
 ) -> str:
     if not template or any(ord(ch) < 32 or ord(ch) == 127 for ch in template):
         raise Problem(422, "invalid_resource_template")
-    # Ensure no {var} placeholder appears inside scheme or authority
     scheme_sep = template.find("://")
     if scheme_sep <= 0:
         raise Problem(422, "invalid_resource_template")
@@ -159,7 +151,6 @@ def _validate_and_expand_rfc6570_scalar(
     if "{" in authority_part or "}" in authority_part:
         raise Problem(422, "invalid_resource_template")
 
-    # Reject unsupported RFC 6570 operators like {/var}, {+var}, {?var}, {#var}, {*var}
     stripped = _TEMPLATE_VAR_RE.sub("", template)
     if "{" in stripped or "}" in stripped:
         raise Problem(422, "invalid_resource_template")
@@ -217,7 +208,6 @@ def _uri_matches_advertised_template(uri: str, templates: Collection[str]) -> bo
         if "{" in stripped or "}" in stripped:
             continue
         parts = _TEMPLATE_VAR_RE.split(tpl)
-        # parts alternates literal, var_name, literal, ...
         regex_pieces: list[str] = ["^"]
         for idx, piece in enumerate(parts):
             if idx % 2 == 0:
@@ -372,15 +362,15 @@ def build_mcp_resource_tools(
             del live_after
             return pool_member, res
 
-    async def _error_tool_msg(
+    async def _fail_fatal_shared(
         tool_name: str,
         raw_args: Row,
         code: str,
-        message: str,
         model_id: str | None,
         call_id: str,
-        server_name: str | None = None,
-    ) -> ToolMessage:
+        server_name: str,
+        exc: Problem,
+    ) -> None:
         if not await asyncio.to_thread(
             store.tool_call,
             run,
@@ -389,18 +379,14 @@ def build_mcp_resource_tools(
             {"error": code},
             "failed",
             model_id,
-            call_id,
+            call_id or None,
             framework=False,
             server_name=server_name,
             remote_name=tool_name,
         ):
-            raise BusinessToolError("superseded")
-        return ToolMessage(
-            content=json.dumps({"error": code, "message": message}, ensure_ascii=False),
-            tool_call_id=call_id,
-            name=tool_name,
-            status="error",
-        )
+            raise BusinessToolError("superseded") from exc
+        set_tool_receipt_meta(already_receipted=True)
+        raise BusinessToolError(code) from exc
 
     list_schema: dict[str, Any] = {
         "type": "object",
@@ -423,14 +409,17 @@ def build_mcp_resource_tools(
         cursor: str | None = None,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
         raw_args: dict[str, Any] = {}
         if server is not None:
             raw_args["server"] = server
         if cursor is not None:
             raw_args["cursor"] = cursor
+        set_tool_receipt_meta(
+            args=raw_args,
+            server_name=server_names_by_id.get(server or ""),
+            remote_name="list_mcp_resources",
+        )
 
         try:
             srv_id, grant_gen = _resolve_requested_server(server)
@@ -438,16 +427,15 @@ def build_mcp_resource_tools(
                 _live_resource_server, store, str(run["ws"]), srv_id, grant_gen
             )
         except Problem as exc:
-            return await _error_tool_msg(
-                "list_mcp_resources",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"Cannot access MCP resources ({exc.code}).",
-                model_id,
-                call_id,
-                server_names_by_id.get(server or ""),
-            )
+                server_name=server_names_by_id.get(server or ""),
+                remote_name="list_mcp_resources",
+            ) from exc
 
+        srv_name = str(srv["name"])
+        set_tool_receipt_meta(server_name=srv_name)
         member = mcp_execution_member(run)
         principal = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
         offset = 0
@@ -466,15 +454,12 @@ def build_mcp_resource_tools(
                     },
                 )
             except Problem as exc:
-                return await _error_tool_msg(
-                    "list_mcp_resources",
-                    raw_args,
+                raise ToolProblem(
                     exc.code,
                     "Invalid or stale pagination cursor.",
-                    model_id,
-                    call_id,
-                    str(srv["name"]),
-                )
+                    server_name=srv_name,
+                    remote_name="list_mcp_resources",
+                ) from exc
 
         cache = caches.setdefault((srv_id, grant_gen, principal), _ScopedResourceCache())
 
@@ -503,49 +488,22 @@ def build_mcp_resource_tools(
                 _, fetched = await _with_authorized_session(srv, _fetch_all_resources)
                 if isinstance(fetched, Mapping) and fetched.get("__declined__"):
                     out_dec = {"status": "declined", "server": srv_id, "server_name": srv["name"]}
-                    if not await asyncio.to_thread(
-                        store.tool_call,
-                        run,
-                        "list_mcp_resources",
-                        raw_args,
-                        out_dec,
-                        "completed",
-                        model_id,
-                        call_id,
-                        framework=False,
-                        server_name=str(srv["name"]),
-                        remote_name="list_mcp_resources",
-                    ):
-                        raise BusinessToolError("superseded")
+                    set_tool_receipt_meta(result=out_dec)
                     return json.dumps(out_dec, ensure_ascii=False)
                 cache.resource_items = list(fetched)
                 for item in cache.resource_items:
                     cache.uris.add(str(item["uri"]))
         except Problem as exc:
             if exc.code in _FATAL_SHARED_CODES:
-                await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "list_mcp_resources",
-                    raw_args,
-                    {"error": exc.code},
-                    "failed",
-                    model_id,
-                    call_id,
-                    framework=False,
-                    server_name=str(srv["name"]),
-                    remote_name="list_mcp_resources",
+                await _fail_fatal_shared(
+                    "list_mcp_resources", raw_args, exc.code, model_id, call_id, srv_name, exc
                 )
-                raise BusinessToolError(exc.code) from exc
-            return await _error_tool_msg(
-                "list_mcp_resources",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"MCP list_resources failed ({exc.code}).",
-                model_id,
-                call_id,
-                str(srv["name"]),
-            )
+                server_name=srv_name,
+                remote_name="list_mcp_resources",
+            ) from exc
 
         all_items = cache.resource_items or []
         slice_page = all_items[offset : offset + MAX_RESOURCE_PAGE_SIZE]
@@ -568,26 +526,13 @@ def build_mcp_resource_tools(
         ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
         out = {
             "server": srv_id,
-            "server_name": str(srv["name"]),
+            "server_name": srv_name,
             "principal_tag": ptag,
             "total": len(all_items),
             "resources": slice_page,
             "next_cursor": next_cur,
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "list_mcp_resources",
-            raw_args,
-            out,
-            "completed",
-            model_id,
-            call_id,
-            framework=False,
-            server_name=str(srv["name"]),
-            remote_name="list_mcp_resources",
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(result=out)
         return json.dumps(out, ensure_ascii=False)
 
     tpl_schema: dict[str, Any] = {
@@ -611,14 +556,17 @@ def build_mcp_resource_tools(
         cursor: str | None = None,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
         raw_args: dict[str, Any] = {}
         if server is not None:
             raw_args["server"] = server
         if cursor is not None:
             raw_args["cursor"] = cursor
+        set_tool_receipt_meta(
+            args=raw_args,
+            server_name=server_names_by_id.get(server or ""),
+            remote_name="list_mcp_resource_templates",
+        )
 
         try:
             srv_id, grant_gen = _resolve_requested_server(server)
@@ -626,16 +574,15 @@ def build_mcp_resource_tools(
                 _live_resource_server, store, str(run["ws"]), srv_id, grant_gen
             )
         except Problem as exc:
-            return await _error_tool_msg(
-                "list_mcp_resource_templates",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"Cannot access MCP resource templates ({exc.code}).",
-                model_id,
-                call_id,
-                server_names_by_id.get(server or ""),
-            )
+                server_name=server_names_by_id.get(server or ""),
+                remote_name="list_mcp_resource_templates",
+            ) from exc
 
+        srv_name = str(srv["name"])
+        set_tool_receipt_meta(server_name=srv_name)
         member = mcp_execution_member(run)
         principal = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
         offset = 0
@@ -654,15 +601,12 @@ def build_mcp_resource_tools(
                     },
                 )
             except Problem as exc:
-                return await _error_tool_msg(
-                    "list_mcp_resource_templates",
-                    raw_args,
+                raise ToolProblem(
                     exc.code,
                     "Invalid or stale pagination cursor.",
-                    model_id,
-                    call_id,
-                    str(srv["name"]),
-                )
+                    server_name=srv_name,
+                    remote_name="list_mcp_resource_templates",
+                ) from exc
 
         cache = caches.setdefault((srv_id, grant_gen, principal), _ScopedResourceCache())
 
@@ -691,49 +635,28 @@ def build_mcp_resource_tools(
                 _, fetched = await _with_authorized_session(srv, _fetch_all_templates)
                 if isinstance(fetched, Mapping) and fetched.get("__declined__"):
                     out_dec = {"status": "declined", "server": srv_id, "server_name": srv["name"]}
-                    if not await asyncio.to_thread(
-                        store.tool_call,
-                        run,
-                        "list_mcp_resource_templates",
-                        raw_args,
-                        out_dec,
-                        "completed",
-                        model_id,
-                        call_id,
-                        framework=False,
-                        server_name=str(srv["name"]),
-                        remote_name="list_mcp_resource_templates",
-                    ):
-                        raise BusinessToolError("superseded")
+                    set_tool_receipt_meta(result=out_dec)
                     return json.dumps(out_dec, ensure_ascii=False)
                 cache.template_items = list(fetched)
                 for item in cache.template_items:
                     cache.templates.add(str(item["uri_template"]))
         except Problem as exc:
             if exc.code in _FATAL_SHARED_CODES:
-                await asyncio.to_thread(
-                    store.tool_call,
-                    run,
+                await _fail_fatal_shared(
                     "list_mcp_resource_templates",
                     raw_args,
-                    {"error": exc.code},
-                    "failed",
+                    exc.code,
                     model_id,
                     call_id,
-                    framework=False,
-                    server_name=str(srv["name"]),
-                    remote_name="list_mcp_resource_templates",
+                    srv_name,
+                    exc,
                 )
-                raise BusinessToolError(exc.code) from exc
-            return await _error_tool_msg(
-                "list_mcp_resource_templates",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"MCP list_resource_templates failed ({exc.code}).",
-                model_id,
-                call_id,
-                str(srv["name"]),
-            )
+                server_name=srv_name,
+                remote_name="list_mcp_resource_templates",
+            ) from exc
 
         all_tpls = cache.template_items or []
         slice_page = all_tpls[offset : offset + MAX_RESOURCE_PAGE_SIZE]
@@ -756,26 +679,13 @@ def build_mcp_resource_tools(
         ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
         out = {
             "server": srv_id,
-            "server_name": str(srv["name"]),
+            "server_name": srv_name,
             "principal_tag": ptag,
             "total": len(all_tpls),
             "templates": slice_page,
             "next_cursor": next_cur,
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "list_mcp_resource_templates",
-            raw_args,
-            out,
-            "completed",
-            model_id,
-            call_id,
-            framework=False,
-            server_name=str(srv["name"]),
-            remote_name="list_mcp_resource_templates",
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(result=out)
         return json.dumps(out, ensure_ascii=False)
 
     read_schema: dict[str, Any] = {
@@ -809,9 +719,7 @@ def build_mcp_resource_tools(
         arguments: dict[str, Any] | None = None,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
         raw_args: dict[str, Any] = {}
         if server is not None:
             raw_args["server"] = server
@@ -821,6 +729,11 @@ def build_mcp_resource_tools(
             raw_args["template"] = template
         if arguments is not None:
             raw_args["arguments"] = arguments
+        set_tool_receipt_meta(
+            args=raw_args,
+            server_name=server_names_by_id.get(server or ""),
+            remote_name="read_mcp_resource",
+        )
 
         try:
             srv_id, grant_gen = _resolve_requested_server(server)
@@ -828,16 +741,15 @@ def build_mcp_resource_tools(
                 _live_resource_server, store, str(run["ws"]), srv_id, grant_gen
             )
         except Problem as exc:
-            return await _error_tool_msg(
-                "read_mcp_resource",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"Cannot read MCP resource ({exc.code}).",
-                model_id,
-                call_id,
-                server_names_by_id.get(server or ""),
-            )
+                server_name=server_names_by_id.get(server or ""),
+                remote_name="read_mcp_resource",
+            ) from exc
 
+        srv_name = str(srv["name"])
+        set_tool_receipt_meta(server_name=srv_name)
         member = mcp_execution_member(run)
         principal = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
         ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
@@ -865,15 +777,12 @@ def build_mcp_resource_tools(
             else:
                 raise Problem(422, "missing_resource_uri")
         except Problem as exc:
-            return await _error_tool_msg(
-                "read_mcp_resource",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"Resource URI rejected before read ({exc.code}).",
-                model_id,
-                call_id,
-                str(srv["name"]),
-            )
+                server_name=srv_name,
+                remote_name="read_mcp_resource",
+            ) from exc
 
         async def _read_remote(client: Any) -> Any:
             return await client.read_resource(AnyUrl(target_uri))
@@ -882,46 +791,19 @@ def build_mcp_resource_tools(
             _, read_res = await _with_authorized_session(srv, _read_remote)
             if isinstance(read_res, Mapping) and read_res.get("__declined__"):
                 out_dec = {"status": "declined", "server": srv_id, "server_name": srv["name"]}
-                if not await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "read_mcp_resource",
-                    raw_args,
-                    out_dec,
-                    "completed",
-                    model_id,
-                    call_id,
-                    framework=False,
-                    server_name=str(srv["name"]),
-                    remote_name="read_mcp_resource",
-                ):
-                    raise BusinessToolError("superseded")
+                set_tool_receipt_meta(result=out_dec)
                 return json.dumps(out_dec, ensure_ascii=False)
         except Problem as exc:
             if exc.code in _FATAL_SHARED_CODES:
-                await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "read_mcp_resource",
-                    raw_args,
-                    {"error": exc.code},
-                    "failed",
-                    model_id,
-                    call_id,
-                    framework=False,
-                    server_name=str(srv["name"]),
-                    remote_name="read_mcp_resource",
+                await _fail_fatal_shared(
+                    "read_mcp_resource", raw_args, exc.code, model_id, call_id, srv_name, exc
                 )
-                raise BusinessToolError(exc.code) from exc
-            return await _error_tool_msg(
-                "read_mcp_resource",
-                raw_args,
+            raise ToolProblem(
                 exc.code,
                 f"MCP read_resource failed ({exc.code}).",
-                model_id,
-                call_id,
-                str(srv["name"]),
-            )
+                server_name=srv_name,
+                remote_name="read_mcp_resource",
+            ) from exc
 
         contents = getattr(read_res, "contents", ()) or ()
         text_parts: list[str] = []
@@ -940,14 +822,11 @@ def build_mcp_resource_tools(
                 saw_blob = True
 
         if not text_parts and saw_blob:
-            return await _error_tool_msg(
-                "read_mcp_resource",
-                raw_args,
+            raise ToolProblem(
                 "mcp_resource_binary_not_supported",
                 "Binary MCP resources are not supported; only text resources can be read.",
-                model_id,
-                call_id,
-                str(srv["name"]),
+                server_name=srv_name,
+                remote_name="read_mcp_resource",
             )
 
         combined = "\n".join(text_parts)
@@ -960,52 +839,61 @@ def build_mcp_resource_tools(
         )
         out = {
             "server": srv_id,
-            "server_name": str(srv["name"]),
+            "server_name": srv_name,
             "uri": resolved_uri,
             "mime_type": mime_type,
             "text": bounded_text,
             "truncated": truncated,
             "size_bytes": len(bounded_text.encode("utf-8")),
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "read_mcp_resource",
-            raw_args | {"uri": target_uri},
-            out,
-            "completed",
-            model_id,
-            call_id,
-            framework=False,
-            server_name=str(srv["name"]),
-            remote_name="read_mcp_resource",
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(args=raw_args | {"uri": target_uri}, result=out)
         return json.dumps(out, ensure_ascii=False)
 
     return [
         StructuredTool.from_function(
-            coroutine=invoke_list_resources,
+            coroutine=wrap_standalone_lifecycle(
+                store=store,
+                run=run,
+                tool_name="list_mcp_resources",
+                framework=False,
+                fn=invoke_list_resources,
+            ),
             name="list_mcp_resources",
             description="List paginated resources advertised by an authorized MCP server (up to 20 items per page).",
             args_schema=list_schema,
             infer_schema=False,
-            metadata={"read_only": True},
+            metadata={"read_only": True, "framework": False, "remote_name": "list_mcp_resources"},
         ),
         StructuredTool.from_function(
-            coroutine=invoke_list_templates,
+            coroutine=wrap_standalone_lifecycle(
+                store=store,
+                run=run,
+                tool_name="list_mcp_resource_templates",
+                framework=False,
+                fn=invoke_list_templates,
+            ),
             name="list_mcp_resource_templates",
             description="List paginated RFC 6570 resource URI templates advertised by an authorized MCP server.",
             args_schema=tpl_schema,
             infer_schema=False,
-            metadata={"read_only": True},
+            metadata={
+                "read_only": True,
+                "framework": False,
+                "remote_name": "list_mcp_resource_templates",
+            },
         ),
         StructuredTool.from_function(
-            coroutine=invoke_read_resource,
+            coroutine=wrap_standalone_lifecycle(
+                store=store,
+                run=run,
+                tool_name="read_mcp_resource",
+                framework=False,
+                fn=invoke_read_resource,
+            ),
             name="read_mcp_resource",
             description="Read bounded text (up to 64 KiB) from an advertised URI or expanded scalar template on an authorized MCP server.",
             args_schema=read_schema,
             infer_schema=False,
-            metadata={"read_only": True},
+            metadata={"read_only": True, "framework": False, "remote_name": "read_mcp_resource"},
         ),
     ]

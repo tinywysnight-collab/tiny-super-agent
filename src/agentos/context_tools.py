@@ -12,18 +12,14 @@ from contextlib import contextmanager
 from typing import Any
 
 from deepagents.middleware.skills import disclosed_skill_tool_names
-from deepagents.middleware.summarization import (
-    SUMMARIZATION_EVENT_KEY,
-    SummarizationToolMiddleware,
-)
+from deepagents.middleware.summarization import SummarizationToolMiddleware
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command, interrupt
 
 from .db import TxConn
-from .deep_model import BusinessToolError, RunBudget, wire_tokens
+from .deep_model import BusinessToolError, FatalRunError, RunBudget, wire_tokens
 from .general_tools import (
     MCP_RESOURCE_GRANT_PREFIX,
     SYSTEM_TOOL_DEFINITIONS,
@@ -33,6 +29,12 @@ from .general_tools import (
 )
 from .skill_backend import operation_slug
 from .store import Problem, Row, Store, _load_message_attachments_map
+from .tool_lifecycle import (
+    ToolProblem,
+    locate_owning_ai_id,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
 
 MAX_SEARCH_PAGE_SIZE = 20
 MAX_HISTORY_EXCERPT_CHARS = 240
@@ -71,33 +73,19 @@ SYSTEM_TOOL_DESCRIPTIONS: dict[str, str] = {
     "task": "Run the built-in general-purpose helper with the permitted tools and shared budget.",
     "write_todos": "Create or update this Agent's task checklist.",
     "ask_user": "Ask a required question and pause until a member answers.",
-    "web_search": "Send a public search query for source excerpts, current weather or local time.",
+    "web_search": "Send a public search query for source excerpts or current weather.",
     "web_fetch": "Open one public link and read its text without signing in.",
     "apply_patch": "Change several thread files together. Each edit needs its matching file permission.",
     "export_file": "Share a downloadable copy of a permitted file with this thread's members.",
     "current_time": "Read the current time in UTC or a named time zone without network access.",
-    "tool_search": "Find permitted tools, plugins, skills and delegates for this Agent.",
-    "context_info": "Check the active model, accessible folders, delegates and remaining budget.",
-    "read_todos": "Review progress on this Agent's checklist.",
+    "tool_search": "Find permitted tools, plugins, skills, the built-in helper and thread peers for this Agent.",
+    "context_info": "Check the active model, accessible folders, built-in helper, thread peers and remaining budget.",
     "compact_conversation": "Summarize older context using model budget. The visible conversation stays intact.",
     "search_history": "Search published messages in this thread only.",
     "send_update": "Post progress or an optional question here while work continues.",
     "sleep": "Wait up to five seconds while the current run's time limit continues.",
     "rename_thread": "Change this conversation's title after its creator confirms.",
 }
-
-
-def _locate_owning_ai_id(state: Any, call_id: str) -> str | None:
-    if not isinstance(state, Mapping):
-        return None
-    msgs = state.get("messages", ())
-    if isinstance(msgs, Sequence):
-        for m in reversed(msgs):
-            if isinstance(m, AIMessage) and (
-                not call_id or any(c.get("id") == call_id for c in m.tool_calls)
-            ):
-                return m.id or None
-    return None
 
 
 def _encode_scoped_cursor(secret_seed: str, payload: Mapping[str, Any]) -> str:
@@ -188,38 +176,15 @@ def build_tool_search_tool(
         kind: str | None = None,
         cursor: str | None = None,
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
         raw_args: dict[str, Any] = {"query": query}
         if kind is not None:
             raw_args["kind"] = kind
         if cursor is not None:
             raw_args["cursor"] = cursor
+        set_tool_receipt_meta(args=raw_args)
 
         if not isinstance(query, str) or len(query) > 256:
-            err = {"error": "invalid_query"}
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "tool_search",
-                raw_args,
-                err,
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {"error": "invalid_query", "message": "query must be a string up to 256 chars."},
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="tool_search",
-                status="error",
-            )
+            raise ToolProblem("invalid_query", "query must be a string up to 256 chars.")
 
         norm_q = query.strip().lower()
         norm_kind = (kind or "all").strip().lower()
@@ -232,24 +197,7 @@ def build_tool_search_tool(
             "skill",
             "delegate",
         }:
-            err = {"error": "invalid_kind"}
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "tool_search",
-                raw_args,
-                err,
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps({"error": "invalid_kind"}, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="tool_search",
-                status="error",
-            )
+            raise ToolProblem("invalid_kind")
 
         offset = 0
         if cursor:
@@ -265,26 +213,7 @@ def build_tool_search_tool(
                     },
                 )
             except Problem as exc:
-                await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "tool_search",
-                    raw_args,
-                    {"error": exc.code},
-                    "failed",
-                    model_id,
-                    call_id,
-                    framework=True,
-                )
-                return ToolMessage(
-                    content=json.dumps(
-                        {"error": exc.code, "message": "Invalid or foreign pagination cursor."},
-                        ensure_ascii=False,
-                    ),
-                    tool_call_id=call_id,
-                    name="tool_search",
-                    status="error",
-                )
+                raise ToolProblem(exc.code, "Invalid or foreign pagination cursor.") from exc
 
         disclosed_wires = (
             set(disclosed_skill_tool_names(runtime.state))
@@ -316,7 +245,7 @@ def build_tool_search_tool(
                     },
                 )
             )
-        if mention_agent_enabled and scope_name == "main" and sys_set:
+        if mention_agent_enabled and scope_name == "main" and "task" in sys_set:
             entries.append(
                 (
                     1,
@@ -463,7 +392,7 @@ def build_tool_search_tool(
                             "name": str(dlg["name"]),
                             "subagent_type": sub_t,
                             "kind": "delegate",
-                            "source": "Workspace Delegate",
+                            "source": "Deep Agents",
                             "model": str(dlg["model"]),
                             "description": str(dlg.get("description") or ""),
                             "callable_now": True,
@@ -506,22 +435,19 @@ def build_tool_search_tool(
             "items": page,
             "next_cursor": next_cur,
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "tool_search",
-            raw_args,
-            {"total": total, "returned": len(page), "has_next": next_cur is not None},
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(
+            result={"total": total, "returned": len(page), "has_next": next_cur is not None}
+        )
         return json.dumps(out, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_tool_search,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="tool_search",
+            framework=True,
+            fn=invoke_tool_search,
+        ),
         name="tool_search",
         description=SYSTEM_TOOL_DESCRIPTIONS["tool_search"],
         args_schema=schema,
@@ -560,10 +486,6 @@ def build_context_info_tool(
     }
 
     async def invoke_context_info(runtime: ToolRuntime[None, Any]) -> str:
-        call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
         sleep_used = await asyncio.to_thread(store.get_sleep_seconds_reserved, str(run["id"]))
         rem_calls, rem_tokens, rem_secs = budget.snapshot()
         state_msgs = (
@@ -622,71 +544,26 @@ def build_context_info_tool(
                 "is_estimate": True,
             },
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "context_info",
-            {},
-            {
+        set_tool_receipt_meta(
+            args={},
+            result={
                 "scope": scope_name,
                 "delegate_count": len(visible_delegates),
                 "remaining_model_calls": rem_calls,
             },
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
+        )
         return json.dumps(payload, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_context_info,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="context_info",
+            framework=True,
+            fn=invoke_context_info,
+        ),
         name="context_info",
         description=SYSTEM_TOOL_DESCRIPTIONS["context_info"],
-        args_schema=schema,
-        infer_schema=False,
-        metadata={"read_only": True, "framework": True},
-    )
-
-
-def build_read_todos_tool(*, store: Store, run: Row) -> BaseTool:
-    schema: dict[str, Any] = {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
-    }
-
-    async def invoke_read_todos(runtime: ToolRuntime[None, Any]) -> str:
-        call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
-        raw_todos = runtime.state.get("todos") if isinstance(runtime.state, Mapping) else None
-        todos_list = (
-            [dict(item) if isinstance(item, Mapping) else item for item in raw_todos]
-            if isinstance(raw_todos, list)
-            else []
-        )
-        out = {"todos": todos_list, "count": len(todos_list)}
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "read_todos",
-            {},
-            {"count": len(todos_list)},
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
-        return json.dumps(out, ensure_ascii=False)
-
-    return StructuredTool.from_function(
-        coroutine=invoke_read_todos,
-        name="read_todos",
-        description=SYSTEM_TOOL_DESCRIPTIONS["read_todos"],
         args_schema=schema,
         infer_schema=False,
         metadata={"read_only": True, "framework": True},
@@ -734,38 +611,17 @@ def build_search_history_tool(
         query: str = "",
         cursor: str | None = None,
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        del runtime
         raw_args: dict[str, Any] = {"query": query}
         if cursor is not None:
             raw_args["cursor"] = cursor
+        set_tool_receipt_meta(args=raw_args)
 
         trimmed = query.strip() if isinstance(query, str) else ""
         if not trimmed or len(trimmed) > 256:
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "search_history",
-                raw_args,
-                {"error": "invalid_query"},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "invalid_query",
-                        "message": "query must be a non-empty string up to 256 characters.",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="search_history",
-                status="error",
+            raise ToolProblem(
+                "invalid_query",
+                "query must be a non-empty string up to 256 characters.",
             )
 
         needle_low = trimmed.lower()
@@ -788,26 +644,7 @@ def build_search_history_tool(
                     },
                 )
             except Problem as exc:
-                await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "search_history",
-                    raw_args,
-                    {"error": exc.code},
-                    "failed",
-                    model_id,
-                    call_id,
-                    framework=True,
-                )
-                return ToolMessage(
-                    content=json.dumps(
-                        {"error": exc.code, "message": "Invalid or foreign pagination cursor."},
-                        ensure_ascii=False,
-                    ),
-                    tool_call_id=call_id,
-                    name="search_history",
-                    status="error",
-                )
+                raise ToolProblem(exc.code, "Invalid or foreign pagination cursor.") from exc
 
         def _query_db() -> tuple[list[dict[str, Any]], bool]:
             with store.connection() as db:
@@ -923,22 +760,17 @@ def build_search_history_tool(
             "matches": matches,
             "next_cursor": next_cur,
         }
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "search_history",
-            raw_args,
-            {"match_count": len(matches), "has_next": has_more},
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(result={"match_count": len(matches), "has_next": has_more})
         return json.dumps(out, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_search_history,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="search_history",
+            framework=True,
+            fn=invoke_search_history,
+        ),
         name="search_history",
         description=SYSTEM_TOOL_DESCRIPTIONS["search_history"],
         args_schema=schema,
@@ -948,18 +780,20 @@ def build_search_history_tool(
 
 
 class AgentOSCompactMiddleware(SummarizationToolMiddleware):
-    """Wrap `SummarizationToolMiddleware` to record framework receipts and bubble hard budget/lease limits."""
+    """Delegate `compact_conversation` to upstream `SummarizationToolMiddleware` with `wire_tokens` fallback and `FatalRunError` propagation."""
 
     def __init__(
         self,
         summarization: Any,
         *,
-        store: Store,
-        run: Row,
+        store: Store | None = None,
+        run: Row | None = None,
     ) -> None:
         super().__init__(summarization, system_prompt=None)
         self._store = store
         self._run = run
+        for t in self.tools:
+            t.metadata = dict(t.metadata or {}) | {"read_only": False, "framework": True}
 
     def _is_compaction_clause_met(
         self,
@@ -984,84 +818,11 @@ class AgentOSCompactMiddleware(SummarizationToolMiddleware):
                     return False
         return True
 
-    async def _arun_compact(self, runtime: ToolRuntime[Any, Any]) -> Command[Any]:
-        tool_call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, tool_call_id)
-        if not await asyncio.to_thread(self._store.renew, self._run):
-            raise BusinessToolError("superseded")
-
-        s = self._summarization
-        messages = runtime.state.get("messages", [])
-        event = runtime.state.get(SUMMARIZATION_EVENT_KEY)
-        effective = s._apply_event_to_messages(messages, event)
-
-        if not self._is_eligible_for_compaction(effective):
-            if not await asyncio.to_thread(
-                self._store.tool_call,
-                self._run,
-                "compact_conversation",
-                {},
-                {"compacted": False, "reason": "below_threshold"},
-                "completed",
-                model_id,
-                tool_call_id,
-                framework=True,
-            ):
-                raise BusinessToolError("superseded")
-            return self._nothing_to_compact(tool_call_id)
-
-        cutoff = s._determine_cutoff_index(effective)
-        if cutoff == 0:
-            if not await asyncio.to_thread(
-                self._store.tool_call,
-                self._run,
-                "compact_conversation",
-                {},
-                {"compacted": False, "reason": "cutoff_zero"},
-                "completed",
-                model_id,
-                tool_call_id,
-                framework=True,
-            ):
-                raise BusinessToolError("superseded")
-            return self._nothing_to_compact(tool_call_id)
-
-        session_id = s._get_session_id(runtime.state)
-        try:
-            to_summarize, _ = s._partition_messages(effective, cutoff)
-            summary = await s._acreate_summary(to_summarize)
-            file_path = await s._aoffload_to_backend(s._backend, to_summarize, session_id)
-        except GraphBubbleUp:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            await asyncio.to_thread(
-                self._store.tool_call,
-                self._run,
-                "compact_conversation",
-                {},
-                {"error": "compaction_failed"},
-                "failed",
-                model_id,
-                tool_call_id,
-                framework=True,
-            )
-            return self._compact_error(tool_call_id, exc)
-
-        if not await asyncio.to_thread(
-            self._store.tool_call,
-            self._run,
-            "compact_conversation",
-            {},
-            {"compacted": True, "summarized_messages": len(to_summarize)},
-            "completed",
-            model_id,
-            tool_call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
-        return self._build_compact_result(
-            runtime, to_summarize, summary, file_path, event, cutoff, session_id
-        )
+    @staticmethod
+    def _compact_error(tool_call_id: str, exc: BaseException) -> Command[Any]:
+        if isinstance(exc, FatalRunError):
+            raise exc
+        return SummarizationToolMiddleware._compact_error(tool_call_id, exc)
 
 
 def build_send_update_tool(
@@ -1087,34 +848,15 @@ def build_send_update_tool(
         text: str = "",
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
         raw_args = {"text": text}
+        set_tool_receipt_meta(args=raw_args)
+
         cleaned = text.strip() if isinstance(text, str) else ""
         if not cleaned or len(cleaned) > MAX_PROGRESS_UPDATE_CHARS:
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "send_update",
-                raw_args,
-                {"error": "invalid_update_text"},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "invalid_update_text",
-                        "message": f"send_update text must be 1–{MAX_PROGRESS_UPDATE_CHARS} characters.",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="send_update",
-                status="error",
+            raise ToolProblem(
+                "invalid_update_text",
+                f"send_update text must be 1–{MAX_PROGRESS_UPDATE_CHARS} characters.",
             )
 
         active_ref = await get_active_checkpoint_ref()
@@ -1161,15 +903,23 @@ def build_send_update_tool(
             if exc.code == "superseded":
                 raise BusinessToolError("superseded") from exc
             raise
+        set_tool_receipt_meta(already_receipted=True)
         return json.dumps(committed, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_send_update,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="send_update",
+            framework=True,
+            self_receipted=True,
+            fn=invoke_send_update,
+        ),
         name="send_update",
         description=SYSTEM_TOOL_DESCRIPTIONS["send_update"],
         args_schema=schema,
         infer_schema=False,
-        metadata={"read_only": False, "framework": True},
+        metadata={"read_only": False, "framework": True, "self_receipted": True},
     )
 
 
@@ -1256,10 +1006,9 @@ def build_sleep_tool(
         seconds: int = 1,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
         raw_args = {"seconds": seconds}
+        set_tool_receipt_meta(args=raw_args)
 
         if (
             isinstance(seconds, bool)
@@ -1267,56 +1016,19 @@ def build_sleep_tool(
             or seconds < 1
             or seconds > MAX_SLEEP_CALL_SECONDS
         ):
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "sleep",
-                raw_args,
-                {"error": "invalid_sleep_duration", "max_seconds": MAX_SLEEP_CALL_SECONDS},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "invalid_sleep_duration",
-                        "message": f"seconds must be an integer between 1 and {MAX_SLEEP_CALL_SECONDS}.",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="sleep",
-                status="error",
+            raise ToolProblem(
+                "invalid_sleep_duration",
+                f"seconds must be an integer between 1 and {MAX_SLEEP_CALL_SECONDS}.",
+                receipt={"error": "invalid_sleep_duration", "max_seconds": MAX_SLEEP_CALL_SECONDS},
             )
 
         rem_deadline = budget.deadline - time.monotonic()
         if rem_deadline <= 0:
             raise BusinessToolError("run_deadline")
         if float(seconds) > rem_deadline:
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "sleep",
-                raw_args,
-                {"error": "sleep_exceeds_deadline"},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "sleep_exceeds_deadline",
-                        "message": f"Requested {seconds}s exceeds remaining run time ({rem_deadline:.1f}s).",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="sleep",
-                status="error",
+            raise ToolProblem(
+                "sleep_exceeds_deadline",
+                f"Requested {seconds}s exceeds remaining run time ({rem_deadline:.1f}s).",
             )
 
         if not eff_is_child:
@@ -1382,30 +1094,13 @@ def build_sleep_tool(
         except Problem as exc:
             if exc.code == "superseded":
                 raise BusinessToolError("superseded") from exc
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "sleep",
-                raw_args,
-                {"error": exc.code, "max_seconds": MAX_SLEEP_RUN_SECONDS},
-                "failed",
-                model_id,
-                call_id or None,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": exc.code,
-                        "message": f"Sleep quota exceeded (max {MAX_SLEEP_RUN_SECONDS}s per run).",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="sleep",
-                status="error",
-            )
+            raise ToolProblem(
+                exc.code,
+                f"Sleep quota exceeded (max {MAX_SLEEP_RUN_SECONDS}s per run).",
+                receipt={"error": exc.code, "max_seconds": MAX_SLEEP_RUN_SECONDS},
+            ) from exc
 
+        set_tool_receipt_meta(already_receipted=True)
         wake_at = float(reservation.get("_wake_at") or (time.time() + float(seconds)))
         raw_base_seq = reservation.get("_baseline_queued_seq")
         baseline_seq: int | None = int(raw_base_seq) if isinstance(raw_base_seq, int) else None
@@ -1458,12 +1153,19 @@ def build_sleep_tool(
         return json.dumps(result_payload, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_sleep,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="sleep",
+            framework=True,
+            self_receipted=True,
+            fn=invoke_sleep,
+        ),
         name="sleep",
         description=SYSTEM_TOOL_DESCRIPTIONS["sleep"],
         args_schema=schema,
         infer_schema=False,
-        metadata={"read_only": False, "framework": True},
+        metadata={"read_only": False, "framework": True, "self_receipted": True},
     )
 
 
@@ -1484,16 +1186,10 @@ def build_rename_thread_tool(*, store: Store, run: Row) -> BaseTool:
         runtime: ToolRuntime[None, Any],
         title: str = "",
     ) -> str | ToolMessage:
-        call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
-        raw_args = {"title": title}
+        del runtime
+        set_tool_receipt_meta(args={"title": title})
 
-        if not isinstance(title, str):
-            trimmed = ""
-        else:
-            trimmed = title.strip()
+        trimmed = title.strip() if isinstance(title, str) else ""
         if (
             not trimmed
             or len(trimmed) > MAX_THREAD_TITLE_CHARS
@@ -1501,61 +1197,23 @@ def build_rename_thread_tool(*, store: Store, run: Row) -> BaseTool:
             or "\r" in trimmed
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed)
         ):
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "rename_thread",
-                raw_args,
-                {"error": "invalid_thread_title"},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": "invalid_thread_title",
-                        "message": f"title must be a single line of 1–{MAX_THREAD_TITLE_CHARS} characters.",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="rename_thread",
-                status="error",
+            raise ToolProblem(
+                "invalid_thread_title",
+                f"title must be a single line of 1–{MAX_THREAD_TITLE_CHARS} characters.",
             )
 
         elig = await asyncio.to_thread(store.check_rename_thread_eligibility, run)
         if not elig["eligible"]:
             reason_code = str(elig.get("reason") or "rename_not_authorized")
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "rename_thread",
-                raw_args,
-                {"error": reason_code},
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(
-                    {
-                        "error": reason_code,
-                        "message": "Only the creator's own turn on an ordinary top-level thread can propose a rename.",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id=call_id,
-                name="rename_thread",
-                status="error",
+            raise ToolProblem(
+                reason_code,
+                "Only the creator's own turn on an ordinary top-level thread can propose a rename.",
             )
 
         resumed = interrupt(
             {
                 "kind": "rename_thread",
-                "text": f"Rename conversation to \"{trimmed}\"?",
+                "text": f'Rename conversation to "{trimmed}"?',
                 "proposed_title": trimmed,
                 "task": str(run["task"]),
                 "owner": str(elig["owner"]),
@@ -1574,22 +1232,17 @@ def build_rename_thread_tool(*, store: Store, run: Row) -> BaseTool:
         else:
             decision_obj = {"confirmed": False}
 
-        if not await asyncio.to_thread(
-            store.tool_call,
-            run,
-            "rename_thread",
-            raw_args,
-            decision_obj,
-            "completed",
-            model_id,
-            call_id,
-            framework=True,
-        ):
-            raise BusinessToolError("superseded")
+        set_tool_receipt_meta(result=decision_obj)
         return json.dumps(decision_obj, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_rename_thread,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="rename_thread",
+            framework=True,
+            fn=invoke_rename_thread,
+        ),
         name="rename_thread",
         description=SYSTEM_TOOL_DESCRIPTIONS["rename_thread"],
         args_schema=schema,
@@ -1655,9 +1308,7 @@ def build_mention_agent_tool(
         **unknown: Any,
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
-        model_id = _locate_owning_ai_id(runtime.state, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
 
         raw_handles = (
             [h.strip().lstrip("@") for h in handles if isinstance(h, str)]
@@ -1670,26 +1321,17 @@ def build_mention_agent_tool(
             "mode": mode,
             "wait": wait,
         }
+        set_tool_receipt_meta(args=raw_args)
 
-        async def _fail(code: str, msg: str, extra: Mapping[str, Any] | None = None) -> ToolMessage:
-            detail: dict[str, Any] = {"error": code, "message": msg, **(dict(extra) if extra else {})}
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "mention_agent",
-                raw_args,
-                detail,
-                "failed",
-                model_id,
-                call_id,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(detail, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="mention_agent",
-                status="error",
-            )
+        def _raise_mention_err(
+            code: str, msg: str, extra: Mapping[str, Any] | None = None
+        ) -> ToolProblem:
+            detail: dict[str, Any] = {
+                "error": code,
+                "message": msg,
+                **(dict(extra) if extra else {}),
+            }
+            return ToolProblem(code, msg, payload=detail, receipt=detail)
 
         if (
             unknown
@@ -1702,7 +1344,7 @@ def build_mention_agent_tool(
             or not clean_prompt
             or len(prompt) > 4000
         ):
-            return await _fail(
+            raise _raise_mention_err(
                 "invalid_input",
                 "Use 1–10 active peers, a nonblank prompt up to 4000 characters, "
                 "sequential or parallel mode and a boolean wait.",
@@ -1711,11 +1353,13 @@ def build_mention_agent_tool(
         # A resumed tool must receive its frozen result even after roster changes.
         accepted = run.get("peer_calls") or {}
         if wait and call_id in accepted and accepted[call_id] == model_id:
+            set_tool_receipt_meta(already_receipted=True)
             return json.dumps(interrupt({"kind": "peer_wait"}), ensure_ascii=False)
+
         max_h = team_max_hops()
         cur_hop = int(run.get("hop_index") or 0)
         if cur_hop >= max_h:
-            return await _fail(
+            raise _raise_mention_err(
                 "hop_limit_reached",
                 f"Autonomous Agent-to-Agent handoff limit reached (hop_index={cur_hop}, max_hops={max_h}). Ask the user to continue.",
                 {"hop_index": cur_hop, "max_hops": max_h},
@@ -1756,17 +1400,18 @@ def build_mention_agent_tool(
 
         target_ids, target_handles, err_code = await asyncio.to_thread(_validate_targets)
         if err_code == "self_mention_not_allowed":
-            return await _fail(
+            raise _raise_mention_err(
                 "self_mention_not_allowed",
                 "An Agent cannot hand off to itself via mention_agent.",
             )
         if err_code is not None or not target_ids:
-            return await _fail(
+            raise _raise_mention_err(
                 "agent_not_in_thread",
                 "One or more target handles are not active Agents in this thread.",
             )
 
         if wait:
+            set_tool_receipt_meta(already_receipted=True)
             outcome = interrupt(
                 {
                     "kind": "peer_wait",
@@ -1779,6 +1424,7 @@ def build_mention_agent_tool(
                 }
             )
             return json.dumps(outcome, ensure_ascii=False)
+
         active_ref = await get_active_checkpoint_ref()
         effect_key = f"mention_agent:{model_id or 'turn'}:{call_id or ','.join(target_ids)}"
         handoff_spec: dict[str, Any] = {
@@ -1807,8 +1453,9 @@ def build_mention_agent_tool(
         except Problem as exc:
             if exc.code == "superseded":
                 raise BusinessToolError("superseded") from exc
-            return await _fail(exc.code, f"mention_agent failed ({exc.code}).")
+            raise _raise_mention_err(exc.code, f"mention_agent failed ({exc.code}).") from exc
 
+        set_tool_receipt_meta(already_receipted=True)
         if not any(
             existing.get("_effect_key") == effect_key for existing in staged_handoffs
         ):
@@ -1816,7 +1463,14 @@ def build_mention_agent_tool(
         return json.dumps(committed, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_mention_agent,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="mention_agent",
+            framework=True,
+            self_receipted=True,
+            fn=invoke_mention_agent,
+        ),
         name="mention_agent",
         description=(
             "Ask active thread peers sequentially or in parallel. By default, hand off after "
@@ -1825,5 +1479,5 @@ def build_mention_agent_tool(
         ),
         args_schema=schema,
         infer_schema=False,
-        metadata={"read_only": False, "framework": True},
+        metadata={"read_only": False, "framework": True, "self_receipted": True},
     )

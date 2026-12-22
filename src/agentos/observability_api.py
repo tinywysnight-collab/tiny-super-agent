@@ -8,10 +8,8 @@ from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request, Response
 
-from .redaction import redact_text, redact_value
+from .redaction import redact_text
 from .store import Problem, Row, Store, _table_exists_in_current_schema
-from .telemetry import run_trace_id
-from .watchdog import WorkerWatchdogMode, replay_watchdog_from_spans
 
 WORKER_STALE_SECONDS = 45.0
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -107,12 +105,12 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
         # Universal worker_heartbeats with strict OBS-R2 active_run privacy
         worker_items: list[Row] = []
         worker_summary = {"total": 0, "live": 0, "idle": 0, "busy": 0, "draining": 0, "stale": 0}
-        watchdog_modes = {"observe": 0, "nudge": 0, "enforce": 0}
+        watchdog_modes = {"observe": 0, "enforce": 0}
         if _table_exists_in_current_schema(db, "worker_heartbeats"):
             hb_rows = db.execute(
                 """SELECT w.worker_id, w.instance, w.hostname, w.pid, w.managed,
                           w.state, w.active_run, w.started_at, w.last_seen,
-                          COALESCE(w.watchdog_mode, 'observe') AS watchdog_mode,
+                          COALESCE(w.watchdog_mode, 'enforce') AS watchdog_mode,
                           r.ws AS run_ws, r.task AS run_task,
                           t.owner AS task_owner, t.thread_id AS task_thread_id
                    FROM worker_heartbeats w
@@ -132,11 +130,7 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
                         else "idle"
                     )
                 )
-                wd_mode = (
-                    str(wr["watchdog_mode"])
-                    if str(wr["watchdog_mode"]) in watchdog_modes
-                    else "observe"
-                )
+                wd_mode = "observe" if str(wr["watchdog_mode"]) == "observe" else "enforce"
                 worker_summary["total"] += 1
                 worker_summary[eff_state] += 1
                 if eff_state != "stale":
@@ -309,7 +303,6 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
         "workers": {
             **worker_summary,
             "watchdog_modes": watchdog_modes,
-            "mixed_modes": sum(1 for c in watchdog_modes.values() if c > 0) > 1,
             "items": worker_items,
         },
         "cooldowns": cooldowns_out,
@@ -391,10 +384,10 @@ def render_metrics_exposition(
             for st in ("idle", "busy", "draining", "stale")
             for mg in ("false", "true")
         }
-        watchdog_worker_modes: dict[str, int] = {"observe": 0, "nudge": 0, "enforce": 0}
+        watchdog_worker_modes: dict[str, int] = {"observe": 0, "enforce": 0}
         if _table_exists_in_current_schema(db, "worker_heartbeats"):
             for wr in db.execute(
-                "SELECT managed, state, last_seen, COALESCE(watchdog_mode, 'observe') AS watchdog_mode FROM worker_heartbeats"
+                "SELECT managed, state, last_seen, COALESCE(watchdog_mode, 'enforce') AS watchdog_mode FROM worker_heartbeats"
             ).fetchall():
                 age_sec = max(0.0, ts - float(wr["last_seen"]))
                 eff_st = (
@@ -409,11 +402,7 @@ def render_metrics_exposition(
                 mg_label = "true" if bool(wr["managed"]) else "false"
                 worker_buckets[(eff_st, mg_label)] += 1
                 if eff_st != "stale":
-                    wd_m = (
-                        str(wr["watchdog_mode"])
-                        if str(wr["watchdog_mode"]) in watchdog_worker_modes
-                        else "observe"
-                    )
+                    wd_m = "observe" if str(wr["watchdog_mode"]) == "observe" else "enforce"
                     watchdog_worker_modes[wd_m] += 1
 
         wd_runs_24h: dict[str, int] = {"observed": 0, "intervened": 0, "paused": 0}
@@ -502,7 +491,7 @@ def render_metrics_exposition(
         "# HELP agentos_watchdog_workers Number of live non-stale Worker processes by active Watchdog mode."
     )
     lines.append("# TYPE agentos_watchdog_workers gauge")
-    for mode_label in ("observe", "nudge", "enforce"):
+    for mode_label in ("observe", "enforce"):
         lines.append(f'agentos_watchdog_workers{{mode="{mode_label}"}} {watchdog_worker_modes[mode_label]}')
 
     lines.append(
@@ -565,90 +554,6 @@ def mount_observability_routes(
     @app.get("/api/observability")
     def get_observability(user: Annotated[Row, Depends(auth)]) -> Row:
         return build_observability_snapshot(store, user)
-
-    @app.get("/api/threads/{thread_id}/runs/{run_id}/watchdog-replay")
-    def get_watchdog_replay(
-        thread_id: str,
-        run_id: str,
-        user: Annotated[Row, Depends(auth)],
-        mode: WorkerWatchdogMode = "enforce",
-    ) -> Row:
-        with store.connection() as db:
-            task = db.execute(
-                "SELECT id, thread_id, ws, owner FROM tasks WHERE thread_id = %s AND ws = %s",
-                (thread_id, user["ws"]),
-            ).fetchone()
-            if task is None or not store._can_access_task_row(
-                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
-            ):
-                raise Problem(404, "not_found")
-            run_row = db.execute(
-                """SELECT id, task, lease, committed_lease, trace_id
-                   FROM runs
-                   WHERE id = %s AND task = %s AND mode <> 'channel_ingest'""",
-                (run_id, task["id"]),
-            ).fetchone()
-            if run_row is None:
-                raise Problem(404, "not_found")
-            canonical_lease = (
-                str(run_row["committed_lease"])
-                if run_row["committed_lease"]
-                else (str(run_row["lease"]) if run_row["lease"] else None)
-            )
-            spans: list[Row] = []
-            if _table_exists_in_current_schema(db, "trace_spans"):
-                if canonical_lease is None:
-                    fb_row = db.execute(
-                        """SELECT lease FROM trace_spans
-                           WHERE run = %s AND task = %s
-                           ORDER BY attempt DESC, lease DESC LIMIT 1""",
-                        (run_id, task["id"]),
-                    ).fetchone()
-                    if fb_row is not None and fb_row["lease"]:
-                        canonical_lease = str(fb_row["lease"])
-                raw_spans = db.execute(
-                    """SELECT span_id, parent_span_id, operation, stage, name, status,
-                              error_code, started_at, ended_at, duration_ms, attributes
-                       FROM trace_spans
-                       WHERE task = %s AND run = %s AND status <> 'superseded'
-                         AND (%s::text IS NULL OR lease = %s)
-                       ORDER BY started_at ASC, created ASC, span_id ASC""",
-                    (task["id"], run_id, canonical_lease, canonical_lease),
-                ).fetchall()
-                for sr in raw_spans:
-                    clean_attrs = redact_value(
-                        dict(sr["attributes"]) if isinstance(sr["attributes"], dict) else {}
-                    )
-                    spans.append(
-                        {
-                            "span_id": str(sr["span_id"]),
-                            "parent_span_id": str(sr["parent_span_id"])
-                            if sr["parent_span_id"] is not None
-                            else None,
-                            "operation": str(sr["operation"]),
-                            "stage": str(sr["stage"]),
-                            "name": redact_text(str(sr["name"])),
-                            "status": str(sr["status"]),
-                            "error_code": redact_text(str(sr["error_code"]))
-                            if sr["error_code"] is not None
-                            else None,
-                            "started_at": float(sr["started_at"]),
-                            "ended_at": float(sr["ended_at"])
-                            if sr["ended_at"] is not None
-                            else None,
-                            "duration_ms": int(sr["duration_ms"])
-                            if sr["duration_ms"] is not None
-                            else None,
-                            "attributes": clean_attrs,
-                        }
-                    )
-        replayed = replay_watchdog_from_spans(spans, simulate_mode=mode)
-        return {
-            "thread_id": thread_id,
-            "run_id": run_id,
-            "trace_id": str(run_row["trace_id"] or run_trace_id(run_id)),
-            **replayed,
-        }
 
     @app.get("/metrics")
     def get_metrics(request: Request) -> Response:

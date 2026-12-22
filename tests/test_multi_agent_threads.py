@@ -18,7 +18,7 @@ from pg_harness import temporary_test_schema
 
 from agentos.api import create_app
 from agentos.channels import reconcile_revoked_channel_waits
-from agentos.deep_model import BusinessToolError
+from agentos.deep_model import BusinessToolError, FatalRunError
 from agentos.general_tools import RESERVED_MODEL_NAMES, SYSTEM_TOOL_NAMES
 from agentos.mentions import allocate_handle, resolve_mentions
 from agentos.pending_writes import mark_uncertain, reserve_write, write_keys
@@ -86,7 +86,7 @@ def _create_agent(
     name: str,
     instructions: str = "Assist carefully.",
     *,
-    system_tools: list[str] | None = None,
+    capability_groups: list[str] | None = None,
     tools: list[str] | None = None,
     model_connection: str | None = None,
     delegate_ids: list[str] | None = None,
@@ -96,8 +96,8 @@ def _create_agent(
         "instructions": instructions,
         "tools": tools or [],
     }
-    if system_tools is not None:
-        payload["system_tools"] = system_tools
+    if capability_groups is not None:
+        payload["capability_groups"] = capability_groups
     if model_connection is not None:
         payload["model_connection"] = model_connection
     if delegate_ids is not None:
@@ -684,7 +684,7 @@ async def test_parallel_and_sequential_stages_snapshot_and_model_binding(pg_dsn:
     assert any("SECOND-PEER-902" in x for x in peer_texts)
     store.finish(r_s1, "completed", "Perf synthesis complete.")
 
-    # Verify malformed plan_stages output falls back to mention-order sequential stages
+    # Verify malformed plan_stages output falls back to a single parallel stage [ordered_agents]
     alice_c.post(
         f"/api/threads/{tid}/messages",
         json={"text": "@perf-reviewer @architect Fallback check", "request_id": "req-mat05-fb"},
@@ -698,16 +698,24 @@ async def test_parallel_and_sequential_stages_snapshot_and_model_binding(pg_dsn:
 
     with store.connection() as db:
         fb_wis = db.execute(
-            """SELECT stage_index, assignee_agent, status
+            """SELECT stage_index, ordinal, assignee_agent, status
                FROM task_work_items
                WHERE task = %s AND prompt LIKE '%%Fallback check%%'
-               ORDER BY stage_index ASC""",
+               ORDER BY ordinal ASC""",
             (t["id"],),
         ).fetchall()
-        # Mention-order sequential fallback: Stage 0 = perf, Stage 1 = arch!
-        assert [(w["stage_index"], w["assignee_agent"], w["status"]) for w in fb_wis] == [
-            (0, perf["id"], "queued"),
-            (1, arch["id"], "pending"),
+        event = db.execute(
+            """SELECT e.data FROM run_events e JOIN runs r ON r.id = e.run
+               WHERE r.task = %s AND e.kind = 'stage_plan_published'
+               ORDER BY e.seq DESC LIMIT 1""", (t["id"],),
+        ).fetchone()
+        assert event["data"]["fallback_reason"] == "invalid_stage_plan_fallback"
+        # Single parallel stage fallback: Stage 0 = [perf, arch] both queued concurrently!
+        assert [
+            (w["stage_index"], w["ordinal"], w["assignee_agent"], w["status"]) for w in fb_wis
+        ] == [
+            (0, 0, perf["id"], "queued"),
+            (0, 1, arch["id"], "queued"),
         ]
 
 
@@ -818,8 +826,8 @@ def test_independent_waits_and_revoked_channel_orphaned_wait_isolation(
 async def test_mention_agent_handoff_max_hops_and_epoch_preemption(
     pg_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Catalog invariant: 23 system tools unchanged, mention_agent reserved!
-    assert len(SYSTEM_TOOL_NAMES) == 23
+    # Catalog invariant: 22 system tools (read_todos retired), mention_agent reserved!
+    assert len(SYSTEM_TOOL_NAMES) == 22
     assert "mention_agent" not in SYSTEM_TOOL_NAMES
     assert "mention_agent" in RESERVED_MODEL_NAMES
 
@@ -830,7 +838,7 @@ async def test_mention_agent_handoff_max_hops_and_epoch_preemption(
 
     arch = _create_agent(admin_c, "Architect", "Coordinate.")
     sec = _create_agent(admin_c, "Security Reviewer", "Audit.")
-    zero_tool_agent = _create_agent(admin_c, "ZeroTool", "No tools.", system_tools=[])
+    zero_tool_agent = _create_agent(admin_c, "ZeroTool", "No tools.", capability_groups=[])
 
     # Create thread with Architect + Security Reviewer + ZeroTool
     t = admin_c.post(
@@ -1164,7 +1172,7 @@ async def test_per_agent_rerun_uncertain_and_watchdog(
     ck, ik = write_keys(r_a, "create_ticket", "c1", "m1", {"title": "t"})
     assert ck.startswith(f"{arch['id']}:")
     reserve_write(store, r_a, ck, "create_ticket", ik, "h1")
-    mark_uncertain(store, t["id"], ck)
+    mark_uncertain(store, r_a, ck)
 
     store.finish(
         r_a,
@@ -1217,7 +1225,6 @@ async def test_per_agent_rerun_uncertain_and_watchdog(
             "model": "",
             "tools": [],
             "harness_limits": {"max_model_calls": 5},
-            "watchdog_mode": "inherit",
         },
     )
     wd_peer = store.save_agent(
@@ -1227,7 +1234,6 @@ async def test_per_agent_rerun_uncertain_and_watchdog(
             "instructions": "WD_PEER_TAG peer agent.",
             "model": "",
             "tools": [],
-            "watchdog_mode": "observe",
         },
     )
     t_wd = admin_c.post(
@@ -1379,14 +1385,14 @@ def test_mat_c01_media_reselection_reloads_full_peer_config(pg_dsn: str) -> None
         "Lead Writer",
         "LEAD-ONLY-INSTRUCTIONS",
         model_connection=mm_lead["id"],
-        system_tools=["read_file", "write_file"],
+        capability_groups=["files_read", "files_write"],
     )
     peer = _create_agent(
         admin_c,
         "Peer Reader",
         "PEER-READONLY-INSTRUCTIONS",
         model_connection=mm_peer["id"],
-        system_tools=["read_file", "ls"],
+        capability_groups=["files_read"],
     )
 
     # Publish v2 of Peer so pinned v1 vs v2 version can also be verified
@@ -1407,7 +1413,7 @@ def test_mat_c01_media_reselection_reloads_full_peer_config(pg_dsn: str) -> None
             "name": "Peer Reader",
             "instructions": "PEER-V2-SHOULD-NOT-LEAK",
             "model_connection": mm_peer["id"],
-            "visible_system_tools": ["read_file", "write_file"],
+            "capability_groups": ["files_read", "files_write"],
             "tools": [],
         },
     )
@@ -2188,6 +2194,7 @@ async def test_mat_c10_rerun_failed_thread_route_and_stage_plan(pg_dsn: str) -> 
 
     route_calls: list[dict[str, Any]] = []
     agent_prompts: list[str] = []
+    fail_routing = True
 
     def handler_route(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -2195,25 +2202,26 @@ async def test_mat_c10_rerun_failed_thread_route_and_stage_plan(pg_dsn: str) -> 
         if "Choose the best available agent" in blob:
             payload = json.loads(body["messages"][-1]["content"])
             route_calls.append(payload)
-            if len(route_calls) == 1:
-                return httpx.Response(503, json={"error": "router_down"})
+            if fail_routing:
+                return httpx.Response(503, headers={"Retry-After": "0"}, json={"error": "router_down"})
             return _reply({"content": sec["id"]})
         agent_prompts.append(blob)
         return _reply({"content": "Security answered original prompt."})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler_route)) as client:
         model = ChatModel(client)
-        assert await Worker(store, model, None).once() is True  # fails 503
+        assert await Worker(store, model, None).once() is True  # fails 503 after retries
         det_f = admin_c.get(f"/api/threads/{t1['thread_id']}").json()
         assert det_f["status"] == "failed" and det_f["can_rerun"] is True
 
+        fail_routing = False
         rr = admin_c.post(f"/api/tasks/{t1['id']}/rerun", json={"request_id": "c10-t1-rerun"})
         assert rr.status_code == 200, rr.text
         assert await Worker(store, model, None).once() is True  # re-routes & runs Security!
 
-    assert len(route_calls) == 2
-    assert len(route_calls[1]["agents"]) == 2
-    assert "UNMENTIONED-PROMPT-C10" in json.dumps(route_calls[1], ensure_ascii=False)
+    assert len(route_calls) >= 2
+    assert len(route_calls[-1]["agents"]) == 2
+    assert "UNMENTIONED-PROMPT-C10" in json.dumps(route_calls[-1], ensure_ascii=False)
     assert len(agent_prompts) == 1 and "UNMENTIONED-PROMPT-C10" in agent_prompts[0]
     det_ok = admin_c.get(f"/api/threads/{t1['thread_id']}").json()
     assert det_ok["status"] == "completed"
@@ -3865,7 +3873,7 @@ async def test_helper_cannot_coordinate_peers_or_acquire_their_scope(pg_dsn):
     store = Store(Settings(pg_dsn, password="testing-secret"))
     store.initialize()
     client = _login_client(store, "owner")
-    agent = _create_agent(client, "Architect", system_tools=["task", "read_file", "context_info"])
+    agent = _create_agent(client, "Architect", capability_groups=["collaboration", "files_read"])
     peer = _create_agent(client, "Security")
     task = client.post(
         "/api/tasks", json={"agent_id": agent["id"], "text": "Check", "request_id": uid()}
@@ -4217,3 +4225,332 @@ async def test_peer_attachment_matches_history_once(pg_dsn):
         (attachment,) = match["attachments"]
         assert attachment["id"] == file_id and attachment["display_name"] == "review06.txt"
         assert "BODY-06" not in prompt + reply["content"]
+
+
+async def test_coordinated_stage_plan_subset_delegation_context_and_parallel_fallback(
+    pg_dsn: str,
+) -> None:
+    """ND-07: Coordinated stage_plan subset delegation with mention_agent(wait=true), can_mention_peers gating, recent thread context, and parallel error fallback."""
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    client = _login_client(store, "owner")
+
+    arch = _create_agent(client, "Architect", "Lead design coordinator.")
+    sec = _create_agent(client, "Security Reviewer", "Audit security.")
+    perf = _create_agent(client, "Perf Reviewer", "Audit latency.")
+    synth = _create_agent(client, "Stage Synth", "Synthesize outcomes.")
+    critic = _create_agent(
+        client,
+        "Zero-Tool Critic",
+        "Plain-text critique only.",
+        capability_groups=[],
+    )
+
+    # Seed thread with > 5 prior turns + a progress update to verify bounded recent_messages (<= 5, <= 240 chars, public non-progress only)
+    task = client.post(
+        "/api/tasks",
+        json={"agent_id": arch["id"], "text": "TURN-0-OLD-SHOULD-DROP", "request_id": uid()},
+    ).json()
+    tid = task["thread_id"]
+    for peer in (sec, perf, synth, critic):
+        client.post(f"/api/threads/{tid}/agents", json={"agent_id": peer["id"]}).raise_for_status()
+
+    r_init = store.claim()
+    assert r_init is not None
+    store.finish(r_init, "completed", "REPLY-0-OLD-SHOULD-DROP")
+
+    for turn_i in range(1, 4):
+        client.post(
+            f"/api/threads/{tid}/messages",
+            json={
+                "text": f"USER-CTX-{turn_i} " + ("X" * 300 if turn_i == 3 else "short"),
+                "request_id": uid(),
+            },
+        ).raise_for_status()
+        r_t = store.claim()
+        assert r_t is not None
+        if r_t.get("candidates"):
+            cand_arch = next(c for c in r_t["candidates"] if c["id"] == arch["id"])
+            assert store.bind_route(r_t, cand_arch)
+        with store.connection(True) as db:
+            db.execute(
+                """INSERT INTO messages (task, run, role, text, speaker_agent, visibility_scope, kind)
+                   VALUES (%s, %s, 'assistant', %s, %s, 'public', 'progress')""",
+                (task["id"], r_t["id"], f"PROGRESS-SHOULD-NOT-APPEAR-{turn_i}", arch["id"]),
+            )
+        store.finish(r_t, "completed", f"AGENT-CTX-{turn_i}")
+
+    # 1. Lead with can_mention_peers=True (@architect) asked to consult @security-reviewer & @perf-reviewer and summarize:
+    #    Planner emits structured subset [["architect"]]; omitted items marked cancelled ('delegated_to_lead');
+    #    @security-reviewer and @perf-reviewer each run STRICTLY ONCE via mention_agent(wait=true)!
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": (
+                "@architect Draft a plan in /shared/plan.md, ask @security-reviewer and "
+                "@perf-reviewer to review it, and summarize the final design."
+            ),
+            "request_id": "nd07-lead-subset",
+        },
+    ).raise_for_status()
+
+    seen_plan_payloads: list[dict[str, Any]] = []
+    agent_exec_counts: dict[str, int] = {"arch": 0, "sec": 0, "perf": 0, "critic": 0, "synth": 0}
+    arch_turn = 0
+
+    def subset_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal arch_turn
+        body = json.loads(req.content)
+        sys_prompt = str(body["messages"][0]["content"])
+        if "execution stages" in sys_prompt.lower():
+            assert '[["agent_a"], ["agent_b"]]' in sys_prompt
+            assert body.get("tools"), "Expected function_calling structured output tools on plan_stages"
+            fn_name = body["tools"][0]["function"]["name"]
+            user_payload = json.loads(body["messages"][-1]["content"])
+            seen_plan_payloads.append(user_payload)
+            return _reply(
+                _tool_call(fn_name, {"stages": [[arch["id"]]]}, "sp-call-1")
+            )
+        if "Lead design coordinator." in sys_prompt:
+            arch_turn += 1
+            agent_exec_counts["arch"] += 1
+            if arch_turn == 1:
+                return _reply(
+                    _tool_call(
+                        "mention_agent",
+                        {
+                            "handles": ["security-reviewer", "perf-reviewer"],
+                            "prompt": "Review the draft plan.",
+                            "mode": "parallel",
+                            "wait": True,
+                        },
+                        "consult-peers-1",
+                    )
+                )
+            return _reply({"content": "Architect final synthesized summary."})
+        if "Audit security." in sys_prompt:
+            agent_exec_counts["sec"] += 1
+            return _reply({"content": "Security LGTM."})
+        if "Audit latency." in sys_prompt:
+            agent_exec_counts["perf"] += 1
+            return _reply({"content": "Perf LGTM."})
+        return _reply({"content": "Other reply."})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(subset_transport)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        # 1) stage_plan -> 2) arch pauses on mention_agent(wait=true) -> 3) sec -> 4) perf -> 5) arch resumes & finishes
+        for _ in range(5):
+            assert await worker.once() is True
+        # Zero duplicate Stage-1 runs queued after Architect finishes!
+        assert await worker.once() is False
+
+    assert len(seen_plan_payloads) == 1
+    sp_payload = seen_plan_payloads[0]
+    by_tid = {t["id"]: t for t in sp_payload["targets"]}
+    assert set(by_tid) == {arch["id"], sec["id"], perf["id"]}
+    assert by_tid[arch["id"]]["can_mention_peers"] is True
+    assert by_tid[sec["id"]]["can_mention_peers"] is True
+    assert by_tid[perf["id"]]["can_mention_peers"] is True
+
+    # Verify bounded recent_messages (<= 5, chronological, <= 240 chars, zero progress messages, oldest turn dropped)
+    recent_msgs = sp_payload["recent_messages"]
+    assert len(recent_msgs) == 5
+    recent_dump = json.dumps(recent_msgs, ensure_ascii=False)
+    assert "PROGRESS-SHOULD-NOT-APPEAR" not in recent_dump
+    assert "TURN-0-OLD-SHOULD-DROP" not in recent_dump
+    assert "REPLY-0-OLD-SHOULD-DROP" not in recent_dump
+    assert "AGENT-CTX-1" in recent_msgs[0]["excerpt"]
+    assert "AGENT-CTX-3" in recent_msgs[-1]["excerpt"]
+    assert all(len(m["excerpt"]) <= 240 for m in recent_msgs)
+    assert all(m.get("speaker") for m in recent_msgs)
+
+    # Verify security-reviewer and perf-reviewer each ran STRICTLY ONCE!
+    assert agent_exec_counts["sec"] == 1
+    assert agent_exec_counts["perf"] == 1
+    assert agent_exec_counts["arch"] == 2  # initial turn + post-barrier resume turn
+
+    with store.connection() as db:
+        delegated_rows = db.execute(
+            """SELECT assignee_agent, status, cancel_reason
+               FROM task_work_items
+               WHERE task = %s AND prompt LIKE '%%Draft a plan in /shared/plan.md%%'
+               ORDER BY ordinal ASC, assignee_agent ASC""",
+            (task["id"],),
+        ).fetchall()
+        status_by_agent = {
+            r["assignee_agent"]: (r["status"], r["cancel_reason"]) for r in delegated_rows
+        }
+        assert status_by_agent[arch["id"]] == ("completed", None)
+        assert status_by_agent[sec["id"]] == ("cancelled", "delegated_to_lead")
+        assert status_by_agent[perf["id"]] == ("cancelled", "delegated_to_lead")
+
+        # Verify router chat trace_span has agentos.stage_plan.stages == [[arch["id"]]]
+        sp_span = db.execute(
+            """SELECT attributes FROM trace_spans
+               WHERE task = %s AND operation = 'chat' AND stage = 'router'
+               ORDER BY started_at DESC LIMIT 1""",
+            (task["id"],),
+        ).fetchone()
+        assert sp_span is not None
+        assert sp_span["attributes"]["agentos.stage_plan.stages"] == [[arch["id"]]]
+
+    # 1b. Verify 2-stage subset plan [["architect"], ["stage-synth"]] (omitting security-reviewer as delegated_to_lead)
+    #     advances cleanly to Stage 1 without delegated_to_lead blocking Store.finish Step 6!
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": "@architect @security-reviewer @stage-synth Two-stage subset check",
+            "request_id": "nd07-two-stage-subset",
+        },
+    ).raise_for_status()
+    plan_2s = store.claim()
+    assert plan_2s is not None and plan_2s["mode"] == "stage_plan"
+    assert store.publish_stage_plan(plan_2s, [[arch["id"]], [synth["id"]]]) is True
+    r_arch_2s = store.claim()
+    assert r_arch_2s is not None and r_arch_2s["agent_id"] == arch["id"]
+    assert store.claim() is None
+    store.finish(r_arch_2s, "completed", "Architect Stage 0 done.")
+    r_synth_2s = store.claim()
+    assert r_synth_2s is not None and r_synth_2s["agent_id"] == synth["id"]
+    store.finish(r_synth_2s, "completed", "Synth Stage 1 done.")
+    assert store.claim() is None
+
+    # 2. Lead with can_mention_peers=False (@zero-tool-critic):
+    #    (a) Verify can_mention_peers=False is passed in targets and ordered stages [["critic"], ["sec"]] run sequentially;
+    #    (b) Verify if planner tries to omit @security-reviewer with ONLY @zero-tool-critic scheduled, publish_stage_plan
+    #        rejects the invalid subset (never stranding @security-reviewer!) and falls back in parallel!
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": "@zero-tool-critic Critique first, then @security-reviewer audit",
+            "request_id": "nd07-noncollab-seq",
+        },
+    ).raise_for_status()
+    noncollab_payloads: list[dict[str, Any]] = []
+
+    def noncollab_seq_transport(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        sys_prompt = str(body["messages"][0]["content"])
+        if "execution stages" in sys_prompt.lower():
+            fn_name = body["tools"][0]["function"]["name"]
+            user_payload = json.loads(body["messages"][-1]["content"])
+            noncollab_payloads.append(user_payload)
+            return _reply(_tool_call(fn_name, {"stages": [[critic["id"]], [sec["id"]]]}, "sp-nc-1"))
+        return _reply({"content": "Sequential peer finished."})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(noncollab_seq_transport)) as http:
+        worker = Worker(store, ChatModel(http), None)
+        assert await worker.once() is True  # stage_plan
+        r_c0 = store.claim()
+        assert r_c0 is not None and r_c0["agent_id"] == critic["id"]
+        assert store.claim() is None  # Stage 1 gated until Stage 0 completes!
+        store.finish(r_c0, "completed", "Critic Stage 0 done.")
+        r_s1 = store.claim()
+        assert r_s1 is not None and r_s1["agent_id"] == sec["id"]
+        store.finish(r_s1, "completed", "Security Stage 1 done.")
+
+    nc_by_id = {t["id"]: t for t in noncollab_payloads[0]["targets"]}
+    assert nc_by_id[critic["id"]]["can_mention_peers"] is False
+    assert nc_by_id[sec["id"]]["can_mention_peers"] is True
+
+    # Also verify ND-08: an Agent with `files_read` + `conversation` (omitting `collaboration`)
+    # receives file/conversation/core tools (14 tools) in a multi-Agent thread, has `can_mention_peers=False`,
+    # and offers NEITHER `task` NOR `mention_agent` to the model!
+    ro_rev = client.post(
+        "/api/agents",
+        json={
+            "name": "Read-Only Reviewer",
+            "instructions": "Review read-only without collaboration.",
+            "capability_groups": ["files_read", "conversation"],
+            "tools": [],
+        },
+    ).raise_for_status().json()
+    assert ro_rev["capability_groups"] == ["files_read", "conversation"]
+    assert "task" not in ro_rev["system_tools"]
+    assert "write_todos" in ro_rev["system_tools"]
+    client.post(f"/api/threads/{tid}/agents", json={"agent_id": ro_rev["id"]}).raise_for_status()
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": "@read-only-reviewer Inspect files without collaboration",
+            "request_id": "nd08-ro-reviewer-check",
+        },
+    ).raise_for_status()
+    ro_exposed: list[set[str]] = []
+
+    def ro_transport(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        ro_exposed.append({t["function"]["name"] for t in (body.get("tools") or ())})
+        return _reply({"content": "Read-only review done."})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ro_transport)) as http:
+        assert await Worker(store, ChatModel(http), None).once() is True
+    assert len(ro_exposed) == 1
+    assert {"read_file", "ask_user", "write_todos"} <= ro_exposed[0]
+    assert "task" not in ro_exposed[0]
+    assert "mention_agent" not in ro_exposed[0]
+
+    # (b) Reject invalid subset [["zero-tool-critic"]] so @security-reviewer is NEVER stranded!
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": "@zero-tool-critic @security-reviewer Attempt invalid subset",
+            "request_id": "nd07-noncollab-reject-subset",
+        },
+    ).raise_for_status()
+    plan_bad_sub = store.claim()
+    assert plan_bad_sub is not None and plan_bad_sub["mode"] == "stage_plan"
+    assert store.publish_stage_plan(plan_bad_sub, [[critic["id"]]]) is True
+    with store.connection() as db:
+        bad_sub_wis = db.execute(
+            """SELECT stage_index, assignee_agent, status, cancel_reason
+               FROM task_work_items
+               WHERE batch_id = %s
+               ORDER BY ordinal ASC""",
+            (plan_bad_sub["id"],),
+        ).fetchall()
+        assert [
+            (w["stage_index"], w["assignee_agent"], w["status"], w["cancel_reason"])
+            for w in bad_sub_wis
+        ] == [
+            (0, critic["id"], "queued", None),
+            (0, sec["id"], "queued", None),
+        ]
+    store.finish(store.claim(), "completed", "Critic parallel fallback done.")
+    store.finish(store.claim(), "completed", "Security parallel fallback done.")
+
+    # 3. Planner HTTP 503 failure -> single parallel stage [ordered_agents] fallback!
+    client.post(
+        f"/api/threads/{tid}/messages",
+        json={
+            "text": "@security-reviewer @perf-reviewer Audit concurrently on planner 503",
+            "request_id": "nd07-planner-503-parallel",
+        },
+    ).raise_for_status()
+
+    def planner_503(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(planner_503)) as http:
+        assert await Worker(store, ChatModel(http), None).once() is True
+
+    r_p1 = store.claim()
+    r_p2 = store.claim()
+    assert r_p1 is not None and r_p2 is not None
+    assert {r_p1["agent_id"], r_p2["agent_id"]} == {sec["id"], perf["id"]}
+    assert r_p1["stage_index"] == 0 and r_p2["stage_index"] == 0
+    store.finish(r_p1, "completed", "Peer 1 ok.")
+    store.finish(r_p2, "completed", "Peer 2 ok.")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError(), AssertionError(), FatalRunError("timeout")])
+async def test_planner_failure_always_publishes_parallel_stage(failure):
+    from unittest.mock import AsyncMock, Mock
+
+    store = Mock()
+    model = Mock(plan_stages=AsyncMock(side_effect=failure))
+    run = {"mode": "stage_plan", "input": "Review", "stage_plan_targets": [{"id": "a"}, {"id": "b"}]}
+    await Worker(store, model, None).execute(run)
+    store.publish_stage_plan.assert_called_once_with(
+        run, [["a", "b"]], fallback_reason="parallel_error_fallback"
+    )

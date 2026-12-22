@@ -3,8 +3,7 @@
 import asyncio
 import hashlib
 import json
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime
 
 import httpx
 import pytest
@@ -24,17 +23,63 @@ from agentos.store import Problem, Settings, Store
 from agentos.worker_plugins import WorkerPlugins, install_and_inspect
 
 
-def intercept(monkeypatch, handler):
+def _exa_mcp_wrap(handler):
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "mcp.exa.ai" and request.method == "POST" and request.content:
+            try:
+                rpc = json.loads(request.content)
+            except ValueError:
+                rpc = {}
+            method = rpc.get("method")
+            if method == "initialize" and not getattr(handler, "_raw_mcp", False):
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": rpc.get("id", 0),
+                        "result": {
+                            "protocolVersion": rpc.get("params", {}).get(
+                                "protocolVersion", "2025-03-26"
+                            ),
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "exa-mcp", "version": "1.0"},
+                        },
+                    },
+                )
+            if method == "notifications/initialized" and not getattr(handler, "_raw_mcp", False):
+                return httpx.Response(202)
+            resp = handler(request)
+            req_id = rpc.get("id")
+            if (
+                req_id is not None
+                and resp.status_code == 200
+                and resp.headers.get("content-type", "").lower().startswith("application/json")
+            ):
+                try:
+                    data = json.loads(resp.content)
+                    if isinstance(data, dict) and "jsonrpc" in data and data.get("id") != req_id:
+                        data["id"] = req_id
+                        return httpx.Response(200, json=data, headers=resp.headers)
+                except ValueError:
+                    pass
+            return resp
+        return handler(request)
 
+    return wrapped
+
+
+def intercept(monkeypatch, handler):
     monkeypatch.setattr(
-        web_search, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        web_search,
+        "_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(_exa_mcp_wrap(handler))),
     )
     return web_search.search
 
 
-def results(pages, *, sse=True):
+def results(pages, *, sse=True, rpc_id=1):
     text = pages if isinstance(pages, str) else json.dumps({"results": pages}, ensure_ascii=False)
-    body = {"id": 1, "jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": text}]}}
+    body = {"id": rpc_id, "jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": text}]}}
     if not sse:
         return httpx.Response(200, json=body)
     return httpx.Response(
@@ -142,7 +187,48 @@ def test_proxy_is_opt_in_and_search_only(monkeypatch):
     default = web_search._client()
     assert not default["trust_env"] and default["proxy"] is None
     monkeypatch.setenv("AGENTOS_WEB_SEARCH_PROXY", "http://proxy.invalid:8080")
-    assert web_search._client()["proxy"] == "http://proxy.invalid:8080"
+    options = web_search._client()
+    assert not options["trust_env"] and options.get("proxy") is None
+    assert isinstance(options["transport"], web_search._BoundedSearchTransport)
+
+
+async def test_search_proxy_cannot_bypass_response_limit(monkeypatch):
+    monkeypatch.setenv("AGENTOS_WEB_SEARCH_PROXY", "http://proxy.invalid:8080")
+
+    async def oversized(self, request):
+        return httpx.Response(200, content=b"x" * (web_search.MAX_BYTES + 1))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", oversized)
+    async with web_search._client() as client:
+        web_search._ensure_bounded_transport(client)
+        with pytest.raises(web_search._SearchAbort) as exc:
+            await client.get(web_search.GEOCODE)
+        assert exc.value.problem.code == "search_unavailable"
+
+
+async def test_search_deadline_includes_session_shutdown(monkeypatch):
+    import time
+
+    async def handler(request):
+        if request.method == "DELETE":
+            await asyncio.sleep(1)
+            return httpx.Response(204)
+        if request.method == "GET":
+            return httpx.Response(405)
+        rpc = json.loads(request.content)
+        if rpc["method"] == "tools/call":
+            await asyncio.sleep(2)
+        response = _exa_mcp_wrap(lambda r: results([]))(request)
+        response.headers["mcp-session-id"] = "deadline"
+        return response
+
+    monkeypatch.setattr(web_search, "SEARCH_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(web_search, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    start = time.monotonic()
+    with pytest.raises(Problem) as exc:
+        await web_search.search({"query": "zoneinfo"})
+    assert exc.value.code == "search_timeout"
+    assert time.monotonic() - start < 0.8
 
 
 async def test_location_weather_and_clock(monkeypatch):
@@ -185,12 +271,16 @@ async def test_location_weather_and_clock(monkeypatch):
     assert weather["temperature_c"] == 10.5 and weather["weather_code"] == 3
     assert "Shanghai" in weather["location"] and "open-meteo.com" in weather["source"]
     assert weather["time"] == "2026-01-12T09:15:00+08:00"
-    clock = await search({"kind": "time", "query": "Shanghai"})
-    assert clock["timezone"] == "Asia/Shanghai"
-    assert datetime.fromisoformat(clock["time"]).utcoffset() == timedelta(hours=8)
-    zone = await search({"kind": "time", "query": "America/New_York"})
-    assert zone["timezone"] == "America/New_York"
-    assert len(seen) == 3
+    assert len(seen) == 2
+
+    # kind="time" is rejected immediately with zero network traffic, pointing to current_time!
+    for place_or_zone in ("Shanghai", "Singapore", "Asia/Singapore", "America/New_York"):
+        with pytest.raises(Problem) as exc_time:
+            await search({"kind": "time", "query": place_or_zone})
+        assert exc_time.value.status == 422
+        assert "current_time" in str(exc_time.value)
+    assert len(seen) == 2
+
     with pytest.raises(Problem, match="search_location_not_found"):
         await search({"kind": "weather", "query": "Unknown"})
 
@@ -215,7 +305,7 @@ async def test_catalog_pinning_and_worker_receipts(pg_dsn, monkeypatch):
             json={
                 "name": "General Agent",
                 "instructions": "Answer questions",
-                "system_tools": ["ls", "read_file"],
+                "capability_groups": ["files_read"],
                 "tools": [],
             },
         )
@@ -227,7 +317,7 @@ async def test_catalog_pinning_and_worker_receipts(pg_dsn, monkeypatch):
             json={
                 "name": "General Agent",
                 "instructions": "Answer questions",
-                "system_tools": ["ls", "read_file", "web_search"],
+                "capability_groups": ["files_read", "web"],
                 "tools": [],
             },
         )
@@ -255,7 +345,7 @@ async def test_catalog_pinning_and_worker_receipts(pg_dsn, monkeypatch):
         worker = Worker(store, ChatModel(http), Adapter(http).call)
         assert await worker.once() and await worker.once()
     assert "web_search" not in requests[0]
-    assert "web_search" in requests[1] and "web_fetch" not in requests[1]
+    assert {"web_search", "web_fetch"} <= requests[1]
     assert calls == ["mcp.exa.ai", "mcp.exa.ai"]
     assert store.thread(owner, old["thread_id"])["status"] == "completed"
     assert store.thread(owner, new["thread_id"])["status"] == "completed"
@@ -285,13 +375,28 @@ async def test_chinese_place_queries_use_localized_geocoding(monkeypatch):
     languages = []
 
     def provider(request):
-        languages.append(request.url.params.get("language"))
+        if request.url.host == "geocoding-api.open-meteo.com":
+            languages.append(request.url.params.get("language"))
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "name": "上海",
+                            "timezone": "Asia/Shanghai",
+                            "latitude": 31.2,
+                            "longitude": 121.4,
+                        }
+                    ]
+                },
+            )
         return httpx.Response(
-            200, json={"results": [{"name": "上海", "timezone": "Asia/Shanghai"}]}
+            200,
+            json={"current": {"time": "2026-01-12T09:15", "temperature_2m": 11.0, "weather_code": 1}},
         )
 
     search = intercept(monkeypatch, provider)
-    result = await search({"kind": "time", "query": "上海"})
+    result = await search({"kind": "weather", "query": "上海"})
     assert result["timezone"] == "Asia/Shanghai"
     assert languages == ["zh"]
 
@@ -331,10 +436,10 @@ async def test_weather_fall_back_hour_has_correct_offset(monkeypatch):
 
 
 async def test_named_zone_does_not_need_network_config(monkeypatch):
-
     monkeypatch.setenv("AGENTOS_WEB_SEARCH_PROXY", "bad-proxy")
-    clock = await web_search.search({"kind": "time", "query": "UTC"})
-    assert clock["timezone"] == "UTC"
+    with pytest.raises(Problem) as exc_time:
+        await web_search.search({"kind": "time", "query": "UTC"})
+    assert exc_time.value.status == 422 and "current_time" in str(exc_time.value)
     with pytest.raises(Problem, match="search_unavailable"):
         await web_search.search({"query": "public docs"})
 
@@ -384,7 +489,7 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
             json={
                 "name": "Public search",
                 "instructions": "Search",
-                "system_tools": ["web_search"],
+                "capability_groups": ["web"],
                 "tools": [],
             },
         )
@@ -433,8 +538,14 @@ async def test_legacy_plugin_grant_is_never_reused(pg_dsn, tmp_path, monkeypatch
 
     if published:
         assert (await run("general", "web_search", ARGS, is_system=False))["local_time"] == "2026-01-11 20:00"
-    current = await run(result.json()["id"], "web_search", {"kind": "time", "query": "UTC"}, is_system=True)
-    assert current["timezone"] == "UTC"
+    intercept(monkeypatch, lambda _req: results([DOC]))
+    current = await run(
+        result.json()["id"],
+        "web_search",
+        {"query": "zoneinfo", "domain": "docs.python.org"},
+        is_system=True,
+    )
+    assert current["results"][0]["title"] == "ZoneInfo"
     conflict = wheel(entry="web_search = agentos_timezone:tool", extra="\n")
 
     with pytest.raises(ValueError, match="already registered"):
@@ -530,13 +641,13 @@ async def test_event_stream_counts_keepalives_toward_byte_cap(monkeypatch):
 
 @pytest.mark.parametrize("zone", ["GMT", "CET", "EST", "Asia/Singapore"])
 async def test_offline_zone_keys_do_not_open_a_client(monkeypatch, zone):
-
     monkeypatch.setattr(
-        web_search, "_client", lambda: pytest.fail("offline clock used the network")
+        web_search, "_client", lambda: pytest.fail("rejected time lookup opened a network client")
     )
-    value = await web_search.search({"query": zone, "kind": "time"})
-    at = datetime.fromisoformat(value["time"])
-    assert value["timezone"] == zone and at.utcoffset() == at.astimezone(ZoneInfo(zone)).utcoffset()
+    with pytest.raises(Problem) as exc_info:
+        await web_search.search({"query": zone, "kind": "time"})
+    assert exc_info.value.status == 422
+    assert "current_time" in str(exc_info.value)
 
 
 async def test_empty_advanced_search_includes_only_search_metadata(monkeypatch):
@@ -549,3 +660,101 @@ async def test_unknown_advanced_search_format_is_not_an_empty_result(monkeypatch
     search = intercept(monkeypatch, lambda request: results("{}"))
     with pytest.raises(Problem, match="search_unavailable"):
         await search({"query": "docs"})
+
+
+@pytest.mark.parametrize("sse", [True, False])
+@pytest.mark.parametrize("get_status", [405, 200, 404, 501, 429])
+async def test_streamable_http_mcp_client_session_handshake(monkeypatch, sse, get_status):
+    rpc_methods: list[str] = []
+    get_started = asyncio.Event()
+
+    async def raw_mcp_server(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "mcp.exa.ai"
+        if request.method == "GET":
+            assert request.headers.get("mcp-session-id") == "sess-exa-1"
+            get_started.set()
+            if get_status == 200:
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=b": connected\n\n"
+                )
+            return httpx.Response(get_status)
+        if request.method == "DELETE":
+            return httpx.Response(405)
+        payload = json.loads(request.content)
+        method = payload.get("method")
+        rpc_methods.append(str(method))
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                headers={"mcp-session-id": "sess-exa-1"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": payload["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "exa-mcp", "version": "1.0"},
+                    },
+                },
+            )
+        if method == "notifications/initialized":
+            assert request.headers.get("mcp-session-id") == "sess-exa-1"
+            return httpx.Response(202)
+        assert method == "tools/call"
+        assert request.headers.get("mcp-session-id") == "sess-exa-1"
+        await asyncio.wait_for(get_started.wait(), 1)
+        await asyncio.sleep(0)
+        return results([DOC], sse=sse, rpc_id=payload["id"])
+
+    monkeypatch.setattr(
+        web_search,
+        "_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(raw_mcp_server)),
+    )
+    if get_status == 429:
+        with pytest.raises(Problem, match="search_rate_limited"):
+            await web_search.search({"query": "zoneinfo"})
+        return
+    res = await web_search.search({"query": "zoneinfo", "domain": "docs.python.org"})
+    assert res["results"][0]["title"] == "ZoneInfo"
+    assert rpc_methods == ["initialize", "notifications/initialized", "tools/call"]
+
+
+async def test_worker_recovers_from_web_search_time(pg_dsn, monkeypatch):
+    # Worker recovery: passing kind="time" to web_search emits ZERO network calls and returns a
+    # recoverable ToolMessage pointing the model to current_time, which then succeeds offline.
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    monkeypatch.setattr(
+        web_search,
+        "_client",
+        lambda: pytest.fail("web_search(kind='time') must not open network client"),
+    )
+    task = store.enqueue(owner, "What time is it in Singapore?", "sg-time", agent="general")
+    turn_messages: list[dict] = []
+    step = 0
+
+    def model(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        step += 1
+        body = json.loads(request.content)
+        turn_messages.append(body["messages"][-1])
+        if step == 1:
+            return reply(
+                instruction("web_search", {"kind": "time", "query": "Asia/Singapore"}, "t-bad")
+            )
+        if step == 2:
+            assert body["messages"][-1]["role"] == "tool"
+            assert "current_time" in body["messages"][-1]["content"]
+            return reply(instruction("current_time", {"zone": "Asia/Singapore"}, "t-good"))
+        return reply({"content": "Checked Singapore time via current_time."})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as http:
+        assert await Worker(store, ChatModel(http), Adapter(http).call).once()
+    detail = store.thread(owner, task["thread_id"])
+    assert detail["status"] == "completed"
+    assert [c["name"] for c in detail["calls"]] == ["web_search", "current_time"]
+    assert detail["calls"][0]["status"] == "failed"
+    assert detail["calls"][1]["status"] == "completed"
+    assert detail["calls"][1]["result"]["timezone"] == "Asia/Singapore"

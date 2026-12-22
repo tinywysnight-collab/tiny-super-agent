@@ -150,7 +150,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     def register(body: Registration, user: Annotated[Row, Depends(admin)]) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not mcp.endpoint(body.callback).endswith("/api/mcp/callback")
+            not body.client_id or not mcp.callback_endpoint(body.callback).endswith("/api/mcp/callback")
         ):
             raise Problem(422, "invalid_oauth_client")
         shared_secret: bytes | None = None
@@ -209,7 +209,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     ) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not mcp.endpoint(body.callback).endswith("/api/mcp/callback")
+            not body.client_id or not mcp.callback_endpoint(body.callback).endswith("/api/mcp/callback")
         ):
             raise Problem(422, "invalid_oauth_client")
         new_client_id = body.client_id if body.auth == "oauth" else ""

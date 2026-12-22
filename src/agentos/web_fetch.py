@@ -10,13 +10,14 @@ import re
 import socket
 import ssl
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpcore
+import httpx
 
 from .general_tools import strip_url_for_diagnostics
 from .store import Problem
@@ -226,9 +227,11 @@ class PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
         *,
         resolver: ResolverFn | None = None,
         inner: httpcore.AsyncNetworkBackend | None = None,
+        allow_any_port: bool = False,
     ) -> None:
         self._resolver = resolver
         self._inner = inner if inner is not None else httpcore.AnyIOBackend()
+        self._allow_any_port = allow_any_port
 
     async def _resolve_ips(self, host: str, port: int) -> list[str]:
         try:
@@ -275,7 +278,10 @@ class PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        if port not in (80, 443):
+        if self._allow_any_port:
+            if not (1 <= port <= 65535):
+                raise Problem(403, "fetch_destination_denied")
+        elif port not in (80, 443):
             raise Problem(403, "fetch_destination_denied")
         approved_ips = await self._resolve_ips(host, port)
         last_exc: Exception | None = None
@@ -314,6 +320,107 @@ class PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
+
+
+class _HttpcoreAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, stream: AsyncIterable[bytes], *, request: httpx.Request) -> None:
+        self._stream = stream
+        self._request = request
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for part in self._stream:
+                yield part
+        except Problem:
+            raise
+        except httpcore.ReadTimeout as exc:
+            raise httpx.ReadTimeout(str(exc), request=self._request) from exc
+        except httpcore.TimeoutException as exc:
+            raise httpx.TimeoutException(str(exc), request=self._request) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc), request=self._request) from exc
+        except (httpcore.NetworkError, httpcore.ProtocolError, OSError, ssl.SSLError) as exc:
+            raise httpx.ReadError(str(exc), request=self._request) from exc
+
+    async def aclose(self) -> None:
+        aclose_fn = getattr(self._stream, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if inspect.isawaitable(res):
+                await res
+
+
+class PinnedAsyncTransport(httpx.AsyncBaseTransport):
+    """httpx AsyncBaseTransport backed by httpcore.AsyncConnectionPool + PinnedPublicNetworkBackend."""
+
+    def __init__(
+        self,
+        *,
+        network_backend: PinnedPublicNetworkBackend | None = None,
+        allow_any_port: bool = False,
+    ) -> None:
+        self.network_backend = (
+            network_backend
+            if network_backend is not None
+            else PinnedPublicNetworkBackend(allow_any_port=allow_any_port)
+        )
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl.create_default_context(),
+            proxy=None,
+            max_connections=20,
+            max_keepalive_connections=10,
+            keepalive_expiry=5.0,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=self.network_backend,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        assert isinstance(request.stream, httpx.AsyncByteStream)
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        try:
+            resp = await self._pool.handle_async_request(req)
+        except Problem:
+            raise
+        except httpcore.ConnectTimeout as exc:
+            raise httpx.ConnectTimeout(str(exc), request=request) from exc
+        except httpcore.ReadTimeout as exc:
+            raise httpx.ReadTimeout(str(exc), request=request) from exc
+        except httpcore.WriteTimeout as exc:
+            raise httpx.WriteTimeout(str(exc), request=request) from exc
+        except httpcore.PoolTimeout as exc:
+            raise httpx.PoolTimeout(str(exc), request=request) from exc
+        except httpcore.TimeoutException as exc:
+            raise httpx.TimeoutException(str(exc), request=request) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc), request=request) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError(str(exc), request=request) from exc
+        except (httpcore.NetworkError, OSError, ssl.SSLError) as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
+
+        assert isinstance(resp.stream, AsyncIterable)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_HttpcoreAsyncByteStream(resp.stream, request=request),
+            extensions=resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
 
 
 _IGNORED_HTML_CONTAINERS: frozenset[str] = frozenset(

@@ -176,7 +176,7 @@ async def test_mcp_resource_discovery_identity_generations_and_thread_banner(
         json={
             "name": "Resource Only Reader",
             "instructions": "Read guides.",
-            "system_tools": ["read_file"],
+            "capability_groups": ["files_read"],
             "tools": [oauth_grant_id],
         },
     )
@@ -234,7 +234,7 @@ async def test_mcp_resource_runtime_pagination_templates_consent_isolation_and_s
         json={
             "name": "Guide Explorer",
             "instructions": "Explore granted resources.",
-            "system_tools": ["read_file", "tool_search"],
+            "capability_groups": ["files_read"],
             "tools": [grant_a1],
         },
     ).json()
@@ -724,7 +724,7 @@ async def test_mcp_image_output_delivery_export_invalid_terminal_replay_and_drop
         json={
             "name": "Icon Designer",
             "instructions": "Generate, inspect, edit and export icons.",
-            "system_tools": ["read_file", "export_file"],
+            "capability_groups": ["files_read", "files_write"],
             "tools": [gen_tool["id"], edit_tool["id"]],
             "model_connection": vision_conn["id"],
         },

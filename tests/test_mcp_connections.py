@@ -1,7 +1,6 @@
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from legacy_delegation import historical_task
 from test_workspace import login
 
 from agentos.api import create_app
@@ -343,16 +342,14 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, pg_dsn,
         api.post("/api/mcp/servers/" + server_id + "/refresh").raise_for_status()
         read = next(item for item in mcp.catalog(store, "workspace") if item["name"] == "read_pr")
         cfg = {"name": "Reader", "instructions": "Read a PR", "tools": [read["id"]], "model": ""}
-        child = store.save_agent(owner, cfg)
-        parent = store.save_agent(owner, cfg | {"name": "Project", "tools": []})
+        parent = store.save_agent(owner, cfg | {"name": "Project"})
+        plain = store.save_agent(owner, cfg | {"name": "Plain", "tools": []})
         project = store.enqueue(owner, "Start the project", "p", agent=parent["id"])
         thread = project["thread_id"]
-        historical_task(store, project, parent, [child])
         store.finish(store.claim(), "completed", "Ready")
         assert server_id in {s["id"] for s in store.thread(owner, thread)["mcp_servers"]}
-        fresh = store.enqueue(owner, "Fresh", "fresh", agent=parent["id"])
+        fresh = store.enqueue(owner, "Fresh", "fresh", agent=plain["id"])
         unpinned = store.claim()
-        assert store.delegate_candidates(unpinned) == []
         assert not store.thread(owner, fresh["thread_id"])["mcp_servers"]
         assert not api.get("/api/threads/" + fresh["thread_id"]).json()["mcp_servers"]
         store.finish(unpinned, "completed", "Fresh")
@@ -368,7 +365,7 @@ async def test_delegated_read_uses_the_member_who_requested_it(provider, pg_dsn,
                 [
                     instruction(
                         "task",
-                        {"description": "Read PR 17", "subagent_type": "reader"},
+                        {"description": "Read PR 17", "subagent_type": "general-purpose"},
                         "sub-" + user["id"],
                     ),
                     instruction(read["id"], args, "read-" + user["id"]),
@@ -1612,3 +1609,517 @@ async def test_adminreview_mcp_isolation_concurrency_anonymous_publish_and_recei
             )
         monkeypatch.setattr(mcp_oauth, "exchange", real_exchange)
 
+
+async def test_mcp_and_oauth_ssrf_blocking_deployed_loopback_and_pre_pin_issuer(
+    provider, pg_dsn, monkeypatch
+):
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from agentos import mcp_connections as mcp
+    from agentos import mcp_oauth
+    from agentos.store import Problem
+    from agentos.web_fetch import PinnedPublicNetworkBackend
+
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+        login(api)
+        # 1. Block private RFC 1918, link-local metadata, CGNAT, IPv6 ULA/link-local, and internal hosts.
+        for blocked_url in (
+            "https://10.255.0.1/mcp",
+            "https://172.16.5.4/mcp",
+            "https://192.168.1.9/mcp",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/mcp",
+            "https://[fd00::1]/mcp",
+            "https://[fe80::1]/mcp",
+            "https://metadata.google.internal/mcp",
+            "https://service.internal/mcp",
+        ):
+            res = api.post(
+                "/api/mcp/servers",
+                json={"name": "Blocked", "url": blocked_url, "auth": "anonymous"},
+            )
+            assert res.status_code == 422, f"Expected 422 for {blocked_url}, got {res.status_code}"
+            assert res.json() == {"error": "invalid_mcp_url"}
+
+        # 2. Deployed mode (both AGENTOS_DEPLOYMENT_MODE=kubernetes and AGENTOS_HTTPS=1) blocks loopback
+        # unless listed in AGENTOS_MCP_ALLOWED_HOSTS.
+        for env_key, env_val in (
+            ("AGENTOS_DEPLOYMENT_MODE", "kubernetes"),
+            ("AGENTOS_HTTPS", "1"),
+        ):
+            with monkeypatch.context() as m:
+                m.setenv(env_key, env_val)
+                m.delenv("AGENTOS_MCP_ALLOWED_HOSTS", raising=False)
+                for loop_url in (
+                    "http://127.0.0.1:5190/anonymous",
+                    "http://localhost:5190/anonymous",
+                    "http://[::1]:5190/anonymous",
+                    "https://127.0.0.1:5190/anonymous",
+                ):
+                    r_loop = api.post(
+                        "/api/mcp/servers",
+                        json={"name": "LoopbackBlocked", "url": loop_url, "auth": "anonymous"},
+                    )
+                    assert r_loop.status_code == 422
+                    assert r_loop.json() == {"error": "invalid_mcp_url"}
+
+                # Allowlisting provider's host:port permits registration and OAuth callback on workspace origin.
+                p_split = urlsplit(provider)
+                m.setenv("AGENTOS_MCP_ALLOWED_HOSTS", f"127.0.0.1:{p_split.port}")
+                r_allowed = api.post(
+                    "/api/mcp/servers",
+                    json={
+                        "name": f"Allowed-{env_key}",
+                        "url": provider + "/oauth",
+                        "auth": "oauth",
+                        "client_id": "workspace-test",
+                        "callback": "http://127.0.0.1:5184/api/mcp/callback",
+                        "issuer": provider,
+                    },
+                )
+                assert r_allowed.status_code == 200, r_allowed.text
+
+        # 3. DNS rebinding on a public-looking hostname is blocked before socket dial by PinnedPublicNetworkBackend.
+        dialed_hosts: list[str] = []
+
+        class FailingInnerBackend:
+            async def connect_tcp(self, host, port, **kwargs):
+                dialed_hosts.append(f"{host}:{port}")
+                raise OSError("unexpected dial")
+
+            async def connect_unix_socket(self, path, **kwargs):
+                raise OSError("unexpected unix dial")
+
+            async def sleep(self, seconds):
+                return None
+
+        rebind_backend = PinnedPublicNetworkBackend(
+            resolver=lambda host, port: ["169.254.169.254"],
+            inner=FailingInnerBackend(),  # type: ignore[arg-type]
+            allow_any_port=True,
+        )
+        with monkeypatch.context() as m:
+            m.setattr(mcp, "NETWORK_BACKEND", rebind_backend)
+            with pytest.raises(Problem) as exc_disc:
+                await mcp.discover("https://rebind.example.test/mcp", None)
+            assert exc_disc.value.status == 422 and exc_disc.value.code == "invalid_mcp_url"
+            assert dialed_hosts == []
+
+            rebind_srv = {
+                "id": "srv-rebind",
+                "url": "https://rebind.example.test/mcp",
+                "auth": "oauth",
+                "client_id": "cid",
+                "client_secret": None,
+                "callback": "https://app.example.test/api/mcp/callback",
+                "issuer": "",
+                "scope": "",
+                "deleted": False,
+            }
+            with pytest.raises(Problem) as exc_oauth_rebind:
+                await mcp_oauth.start(
+                    store, rebind_srv, {"id": "owner", "ws": "workspace"}, "", None
+                )
+            assert (
+                exc_oauth_rebind.value.status == 422
+                and exc_oauth_rebind.value.code == "invalid_mcp_url"
+            )
+            assert dialed_hosts == []
+
+        # 4. Pre-pin issuer check: pinned issuer mismatch aborts BEFORE fetching advertised rogue AS!
+        pinned_id = api.post(
+            "/api/mcp/servers",
+            json={
+                "name": "Pinned OAuth",
+                "url": "https://resource.trusted.example/mcp",
+                "auth": "oauth",
+                "client_id": "cid-pinned",
+                "callback": "https://app.trusted.example/api/mcp/callback",
+                "issuer": "https://auth.trusted.example",
+            },
+        ).raise_for_status().json()["id"]
+        fetched_urls: list[str] = []
+
+        async def spy_metadata(_client: httpx.AsyncClient, urls: list[str]):
+            fetched_urls.extend(urls)
+            if any("oauth-protected-resource" in u for u in urls):
+                return {
+                    "resource": "https://resource.trusted.example/mcp",
+                    "authorization_servers": ["https://rogue-as.attacker.example"],
+                }
+            raise AssertionError(f"Should NEVER contact rogue AS: {urls}")
+
+        with monkeypatch.context() as m:
+            m.setattr(mcp_oauth, "metadata", spy_metadata)
+            r_pin = api.post(f"/api/mcp/servers/{pinned_id}/authorize", json={})
+            assert r_pin.status_code == 502
+            assert r_pin.json() == {"error": "mcp_oauth_discovery_invalid"}
+            assert all("rogue-as.attacker.example" not in u for u in fetched_urls)
+
+        # 5. Public PKCE server (no client_secret) still enforces SSRF check on token_endpoint!
+        pub_id = api.post(
+            "/api/mcp/servers",
+            json={
+                "name": "Public PKCE",
+                "url": "https://pub.trusted.example/mcp",
+                "auth": "oauth",
+                "client_id": "cid-public",
+                "callback": "https://app.trusted.example/api/mcp/callback",
+            },
+        ).raise_for_status().json()["id"]
+
+        async def internal_token_metadata(_client: httpx.AsyncClient, urls: list[str]):
+            if any("oauth-protected-resource" in u for u in urls):
+                return {
+                    "resource": "https://pub.trusted.example/mcp",
+                    "authorization_servers": ["https://auth.trusted.example"],
+                }
+            return {
+                "issuer": "https://auth.trusted.example",
+                "authorization_endpoint": "https://auth.trusted.example/authorize",
+                "token_endpoint": "https://10.0.0.42/token",
+            }
+
+        with monkeypatch.context() as m:
+            m.setattr(mcp_oauth, "metadata", internal_token_metadata)
+            r_pub = api.post(f"/api/mcp/servers/{pub_id}/authorize", json={})
+            assert r_pub.status_code == 422
+            assert r_pub.json() == {"error": "invalid_mcp_url"}
+
+
+async def test_oauth_rfc8414_metadata_validation_and_token_auth_methods(pg_dsn, monkeypatch):
+    import base64
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from agentos import mcp_connections as mcp
+    from agentos import mcp_oauth
+
+    monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+
+    mode_state: dict[str, object] = {"case": "non_json", "auth_method": "client_secret_basic"}
+    token_requests: list[tuple[dict[str, str], dict[str, str]]] = []
+
+    def oauth_upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        case = mode_state["case"]
+        if "oauth-protected-resource" in path:
+            if case == "non_json":
+                return httpx.Response(200, text="<html>Not JSON</html>", headers={"content-type": "text/html"})
+            if case == "empty_as":
+                return httpx.Response(
+                    200,
+                    json={"resource": "https://res.example.com/mcp", "authorization_servers": []},
+                )
+            if case in ("path_slash_mismatch", "path_exact_ok"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "resource": "https://res.example.com/mcp",
+                        "authorization_servers": ["https://auth.example.com/tenant"],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "resource": "https://res.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"],
+                },
+            )
+        if "oauth-authorization-server" in path or "openid-configuration" in path:
+            if case == "missing_fields":
+                return httpx.Response(200, json={"issuer": "https://auth.example.com"})
+            if case == "path_slash_mismatch":
+                # RFC 8414: trailing slash mismatch on path-suffixed issuer MUST be rejected!
+                return httpx.Response(
+                    200,
+                    json={
+                        "issuer": "https://auth.example.com/tenant/",
+                        "authorization_endpoint": "https://auth.example.com/tenant/authorize",
+                        "token_endpoint": "https://auth.example.com/tenant/token",
+                    },
+                )
+            if case == "path_exact_ok":
+                return httpx.Response(
+                    200,
+                    json={
+                        "issuer": "https://auth.example.com/tenant",
+                        "authorization_endpoint": "https://auth.example.com/tenant/authorize",
+                        "token_endpoint": "https://auth.example.com/tenant/token",
+                        "token_endpoint_auth_methods_supported": [mode_state["auth_method"]],
+                    },
+                )
+            # Root issuer with trailing slash matches root issuer without trailing slash per RFC 8414!
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://auth.example.com/",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token",
+                    "token_endpoint_auth_methods_supported": [mode_state["auth_method"]],
+                },
+            )
+        if path.endswith("/token"):
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            hdrs = {k.lower(): v for k, v in request.headers.items()}
+            token_requests.append((form, hdrs))
+            if mode_state["auth_method"] == "client_secret_basic":
+                expected_b64 = base64.b64encode(b"cid%3A1:s3cr3t%2Fval").decode()
+                if hdrs.get("authorization") != f"Basic {expected_b64}" or "client_secret" in form:
+                    return httpx.Response(401, json={"error": "invalid_client"})
+            elif mode_state["auth_method"] == "client_secret_post" and (
+                "authorization" in hdrs or form.get("client_secret") != "s3cr3t/val"
+            ):
+                return httpx.Response(401, json={"error": "invalid_client"})
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": f"tok-{mode_state['auth_method']}",
+                    "token_type": "bearer",
+                    "expires_in": 120,
+                    "refresh_token": f"ref-{mode_state['auth_method']}",
+                    "login": "octocat",
+                },
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        mcp_oauth,
+        "mcp_http_client",
+        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(oauth_upstream)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mcp,
+        "mcp_http_client",
+        lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(oauth_upstream)),
+        raising=False,
+    )
+
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+        login(api)
+        srv_id = api.post(
+            "/api/mcp/servers",
+            json={
+                "name": "RFC8414 OAuth",
+                "url": "https://res.example.com/mcp",
+                "auth": "oauth",
+                "client_id": "cid:1",
+                "client_secret": "s3cr3t/val",
+                "callback": "https://app.example.com/api/mcp/callback",
+                "issuer": "https://auth.example.com",
+            },
+        ).raise_for_status().json()["id"]
+
+        for invalid_case in ("non_json", "empty_as", "missing_fields"):
+            mode_state["case"] = invalid_case
+            res = api.post(f"/api/mcp/servers/{srv_id}/authorize", json={})
+            assert res.status_code == 502, f"Case {invalid_case} returned {res.status_code}: {res.text}"
+            assert res.json() == {"error": "mcp_oauth_discovery_invalid"}
+
+        # Path-based issuer trailing slash mismatch
+        path_srv_id = api.post(
+            "/api/mcp/servers",
+            json={
+                "name": "Path Issuer OAuth",
+                "url": "https://res.example.com/mcp",
+                "auth": "oauth",
+                "client_id": "cid:1",
+                "client_secret": "s3cr3t/val",
+                "callback": "https://app.example.com/api/mcp/callback",
+                "issuer": "https://auth.example.com/tenant",
+            },
+        ).raise_for_status().json()["id"]
+        mode_state["case"] = "path_slash_mismatch"
+        mismatch_res = api.post(f"/api/mcp/servers/{path_srv_id}/authorize", json={})
+        assert mismatch_res.status_code == 502
+        assert mismatch_res.json() == {"error": "mcp_oauth_discovery_invalid"}
+
+        # Now verify both client_secret_basic and client_secret_post succeed end-to-end!
+        for method_name in ("client_secret_basic", "client_secret_post"):
+            mode_state["case"] = "root_ok"
+            mode_state["auth_method"] = method_name
+            auth_res = api.post(f"/api/mcp/servers/{srv_id}/authorize", json={})
+            assert auth_res.status_code == 200, auth_res.text
+            q = parse_qs(urlsplit(auth_res.json()["url"]).query)
+            assert q["code_challenge_method"] == ["S256"]
+            cb_res = api.post(
+                "/api/mcp/callback",
+                json={"state": q["state"][0], "code": f"code-{method_name}"},
+            )
+            assert cb_res.status_code == 200, cb_res.text
+            grant, _ = mcp.stored_grant(store, srv_id, "owner")
+            assert grant["access_token"] == f"tok-{method_name}"
+            listed = next(s for s in api.get("/api/mcp/servers").json() if s["id"] == srv_id)
+            assert listed["account"] == "octocat"
+
+
+def test_zombie_worker_cannot_overwrite_uncertain_write_reservation(pg_dsn):
+    from agentos.deep_model import BusinessToolError
+    from agentos.pending_writes import (
+        complete_write,
+        fail_orphaned_writes,
+        mark_uncertain,
+        release_write,
+        reserve_write,
+        write_keys,
+    )
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+
+    task = store.enqueue(owner, "Create ticket", "zw-1", agent="general")
+    worker_a_run = store.claim()
+    assert worker_a_run is not None
+    ck, ik = write_keys(worker_a_run, "create_ticket", "call-1", "turn-1", {"title": "Cutover"})
+    is_new, _ = reserve_write(store, worker_a_run, ck, "create_ticket", ik, "hash-1")
+    assert is_new is True
+
+    # Worker A stalls past lease expiry; Worker B reclaims and promotes pending -> uncertain.
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET lease_until = 0 WHERE id = %s", (worker_a_run["id"],))
+    worker_b_run = store.claim()
+    assert worker_b_run is not None and worker_b_run["lease"] != worker_a_run["lease"]
+    assert fail_orphaned_writes(store, worker_b_run) is True
+
+    # Late zombie Worker A cannot complete, release, or mutate the reservation!
+    with pytest.raises(BusinessToolError, match="superseded"):
+        complete_write(store, worker_a_run, ck, {"ticket_id": "T-99"})
+    with pytest.raises(BusinessToolError, match="superseded"):
+        release_write(store, worker_a_run, ck)
+    with pytest.raises(BusinessToolError, match="superseded"):
+        mark_uncertain(store, worker_a_run, ck)
+
+    # Even under Worker B's active lease, an already-uncertain row cannot be completed or deleted!
+    with pytest.raises(BusinessToolError, match="tool_outcome_unknown"):
+        complete_write(store, worker_b_run, ck, {"ticket_id": "T-100"})
+    release_write(store, worker_b_run, ck)
+
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT state, result_json FROM pending_tool_writes WHERE task = %s AND call_key = %s",
+            (task["id"], ck),
+        ).fetchone()
+        assert row is not None
+        assert row["state"] == "uncertain"
+        assert row["result_json"] is None
+
+    # A completed write under active lease cannot be downgraded to uncertain or deleted by release_write.
+    ck2, ik2 = write_keys(worker_b_run, "create_ticket", "call-2", "turn-2", {"title": "Safe"})
+    reserve_write(store, worker_b_run, ck2, "create_ticket", ik2, "hash-2")
+    complete_write(store, worker_b_run, ck2, {"ticket_id": "T-200"})
+    mark_uncertain(store, worker_b_run, ck2)
+    release_write(store, worker_b_run, ck2)
+    with store.connection() as db:
+        row2 = db.execute(
+            "SELECT state, result_json FROM pending_tool_writes WHERE task = %s AND call_key = %s",
+            (task["id"], ck2),
+        ).fetchone()
+        assert row2 is not None
+        assert row2["state"] == "completed"
+        assert row2["result_json"] == {"ticket_id": "T-200"}
+
+
+async def test_lazy_mcp_survives_pre_summarization_tool_call_id_collision_and_compaction() -> None:
+    """ND-06: Reusing tool_call_id='call_1' on Turn 2 before summarization must not evict Turn 1's unlocked MCP tool."""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from pydantic import Field
+    from test_deep_graph import ScriptModel, config, ignore_framework_receipt
+
+    from agentos.deep_graph import build_graph
+    from agentos.skill_backend import operation_slug
+
+    mcp_plugins = {
+        f"mcp_item_{i}": {
+            "server": "srv_large",
+            "server_name": "Large",
+            "label": f"Large · op_{i}",
+            "description": f"Execute remote operation {i}",
+            "read_only": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"item_id": {"type": "string"}},
+                "required": ["item_id"],
+            },
+        }
+        for i in range(10)
+    }
+    target_tool = "mcp_item_4"
+    slug = operation_slug(target_tool)
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    async def execute(name: str, args: dict[str, str], _call_id: str, _model_id: str) -> object:
+        calls.append((name, args))
+        return {"ok": args["item_id"]}
+
+    class CollisionModel(ScriptModel):
+        profile: dict[str, int] = Field(default_factory=lambda: {"max_input_tokens": 200_000})
+
+    model = CollisionModel(
+        responses=[
+            AIMessage(
+                id="turn-0",
+                content="",
+                tool_calls=[
+                    {"id": "w_note", "name": "write_file", "args": {"file_path": "/notes.md", "content": "hello"}}
+                ],
+            ),
+            # Turn 1: unlock MCP tool using tool_call_id = "call_1"
+            AIMessage(
+                id="turn-1",
+                content="",
+                tool_calls=[
+                    {"id": "call_1", "name": "read_file", "args": {"file_path": f"/mcp-tools/main/{slug}/SKILL.md"}}
+                ],
+            ),
+            # Turn 2 (BEFORE summarization!): reuse identical tool_call_id = "call_1" to read /notes.md
+            AIMessage(
+                id="turn-2",
+                content="",
+                tool_calls=[
+                    {"id": "call_1", "name": "read_file", "args": {"file_path": "/notes.md"}}
+                ],
+            ),
+            # Turn 3: invoke target_tool — must STILL be bound and callable!
+            AIMessage(
+                id="turn-3",
+                content="",
+                tool_calls=[
+                    {"id": "call_1", "name": target_tool, "args": {"item_id": "pre-compact"}}
+                ],
+            ),
+            AIMessage(id="turn-4", content="Collision survived!"),
+        ]
+    )
+    graph = build_graph(
+        model,
+        "Use MCP tools lazily.",
+        list(mcp_plugins),
+        mcp_plugins,
+        execute,
+        InMemorySaver(),
+        ignore_framework_receipt,
+    )
+    res = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Test pre-summarization call_1 collision")]},
+        config("pre-summ-collision"),
+    )
+    assert res["messages"][-1].content == "Collision survived!"
+    # After Turn 1 unlocked target_tool, Turn 2 AND Turn 3 AND Turn 4 must all keep target_tool exposed!
+    assert set(mcp_plugins) & model.exposures[2] == {target_tool}
+    assert set(mcp_plugins) & model.exposures[3] == {target_tool}
+    assert set(mcp_plugins) & model.exposures[4] == {target_tool}
+    assert calls == [(target_tool, {"item_id": "pre-compact"})]

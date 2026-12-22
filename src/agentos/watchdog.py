@@ -1,4 +1,4 @@
-"""Deterministic V1 Watchdog reducer, virtual scope availability, and read-only span replay."""
+"""Deterministic V1 Watchdog reducer and virtual scope availability."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 from .redaction import redact_text
 
@@ -24,14 +24,11 @@ MAX_OPS_PER_TURN = 64
 HIGH_INPUT_TOKEN_THRESHOLD = 50_000
 SLOW_CALL_THRESHOLD_SECONDS = 180.0
 
-WorkerWatchdogMode = Literal["observe", "nudge", "enforce"]
-AgentWatchdogMode = Literal["inherit", "observe", "nudge", "enforce"]
+WorkerWatchdogMode = Literal["observe", "enforce"]
 WatchdogAction = Literal["path_correction", "nudge", "wrap_up", "child_returned", "pause"]
 
-WORKER_MODES: frozenset[str] = frozenset({"observe", "nudge", "enforce"})
-AGENT_MODES: frozenset[str] = frozenset({"inherit", "observe", "nudge", "enforce"})
+WORKER_MODES: frozenset[str] = frozenset({"observe", "enforce"})
 
-_MODE_RANK: dict[str, int] = {"observe": 0, "nudge": 1, "enforce": 2}
 _ACTION_RANK: dict[str, int] = {
     "path_correction": 1,
     "nudge": 2,
@@ -76,33 +73,15 @@ WATCHDOG_RECOVERY_OPTIONS: tuple[dict[str, str], ...] = (
 
 
 def parse_worker_watchdog_mode(raw: str | None = None) -> WorkerWatchdogMode:
-    """Parse `AGENTOS_WATCHDOG_MODE`, defaulting unset to `observe` and rejecting invalid values."""
+    """Parse `AGENTOS_WATCHDOG_MODE`, defaulting unset to `enforce` and accepting only `enforce` or `observe`."""
     if raw is None:
         if "AGENTOS_WATCHDOG_MODE" not in os.environ:
-            return "observe"
+            return "enforce"
         raw = os.environ["AGENTOS_WATCHDOG_MODE"]
     cleaned = raw.strip().lower()
     if cleaned not in WORKER_MODES:
         raise ValueError(f"invalid_watchdog_mode: {raw!r}")
     return cast(WorkerWatchdogMode, cleaned)
-
-
-def resolve_effective_mode(
-    worker_mode: WorkerWatchdogMode,
-    agent_mode: str | None,
-    *,
-    caller_effective_mode: WorkerWatchdogMode | None = None,
-    is_general_purpose_subagent: bool = False,
-) -> WorkerWatchdogMode:
-    """Resolve effective mode for main, built-in `general-purpose`, or specialist invocations."""
-    if is_general_purpose_subagent and caller_effective_mode is not None:
-        eff = caller_effective_mode
-        return worker_mode if _MODE_RANK[worker_mode] < _MODE_RANK[eff] else eff
-    norm = (agent_mode or "inherit").strip().lower()
-    if norm == "inherit" or norm not in WORKER_MODES:
-        return worker_mode
-    candidate = cast(WorkerWatchdogMode, norm)
-    return worker_mode if _MODE_RANK[worker_mode] <= _MODE_RANK[candidate] else candidate
 
 
 def _normalize_vpath(raw: str | None) -> str:
@@ -483,7 +462,7 @@ class InvocationWatchdog:
             op.immutable_read
             and not polling
             and op.tool_name
-            not in {"current_time", "context_info", "read_todos", "sleep", "send_update"}
+            not in {"current_time", "context_info", "sleep", "send_update"}
         )
         return NormalizedOpRecord(
             tool_name=op.tool_name,
@@ -828,7 +807,7 @@ class InvocationWatchdog:
             )
         )
 
-        if self.effective_mode in ("observe", "nudge") or not ep.strong_confirmed or not same_strong_problem:
+        if self.effective_mode == "observe" or not ep.strong_confirmed or not same_strong_problem:
             if not same_strong_problem:
                 ep.post_hint_stale = 0
             # Emit an observation when a higher-priority reason (e.g. cycle after repeat_read) or observe mode triggers
@@ -981,10 +960,6 @@ def reconcile_checkpoint_pending_decision(
         return None
     if current_effective_mode == "observe":
         return None
-    if current_effective_mode == "nudge":
-        if kind in ("wrap_up", "pause", "child_returned"):
-            return None
-        return dict(pending) | {"effective_mode": current_effective_mode}
     # current_effective_mode == "enforce"
     if is_rerun and kind in ("pause", "child_returned"):
         # Reset checkpointed terminal stop on a fresh rerun so at least one new turn runs under fresh budget
@@ -1228,255 +1203,12 @@ def aggregate_task_watchdog_summary(run_summaries: Sequence[Mapping[str, Any] | 
     }
 
 
-def replay_watchdog_from_spans(
-    spans: Sequence[Mapping[str, Any]],
-    *,
-    simulate_mode: WorkerWatchdogMode = "enforce",
-) -> dict[str, Any]:
-    """Deterministically replay V1 rules over canonical `trace_spans` metadata without payloads."""
-    canonical = [s for s in spans if s.get("status") != "superseded"]
-    if not canonical:
-        return {
-            "simulated": True,
-            "rule_version": WATCHDOG_POLICY_VERSION,
-            "simulate_mode": simulate_mode,
-            "coverage": "unavailable",
-            "findings": [],
-            "first_divergence": None,
-        }
+class MonotonicClock(Protocol):
+    """Protocol for deterministic monotonic clock overrides in unit tests."""
 
-    root = next(
-        (s for s in canonical if s.get("operation") == "invoke_agent" and s.get("stage") == "run"),
-        None,
-    )
-    root_attrs = dict(root.get("attributes") or {}) if root else {}
-    has_wd_root = bool(root_attrs.get("agentos.watchdog.policy_version"))
+    def now(self) -> float: ...
 
-    chats = sorted(
-        (
-            s
-            for s in canonical
-            if s.get("operation") == "chat"
-            and str(s.get("stage") or "agent") not in ("router", "grader", "summarizer")
-        ),
-        key=lambda s: float(s.get("started_at") or 0.0),
-    )
-    if not chats:
-        return {
-            "simulated": True,
-            "rule_version": WATCHDOG_POLICY_VERSION,
-            "simulate_mode": simulate_mode,
-            "coverage": "full" if has_wd_root else "unavailable",
-            "findings": [],
-            "first_divergence": None,
-        }
-
-    tools_by_parent: dict[str, list[Mapping[str, Any]]] = {}
-    for s in canonical:
-        if s.get("operation") == "execute_tool":
-            pid = str(s.get("parent_span_id") or "")
-            tools_by_parent.setdefault(pid, []).append(s)
-    for bucket in tools_by_parent.values():
-        bucket.sort(key=lambda s: (int((s.get("attributes") or {}).get("agentos.watchdog.call_order") or 0), float(s.get("started_at") or 0.0)))
-
-    # Group chat spans by owning invocation (`parent_span_id` points to root or child `invoke_agent`)
-    inv_reducers: dict[str, InvocationWatchdog] = {}
-    coverage = "full" if has_wd_root else "partial"
-    findings_out: list[dict[str, Any]] = []
-    first_divergence: dict[str, Any] | None = None
-    turn_counters: dict[str, int] = {}
-
-    for chat_span in chats:
-        c_id = str(chat_span.get("span_id") or "")
-        inv_id = str(chat_span.get("parent_span_id") or "root")
-        stage = str(chat_span.get("stage") or "agent")
-        c_attrs = dict(chat_span.get("attributes") or {})
-        in_tok_raw = c_attrs.get("gen_ai.usage.input_tokens")
-        in_tok = int(in_tok_raw) if isinstance(in_tok_raw, int) else None
-
-        if inv_id not in inv_reducers:
-            inv_reducers[inv_id] = InvocationWatchdog(
-                invocation_id=inv_id,
-                stage=stage,
-                effective_mode=simulate_mode,
-                worker_mode=simulate_mode,
-                is_child=stage.startswith("sub:"),
-            )
-        reducer = inv_reducers[inv_id]
-        t_idx = turn_counters.get(inv_id, 0) + 1
-        turn_counters[inv_id] = t_idx
-
-        recorded_action = c_attrs.get("agentos.watchdog.delivered_action")
-        child_tools = tools_by_parent.get(c_id, [])
-        if not child_tools:
-            dec = reducer.evaluate_settled_turn(
-                TurnFact(
-                    turn_index=t_idx,
-                    chat_span_id=c_id,
-                    input_tokens=in_tok,
-                    operations=(),
-                    is_final_answer=(chat_span.get("status") == "ok"),
-                )
-            )
-            continue
-
-        ops: list[OperationFact] = []
-        incomplete_turn = False
-        for idx_op, t_span in enumerate(child_tools):
-            t_attrs = dict(t_span.get("attributes") or {})
-            t_name = str(t_attrs.get("gen_ai.tool.name") or t_span.get("name") or "tool")
-            tgt_lbl = t_attrs.get("agentos.watchdog.target_label")
-            out_lbl = t_attrs.get("agentos.watchdog.outcome_label")
-            avail_flag = t_attrs.get("agentos.watchdog.scope_available")
-            unavail_root = (
-                str(t_attrs["agentos.watchdog.unavailable_root"])
-                if t_attrs.get("agentos.watchdog.unavailable_root")
-                else None
-            )
-
-            # Empty-result flags alone cannot prove an unavailable virtual scope!
-            if avail_flag is False and unavail_root:
-                findings_Entry = {
-                    "turn_index": t_idx,
-                    "stage": stage,
-                    "reason": "scope_unavailable",
-                    "proposed_action": "path_correction" if simulate_mode != "observe" else "observe",
-                    "evidence_span_ids": [str(t_span.get("span_id") or "")],
-                    "conditional": first_divergence is not None,
-                }
-                if not any(
-                    f["reason"] == "scope_unavailable" and f.get("root") == unavail_root
-                    for f in findings_out
-                ):
-                    findings_Entry["root"] = unavail_root
-                    findings_out.append(findings_Entry)
-                    rec_tool_act = t_attrs.get("agentos.watchdog.action")
-                    if first_divergence is None and simulate_mode != "observe" and rec_tool_act != "path_correction":
-                        first_divergence = {
-                            "turn_index": t_idx,
-                            "span_id": str(t_span.get("span_id") or ""),
-                            "reason": "scope_unavailable",
-                            "would_apply": "path_correction",
-                            "recorded_action": rec_tool_act,
-                        }
-
-            if not isinstance(tgt_lbl, str) or not isinstance(out_lbl, str):
-                coverage = "partial"
-                # Rebuild legacy check ONLY when structured VFS path/pattern or error_code suffices
-                vfs_path = t_attrs.get("agentos.vfs.path")
-                err_code = t_span.get("error_code")
-                if isinstance(vfs_path, str):
-                    pat = str(t_attrs.get("agentos.vfs.pattern") or t_attrs.get("agentos.vfs.glob") or "")
-                    off = t_attrs.get("agentos.vfs.offset")
-                    lim = t_attrs.get("agentos.vfs.limit")
-                    tgt_lbl = f"legacy:{t_name}:{_normalize_vpath(vfs_path)}:{pat}:{off}:{lim}"
-                    if t_span.get("status") == "error" or err_code:
-                        out_lbl = f"legacy_err:{err_code or 'error'}"
-                    elif t_attrs.get("agentos.vfs.empty_result") is True:
-                        out_lbl = "legacy_ok:empty"
-                    else:
-                        incomplete_turn = True
-                        tgt_lbl = f"unknown_t_{c_id}_{idx_op}"
-                        out_lbl = f"unknown_o_{c_id}_{idx_op}"
-                else:
-                    incomplete_turn = True
-                    tgt_lbl = f"unknown_t_{c_id}_{idx_op}"
-                    out_lbl = f"unknown_o_{c_id}_{idx_op}"
-
-            ops.append(
-                OperationFact(
-                    tool_name=t_name,
-                    status="error" if t_span.get("status") == "error" else "ok",
-                    error_class=str(t_span.get("error_code") or "") or None,
-                    span_id=str(t_span.get("span_id") or ""),
-                    target_label=tgt_lbl,
-                    outcome_label=out_lbl,
-                    scope_unavailable_root=unavail_root if avail_flag is False else None,
-                    immutable_read=bool(t_attrs.get("agentos.watchdog.immutable_read", True)),
-                    is_polling_or_transient=bool(t_attrs.get("agentos.watchdog.polling", False)),
-                    is_todo=(t_name == "write_todos"),
-                    is_delegation=(t_name == "task"),
-                    is_file_mutation=(t_name in {"write_file", "edit_file", "delete"}),
-                )
-            )
-
-        dec = reducer.evaluate_settled_turn(
-            TurnFact(
-                turn_index=t_idx,
-                chat_span_id=c_id,
-                input_tokens=in_tok,
-                operations=tuple(ops),
-                incomplete_provenance=incomplete_turn,
-            )
-        )
-        if dec is not None and dec.disposition in ("observed", "pending_action"):
-            sim_act = dec.pending_action or dec.proposed_action or "observe"
-            is_cond = first_divergence is not None
-            findings_out.append(
-                {
-                    "turn_index": t_idx,
-                    "stage": stage,
-                    "reason": dec.primary_reason,
-                    "reasons": list(dec.reasons),
-                    "observed_value": dec.observed_value,
-                    "threshold": dec.threshold,
-                    "proposed_action": sim_act,
-                    "evidence_span_ids": list(dec.evidence_span_ids),
-                    "conditional": is_cond,
-                }
-            )
-            if dec.pending_action in ("nudge", "wrap_up"):
-                reducer.confirm_action_dispatched(dec.decision_id)
-            if first_divergence is None and dec.pending_action and recorded_action != dec.pending_action:
-                first_divergence = {
-                    "turn_index": t_idx,
-                    "span_id": c_id,
-                    "reason": dec.primary_reason,
-                    "would_apply": dec.pending_action,
-                    "recorded_action": recorded_action,
-                }
-
-    return {
-        "simulated": True,
-        "rule_version": WATCHDOG_POLICY_VERSION,
-        "simulate_mode": simulate_mode,
-        "coverage": coverage,
-        "findings": findings_out,
-        "first_divergence": first_divergence,
-    }
-
-
-class FakeMonotonicClock:
-    """Deterministic fake monotonic clock for below/at/above 180s slow-call unit tests."""
-
-    def __init__(self, *, initial: float = 0.0) -> None:
-        self._now = float(initial)
-        self._waiters: list[tuple[float, asyncio.Event]] = []
-
-    def now(self) -> float:
-        return self._now
-
-    async def sleep_until(self, target: float) -> None:
-        if target <= self._now:
-            return
-        ev = asyncio.Event()
-        self._waiters.append((target, ev))
-        await ev.wait()
-
-    async def sleep(self, seconds: float) -> None:
-        await self.sleep_until(self._now + max(0.0, float(seconds)))
-
-    async def advance(self, seconds: float) -> None:
-        import asyncio
-
-        self._now += max(0.0, float(seconds))
-        due = [ev for fire_at, ev in self._waiters if fire_at <= self._now]
-        self._waiters = [(fire_at, ev) for fire_at, ev in self._waiters if fire_at > self._now]
-        for ev in due:
-            ev.set()
-        # Yield to let woken monitor tasks run deterministically before returning
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+    async def sleep_until(self, target: float) -> None: ...
 
 
 class InFlightSlowCallMonitor:
@@ -1487,7 +1219,7 @@ class InFlightSlowCallMonitor:
         *,
         threshold_seconds: float = SLOW_CALL_THRESHOLD_SECONDS,
         on_slow: Callable[[float], Awaitable[None]],
-        clock: FakeMonotonicClock | None = None,
+        clock: MonotonicClock | None = None,
     ) -> None:
         self.threshold_seconds = max(0.001, float(threshold_seconds))
         self._on_slow = on_slow

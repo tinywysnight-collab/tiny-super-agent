@@ -30,7 +30,6 @@ SYSTEM_TOOL_NAMES: tuple[str, ...] = (
     "current_time",
     "tool_search",
     "context_info",
-    "read_todos",
     "compact_conversation",
     "search_history",
     "send_update",
@@ -38,12 +37,68 @@ SYSTEM_TOOL_NAMES: tuple[str, ...] = (
     "rename_thread",
 )
 
-# Visibility is independent of discovery and execution permissions. New names opt in explicitly.
-VISIBLE_SYSTEM_TOOLS: frozenset[str] = frozenset({
-    "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep",
-    "task", "ask_user", "web_search", "web_fetch", "apply_patch", "export_file",
-    "current_time", "search_history", "send_update", "rename_thread",
-})
+CAPABILITY_GROUP_NAMES: tuple[str, ...] = (
+    "files_read",
+    "files_write",
+    "web",
+    "collaboration",
+    "conversation",
+)
+
+CAPABILITY_GROUP_TOOLS: dict[str, tuple[str, ...]] = {
+    "files_read": ("ls", "read_file", "glob", "grep"),
+    "files_write": ("write_file", "edit_file", "delete", "apply_patch", "export_file"),
+    "web": ("web_search", "web_fetch"),
+    "collaboration": ("task",),
+    "conversation": (
+        "ask_user",
+        "current_time",
+        "search_history",
+        "send_update",
+        "rename_thread",
+        "sleep",
+    ),
+}
+
+AUTOMATIC_CORE_SYSTEM_TOOLS: tuple[str, ...] = (
+    "write_todos",
+    "tool_search",
+    "context_info",
+    "compact_conversation",
+)
+
+CAPABILITY_GROUP_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "files_read",
+        "tools": list(CAPABILITY_GROUP_TOOLS["files_read"]),
+        "source": "Deep Agents & AgentOS",
+        "depends_on": [],
+    },
+    {
+        "id": "files_write",
+        "tools": list(CAPABILITY_GROUP_TOOLS["files_write"]),
+        "source": "Deep Agents & AgentOS",
+        "depends_on": ["files_read"],
+    },
+    {
+        "id": "web",
+        "tools": list(CAPABILITY_GROUP_TOOLS["web"]),
+        "source": "AgentOS",
+        "depends_on": [],
+    },
+    {
+        "id": "collaboration",
+        "tools": list(CAPABILITY_GROUP_TOOLS["collaboration"]),
+        "source": "Deep Agents & AgentOS",
+        "depends_on": [],
+    },
+    {
+        "id": "conversation",
+        "tools": list(CAPABILITY_GROUP_TOOLS["conversation"]),
+        "source": "AgentOS",
+        "depends_on": [],
+    },
+)
 
 LEGACY_DEFAULT_SYSTEM_TOOLS: tuple[str, ...] = (
     "ls",
@@ -86,6 +141,7 @@ RESERVED_MODEL_NAMES: frozenset[str] = frozenset(
         *SYSTEM_TOOL_NAMES,
         *MCP_RESOURCE_TOOL_NAMES,
         "mention_agent",
+        "read_todos",
         "read_skill",
         "execute",
         "delegate_to_agents",
@@ -280,17 +336,6 @@ SYSTEM_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "mutates_files": False,
         "depends_on": (),
     },
-    "read_todos": {
-        "id": "read_todos",
-        "source": "AgentOS reading LangChain state",
-        "category": "system",
-        "scope": "agent_and_subagent",
-        "main_only": False,
-        "read_only": True,
-        "network": False,
-        "mutates_files": False,
-        "depends_on": (),
-    },
     "compact_conversation": {
         "id": "compact_conversation",
         "source": "Deep Agents",
@@ -353,8 +398,37 @@ READ_ONLY_SYSTEM_TOOLS: frozenset[str] = frozenset(
 )
 
 VOLATILE_READ_SYSTEM_TOOLS: frozenset[str] = frozenset(
-    {"current_time", "context_info", "read_todos", "search_history", "tool_search"}
+    {"current_time", "context_info", "search_history", "tool_search"}
 )
+
+
+def expand_capability_groups(groups: Sequence[str]) -> list[str]:
+    """Expand validated capability groups plus automatic core runtime tools into ordered `system_tools`."""
+    if not groups:
+        return []
+    chosen: set[str] = set(AUTOMATIC_CORE_SYSTEM_TOOLS)
+    for group in groups:
+        chosen.update(CAPABILITY_GROUP_TOOLS[group])
+    return [name for name in SYSTEM_TOOL_NAMES if name in chosen]
+
+
+def capability_groups_for_system_tools(system_tools: Sequence[str]) -> list[str]:
+    """Deterministically derive enabled `capability_groups` from a normalized `versions.system_tools` snapshot."""
+    sys_set = set(system_tools)
+    return [
+        group
+        for group in CAPABILITY_GROUP_NAMES
+        if sys_set.issuperset(CAPABILITY_GROUP_TOOLS[group])
+    ]
+
+
+def partial_capability_groups(system_tools: Sequence[str]) -> list[str]:
+    granted = set(system_tools)
+    return [
+        group
+        for group, tools in CAPABILITY_GROUP_TOOLS.items()
+        if granted.intersection(tools) and not granted.issuperset(tools)
+    ]
 
 
 def external_wire_name(tool_id: str) -> str:
@@ -429,6 +503,13 @@ def effective_scope_system_tools(
     if is_child:
         allowed -= MAIN_ONLY_SYSTEM_TOOLS
     return [name for name in SYSTEM_TOOL_NAMES if name in allowed]
+
+
+def can_mention_peers_for_system_tools(system_tools: Sequence[str] | None) -> bool:
+    """Return whether an Agent version's normalized system tools (`collaboration`) authorize `mention_agent`."""
+    if system_tools is None:
+        return True
+    return "task" in system_tools
 
 
 def resolve_persisted_call_target(
@@ -619,7 +700,7 @@ def sanitize_tool_diagnostic_args(
         if isinstance(raw_args.get("cursor"), str):
             out["has_cursor"] = True
         return out
-    if tool_name in ("context_info", "read_todos", "compact_conversation"):
+    if tool_name in ("context_info", "compact_conversation"):
         return out
     if tool_name == "search_history":
         if isinstance(raw_args.get("query"), str):
@@ -808,7 +889,7 @@ def sanitize_tool_diagnostic_result(
                 for k, v in parsed.items()
                 if isinstance(v, (str, int, float, bool, list)) and str(k) != "summary"
             }
-        if tool_name in ("tool_search", "read_todos", "search_history", *MCP_RESOURCE_TOOL_NAMES):
+        if tool_name in ("tool_search", "search_history", *MCP_RESOURCE_TOOL_NAMES):
             summary_out: dict[str, Any] = {}
             for k in ("count", "total", "truncated", "next_cursor", "server", "uri", "mime_type"):
                 if k in parsed and (

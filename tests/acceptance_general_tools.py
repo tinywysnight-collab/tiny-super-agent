@@ -263,7 +263,7 @@ class GeneralToolsHarness:
                 {
                     "name": "Restricted Specialist",
                     "instructions": "Inspect read-only evidence cleanly.",
-                    "system_tools": ["ls", "read_file", "glob", "grep", "context_info", "tool_search"],
+                    "capability_groups": ["files_read"],
                     "tools": [],
                 },
             )
@@ -292,10 +292,6 @@ class GeneralToolsHarness:
             f"seed-priv-{case_id}-{secrets.token_hex(4)}",
             agent=res_ag["id"],
         )
-
-        from legacy_delegation import historical_task
-
-        historical_task(self.store, priv, res_ag, [spec])
 
         # Seed a pre-upgrade legacy Agent version (`system_tools IS NULL`) in legacy_store
         with self.legacy_store.connection(True) as ldb:
@@ -663,10 +659,17 @@ def _run_automated_suite(harness: GeneralToolsHarness, panel_url: str) -> None:
             else:
                 raise AssertionError(f"Expected RuntimeError for non-test DSN {forbidden_dsn}")
 
-        # 1. GT-01 & GT-20: Verify 23-tool baseline, all-cleared zero-schema mode, and Chris private thread denial
+        # 1. GT-01 & GT-20: Verify 22-tool / 5-capability-group baseline, all-cleared zero-schema mode, and Chris private thread denial
         tools_cat = admin_c.get("/api/tools").raise_for_status().json()
         assert tools_cat["system_tools"] == list(SYSTEM_TOOL_NAMES)
-        assert len(tools_cat["system_tools"]) == 23
+        assert len(tools_cat["system_tools"]) == 22
+        assert [g["id"] for g in tools_cat["capability_groups"]] == [
+            "files_read",
+            "files_write",
+            "web",
+            "collaboration",
+            "conversation",
+        ]
 
         priv_tid = st["seeded"]["alex_private_thread"]
         _wait_thread_status(alex_c, priv_tid, {"completed"})
@@ -678,10 +681,11 @@ def _run_automated_suite(harness: GeneralToolsHarness, panel_url: str) -> None:
             json={
                 "name": "Zero Tools Agent",
                 "instructions": "Answer directly.",
-                "system_tools": [],
+                "capability_groups": [],
                 "tools": [],
             },
         ).raise_for_status().json()
+        assert empty_ag["capability_groups"] == []
         assert empty_ag["system_tools"] == []
         t_zero = alex_c.post(
             "/api/tasks",

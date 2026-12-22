@@ -37,7 +37,7 @@ def test_pdf_input_modes(workspace):
         )
 
 
-def agent(api, name, cid, grants=("read_file",)):
+def agent(api, name, cid, grants=("files_read",)):
     return (
         api.post(
             "/api/agents",
@@ -45,7 +45,7 @@ def agent(api, name, cid, grants=("read_file",)):
                 "name": name,
                 "model_connection": cid,
                 "instructions": "Read files.",
-                "system_tools": list(grants),
+                "capability_groups": list(grants),
             },
         )
         .raise_for_status()

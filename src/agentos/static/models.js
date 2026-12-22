@@ -19,9 +19,6 @@ export function modelPolicy(agent, catalog, t, esc) {
   const effort = agent?.reasoning_effort || "medium";
   const effortOption = (value, label) =>
     '<option value="' + value + '"' + (effort === value ? ' selected' : '') + '>' + t(label) + '</option>';
-  const wdMode = agent?.watchdog_mode || "inherit";
-  const wdOption = (value, label) =>
-    '<option value="' + value + '"' + (wdMode === value ? ' selected' : '') + '>' + t(label) + '</option>';
   return '<details class="panel"><summary>' + t("modelPolicy") + '</summary><label>' +
     t("apiCompatibility") + '<select name="api_compatibility">' +
     '<option value="openai"' + (compat === "openai" ? ' selected' : '') + '>' + t("apiCompatOpenai") + '</option>' +
@@ -33,11 +30,7 @@ export function modelPolicy(agent, catalog, t, esc) {
     effortOption("high", "effortHigh") + effortOption("max", "effortMax") +
     '</select></label><label>' +
     t("fallbackModel") + '<select name="fallback_model_connection"><option value="">' + t("noFallback") +
-    '</option>' + options.join("") + '</select></label><label>' +
-    t("watchdogMode") + '<select name="watchdog_mode">' +
-    wdOption("inherit", "watchdogMode_inherit") + wdOption("observe", "watchdogMode_observe") +
-    wdOption("nudge", "watchdogMode_nudge") + wdOption("enforce", "watchdogMode_enforce") +
-    '</select><small class="field-hint">' + t("watchdogModeHint") + '</small></label></details>';
+    '</option>' + options.join("") + '</select></label></details>';
 }
 
 export function modelPage(catalog, admin, t, esc, icon) {

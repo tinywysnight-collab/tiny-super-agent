@@ -853,12 +853,13 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     active_run TEXT,
     started_at DOUBLE PRECISION NOT NULL,
     last_seen DOUBLE PRECISION NOT NULL,
-    watchdog_mode TEXT NOT NULL DEFAULT 'observe'
+    watchdog_mode TEXT NOT NULL DEFAULT 'enforce'
         CHECK (watchdog_mode IN ('observe', 'nudge', 'enforce')),
     PRIMARY KEY (worker_id, instance)
 );
-ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS watchdog_mode TEXT NOT NULL DEFAULT 'observe'
+ALTER TABLE worker_heartbeats ADD COLUMN IF NOT EXISTS watchdog_mode TEXT NOT NULL DEFAULT 'enforce'
     CHECK (watchdog_mode IN ('observe', 'nudge', 'enforce'));
+ALTER TABLE worker_heartbeats ALTER COLUMN watchdog_mode SET DEFAULT 'enforce';
 
 CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_last_seen ON worker_heartbeats (last_seen);
 

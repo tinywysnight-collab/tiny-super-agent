@@ -8,6 +8,7 @@ import time
 from email.utils import parsedate_to_datetime
 
 import httpx
+import openai
 
 from .model_stream import StreamFailure
 from .store import Row, Store
@@ -17,9 +18,25 @@ MAX_ATTEMPTS = 3
 RETRY_SECONDS = 30.0
 
 
-def classify(exc: Exception, received_output: bool) -> tuple[str, str, bool]:
+def extract_http_response(exc: BaseException) -> httpx.Response | None:
     if isinstance(exc, httpx.HTTPStatusError):
-        response = exc.response
+        return exc.response
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, httpx.Response):
+        return resp
+    cause = exc.__cause__
+    if cause is not None:
+        if isinstance(cause, httpx.HTTPStatusError):
+            return cause.response
+        c_resp = getattr(cause, "response", None)
+        if isinstance(c_resp, httpx.Response):
+            return c_resp
+    return None
+
+
+def classify(exc: Exception, received_output: bool) -> tuple[str, str, bool]:
+    response = extract_http_response(exc)
+    if response is not None and response.status_code >= 400:
         status = response.status_code
         code = f"model_http_{status}"
         if status in (401, 403):
@@ -70,16 +87,17 @@ def classify(exc: Exception, received_output: bool) -> tuple[str, str, bool]:
             else "transport"
         )
         return kind, code, exc.retryable if exc.retryable is not None else not received_output
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, openai.APITimeoutError)) or isinstance(
+        exc.__cause__, (httpx.TimeoutException, openai.APITimeoutError)
+    ):
         return "timeout", "model_timeout", not received_output
     return "transport", "model_failed", not received_output
 
 
 def _retry_after(exc: Exception) -> float:
     delay = 0.0
-    if isinstance(exc, httpx.HTTPStatusError) and (
-        value := exc.response.headers.get("Retry-After")
-    ):
+    response = extract_http_response(exc)
+    if response is not None and (value := response.headers.get("Retry-After")):
         try:
             delay = float(value)
         except ValueError:

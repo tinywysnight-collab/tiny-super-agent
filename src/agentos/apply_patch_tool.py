@@ -20,6 +20,12 @@ from .deep_model import BusinessToolError, RunBudget
 from .shared_store import SharedThreadBackend, apply_exact_hunks, normalize_shared_key
 from .store import Problem, Row, Store, uid
 from .thread_files import MAX_UPLOAD_BYTES, validate_file_bytes
+from .tool_lifecycle import (
+    ToolProblem,
+    locate_owning_ai,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
 
 MAX_PATCH_OPERATIONS = 20
 MAX_PATCH_ARG_BYTES = 65_536  # 64 KiB
@@ -331,20 +337,6 @@ def _apply_exact_hunks(original: str, raw_hunks: Any) -> str:
     return apply_exact_hunks(original, raw_hunks)
 
 
-def _locate_owning_ai(
-    state: Mapping[str, Any],
-    call_id: str,
-) -> tuple[AIMessage | None, str]:
-    msgs = state.get("messages", ())
-    if isinstance(msgs, Sequence):
-        for m in reversed(msgs):
-            if isinstance(m, AIMessage) and (
-                not call_id or any(c.get("id") == call_id for c in m.tool_calls)
-            ):
-                return m, (m.id or "")
-    return None, ""
-
-
 def build_apply_patch_tool(
     *,
     store: Store,
@@ -376,39 +368,19 @@ def build_apply_patch_tool(
     ) -> ToolMessage | Command[Any]:
         call_id = runtime.tool_call_id or ""
         state_map: Mapping[str, Any] = runtime.state if isinstance(runtime.state, Mapping) else {}
-        owning_ai, model_id = _locate_owning_ai(state_map, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        owning_ai, model_id_opt = locate_owning_ai(state_map, call_id)
+        model_id = model_id_opt or ""
 
         raw_args: dict[str, Any] = {"operations": operations if operations is not None else []}
-
-        async def _fail(code: str, message: str) -> ToolMessage:
-            err_obj = {"error": code, "message": message}
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "apply_patch",
-                raw_args,
-                {"error": code},
-                "failed",
-                model_id or None,
-                call_id or None,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps(err_obj, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="apply_patch",
-                status="error",
-            )
+        set_tool_receipt_meta(args=raw_args)
 
         serialized_args = json.dumps(raw_args, ensure_ascii=False).encode("utf-8")
         if len(serialized_args) > MAX_PATCH_ARG_BYTES:
             coordinator.mark_done(model_id, call_id)
-            return await _fail("patch_too_large", "Patch arguments exceed the 64 KiB limit.")
+            raise ToolProblem("patch_too_large", "Patch arguments exceed the 64 KiB limit.")
         if not isinstance(operations, list) or not (1 <= len(operations) <= MAX_PATCH_OPERATIONS):
             coordinator.mark_done(model_id, call_id)
-            return await _fail(
+            raise ToolProblem(
                 "invalid_patch_operations",
                 f"apply_patch requires between 1 and {MAX_PATCH_OPERATIONS} operations.",
             )
@@ -416,7 +388,6 @@ def build_apply_patch_tool(
         async with coordinator.lock:
             try:
                 coordinator.ensure_turn(model_id)
-                # 1. Validate structure, paths, per-operation permissions, and patch-internal uniqueness
                 parsed_ops: list[dict[str, Any]] = []
                 touched_paths: list[str] = []
                 seen_sources: set[str] = set()
@@ -513,14 +484,12 @@ def build_apply_patch_tool(
                     else:
                         raise Problem(422, "invalid_patch_operation")
 
-                # Reject ancestor/descendant collisions inside the same patch
                 unique_touched = list(dict.fromkeys(touched_paths))
                 for idx_a, pa in enumerate(unique_touched):
                     for pb in unique_touched[idx_a + 1 :]:
                         if _paths_overlap(pa, pb):
                             raise Problem(409, "overlapping_patch_paths")
 
-                # 2. Check sibling tool calls in owning AIMessage for overlapping file mutations (`batch_conflict`)
                 if owning_ai is not None:
                     for tc in owning_ai.tool_calls:
                         sib_id = str(tc.get("id") or "")
@@ -536,7 +505,6 @@ def build_apply_patch_tool(
                             if any(_paths_overlap(tp, sib_path) for tp in unique_touched):
                                 raise Problem(409, "batch_conflict")
 
-                # 3. Validate private operations in memory first and stage `/shared/` operations
                 raw_state_files = state_map.get("files")
                 current_files = overlay_files(
                     raw_state_files if isinstance(raw_state_files, Mapping) else None,
@@ -647,7 +615,6 @@ def build_apply_patch_tool(
                         delta[p] = None
                         deleted_cnt += 1
 
-                # Commit `/shared/` operations atomically BEFORE touching private state_files or turn_overlay!
                 if shared_batch_ops and shared_backend is not None:
                     active_ref = (
                         await get_active_checkpoint_ref()
@@ -673,19 +640,7 @@ def build_apply_patch_tool(
                     "deleted": deleted_cnt,
                     "paths": unique_touched,
                 }
-                if not await asyncio.to_thread(
-                    store.tool_call,
-                    run,
-                    "apply_patch",
-                    raw_args,
-                    summary,
-                    "completed",
-                    model_id or None,
-                    call_id or None,
-                    framework=True,
-                ):
-                    raise BusinessToolError("superseded")
-
+                set_tool_receipt_meta(result=summary)
                 if delta:
                     coordinator.apply_delta(delta, turn_id=model_id)
                 update_payload: dict[str, Any] = {
@@ -701,12 +656,20 @@ def build_apply_patch_tool(
                     update_payload["files"] = delta
                 return Command(update=update_payload)
             except Problem as exc:
-                return await _fail(exc.code, f"Patch rejected ({exc.code}).")
+                if exc.code == "superseded":
+                    raise BusinessToolError("superseded") from exc
+                raise ToolProblem(exc.code, f"Patch rejected ({exc.code}).") from exc
             finally:
                 coordinator.mark_done(model_id, call_id)
 
     return StructuredTool.from_function(
-        coroutine=invoke_apply_patch,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="apply_patch",
+            framework=True,
+            fn=invoke_apply_patch,
+        ),
         name="apply_patch",
         description=str(APPLY_PATCH_DEFINITION["description"]),
         args_schema=dict(APPLY_PATCH_DEFINITION["parameters"]),
@@ -739,32 +702,20 @@ def build_export_file_tool(
     ) -> str | ToolMessage:
         call_id = runtime.tool_call_id or ""
         state_map: Mapping[str, Any] = runtime.state if isinstance(runtime.state, Mapping) else {}
-        owning_ai, model_id = _locate_owning_ai(state_map, call_id)
-        if not await asyncio.to_thread(store.renew, run):
-            raise BusinessToolError("superseded")
+        owning_ai, model_id_opt = locate_owning_ai(state_map, call_id)
+        model_id = model_id_opt or ""
         raw_args = {"path": path}
+        set_tool_receipt_meta(args=raw_args)
 
-        async def _fail(code: str, msg: str) -> ToolMessage:
-            await asyncio.to_thread(
-                store.tool_call,
-                run,
-                "export_file",
-                raw_args,
-                {"error": code, "path": str(path)[:256]},
-                "failed",
-                model_id or None,
-                call_id or None,
-                framework=True,
-            )
-            return ToolMessage(
-                content=json.dumps({"error": code, "message": msg}, ensure_ascii=False),
-                tool_call_id=call_id,
-                name="export_file",
-                status="error",
+        def _export_err(code: str, msg: str) -> ToolProblem:
+            return ToolProblem(
+                code,
+                msg,
+                receipt={"error": code, "path": str(path)[:256]},
             )
 
         if "read_file" not in allowed:
-            return await _fail(
+            raise _export_err(
                 "read_file_disabled",
                 "export_file requires read_file permission on the main Agent.",
             )
@@ -792,7 +743,9 @@ def build_export_file_tool(
                 main_gen_scope=main_gen_scope,
             )
         except Problem as exc:
-            return await _fail(exc.code, f"Cannot export '{str(path)[:128]}' ({exc.code}).")
+            raise _export_err(
+                exc.code, f"Cannot export '{str(path)[:128]}' ({exc.code})."
+            ) from exc
 
         gen_clean = generated_root.rstrip("/") or "/generated"
         verified: dict[str, Any]
@@ -801,18 +754,22 @@ def build_export_file_tool(
             gen_scope = sub_parts[0] if sub_parts else "main"
             fname = PurePosixPath(norm_path).name
             gen_id = PurePosixPath(fname).stem
-            with store.connection() as db:
-                gen_row = db.execute(
-                    """SELECT display_name, mime_type, suffix, width, height, size_bytes, digest, content
-                       FROM thread_files
-                       WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s""",
-                    (gen_id, run["task"], gen_scope),
-                ).fetchone()
+
+            def _load_generated_row() -> Row | None:
+                with store.connection() as db:
+                    return db.execute(
+                        """SELECT display_name, mime_type, suffix, width, height, size_bytes, digest, content
+                           FROM thread_files
+                           WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s""",
+                        (gen_id, run["task"], gen_scope),
+                    ).fetchone()
+
+            gen_row = await asyncio.to_thread(_load_generated_row)
             if gen_row is None or fname != f"{gen_id}{gen_row['suffix']}":
-                return await _fail("file_not_found", f"Generated file not found: {norm_path}")
+                raise _export_err("file_not_found", f"Generated file not found: {norm_path}")
             raw_bytes = bytes(gen_row["content"])
             if len(raw_bytes) > MAX_UPLOAD_BYTES:
-                return await _fail("export_too_large", "File exceeds the 5 MiB export limit.")
+                raise _export_err("export_too_large", "File exceeds the 5 MiB export limit.")
             verified = {
                 "display_name": str(gen_row["display_name"] or fname),
                 "mime_type": str(gen_row["mime_type"]),
@@ -828,19 +785,19 @@ def build_export_file_tool(
             rel_shared = normalize_shared_key(norm_path[len(shared_clean) :])
             shared_res = await asyncio.to_thread(shared_backend.read_text_with_revision, rel_shared)
             if shared_res is None:
-                return await _fail("file_not_found", f"Shared file not found: {norm_path}")
+                raise _export_err("file_not_found", f"Shared file not found: {norm_path}")
             file_text, _rev = shared_res
             basename = PurePosixPath(norm_path).name
             suffix = PurePosixPath(basename).suffix.lower()
             if suffix not in EXPORTABLE_TEXT_SUFFIXES:
-                return await _fail(
+                raise _export_err(
                     "unsupported_export_type",
                     "Working text exports must use .txt, .md, .csv, or .json.",
                 )
             try:
                 raw_bytes = file_text.encode("utf-8")
                 if len(raw_bytes) > MAX_UPLOAD_BYTES:
-                    return await _fail("export_too_large", "File exceeds the 5 MiB export limit.")
+                    raise _export_err("export_too_large", "File exceeds the 5 MiB export limit.")
                 verified = await asyncio.to_thread(
                     validate_file_bytes,
                     basename,
@@ -848,7 +805,9 @@ def build_export_file_tool(
                     allowed_suffixes=EXPORTABLE_TEXT_SUFFIXES,
                 )
             except Problem as exc:
-                return await _fail(exc.code, f"Export validation failed ({exc.code}).")
+                raise _export_err(
+                    exc.code, f"Export validation failed ({exc.code})."
+                ) from exc
         else:
             raw_state_files = state_map.get("files")
             current_files = overlay_files(
@@ -856,11 +815,11 @@ def build_export_file_tool(
                 coordinator.turn_overlay,
             )
             if norm_path not in current_files:
-                return await _fail("file_not_found", f"Working file not found: {norm_path}")
+                raise _export_err("file_not_found", f"Working file not found: {norm_path}")
             basename = PurePosixPath(norm_path).name
             suffix = PurePosixPath(basename).suffix.lower()
             if suffix not in EXPORTABLE_TEXT_SUFFIXES:
-                return await _fail(
+                raise _export_err(
                     "unsupported_export_type",
                     "Working text exports must use .txt, .md, .csv, or .json.",
                 )
@@ -868,7 +827,7 @@ def build_export_file_tool(
                 file_text = _extract_file_data_text(current_files[norm_path])
                 raw_bytes = file_text.encode("utf-8")
                 if len(raw_bytes) > MAX_UPLOAD_BYTES:
-                    return await _fail("export_too_large", "File exceeds the 5 MiB export limit.")
+                    raise _export_err("export_too_large", "File exceeds the 5 MiB export limit.")
                 verified = await asyncio.to_thread(
                     validate_file_bytes,
                     basename,
@@ -876,7 +835,9 @@ def build_export_file_tool(
                     allowed_suffixes=EXPORTABLE_TEXT_SUFFIXES,
                 )
             except Problem as exc:
-                return await _fail(exc.code, f"Export validation failed ({exc.code}).")
+                raise _export_err(
+                    exc.code, f"Export validation failed ({exc.code})."
+                ) from exc
 
         active_ref = await get_active_checkpoint_ref()
         effect_key = f"main:{model_id or 'turn'}:{call_id or norm_path}"
@@ -939,14 +900,22 @@ def build_export_file_tool(
         except Problem as exc:
             if exc.code == "superseded":
                 raise BusinessToolError("superseded") from exc
-            return await _fail(exc.code, f"Export failed ({exc.code}).")
+            raise _export_err(exc.code, f"Export failed ({exc.code}).") from exc
+        set_tool_receipt_meta(already_receipted=True)
         return json.dumps(committed, ensure_ascii=False)
 
     return StructuredTool.from_function(
-        coroutine=invoke_export_file,
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="export_file",
+            framework=True,
+            self_receipted=True,
+            fn=invoke_export_file,
+        ),
         name="export_file",
         description=str(EXPORT_FILE_DEFINITION["description"]),
         args_schema=dict(EXPORT_FILE_DEFINITION["parameters"]),
         infer_schema=False,
-        metadata={"read_only": False, "framework": True},
+        metadata={"read_only": False, "framework": True, "self_receipted": True},
     )

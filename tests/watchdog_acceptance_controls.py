@@ -253,7 +253,6 @@ class WatchdogController:
         self.worker_b: subprocess.Popen[bytes] | None = None
         self.seeded_explorer: dict[str, Any] = {}
         self.seeded_access: dict[str, Any] = {}
-        self.seeded_replay: dict[str, Any] = {}
 
     def spawn_worker(self, slot: str, mode: str | None) -> subprocess.Popen[bytes]:
         env = dict(self.clean_env)
@@ -422,15 +421,9 @@ class WatchdogController:
             )
             return {"revoked": "bob", "repository": "demo/shop"}
 
-        if raw_cmd.strip() == "seed replay":
-            return self._seed_replay()
-
         if verb == "prune" and len(parts) >= 2 and parts[1] == "payloads":
             target_run = parts[2] if len(parts) > 2 else None
             return self._prune_payloads(target_run)
-
-        if raw_cmd.strip() == "probe mismatch":
-            return self._probe_mismatch()
 
         if verb == "takeover":
             return self._trigger_takeover()
@@ -1262,7 +1255,6 @@ class WatchdogController:
                 cmp_r = c.post("/api/observability/traces/compare", json={"tasks": [target_task, target_task]})
                 runs_r = c.post("/api/observability/traces/runs", json={"tasks": [target_task]})
                 tr_r = c.get(f"/api/threads/{target_th}/traces")
-                rep_r = c.get(f"/api/threads/{target_th}/runs/{target_run}/watchdog-replay")
                 ans_r = c.post(
                     f"/api/threads/{target_th}/messages",
                     json={"text": "Continue", "question_id": "q-any", "request_id": f"acc-{who}-{uid()}"},
@@ -1273,114 +1265,9 @@ class WatchdogController:
                     "compare_status": cmp_r.status_code,
                     "runs_status": runs_r.status_code,
                     "thread_traces_status": tr_r.status_code,
-                    "replay_status": rep_r.status_code,
                     "reply_status": ans_r.status_code,
                 }
         return matrix
-
-    def _seed_replay(self) -> dict[str, Any]:
-        now = time.time()
-        store = self._open_store()
-        try:
-            with store.connection(True) as db:
-                alice = db.execute("SELECT id, ws FROM users WHERE username = 'alice'").fetchone()
-                assert alice is not None
-                ws = str(alice["ws"])
-                alice_id = str(alice["id"])
-                router_id = str(db.execute("SELECT id FROM routers WHERE ws = %s LIMIT 1", (ws,)).fetchone()["id"])  # type: ignore[index]
-                agent_id = self.agents["qa_reviewer"]
-
-                def _mk_legacy(title: str, *, include_empty_flags: bool, missing_spans: bool) -> dict[str, str]:
-                    t_id = f"task_rep_{secrets.token_hex(4)}"
-                    th_id = f"th_rep_{secrets.token_hex(4)}"
-                    r_id = f"run_rep_{secrets.token_hex(4)}"
-                    db.execute(
-                        """INSERT INTO tasks (
-                               id, thread_id, router_id, ws, owner, agent_id, version, model,
-                               title, status, created
-                           ) VALUES (%s, %s, %s, %s, %s, %s, 1, 'wd-fixture-v1', %s, 'completed', %s)""",
-                        (t_id, th_id, router_id, ws, alice_id, agent_id, title, now - 120),
-                    )
-                    db.execute("INSERT INTO task_members (member, task) VALUES (%s, %s)", (alice_id, t_id))
-                    t_trace = run_trace_id(r_id)
-                    lease_leg = f"lease_{r_id}"
-                    db.execute(
-                        """INSERT INTO runs (
-                               id, task, ws, author, request_id, input, state, attempts,
-                               first_started_at, trace_id, committed_lease, queued_at, watchdog_summary
-                           ) VALUES (%s, %s, %s, %s, %s, %s, 'completed', 1, %s, %s, %s, %s, NULL)""",
-                        (r_id, t_id, ws, alice_id, f"req_{r_id}", title, now - 119, t_trace, lease_leg, now - 120),
-                    )
-                    if not missing_spans:
-                        r_root = root_run_span_id(r_id, 1)
-                        db.execute(
-                            """INSERT INTO trace_spans (
-                                   created, span_id, trace_id, parent_span_id, task, run, ws,
-                                   attempt, lease, operation, stage, name, status, started_at, ended_at, duration_ms, attributes
-                               ) VALUES (%s, %s, %s, NULL, %s, %s, %s, 1, %s, 'invoke_agent', 'run', 'run',
-                                         'ok', %s, %s, 900, %s)""",
-                            (now - 119, r_root, t_trace, t_id, r_id, ws, lease_leg, now - 119, now - 118, jsonb({})),
-                        )
-                        if include_empty_flags:
-                            for idx in range(1, 4):
-                                c_sp = uuid4().hex[:16]
-                                ts_c = now - 119 + idx * 0.2
-                                db.execute(
-                                    """INSERT INTO trace_spans (
-                                           created, span_id, trace_id, parent_span_id, task, run, ws,
-                                           attempt, lease, operation, stage, name, status, started_at, ended_at, duration_ms, attributes
-                                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, 'chat', 'agent', 'chat',
-                                                 'ok', %s, %s, 100, %s)""",
-                                    (
-                                        ts_c,
-                                        c_sp,
-                                        t_trace,
-                                        r_root,
-                                        t_id,
-                                        r_id,
-                                        ws,
-                                        lease_leg,
-                                        ts_c,
-                                        ts_c + 0.1,
-                                        jsonb({"agentos.turn_index": idx}),
-                                    ),
-                                )
-                                db.execute(
-                                    """INSERT INTO trace_spans (
-                                           created, span_id, trace_id, parent_span_id, task, run, ws,
-                                           attempt, lease, operation, stage, name, status, started_at, ended_at, duration_ms, attributes
-                                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, 'execute_tool', 'tool', 'grep',
-                                                 'ok', %s, %s, 40, %s)""",
-                                    (
-                                        ts_c + 0.11,
-                                        uuid4().hex[:16],
-                                        t_trace,
-                                        c_sp,
-                                        t_id,
-                                        r_id,
-                                        ws,
-                                        lease_leg,
-                                        ts_c + 0.11,
-                                        ts_c + 0.15,
-                                        jsonb({"agentos.empty_result": True, "gen_ai.tool.name": "grep"}),
-                                    ),
-                                )
-                    return {"task_id": t_id, "thread_id": th_id, "run_id": r_id}
-
-                empty_only = _mk_legacy(
-                    "WD replay legacy-empty-flags",
-                    include_empty_flags=True,
-                    missing_spans=False,
-                )
-                no_spans = _mk_legacy(
-                    "WD replay legacy-missing-spans",
-                    include_empty_flags=False,
-                    missing_spans=True,
-                )
-        finally:
-            store.close()
-        self.seeded_replay = {"empty_flags_only": empty_only, "missing_spans": no_spans}
-        return dict(self.seeded_replay)
 
     def _prune_payloads(self, run_id: str | None) -> dict[str, Any]:
         store = self._open_store()
@@ -1396,18 +1283,6 @@ class WatchdogController:
         finally:
             store.close()
         return {"run_id": run_id, "deleted_payloads": deleted}
-
-    def _probe_mismatch(self) -> dict[str, Any]:
-        with self.client_for("alice") as alice_c:
-            tasks = alice_c.get("/api/tasks").raise_for_status().json()
-            if len(tasks) < 2:
-                return {"error": "need_at_least_two_tasks"}
-            th_a = str(tasks[0]["thread_id"])
-            th_b = str(tasks[1]["thread_id"])
-            tr_b = alice_c.get(f"/api/threads/{th_b}/traces").raise_for_status().json()
-            run_b = str(tr_b["runs"][0]["run_id"])
-            resp = alice_c.get(f"/api/threads/{th_a}/runs/{run_b}/watchdog-replay")
-            return {"thread_a": th_a, "run_b": run_b, "status_code": resp.status_code}
 
     def _trigger_takeover(self) -> dict[str, Any]:
         if not self.fixture.takeover_ready.wait(timeout=15.0):

@@ -6,6 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 from pg_harness import temporary_test_schema
 
+from agentos import deep_graph
+from agentos import watchdog as watchdog_mod
 from agentos.api import create_app
 from agentos.store import Settings, Store
 from agentos.watchdog import (
@@ -15,80 +17,30 @@ from agentos.watchdog import (
     TurnFact,
     check_virtual_path_availability,
     parse_worker_watchdog_mode,
-    replay_watchdog_from_spans,
-    resolve_effective_mode,
 )
 
 
-def test_worker_mode_parsing_and_invocation_mode_resolution(
+def test_worker_mode_parsing_and_single_mode_watchdog_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("AGENTOS_WATCHDOG_MODE", raising=False)
-    assert parse_worker_watchdog_mode() == "observe"
+    assert hasattr(deep_graph, "WatchdogMiddleware")
+    assert not hasattr(deep_graph, "WatchdogDecideMiddleware")
+    assert not hasattr(deep_graph, "WatchdogActMiddleware")
+    assert not hasattr(watchdog_mod, "replay_watchdog_from_spans")
+    assert not hasattr(watchdog_mod, "FakeMonotonicClock")
 
-    for valid in ("observe", "nudge", "enforce", " ENFORCE "):
+    # Default when AGENTOS_WATCHDOG_MODE is unset is now active supervision ("enforce")!
+    monkeypatch.delenv("AGENTOS_WATCHDOG_MODE", raising=False)
+    assert parse_worker_watchdog_mode() == "enforce"
+
+    for valid in ("observe", "enforce", " ENFORCE ", " OBSERVE "):
         monkeypatch.setenv("AGENTOS_WATCHDOG_MODE", valid)
         assert parse_worker_watchdog_mode() == valid.strip().lower()
 
-    for bad in ("", "strict", "off", "v2"):
+    for bad in ("", "nudge", "inherit", "strict", "off", "v2"):
         monkeypatch.setenv("AGENTOS_WATCHDOG_MODE", bad)
         with pytest.raises(ValueError, match="invalid_watchdog_mode"):
             parse_worker_watchdog_mode()
-
-    # Main Agent resolution
-    assert resolve_effective_mode("enforce", "inherit") == "enforce"
-    assert resolve_effective_mode("enforce", "nudge") == "nudge"
-    assert resolve_effective_mode("enforce", "observe") == "observe"
-    assert resolve_effective_mode("observe", "enforce") == "observe"
-
-    # Built-in general-purpose inherits caller's effective mode
-    assert (
-        resolve_effective_mode(
-            "enforce",
-            "inherit",
-            caller_effective_mode="observe",
-            is_general_purpose_subagent=True,
-        )
-        == "observe"
-    )
-    assert (
-        resolve_effective_mode(
-            "observe",
-            "inherit",
-            caller_effective_mode="enforce",
-            is_general_purpose_subagent=True,
-        )
-        == "observe"
-    )
-
-    # Configured specialist resolves from its own pinned version capped only by Worker mode
-    assert (
-        resolve_effective_mode(
-            "enforce",
-            "inherit",
-            caller_effective_mode="observe",
-            is_general_purpose_subagent=False,
-        )
-        == "enforce"
-    )
-    assert (
-        resolve_effective_mode(
-            "enforce",
-            "observe",
-            caller_effective_mode="enforce",
-            is_general_purpose_subagent=False,
-        )
-        == "observe"
-    )
-    assert (
-        resolve_effective_mode(
-            "observe",
-            "enforce",
-            caller_effective_mode="enforce",
-            is_general_purpose_subagent=False,
-        )
-        == "observe"
-    )
 
 
 def test_repeat_error_read_cycle_and_mixed_batch_boundaries() -> None:
@@ -474,38 +426,7 @@ def test_virtual_path_availability_and_agent_policy_persistence() -> None:
     )
     assert den.available and den.permission_denied
 
-    # Replay reducer rejects legacy empty_result-only spans as proof of scope_unavailable
-    legacy_replay = replay_watchdog_from_spans(
-        [
-            {
-                "span_id": "c1",
-                "parent_span_id": "root",
-                "operation": "chat",
-                "stage": "agent",
-                "status": "ok",
-                "started_at": 1.0,
-                "attributes": {"gen_ai.usage.input_tokens": 500},
-            },
-            {
-                "span_id": "t1",
-                "parent_span_id": "c1",
-                "operation": "execute_tool",
-                "stage": "agent",
-                "name": "grep",
-                "status": "ok",
-                "started_at": 1.1,
-                "attributes": {
-                    "gen_ai.tool.name": "grep",
-                    "agentos.vfs.path": "repo/tests",
-                    "agentos.vfs.empty_result": True,
-                },
-            },
-        ]
-    )
-    assert legacy_replay["coverage"] in ("partial", "unavailable")
-    assert not any(f["reason"] == "scope_unavailable" for f in legacy_replay["findings"])
-
-    # Database & API persistence of watchdog_mode across partial updates and heartbeats
+    # Agent API omits and rejects per-Agent watchdog_mode; /watchdog-replay returns 404; Worker heartbeats default to enforce
     with temporary_test_schema(prefix="wd_pol") as (_schema, dsn):
         store = Store(Settings(dsn, "owner", "owner-pass"))
         try:
@@ -515,7 +436,7 @@ def test_virtual_path_availability_and_agent_policy_persistence() -> None:
                 client.post(
                     "/api/login", json={"username": "owner", "password": "owner-pass"}
                 ).raise_for_status()
-                created = (
+                assert (
                     client.post(
                         "/api/agents",
                         json={
@@ -524,32 +445,45 @@ def test_virtual_path_availability_and_agent_policy_persistence() -> None:
                             "tools": [],
                             "watchdog_mode": "observe",
                         },
-                    )
-                    .raise_for_status()
-                    .json()
+                    ).status_code
+                    == 422
                 )
-                assert created["watchdog_mode"] == "observe"
-                assert created["version"] == 1
-
-                # Partial update omitting watchdog_mode preserves "observe" on version 2
-                updated = (
-                    client.put(
-                        f"/api/agents/{created['id']}",
+                created = (
+                    client.post(
+                        "/api/agents",
                         json={
                             "name": "Polling Watcher",
-                            "instructions": "Check build status carefully.",
+                            "instructions": "Check build status.",
                             "tools": [],
                         },
                     )
                     .raise_for_status()
                     .json()
                 )
-                assert updated["version"] == 2
-                assert updated["watchdog_mode"] == "observe"
+                assert "watchdog_mode" not in created
+                assert created["version"] == 1
+                assert (
+                    client.put(
+                        f"/api/agents/{created['id']}",
+                        json={
+                            "name": "Polling Watcher",
+                            "instructions": "Check build status carefully.",
+                            "tools": [],
+                            "watchdog_mode": "observe",
+                        },
+                    ).status_code
+                    == 422
+                )
                 listed = next(
                     a for a in client.get("/api/agents").json() if a["id"] == created["id"]
                 )
-                assert listed["watchdog_mode"] == "observe"
+                assert "watchdog_mode" not in listed
+
+                # Retired /watchdog-replay endpoint returns HTTP 404
+                assert (
+                    client.get("/api/threads/nonexistent/runs/r1/watchdog-replay").status_code
+                    == 404
+                )
 
                 # Non-admin member rejected with 403
                 client.post(
@@ -561,7 +495,6 @@ def test_virtual_path_availability_and_agent_policy_persistence() -> None:
                         "name": "Polling Watcher",
                         "instructions": "Tamper",
                         "tools": [],
-                        "watchdog_mode": "enforce",
                     },
                 )
                 assert resp.status_code == 403
@@ -575,14 +508,63 @@ def test_virtual_path_availability_and_agent_policy_persistence() -> None:
                 state="idle",
                 active_run=None,
                 started_at=100.0,
-                watchdog_mode="enforce",
                 now=105.0,
             )
-            with store.connection() as db:
+            with store.connection(True) as db:
                 hb = db.execute(
                     "SELECT watchdog_mode FROM worker_heartbeats WHERE worker_id = 'w1'"
                 ).fetchone()
                 assert hb is not None and hb["watchdog_mode"] == "enforce"
+                db.execute(
+                    """INSERT INTO worker_heartbeats (
+                           worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
+                       ) VALUES ('w_def_fresh', 'i1', 'local', 1235, FALSE, 'idle', NULL, 100.0, 105.0)"""
+                )
+                hb_fresh = db.execute(
+                    "SELECT watchdog_mode FROM worker_heartbeats WHERE worker_id = 'w_def_fresh'"
+                ).fetchone()
+                assert hb_fresh is not None and hb_fresh["watchdog_mode"] == "enforce"
+                db.execute(
+                    "ALTER TABLE worker_heartbeats ALTER COLUMN watchdog_mode SET DEFAULT 'observe'"
+                )
+            store.initialize()
+            with store.connection(True) as db:
+                db.execute(
+                    """INSERT INTO worker_heartbeats (
+                           worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
+                       ) VALUES ('w_def_upgraded', 'i1', 'local', 1236, FALSE, 'idle', NULL, 100.0, 105.0)"""
+                )
+                hb_upg = db.execute(
+                    "SELECT watchdog_mode FROM worker_heartbeats WHERE worker_id = 'w_def_upgraded'"
+                ).fetchone()
+                assert hb_upg is not None and hb_upg["watchdog_mode"] == "enforce"
+                db.execute("ALTER TABLE worker_heartbeats DROP COLUMN watchdog_mode")
+            store.initialize()
+            store.upsert_worker_heartbeat(
+                worker_id="w_obs_explicit",
+                instance="i1",
+                hostname="local",
+                pid=1237,
+                managed=False,
+                state="idle",
+                active_run=None,
+                started_at=100.0,
+                now=105.0,
+                watchdog_mode="observe",
+            )
+            with store.connection(True) as db:
+                db.execute(
+                    """INSERT INTO worker_heartbeats (
+                           worker_id, instance, hostname, pid, managed, state, active_run, started_at, last_seen
+                       ) VALUES ('w_def_added', 'i1', 'local', 1238, FALSE, 'idle', NULL, 100.0, 105.0)"""
+                )
+                rows_mode = {
+                    str(r["worker_id"]): str(r["watchdog_mode"])
+                    for r in db.execute(
+                        "SELECT worker_id, watchdog_mode FROM worker_heartbeats WHERE worker_id IN ('w_obs_explicit', 'w_def_added')"
+                    ).fetchall()
+                }
+                assert rows_mode == {"w_obs_explicit": "observe", "w_def_added": "enforce"}
         finally:
             store.close()
 
@@ -635,15 +617,20 @@ def test_unknown_evidence_gap_and_invalid_worker_startup(
         asyncio.run(agentos_main.work(cast(Any, None)))
     monkeypatch.delenv("AGENTOS_WATCHDOG_MODE", raising=False)
 
-    # 1.3 UI wiring check: models.js, workspace.js, strings.js, and README.md
+    # 1.3 UI wiring check: models.js, workspace.js, observability.js, strings.js, and README.md
     static_dir = Path(__file__).resolve().parents[1] / "src" / "agentos" / "static"
     models_js = (static_dir / "models.js").read_text(encoding="utf-8")
     workspace_js = (static_dir / "workspace.js").read_text(encoding="utf-8")
+    observability_js = (static_dir / "observability.js").read_text(encoding="utf-8")
     strings_js = (static_dir / "strings.js").read_text(encoding="utf-8")
     readme_md = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    assert 'name="watchdog_mode"' in models_js
-    assert "[name=watchdog_mode]" in workspace_js
-    assert "watchdogMode:" in strings_js
+    assert 'name="watchdog_mode"' not in models_js
+    assert "[name=watchdog_mode]" not in workspace_js
+    assert 'name="capability_groups"' in workspace_js
+    assert "data-watchdog-replay" not in workspace_js
+    assert "data-watchdog-replay" not in observability_js
+    assert "data-watchdog-mixed-alert" not in observability_js
+    assert "sysTool_read_todos" not in strings_js
     assert "AGENTOS_WATCHDOG_MODE" in readme_md
 
     # 1.1: Refusal of non-test DSNs + isolated harness smoke turn + schema removal
@@ -715,8 +702,8 @@ def test_launcher_documented_queries_and_controls() -> None:
         ctrl.execute("spawn worker-b observe")
         with ctrl.client_for("owner") as owner_c:
             obs = owner_c.get("/api/observability").raise_for_status().json()
-            assert obs["workers"]["watchdog_modes"] == {"enforce": 1, "observe": 1, "nudge": 0}
-            assert obs["workers"]["mixed_modes"] is True
+            assert obs["workers"]["watchdog_modes"] == {"enforce": 1, "observe": 1}
+            assert "mixed_modes" not in obs["workers"]
             assert obs["queue"]["waiting_tasks"] == 2
             assert obs["queue"]["watchdog_waiting_tasks"] == 1
             assert obs["traces"]["watchdog_paused_24h"] == 2
@@ -726,6 +713,7 @@ def test_launcher_documented_queries_and_controls() -> None:
             prom = owner_c.get("/metrics").raise_for_status().text
             assert 'agentos_watchdog_workers{mode="enforce"} 1' in prom
             assert 'agentos_watchdog_workers{mode="observe"} 1' in prom
+            assert 'agentos_watchdog_workers{mode="nudge"}' not in prom
             assert "agentos_watchdog_waiting_tasks 1" in prom
             assert 'agentos_watchdog_runs_24h{disposition="paused"} 2' in prom
             assert 'agentos_watchdog_runs_24h{disposition="intervened"} 2' in prom
@@ -829,42 +817,13 @@ def test_launcher_documented_queries_and_controls() -> None:
             run_id = tr["runs"][0]["run_id"]
             ledger_before = ctrl.execute("ledger")["count"]
 
-            rep_a = alice_c.get(
-                f"/api/threads/{th_id}/runs/{run_id}/watchdog-replay",
-                params={"mode": "enforce"},
-            ).raise_for_status().json()
-            rep_b = alice_c.get(
-                f"/api/threads/{th_id}/runs/{run_id}/watchdog-replay",
-                params={"mode": "enforce"},
-            ).raise_for_status().json()
-            assert rep_a == rep_b
-            assert rep_a["coverage"] == "full"
-            assert any(f["reason"] == "repeat_error" and f["turn_index"] == 3 for f in rep_a["findings"])
-
-            ctrl.execute(f"prune payloads {run_id}")
-            rep_c = alice_c.get(
-                f"/api/threads/{th_id}/runs/{run_id}/watchdog-replay",
-                params={"mode": "enforce"},
-            ).raise_for_status().json()
-            assert rep_c["findings"] == rep_a["findings"]
-
-            seeded_rep = ctrl.execute("seed replay")
-            emp = seeded_rep["empty_flags_only"]
-            emp_rep = alice_c.get(
-                f"/api/threads/{emp['thread_id']}/runs/{emp['run_id']}/watchdog-replay",
-                params={"mode": "enforce"},
-            ).raise_for_status().json()
-            assert not any(f["reason"] == "scope_unavailable" for f in emp_rep["findings"])
-
-            miss = seeded_rep["missing_spans"]
-            miss_rep = alice_c.get(
-                f"/api/threads/{miss['thread_id']}/runs/{miss['run_id']}/watchdog-replay",
-                params={"mode": "enforce"},
-            ).raise_for_status().json()
-            assert miss_rep["coverage"] == "unavailable"
-
-            mismatch = ctrl.execute("probe mismatch")
-            assert mismatch["status_code"] == 404
+            assert (
+                alice_c.get(
+                    f"/api/threads/{th_id}/runs/{run_id}/watchdog-replay",
+                    params={"mode": "enforce"},
+                ).status_code
+                == 404
+            )
             assert ctrl.execute("ledger")["count"] == ledger_before
 
     run_watchdog_harness(mode="observe", on_ready=_exercise_wd15)

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import os
 import re
 import secrets
+import threading
 import time
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -32,11 +36,15 @@ from .db import (
 )
 from .execution_log import execution_log, record
 from .general_tools import (
+    CAPABILITY_GROUP_TOOLS,
     SYSTEM_TOOL_DEFINITIONS,
     SYSTEM_TOOL_NAMES,
-    VISIBLE_SYSTEM_TOOLS,
+    can_mention_peers_for_system_tools,
+    capability_groups_for_system_tools,
+    expand_capability_groups,
     is_platform_search_id,
     normalize_version_tools,
+    partial_capability_groups,
     sanitize_tool_diagnostic_args,
     sanitize_tool_diagnostic_result,
 )
@@ -53,6 +61,46 @@ from .telemetry import (
     truncate_redacted_json,
     truncate_redacted_text,
 )
+
+
+def validate_stage_plan_stages(
+    stages: Sequence[Sequence[str]],
+    ordered_agents: Sequence[str],
+    can_mention_by_agent: Mapping[str, bool],
+) -> tuple[list[list[str]], bool]:
+    """Validate deduplicated non-empty stages (allowing subset stages only when a scheduled lead can mention peers)."""
+    allowed = set(ordered_agents)
+    clean_stages: list[list[str]] = []
+    seen_agents: set[str] = set()
+    valid = bool(stages) and bool(allowed)
+    if valid:
+        for stage_group in stages:
+            if isinstance(stage_group, (str, bytes)) or not stage_group:
+                valid = False
+                break
+            grp: list[str] = []
+            for raw_agent in stage_group:
+                if not isinstance(raw_agent, str):
+                    valid = False
+                    break
+                aid = raw_agent.strip()
+                if aid not in allowed or aid in seen_agents:
+                    valid = False
+                    break
+                seen_agents.add(aid)
+                grp.append(aid)
+            if not valid or not grp:
+                valid = False
+                break
+            clean_stages.append(grp)
+    if valid and seen_agents != allowed and not any(
+        can_mention_by_agent.get(aid, False) for aid in seen_agents
+    ):
+        valid = False
+    if not valid:
+        return ([list(ordered_agents)] if ordered_agents else [], False)
+    return (clean_stages, True)
+
 
 Row = dict[str, Any]
 TOOL_NAMES: tuple[str, ...] = ()
@@ -114,7 +162,6 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                            COALESCE(p.max_model_calls, 80) AS max_model_calls,
                            COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
-                           COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode,
                            COALESCE(
                                (SELECT jsonb_agg(vs.release ORDER BY vs.release)
                                 FROM version_skills vs
@@ -166,11 +213,127 @@ class Settings:
 
 
 class Problem(Exception):
-    def __init__(self, status: int, code: str, *, definite: bool = True) -> None:
-        super().__init__(code)
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        *,
+        definite: bool = True,
+        message: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message if message is not None else code)
         self.status = status
         self.code = code
         self.definite = definite
+        self.headers = headers
+
+
+class LoginRateLimiter:
+    """Bounded LRU sliding-window failed-login rate limiter per IP and (IP, username)."""
+
+    def __init__(self, *, max_tracked_keys: int = 4096) -> None:
+        self._max_tracked_keys = max_tracked_keys
+        self._lock = threading.Lock()
+        self._inflight: Counter[tuple[str, str]] = Counter()
+        self._ip_failures: OrderedDict[str, deque[float]] = OrderedDict()
+        self._acct_failures: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+
+    @staticmethod
+    def _prune(bucket: deque[float], cutoff: float) -> None:
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+    @staticmethod
+    def _bucket(client_ip: str) -> str:
+        try:
+            addr = ipaddress.ip_address(client_ip)
+        except ValueError:
+            return client_ip
+        if isinstance(addr, ipaddress.IPv6Address):
+            return str(addr.ipv4_mapped or ipaddress.IPv6Network((addr, 64), strict=False))
+        return str(addr)
+
+    def check(
+        self,
+        client_ip: str,
+        username: str,
+        *,
+        now: float,
+        window_seconds: float,
+        max_account_failures: int,
+        max_ip_failures: int,
+        reserve: bool = False,
+    ) -> int | None:
+        cutoff = now - window_seconds
+        client_ip = self._bucket(client_ip)
+        acct_key = (client_ip, username.strip())
+        with self._lock:
+            acct_q = self._acct_failures.get(acct_key)
+            if acct_q is not None:
+                self._prune(acct_q, cutoff)
+                if not acct_q:
+                    self._acct_failures.pop(acct_key, None)
+                elif len(acct_q) >= max_account_failures:
+                    return max(1, math.ceil((acct_q[0] + window_seconds) - now))
+
+            ip_q = self._ip_failures.get(client_ip)
+            if ip_q is not None:
+                self._prune(ip_q, cutoff)
+                if not ip_q:
+                    self._ip_failures.pop(client_ip, None)
+                elif len(ip_q) >= max_ip_failures:
+                    return max(1, math.ceil((ip_q[0] + window_seconds) - now))
+            # Only semaphore holders can reserve, so this scan is bounded by the hash slots.
+            active = sum(n for (ip, _), n in self._inflight.items() if ip == client_ip)
+            if (
+                len(acct_q or ()) + self._inflight[acct_key] >= max_account_failures
+                or len(ip_q or ()) + active >= max_ip_failures
+            ):
+                return 1
+            if reserve:
+                self._inflight[acct_key] += 1
+        return None
+
+    def release(self, client_ip: str, username: str) -> None:
+        key = (self._bucket(client_ip), username.strip())
+        with self._lock:
+            self._inflight[key] -= 1
+            if not self._inflight[key]:
+                del self._inflight[key]
+
+    def record_failure(
+        self,
+        client_ip: str,
+        username: str,
+        *,
+        now: float,
+        window_seconds: float,
+    ) -> None:
+        cutoff = now - window_seconds
+        client_ip = self._bucket(client_ip)
+        acct_key = (client_ip, username.strip())
+        with self._lock:
+            for table_any, key_any in (
+                (self._acct_failures, acct_key),
+                (self._ip_failures, client_ip),
+            ):
+                table: OrderedDict[Any, deque[float]] = table_any
+                q = table.get(key_any)
+                if q is None:
+                    q = deque()
+                    table[key_any] = q
+                else:
+                    self._prune(q, cutoff)
+                    table.move_to_end(key_any)
+                q.append(now)
+                while len(table) > self._max_tracked_keys:
+                    table.popitem(last=False)
+
+    def clear_account(self, client_ip: str, username: str) -> None:
+        acct_key = (self._bucket(client_ip), username.strip())
+        with self._lock:
+            self._acct_failures.pop(acct_key, None)
 
 
 class _ExpiredRunLeaseError(Exception):
@@ -619,6 +782,17 @@ class Store:
                        WHERE queued_at IS NULL"""
                 )
                 self._backfill_multi_agent_upgrade(db)
+            hb_def = db.execute(
+                """SELECT column_default
+                   FROM information_schema.columns
+                   WHERE table_schema = current_schema()
+                     AND table_name = 'worker_heartbeats'
+                     AND column_name = 'watchdog_mode'"""
+            ).fetchone()
+            if hb_def is not None and "'enforce'" not in str(hb_def["column_default"] or ""):
+                db.execute(
+                    "ALTER TABLE worker_heartbeats ALTER COLUMN watchdog_mode SET DEFAULT 'enforce'"
+                )
             has_obs_key = db.execute(
                 "SELECT 1 FROM observability_secrets WHERE id = 1"
             ).fetchone()
@@ -1515,27 +1689,10 @@ class Store:
     ) -> dict[str, Any]:
         from .model_connections import resolve
 
+        del task_id, version
         setting = resolve(db, ws, self.cfg.default_model, agent_id)
-        delegates = db.execute(
-            """SELECT d.delegate
-               FROM version_delegates d
-               JOIN task_delegate_versions tdv
-                   ON tdv.task = %s AND tdv.parent_agent = d.agent AND tdv.delegate = d.delegate
-               WHERE d.agent = %s AND d.version = %s
-               ORDER BY d.delegate""",
-            (task_id, agent_id, version),
-        ).fetchall()
-        sub_snaps: dict[str, dict[str, Any]] = {}
-        for row in delegates:
-            sub_id = str(row["delegate"])
-            sub_s = resolve(db, ws, self.cfg.default_model, sub_id)
-            sub_snaps[sub_id] = {
-                "revision": sub_s.get("revision"),
-                "model": sub_s["model"],
-            }
         return {
             "agent": {"revision": setting.get("revision"), "model": setting["model"]},
-            "delegates": sub_snaps,
         }
 
     @staticmethod
@@ -1558,26 +1715,6 @@ class Store:
                 agent=agent_id,
                 version=version,
             )
-        subs = snapshot.get("delegates")
-        if isinstance(subs, Mapping):
-            for sub_id, sub_s in sorted(subs.items()):
-                if (
-                    isinstance(sub_s, Mapping)
-                    and db.execute(
-                        """SELECT 1 FROM task_delegate_versions tdv
-                       JOIN runs r ON r.task = tdv.task
-                       JOIN version_delegates d ON d.agent=tdv.parent_agent AND d.delegate=tdv.delegate
-                       WHERE r.id=%s AND tdv.parent_agent=%s AND d.version=%s AND tdv.delegate=%s""",
-                        (run_id, agent_id, version, sub_id),
-                    ).fetchone()
-                ):
-                    bind(
-                        db,
-                        run_id,
-                        f"sub:{sub_id}",
-                        {"revision": sub_s.get("revision"), "model": str(sub_s["model"])},
-                        agent=str(sub_id),
-                    )
 
     def _preempt_autonomous_handoffs(self, db: TxConn, task_id: str) -> int:
         row = db.execute(
@@ -1702,6 +1839,7 @@ class Store:
                          WHERE pw.batch_id = r.batch_id
                            AND pw.stage_index < r.stage_index
                            AND pw.status != 'completed'
+                           AND NOT (pw.status = 'cancelled' AND pw.cancel_reason = 'delegated_to_lead')
                      )
                  )
                LIMIT 1""",
@@ -2059,7 +2197,10 @@ class Store:
         norm_sys, norm_ext = normalize_version_tools(
             parsed_sys, raw_tools, legacy_search_digest=legacy_search_digest
         )
+        item.pop("watchdog_mode", None)
         result = item | {
+            "capability_groups": capability_groups_for_system_tools(norm_sys),
+            "capability_groups_partial": partial_capability_groups(norm_sys),
             "system_tools": norm_sys,
             "tools": norm_ext,
             "skill_ids": (
@@ -2070,7 +2211,6 @@ class Store:
             "api_compatibility": str(item.get("api_compatibility") or "openai"),
             "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
             "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
-            "watchdog_mode": str(item.get("watchdog_mode") or "inherit"),
             "fallback_model_connection": item.get("fallback_model_connection"),
             "harness_limits": limits,
         }
@@ -2095,98 +2235,6 @@ class Store:
                 )
                 for r in rows
             ]
-
-    def _delegate_candidates(self, db: TxConn, run: Row) -> list[Row]:
-        from .model_connections import binding, resolve
-
-        legacy_digest = self._resolve_legacy_search_digest(db)
-        eff_agent_id = run.get("agent_id")
-        eff_version = run.get("version")
-        if not eff_agent_id or eff_version is None:
-            t = one(db, "SELECT agent_id, version FROM tasks WHERE id = %s", (run["task"],))
-            eff_agent_id = str(eff_agent_id or t["agent_id"])
-            eff_version = int(eff_version if eff_version is not None else t["version"])
-        rows = db.execute(
-            """SELECT a.id, v.agent, a.display_name AS name, tdv.subagent_name,
-                      v.version, v.instructions, v.system_tools, v.tools, v.model,
-                      (SELECT connection FROM version_model_connections m
-                       WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
-                      COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
-                      COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
-                      COALESCE(p.reasoning_effort, 'medium') AS reasoning_effort,
-                      p.fallback_connection AS fallback_model_connection,
-                      COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
-                      COALESCE(p.max_model_calls, 80) AS max_model_calls,
-                      COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
-                      COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode
-               FROM tasks t
-               JOIN version_delegates d ON d.agent = %s AND d.version = %s
-               JOIN agents a ON a.id = d.delegate AND a.ws = t.ws
-               JOIN users u ON u.id = %s AND u.ws = t.ws
-               JOIN task_delegate_versions tdv
-                   ON tdv.task = t.id AND tdv.parent_agent = %s AND tdv.delegate = a.id
-               JOIN versions v ON v.agent = a.id AND v.version = tdv.version
-               LEFT JOIN version_reasoning_policy p ON p.agent = v.agent AND p.version = v.version
-               WHERE t.id = %s
-               ORDER BY a.id""",
-            (eff_agent_id, eff_version, run["author"], eff_agent_id, run["task"]),
-        ).fetchall()
-        result: list[Row] = []
-        for row in rows:
-            sub_id = str(row["id"])
-            bound = binding(db, run["id"], f"sub:{sub_id}") if run.get("id") else {}
-            if not bound:
-                bound = resolve(db, run["ws"], self.cfg.default_model, sub_id)
-            raw_sys = row["system_tools"]
-            parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
-            tools_val = row["tools"]
-            parsed_tools = list(tools_val) if isinstance(tools_val, list) else json.loads(str(tools_val))
-            norm_sys, norm_ext = normalize_version_tools(
-                parsed_sys, parsed_tools, legacy_search_digest=legacy_digest
-            )
-            result.append(
-                dict(row)
-                | {
-                    "system_tools": norm_sys,
-                    "system_tools_raw": parsed_sys,
-                    "tools": norm_ext,
-                    "model_binding": bound,
-                }
-            )
-        return result
-
-    def delegate_candidates(self, run: Row) -> list[Row]:
-        with self.connection() as db:
-            return self._delegate_candidates(db, run)
-
-    def _bind_delegate_models(
-        self,
-        db: TxConn,
-        run_id: str,
-        ws: str,
-        task_id: str,
-        *,
-        agent_id: str | None = None,
-        version: int | None = None,
-    ) -> None:
-        from .model_connections import bind, resolve
-
-        if agent_id is None or version is None:
-            t = one(db, "SELECT agent_id, version FROM tasks WHERE id = %s", (task_id,))
-            agent_id, version = str(t["agent_id"]), int(t["version"])
-        delegates = db.execute(
-            """SELECT d.delegate
-               FROM version_delegates d
-               JOIN task_delegate_versions tdv
-                   ON tdv.task = %s AND tdv.parent_agent = %s AND tdv.delegate = d.delegate
-               WHERE d.agent = %s AND d.version = %s
-               ORDER BY d.delegate""",
-            (task_id, agent_id, agent_id, version),
-        ).fetchall()
-        for row in delegates:
-            sub_id = str(row["delegate"])
-            setting = resolve(db, ws, self.cfg.default_model, sub_id)
-            bind(db, run_id, f"sub:{sub_id}", setting, agent=sub_id)
 
     @staticmethod
     def _active_pending_questions(
@@ -2405,18 +2453,13 @@ class Store:
                 if "reasoning_enabled" in data
                 else (current["reasoning_enabled"] if current else False)
             )
+            if "watchdog_mode" in data or "visible_system_tools" in data:
+                raise Problem(422, "invalid_input")
             reasoning_effort = str(
                 data["reasoning_effort"]
                 if "reasoning_effort" in data
                 else (current["reasoning_effort"] if current else "medium")
             )
-            watchdog_mode = str(
-                data["watchdog_mode"]
-                if "watchdog_mode" in data
-                else (current.get("watchdog_mode", "inherit") if current else "inherit")
-            )
-            if watchdog_mode not in ("inherit", "observe", "nudge", "enforce"):
-                raise Problem(422, "invalid_input")
             prior_limits = {
                 "max_input_tokens": int(current["max_input_tokens"])
                 if current
@@ -2463,44 +2506,62 @@ class Store:
                     cur_parsed_sys, cur_raw_tools, legacy_search_digest=legacy_digest
                 )
 
-            if "visible_system_tools" in data:
-                visible = data.pop("visible_system_tools")
+            if "capability_groups" in data and "system_tools" in data:
+                cg_val = data["capability_groups"]
+                st_val = data["system_tools"]
                 if (
-                    "system_tools" in data
-                    or not isinstance(visible, list)
-                    or any(not isinstance(x, str) or x not in VISIBLE_SYSTEM_TOOLS for x in visible)
-                    or len(set(visible)) != len(visible)
+                    isinstance(cg_val, list)
+                    and all(isinstance(x, str) and x in CAPABILITY_GROUP_TOOLS for x in cg_val)
+                    and isinstance(st_val, list)
+                    and expand_capability_groups(cg_val) == list(st_val)
                 ):
-                    raise Problem(422, "invalid_tool")
-                # Merge with the locked version, never with a stale editor snapshot.
-                prior_grants = current_norm_sys if current is not None else SYSTEM_TOOL_NAMES
-                internal = [name for name in prior_grants if name not in VISIBLE_SYSTEM_TOOLS]
-                data["system_tools"] = [*visible, *internal] if visible else []
+                    data = {k: v for k, v in data.items() if k != "capability_groups"}
+                else:
+                    raise Problem(422, "invalid_input")
 
+            cap_explicit = "capability_groups" in data
             sys_explicit = "system_tools" in data
             tools_explicit = "tools" in data
-            if sys_explicit and (
-                not isinstance(data["system_tools"], list)
-                or any(not isinstance(x, str) for x in data["system_tools"])
-            ):
-                raise Problem(422, "invalid_input")
-            if tools_explicit and (
-                not isinstance(data["tools"], list)
-                or any(not isinstance(x, str) for x in data["tools"])
-            ):
-                raise Problem(422, "invalid_input")
-
-            if sys_explicit:
+            if cap_explicit:
+                raw_cg = data.pop("capability_groups")
+                if not isinstance(raw_cg, list) or any(not isinstance(x, str) for x in raw_cg):
+                    raise Problem(422, "invalid_input")
+                if len(set(raw_cg)) != len(raw_cg) or any(
+                    x not in CAPABILITY_GROUP_TOOLS for x in raw_cg
+                ):
+                    raise Problem(422, "invalid_tool")
+                if "files_write" in raw_cg and "files_read" not in raw_cg:
+                    raise Problem(422, "files_read_required")
+                chosen_sys_set = set(expand_capability_groups(raw_cg))
+            elif sys_explicit:
+                if not isinstance(data["system_tools"], list) or any(
+                    not isinstance(x, str) for x in data["system_tools"]
+                ):
+                    raise Problem(422, "invalid_input")
                 raw_sys_in = [str(x) for x in data["system_tools"]]
                 if len(set(raw_sys_in)) != len(raw_sys_in) or any(
                     x not in SYSTEM_TOOL_DEFINITIONS for x in raw_sys_in
                 ):
                     raise Problem(422, "invalid_tool")
                 chosen_sys_set = set(raw_sys_in)
+                groups = capability_groups_for_system_tools(raw_sys_in)
+                if (
+                    chosen_sys_set.intersection(CAPABILITY_GROUP_TOOLS["files_write"])
+                    and "files_read" not in groups
+                ):
+                    raise Problem(422, "files_read_required")
+                if chosen_sys_set != set(expand_capability_groups(groups)):
+                    raise Problem(422, "invalid_tool")
             elif current is not None:
                 chosen_sys_set = set(current_norm_sys)
             else:
                 chosen_sys_set = set(SYSTEM_TOOL_NAMES)
+
+            if tools_explicit and (
+                not isinstance(data["tools"], list)
+                or any(not isinstance(x, str) for x in data["tools"])
+            ):
+                raise Problem(422, "invalid_input")
 
             if tools_explicit:
                 raw_tools_in = [str(x) for x in data["tools"]]
@@ -2510,10 +2571,9 @@ class Store:
                     is_platform_search_id(x, legacy_search_digest=legacy_digest)
                     for x in raw_tools_in
                 )
-                if has_legacy_search_in_tools:
-                    if sys_explicit and "web_search" not in chosen_sys_set:
-                        raise Problem(422, "invalid_tool")
-                    chosen_sys_set.add("web_search")
+                if has_legacy_search_in_tools and "web_search" not in chosen_sys_set:
+                    # A legacy alias in external tools cannot change the system grant.
+                    raise Problem(422, "invalid_tool")
                 chosen_ext_tools = [
                     x
                     for x in raw_tools_in
@@ -2556,15 +2616,17 @@ class Store:
                 )
             if any(tool not in available for tool in chosen_ext_tools):
                 raise Problem(422, "invalid_tool")
+            cap_groups = capability_groups_for_system_tools(norm_sys)
             data = data | {
                 "model_connection": connection,
                 "fallback_model_connection": fallback,
                 "api_compatibility": api_compat,
                 "reasoning_enabled": reasoning_enabled,
                 "reasoning_effort": reasoning_effort,
-                "watchdog_mode": watchdog_mode,
                 "harness_limits": limits,
                 "skill_ids": skills,
+                "capability_groups": cap_groups,
+                "capability_groups_partial": partial_capability_groups(norm_sys),
                 "system_tools": norm_sys,
                 "tools": chosen_ext_tools,
             }
@@ -2582,7 +2644,6 @@ class Store:
                     and current["api_compatibility"] == api_compat
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
-                    and current.get("watchdog_mode", "inherit") == watchdog_mode
                     and prior_limits == limits
                     and set(current_norm_sys) == set(norm_sys)
                     and set(current_norm_ext) == set(chosen_ext_tools)
@@ -2594,6 +2655,7 @@ class Store:
                         **data,
                         "id": agent_id,
                         "version": current["version"],
+                        "capability_groups": capability_groups_for_system_tools(current_norm_sys),
                         "system_tools": current_norm_sys,
                         "tools": current_norm_ext,
                     }
@@ -2628,9 +2690,8 @@ class Store:
             db.execute(
                 """INSERT INTO version_reasoning_policy (
                        agent, version, api_compatibility, reasoning_enabled, reasoning_effort,
-                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds,
-                       watchdog_mode
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
@@ -2641,7 +2702,6 @@ class Store:
                     limits["max_input_tokens"],
                     limits["max_model_calls"],
                     limits["max_run_seconds"],
-                    watchdog_mode,
                 ),
             )
             if skills:
@@ -3154,14 +3214,6 @@ class Store:
                 )
             setting = resolve(db, user["ws"], self.cfg.default_model, target_agent_id)
             bind(db, run_id, "agent", setting, agent=target_agent_id, version=target_version)
-            self._bind_delegate_models(
-                db,
-                run_id,
-                user["ws"],
-                task["id"],
-                agent_id=target_agent_id,
-                version=target_version,
-            )
             if not remaining_pending:
                 self._merge_eligible_queued_prefix(
                     db,
@@ -3997,15 +4049,6 @@ class Store:
                     agent=eff_agent,
                     version=eff_version if eff_agent is not None else None,
                 )
-                if not options and eff_agent is not None:
-                    self._bind_delegate_models(
-                        db,
-                        run,
-                        user["ws"],
-                        task["id"],
-                        agent_id=eff_agent,
-                        version=eff_version,
-                    )
 
             if question is not None:
                 if run_work_item_id:
@@ -4165,14 +4208,6 @@ class Store:
             agent=str(task["agent_id"]),
             version=int(task["version"]),
         )
-        self._bind_delegate_models(
-            db,
-            run_id,
-            ws,
-            task_id,
-            agent_id=str(task["agent_id"]),
-            version=int(task["version"]),
-        )
         name = one(
             db,
             "SELECT display_name FROM agents WHERE id = %s",
@@ -4273,7 +4308,6 @@ class Store:
                               COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                               COALESCE(p.max_model_calls, 80) AS max_model_calls,
                               COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
-                              COALESCE(p.watchdog_mode, 'inherit') AS watchdog_mode,
                               (SELECT locale FROM users WHERE id = r.author) AS locale
                        FROM runs r
                        JOIN tasks t ON r.task = t.id
@@ -4371,6 +4405,10 @@ class Store:
                                        WHERE prev_w.batch_id = r.batch_id
                                          AND prev_w.stage_index < r.stage_index
                                          AND prev_w.status != 'completed'
+                                         AND NOT (
+                                             prev_w.status = 'cancelled'
+                                             AND prev_w.cancel_reason = 'delegated_to_lead'
+                                         )
                                    )
                                )
                                AND NOT EXISTS (
@@ -5112,11 +5150,13 @@ class Store:
                     }
                 )
         stage_plan_targets: list[Row] = []
+        stage_plan_recent_messages: list[Row] = []
         if row.get("mode") == "stage_plan":
             plan_batch_id = str(row.get("batch_id") or row["id"])
             sp_rows = db.execute(
                 """SELECT wi.id AS work_item_id, wi.ordinal, wi.assignee_agent AS id,
-                          a.display_name AS name, ta.handle, v.instructions
+                          a.display_name AS name, ta.handle, v.instructions,
+                          v.system_tools, v.tools
                    FROM task_work_items wi
                    JOIN agents a ON a.id = wi.assignee_agent
                    LEFT JOIN task_agents ta ON ta.task = wi.task AND ta.agent_id = wi.assignee_agent
@@ -5126,7 +5166,62 @@ class Store:
                    ORDER BY wi.ordinal ASC""",
                 (plan_batch_id,),
             ).fetchall()
-            stage_plan_targets = [dict(r) for r in sp_rows]
+            for sp_r in sp_rows:
+                sp_dict = dict(sp_r)
+                t_raw_sys = sp_dict.pop("system_tools", None)
+                t_parsed_sys = json.loads(t_raw_sys) if isinstance(t_raw_sys, str) else t_raw_sys
+                t_raw_tools = sp_dict.pop("tools", None) or []
+                t_parsed_tools = (
+                    list(t_raw_tools)
+                    if isinstance(t_raw_tools, list)
+                    else json.loads(str(t_raw_tools))
+                )
+                t_norm_sys, _ = normalize_version_tools(
+                    t_parsed_sys, t_parsed_tools, legacy_search_digest=legacy_digest
+                )
+                sp_dict["can_mention_peers"] = can_mention_peers_for_system_tools(t_norm_sys)
+                stage_plan_targets.append(sp_dict)
+            recent_rows = db.execute(
+                """SELECT m.seq, m.role, m.text, m.speaker_agent, m.speaker_user,
+                          a.display_name AS speaker_agent_name,
+                          ta.handle AS speaker_agent_handle,
+                          u.username AS speaker_username
+                   FROM messages m
+                   LEFT JOIN runs r ON r.id = m.run
+                   LEFT JOIN agents a ON a.id = m.speaker_agent
+                   LEFT JOIN task_agents ta ON ta.task = m.task AND ta.agent_id = m.speaker_agent
+                   LEFT JOIN users u ON u.id = COALESCE(m.speaker_user, r.author)
+                   WHERE m.task = %s
+                     AND (%s::bigint IS NULL OR m.seq <= %s)
+                     AND m.run NOT IN (%s, %s)
+                     AND COALESCE(m.visibility_scope, 'public') = 'public'
+                     AND COALESCE(m.kind, 'message') = 'message'
+                     AND NOT COALESCE(m.unverified, FALSE)
+                   ORDER BY m.seq DESC
+                   LIMIT 5""",
+                (
+                    row["task"],
+                    snapshot_seq_val,
+                    snapshot_seq_val,
+                    str(row["id"]),
+                    plan_batch_id,
+                ),
+            ).fetchall()
+            for rm in reversed(recent_rows):
+                speaker = (
+                    f"{rm['speaker_agent_name'] or rm['speaker_agent'] or 'Agent'}"
+                    + (f" (@{rm['speaker_agent_handle']})" if rm.get("speaker_agent_handle") else "")
+                    if rm["role"] == "assistant"
+                    else str(rm["speaker_username"] or rm["speaker_user"] or "member")
+                )
+                stage_plan_recent_messages.append(
+                    {
+                        "seq": int(rm["seq"]),
+                        "role": str(rm["role"]),
+                        "speaker": speaker,
+                        "excerpt": str(rm["text"])[:240],
+                    }
+                )
         active_roster = [
             dict(r)
             for r in db.execute(
@@ -5162,6 +5257,7 @@ class Store:
                 "agent_handle": bound_agent_handle,
                 "active_roster": active_roster,
                 "stage_plan_targets": stage_plan_targets,
+                "stage_plan_recent_messages": stage_plan_recent_messages,
                 "peer_updates": peer_updates,
                 "peer_calls": peer_waits.call_ids(db, row),
                 "snapshot_msg_seq": snapshot_seq_val,
@@ -5275,14 +5371,6 @@ class Store:
                     (chosen_id, chosen_ver, run["id"]),
                 )
                 bind(db, run["id"], "agent", setting, agent=chosen_id, version=chosen_ver)
-                self._bind_delegate_models(
-                    db,
-                    run["id"],
-                    run["ws"],
-                    run["task"],
-                    agent_id=chosen_id,
-                    version=chosen_ver,
-                )
                 legacy_digest = self._resolve_legacy_search_digest(db)
                 raw_sys = active_entry["system_tools"]
                 parsed_sys = json.loads(raw_sys) if isinstance(raw_sys, str) else raw_sys
@@ -5425,8 +5513,7 @@ class Store:
                               fallback_connection AS fallback_model_connection,
                               COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
                               COALESCE(max_model_calls, 80) AS max_model_calls,
-                              COALESCE(max_run_seconds, 1800) AS max_run_seconds,
-                              COALESCE(watchdog_mode, 'inherit') AS watchdog_mode
+                              COALESCE(max_run_seconds, 1800) AS max_run_seconds
                        FROM version_reasoning_policy
                        WHERE agent = %s AND version = %s""",
                     (chosen_id, chosen_ver),
@@ -5534,18 +5621,6 @@ class Store:
                     agent=agent["id"],
                     version=agent["version"],
                 )
-            for waiting in db.execute(
-                "SELECT r.id FROM runs r WHERE r.task = %s AND r.state IN ('running', 'queued')",
-                (run["task"],),
-            ).fetchall():
-                self._bind_delegate_models(
-                    db,
-                    waiting["id"],
-                    run["ws"],
-                    run["task"],
-                    agent_id=agent["id"],
-                    version=agent["version"],
-                )
             policy = db.execute(
                 """SELECT COALESCE(api_compatibility, 'openai') AS api_compatibility,
                           COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
@@ -5553,8 +5628,7 @@ class Store:
                           fallback_connection AS fallback_model_connection,
                           COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
                           COALESCE(max_model_calls, 80) AS max_model_calls,
-                          COALESCE(max_run_seconds, 1800) AS max_run_seconds,
-                          COALESCE(watchdog_mode, 'inherit') AS watchdog_mode
+                          COALESCE(max_run_seconds, 1800) AS max_run_seconds
                    FROM version_reasoning_policy
                    WHERE agent = %s AND version = %s""",
                 (agent["id"], agent["version"]),
@@ -5791,9 +5865,6 @@ class Store:
         else:
             setting = resolve(db, ws, self.cfg.default_model, agent_id)
             bind(db, derived_run, "agent", setting, agent=agent_id, version=version)
-            self._bind_delegate_models(
-                db, derived_run, ws, str(work_item["task"]), agent_id=agent_id, version=version
-            )
         db.execute(
             "UPDATE task_work_items SET run_id = %s, status = 'queued', snapshot_msg_seq = %s WHERE id = %s",
             (derived_run, snapshot_msg_seq, work_item["id"]),
@@ -5844,27 +5915,43 @@ class Store:
             by_agent: dict[str, Row] = {str(it["assignee_agent"]): it for it in items}
             ordered_agents = [str(it["assignee_agent"]) for it in items]
 
-            # Validate stages cover every target exactly once; otherwise deterministic mention-order sequential fallback
-            clean_stages: list[list[str]] = []
-            seen_agents: set[str] = set()
-            valid = True
-            for stage_group in stages:
-                grp = [str(a) for a in stage_group if str(a) in by_agent]
-                if not grp:
-                    valid = False
-                    break
-                for a in grp:
-                    if a in seen_agents:
-                        valid = False
-                        break
-                    seen_agents.add(a)
-                if not valid:
-                    break
-                clean_stages.append(grp)
-            if not valid or seen_agents != set(ordered_agents):
-                clean_stages = [[a] for a in ordered_agents]
-                if fallback_reason is None:
-                    fallback_reason = "invalid_stage_plan_fallback"
+            legacy_digest = self._resolve_legacy_search_digest(db)
+            ver_rows = db.execute(
+                """SELECT wi.assignee_agent AS id, v.system_tools, v.tools
+                   FROM task_work_items wi
+                   LEFT JOIN task_agents ta ON ta.task = wi.task AND ta.agent_id = wi.assignee_agent
+                   JOIN versions v ON v.agent = wi.assignee_agent
+                    AND v.version = COALESCE(
+                        ta.version,
+                        (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = wi.assignee_agent)
+                    )
+                   WHERE wi.batch_id = %s AND wi.status = 'planning'""",
+                (batch_id,),
+            ).fetchall()
+            can_mention_by_agent: dict[str, bool] = {}
+            for vr in ver_rows:
+                vr_sys_raw = vr["system_tools"]
+                vr_sys = json.loads(vr_sys_raw) if isinstance(vr_sys_raw, str) else vr_sys_raw
+                vr_tools_raw = vr["tools"] or []
+                vr_tools = (
+                    list(vr_tools_raw)
+                    if isinstance(vr_tools_raw, list)
+                    else json.loads(str(vr_tools_raw))
+                )
+                vr_norm_sys, _ = normalize_version_tools(
+                    vr_sys, vr_tools, legacy_search_digest=legacy_digest
+                )
+                can_mention_by_agent[str(vr["id"])] = can_mention_peers_for_system_tools(
+                    vr_norm_sys
+                )
+
+            clean_stages, is_valid = validate_stage_plan_stages(
+                stages, ordered_agents, can_mention_by_agent
+            )
+            if not is_valid and fallback_reason is None:
+                fallback_reason = "invalid_stage_plan_fallback"
+            scheduled_agents = {aid for grp in clean_stages for aid in grp}
+            omitted_agents = [aid for aid in ordered_agents if aid not in scheduled_agents]
 
             prev_stage_wi_ids: list[str] = []
             stage0_items: list[Row] = []
@@ -5879,7 +5966,8 @@ class Store:
                            SET stage_index = %s,
                                ordinal = %s,
                                depends_on = %s,
-                               status = %s
+                               status = %s,
+                               cancel_reason = NULL
                            WHERE id = %s""",
                         (s_idx, ord_idx, jsonb(prev_stage_wi_ids), new_status, wi["id"]),
                     )
@@ -5890,6 +5978,20 @@ class Store:
                     if s_idx == 0:
                         stage0_items.append(wi)
                 prev_stage_wi_ids = cur_wi_ids
+
+            omitted_stage_idx = len(clean_stages)
+            for ord_idx, aid in enumerate(omitted_agents):
+                omitted_wi = by_agent[aid]
+                db.execute(
+                    """UPDATE task_work_items
+                       SET stage_index = %s,
+                           ordinal = %s,
+                           depends_on = '[]'::jsonb,
+                           status = 'cancelled',
+                           cancel_reason = 'delegated_to_lead'
+                       WHERE id = %s""",
+                    (omitted_stage_idx, ord_idx, omitted_wi["id"]),
+                )
 
             for wi in stage0_items:
                 self._materialize_work_item_run(
@@ -5933,6 +6035,11 @@ class Store:
                                 "agentos.run.terminal_state": "completed",
                                 "agentos.stage_plan.stages": clean_stages,
                                 "agentos.stage_plan.fallback": fallback_reason,
+                                **(
+                                    {"agentos.stage_plan.delegated_agents": omitted_agents}
+                                    if omitted_agents
+                                    else {}
+                                ),
                             }
                         ),
                         run["id"],
@@ -5946,6 +6053,7 @@ class Store:
                 {
                     "batch_id": batch_id,
                     "stages": clean_stages,
+                    **({"delegated_agents": omitted_agents} if omitted_agents else {}),
                     **({"fallback_reason": fallback_reason} if fallback_reason else {}),
                 },
             )
@@ -6730,6 +6838,10 @@ class Store:
                                        WHERE batch_id = %s
                                          AND stage_index <= %s
                                          AND status != 'completed'
+                                         AND NOT (
+                                             status = 'cancelled'
+                                             AND cancel_reason = 'delegated_to_lead'
+                                         )
                                        LIMIT 1""",
                                     (batch_id, stage_idx),
                                 ).fetchone()
@@ -7480,15 +7592,6 @@ class Store:
                 setting,
                 agent=eff_agent,
             )
-            if not is_router_rerun and eff_agent is not None:
-                self._bind_delegate_models(
-                    db,
-                    new_run,
-                    user["ws"],
-                    task_id,
-                    agent_id=eff_agent,
-                    version=eff_ver,
-                )
             display_name = (
                 str(
                     one(db, "SELECT display_name FROM agents WHERE id = %s", (eff_agent,))[
@@ -8649,7 +8752,18 @@ class Store:
                     can_rerun = any(bool(fa["can_rerun"]) for fa in failed_agents)
                     if not can_rerun:
                         rerun_blocked_reason = failed_agents[0]["rerun_blocked_reason"]
-            active_questions = self._active_pending_questions(db, str(t["id"]))
+            answered_qids = {
+                str(r["question_id"])
+                for r in db.execute(
+                    "SELECT DISTINCT question_id FROM runs WHERE task = %s AND question_id IS NOT NULL",
+                    (t["id"],),
+                ).fetchall()
+            }
+            active_questions = [
+                q
+                for q in self._active_pending_questions(db, str(t["id"]))
+                if not q.get("question_id") or str(q["question_id"]) not in answered_qids
+            ]
             active_qids = {q["question_id"] for q in active_questions if q.get("question_id")}
             if t["question_id"]:
                 active_qids.add(t["question_id"])
@@ -8673,21 +8787,6 @@ class Store:
                            WHERE ta.task = %s AND ta.active = TRUE
                              AND v.agent = ta.agent_id AND v.version = ta.version
                        )
-                       OR EXISTS (
-                           SELECT 1 FROM version_delegates d
-                           JOIN task_delegate_versions tdv
-                               ON tdv.task = %s AND tdv.parent_agent = d.agent AND tdv.delegate = d.delegate
-                           WHERE (
-                               (d.agent = %s AND d.version = %s)
-                               OR EXISTS (
-                                   SELECT 1 FROM task_agents ta
-                                   WHERE ta.task = %s AND ta.active = TRUE
-                                     AND d.agent = ta.agent_id AND d.version = ta.version
-                               )
-                           )
-                             AND v.agent = d.delegate
-                             AND v.version = tdv.version
-                       )
                    )
                    ORDER BY s.name""",
                 (
@@ -8696,10 +8795,6 @@ class Store:
                     user["id"],
                     thread_id,
                     user["ws"],
-                    t["agent_id"],
-                    t["version"],
-                    t["id"],
-                    t["id"],
                     t["agent_id"],
                     t["version"],
                     t["id"],
@@ -8787,12 +8882,12 @@ class Store:
         state: str,
         active_run: str | None,
         started_at: float,
-        watchdog_mode: str = "observe",
+        watchdog_mode: str = "enforce",
         now: float | None = None,
     ) -> None:
         ts = now if now is not None else time.time()
         norm_state = state if state in ("idle", "busy", "draining") else "idle"
-        norm_wd = watchdog_mode if watchdog_mode in ("observe", "nudge", "enforce") else "observe"
+        norm_wd = watchdog_mode if watchdog_mode in ("observe", "enforce") else "enforce"
 
         def _upsert() -> None:
             with self.connection(True) as db:

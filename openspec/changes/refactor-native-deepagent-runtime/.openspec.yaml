@@ -1,0 +1,6 @@
+schema: spec-driven
+created: 2026-12-21
+goal: Refactor the AgentOS execution runtime onto native ChatOpenAI, AgentMiddleware,
+  DeepAgents, and MCP SDK primitives, harden P0 subprocess/SSRF/login/write-fencing
+  boundaries, coordinate multi-mention stage_plan with peer_waits, and simplify
+  system-tool capability groups, legacy specialists, and Watchdog configuration.

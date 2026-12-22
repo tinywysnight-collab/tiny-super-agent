@@ -842,7 +842,10 @@ repositories:
         with store.connection() as db:
             sub_b = binding(db, run20["id"], f"sub:{spec['id']}")
             assert not sub_b
-            assert store.delegate_candidates(run20) == []
+            assert not db.execute(
+                "SELECT 1 FROM task_delegate_versions WHERE task = %s",
+                (run20["task"],),
+            ).fetchone()
         store.finish(run20, "completed", "Checked PR #20.")
         assert store.claim() is None
 

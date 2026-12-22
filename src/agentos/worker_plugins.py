@@ -4,11 +4,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
+from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 if sys.platform == "win32":
@@ -24,66 +31,244 @@ from .store import RESERVED_TOOL_NAMES, WEB_SEARCH, Row, uid
 LOG = logging.getLogger(__name__)
 HOST = Path(__file__).with_name("plugin_host.py")
 VENV_PYTHON = Path("venv/Scripts/python.exe" if sys.platform == "win32" else "venv/bin/python")
+INSTALL_TIMEOUT_SECONDS = 60.0
+CALL_TIMEOUT_SECONDS = 30.0
+MAX_HOST_CONCURRENCY = 4
+DEFAULT_HOST_CPU_LIMIT: tuple[int, int] = (25, 30)
+DEFAULT_HOST_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
+HOST_CPU_LIMIT: tuple[int, int] = DEFAULT_HOST_CPU_LIMIT
+HOST_MEMORY_LIMIT_BYTES = DEFAULT_HOST_MEMORY_LIMIT_BYTES
+_HOST_SLOTS = threading.BoundedSemaphore(MAX_HOST_CONCURRENCY)
+PLUGIN_DEADLINE: ContextVar[float | None] = ContextVar("plugin_deadline", default=None)
 
 
-def run_host(python: Path, request: Row) -> Row:
-    process = subprocess.run(
-        [python, "-I", HOST], input=json.dumps(request), text=True, capture_output=True, check=False
-    )
-    if process.returncode:
+def protect_worker_environment() -> None:
+    """Disallow same-UID ptrace and parent environment access on Linux plugin Workers."""
+    if sys.platform == "linux":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        pr_set_dumpable = 4
+        if libc.prctl(pr_set_dumpable, 0, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "Cannot protect plugin Worker environment")
+
+
+def _scrubbed_env(*, include_system_path: bool = False) -> dict[str, str]:
+    clean: dict[str, str] = {
+        "PATH": os.environ.get("PATH", os.defpath) if include_system_path else os.defpath,
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+        "PYTHONUTF8": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PIP_NO_INDEX": "1",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    }
+    if sys.platform == "win32":
+        for key in ("SYSTEMROOT", "TEMP", "TMP"):
+            if val := os.environ.get(key):
+                clean[key] = val
+    else:
+        clean["TMPDIR"] = "/tmp"
+    return clean
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any] | asyncio.subprocess.Process) -> None:
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
+class PluginQueueTimeout(ValueError):
+    """The deadline expired before the host could start any plugin code."""
+
+
+async def run_host(python: Path, request: Row, *, timeout: float | None = None) -> Row:
+    if timeout is None:
+        dl = PLUGIN_DEADLINE.get()
+        limit = (
+            CALL_TIMEOUT_SECONDS
+            if dl is None
+            else min(CALL_TIMEOUT_SECONDS, dl - time.monotonic())
+        )
+    else:
+        limit = min(CALL_TIMEOUT_SECONDS, timeout)
+    if limit <= 0:
+        raise PluginQueueTimeout("Plugin call timed out")
+    acquired = False
+    try:
+        async with asyncio.timeout(limit):
+            # Keep one process-wide cap across event loops, including wheel inspection.
+            while not _HOST_SLOTS.acquire(blocking=False):
+                await asyncio.sleep(0.02)
+            acquired = True
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    str(python.absolute()), "-I", str(HOST),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    cwd=python.parent,
+                    env=_scrubbed_env(),
+                    start_new_session=(sys.platform != "win32"),
+                )
+                try:
+                    stdout, _ = await proc.communicate(json.dumps(request).encode())
+                except BaseException:
+                    _kill_process_tree(proc)
+                    await proc.wait()
+                    raise
+            finally:
+                _HOST_SLOTS.release()
+    except TimeoutError:
+        if not acquired:
+            raise PluginQueueTimeout("Plugin call timed out") from None
+        raise ValueError("Plugin call timed out") from None
+    if proc.returncode:
         raise ValueError("Plugin interpreter exited before returning a result")
-    response: Row = json.loads(process.stdout)
+    response: Row = json.loads(stdout)
     if "error" in response:
         raise ValueError(response["error"])
     return response
 
 
+def _host_module_cmd(interpreter: Path, module: str, *args: str) -> list[str]:
+    cmd = [str(interpreter), "-I", str(HOST)]
+    if HOST_CPU_LIMIT != DEFAULT_HOST_CPU_LIMIT:
+        cmd.extend(["--cpu-limit", f"{HOST_CPU_LIMIT[0]},{HOST_CPU_LIMIT[1]}"])
+    if HOST_MEMORY_LIMIT_BYTES != DEFAULT_HOST_MEMORY_LIMIT_BYTES:
+        cmd.extend(["--memory-limit", str(HOST_MEMORY_LIMIT_BYTES)])
+    cmd.extend(["--run-module", module, *args])
+    return cmd
+
+
+def _install_commands(env: Path, python: Path, wheel: Path) -> list[tuple[str, list[str]]]:
+    return [
+        ("environment creation", _host_module_cmd(Path(sys.executable), "venv", str(env))),
+        (
+            "wheel installation",
+            _host_module_cmd(
+                python,
+                "pip",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-cache-dir",
+                "install",
+                "--no-deps",
+                "--no-index",
+                "--force-reinstall",
+                str(wheel),
+            ),
+        ),
+        ("dependency check", _host_module_cmd(python, "pip", "check")),
+    ]
+
+
+def _acquire_install_lock(lock_file: Any, deadline: float) -> None:
+    while True:
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Plugin installation failed (timeout)") from None
+            time.sleep(min(0.02, remaining))
+
+
+def _release_install_lock(lock_file: Any) -> None:
+    with suppress(OSError):
+        if sys.platform == "win32":
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _acquire_host_slot_sync(deadline: float, label: str) -> None:
+    while not _HOST_SLOTS.acquire(blocking=False):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"Plugin {label} failed (timeout)")
+        time.sleep(min(0.02, remaining))
+
+
 def install_and_inspect(root: Path, filename: str, data: bytes, package: str) -> list[Row]:
+    deadline = time.monotonic() + INSTALL_TIMEOUT_SECONDS
     root.mkdir(parents=True, exist_ok=True)
     env = root / "venv"
     python = root / VENV_PYTHON
     # A replacement process with the same Worker ID can encounter its predecessor's install.
     with (root / "install.lock").open("a") as lock:
-        if sys.platform == "win32":
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        marker = root / "installed"
-        if not marker.exists():
-            wheel = root / filename
-            wheel.write_bytes(data)
-            commands = [
-                ("environment creation", [sys.executable, "-I", "-m", "venv", str(env)]),
-                (
-                    "wheel installation",
-                    [
-                        str(python),
-                        "-I",
-                        "-m",
-                        "pip",
-                        "--disable-pip-version-check",
-                        "--no-input",
-                        "install",
-                        "--force-reinstall",
-                        str(wheel),
-                    ],
-                ),
-            ]
-            for stage, command in commands:
-                process = subprocess.run(command, capture_output=True, check=False)
-                if process.returncode:
-                    detail = f"exit {process.returncode}"
-                    if b"not a supported wheel" in process.stderr:
-                        detail = "incompatible wheel for this Python or platform"
-                    elif b"No matching distribution" in process.stderr:
-                        detail = "a required distribution is unavailable"
-                    raise ValueError(f"Plugin {stage} failed ({detail})")
+        _acquire_install_lock(lock, deadline)
         try:
-            tools: list[Row] = run_host(python, {"package": package})["result"]
-        except (OSError, ValueError):
-            marker.unlink(missing_ok=True)
-            raise
-        marker.touch()
+            marker = root / "installed"
+            if not marker.exists():
+                wheel = root / filename
+                wheel.write_bytes(data)
+                commands = _install_commands(env, python, wheel)
+                install_env = _scrubbed_env(include_system_path=True)
+                try:
+                    for stage, command in commands:
+                        label = "wheel installation" if stage == "dependency check" else stage
+                        if deadline - time.monotonic() <= 0:
+                            raise ValueError(f"Plugin {label} failed (timeout)")
+                        _acquire_host_slot_sync(deadline, label)
+                        try:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise ValueError(f"Plugin {label} failed (timeout)")
+                            proc = subprocess.Popen(
+                                command,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                env=install_env,
+                                start_new_session=(sys.platform != "win32"),
+                            )
+                            try:
+                                _, stderr = proc.communicate(timeout=remaining)
+                            except subprocess.TimeoutExpired:
+                                _kill_process_tree(proc)
+                                proc.communicate()
+                                raise ValueError(f"Plugin {label} failed (timeout)") from None
+                            except BaseException:
+                                _kill_process_tree(proc)
+                                proc.wait()
+                                raise
+                        finally:
+                            _HOST_SLOTS.release()
+                        if proc.returncode:
+                            detail = f"exit {proc.returncode}"
+                            if b"not a supported wheel" in stderr:
+                                detail = "incompatible wheel for this Python or platform"
+                            elif (
+                                stage == "dependency check"
+                                or b"No matching distribution" in stderr
+                            ):
+                                detail = "a required distribution is unavailable"
+                            raise ValueError(f"Plugin {label} failed ({detail})")
+                except BaseException:
+                    marker.unlink(missing_ok=True)
+                    shutil.rmtree(env, ignore_errors=True)
+                    raise
+            if deadline - time.monotonic() <= 0:
+                marker.unlink(missing_ok=True)
+                raise ValueError("Plugin call timed out")
+            dl_tok = PLUGIN_DEADLINE.set(deadline)
+            try:
+                tools: list[Row] = asyncio.run(run_host(python, {"package": package}))["result"]
+            except (OSError, ValueError):
+                marker.unlink(missing_ok=True)
+                raise
+            finally:
+                PLUGIN_DEADLINE.reset(dl_tok)
+            marker.touch()
+        finally:
+            _release_install_lock(lock)
     return tools
 
 
@@ -122,12 +307,12 @@ class WorkerPlugins:
                 del self.locations[name]
                 del self.definitions[name]
 
-    async def call(self, name: str, args: Row) -> object:
+    async def call(self, name: str, args: Row, *, timeout: float | None = None) -> object:
         digest, package = self.locations[name]
-        reply = await asyncio.to_thread(
-            run_host,
+        reply = await run_host(
             self.root / digest / VENV_PYTHON,
             {"package": package, "tool": name, "args": args},
+            timeout=timeout,
         )
         return reply["result"]
 

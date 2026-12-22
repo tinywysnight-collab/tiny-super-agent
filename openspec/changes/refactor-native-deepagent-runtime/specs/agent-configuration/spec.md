@@ -1,0 +1,228 @@
+# agent-configuration Specification Delta
+
+## ADDED Requirements
+
+### Requirement: Present five system capability groups on Agent screens
+
+Agent creation, editing, and read-only detail screens SHALL present the five member-facing capability groups (`files_read`, `files_write`, `web`, `collaboration`, `conversation`) in canonical order while keeping the four automatic core runtime operations (`tool_search`, `context_info`, `write_todos`, `compact_conversation`) free of individual checkboxes.
+
+#### Scenario: Distinguish the five capability groups from automatic core operations
+
+- **WHEN** an administrator opens a new Agent or any member inspects a saved definition
+- **THEN** the screens display the five capability groups with their checked/enabled states and covered operations, while `tool_search`, `context_info`, `write_todos`, and `compact_conversation` have no standalone toggles (`read_todos` is absent everywhere).
+- **AND** when at least one capability group is enabled, the four automatic core operations remain callable, discoverable within their scope and attributable in execution records; clearing all five groups informs the administrator that core planning and discovery tools will also turn off.
+
+## MODIFIED Requirements
+
+### Requirement: Create an executable Agent definition in the web interface
+
+New general-purpose Agents MUST default to all five system capability groups (`files_read`, `files_write`, `web`, `collaboration`, `conversation`) checked—enabling all 22 built-in system operations—and no external grants. Workspace members can inspect definitions and start conversations, while only administrators (`admin`) may create or update definitions (`POST /api/agents`, `PUT /api/agents/{agent}`).
+
+#### Scenario: Create a GitHub assistant in the web interface
+
+- **WHEN** a workspace administrator creates an Agent named "Repository Reader", enters "Explain how to start the project using its README" as the instructions, and selects an available GitHub MCP read tool
+- **THEN** the definition appears in the Agent list for all workspace members. Its detail page shows the version and member-facing configuration and lets any member start a conversation without writing or uploading code, while hiding Create and Edit controls from non-administrator members and rejecting non-administrator `POST /api/agents` or `PUT /api/agents/{id}` requests with HTTP 403 (`access_denied`).
+
+#### Scenario: Edit the configuration while a task awaits input
+
+- **WHEN** a workspace administrator saves a new Agent version while an existing thread is waiting for a reply
+- **THEN** the next member reply uses the Agent's current effective model connection and the thread's original execution version for its instructions, skills, and tools. A new task can use the updated version.
+
+### Requirement: Configure built-in engine tools separately from the business tool catalog
+
+The platform MUST list the five system capability groups (`files_read`, `files_write`, `web`, `collaboration`, `conversation`) separately from MCP and wheel tools. On a new Agent, including General Agent, all five capability groups start checked and external MCP, resource, and wheel options start unchecked. Administrators SHALL be able to clear individual or all system capability groups, and Workers MUST honor the pinned version.
+
+#### Scenario: Inspect the configuration and the tools actually offered to the model
+
+- **WHEN** the author keeps the five system capability groups checked and selects only one published external tool, saves the definition, and inspects the tools this version actually offers to the model
+- **THEN** the configuration shows separate system capability groups and external provider groups. The main model receives the selected external operation and eligible granted system tools, including clarification, file operations, planning, and `general-purpose` subagent delegation. Unselected tools cannot be invoked.
+- **AND** execution can access only the current thread's virtual files (including `/shared/`) and its own isolated read-only mounts under `/skills/main/` and `/mcp-tools/main/`. Files belonging to other tasks and directories on the host are outside its scope.
+
+#### Scenario: Run a short task with the pilot engine configuration
+
+- **WHEN** the user assigns a task that uses a configured tool and opens the task and Agent configuration pages
+- **THEN** the task can plan steps (`write_todos`), use thread virtual files, execute authorized tools, or ask for clarification through `ask_user`. Shell execution and cross-task long-term memory remain disabled, and automatic core runtime operations (`write_todos`, `tool_search`, `context_info`, `compact_conversation`) are active whenever at least one system capability group is enabled without separate editor checkboxes.
+
+#### Scenario: Grant built-in web search to a new version
+
+- **WHEN** an administrator opens the Agent editor in English or Simplified Chinese without installing plugins or connecting an MCP server
+- **THEN** the `web` capability group (`web_search` and `web_fetch`) appears with a localized label and description and starts checked on creation. Clearing `web` and saving excludes `web_search` and `web_fetch` from that version.
+- **WHEN** the administrator enables `web` and starts a new conversation
+- **THEN** the selected version may use the read-only web tools. A previous ungranted thread cannot use them. A wheel cannot replace built-in tools under the same ID.
+
+### Requirement: Select individual MCP tools on an Agent version
+
+Agent authors SHALL be able to select individual tools grouped by MCP server when creating or editing an Agent. New selections SHALL follow the existing execution version lifecycle. The Worker SHALL check each tool against the executing Agent version before contacting the server.
+
+#### Scenario: Create and edit a remote tool selection
+
+- **WHEN** an author creates a PR Reader with only a PR read tool, starts a thread, and edits the Agent to enable a diff tool
+- **THEN** the old thread retains only the read tool and a new thread also offers the diff tool. Neither thread may call an unchecked comment tool.
+- **AND** registering another tool leaves it unchecked. Tools with the same remote name on different servers remain separately selectable, and the save API rejects an unknown or foreign tool ID.
+
+#### Scenario: Inspect an authorized remote call
+
+- **WHEN** an enabled MCP tool runs for a user directly or through the built-in `general-purpose` helper
+- **THEN** the tool evidence identifies the server, tool, executing task, run and outcome. The task's business tool count reflects actual invocations.
+
+### Requirement: Compose execution guidance by owner
+
+The runtime SHALL apply a short provider-neutral platform contract, the executing Agent version's instructions, selected skill metadata and enabled tool definitions. A skill's procedure SHALL be loaded on demand from `/skills/main/`. Domain-specific guidance SHALL apply only to its capability and its evidence.
+
+#### Scenario: Use a new capability without changing the platform prompt
+
+- **WHEN** an Agent has a newly registered inventory tool, a selected inventory skill and a configured response convention
+- **THEN** it can use the tool's own schema and description and read the selected skill procedure on demand to fulfill an explicit request while following the Agent's response convention
+- **AND** adding that capability requires no inventory-specific platform text.
+
+#### Scenario: Use built-in guidance in a mixed-capability thread
+
+- **WHEN** a thread invokes multiple distinct business tools across turns, such as a time-zone wheel tool followed by an enabled MCP diff tool
+- **THEN** each turn uses the actual recorded receipts of its authorized tools without injecting rules from unrelated domains.
+
+### Requirement: Authorize supported business tools and retain execution evidence
+
+Execution MUST verify each business tool call against the pinned Agent version bound to the task. Built-in `general-purpose` subagents inherit the caller's tool and skill scope within the task. Execution SHALL expose only supported business tools and retain historical receipts (including historical pre-upgrade specialist receipts) on their original runs.
+
+#### Scenario: Retired demo tools are unavailable
+
+- **WHEN** an author inspects the catalog or submits a configuration using either retired demo identifier
+- **THEN** both identifiers are absent from the catalog and the API rejects a new grant for either one.
+
+#### Scenario: Upgrade a workspace with old grants
+
+- **WHEN** a workspace contains Agent versions that previously granted the pilot tools alongside a configured integration
+- **THEN** upgrade removes the retired grants, retains the configured integration and historical receipts, and leaves accounts and conversations intact.
+
+#### Scenario: Old and new versions use the same time-zone wheel
+
+- **WHEN** the version bound to an existing thread has no business tools, a new version adds the published time-zone tool, and both versions receive the same time-zone conversion request
+- **THEN** the new version uses the existing wheel to convert 2026-01-12 09:00 in Asia/Shanghai to 2026-01-11 20:00 in America/New_York and returns an actual receipt. Neither the old version nor its built-in `general-purpose` subagent may execute the tool. The plugin's execution count increases by one.
+
+#### Scenario: Child executes with its own version and authorized resource
+
+- **WHEN** a parent Agent with an authorized MCP read tool delegates work to `general-purpose`, the child pauses in `waiting` via `ask_user` across a Worker restart, and an author edits the Agent's instructions, skills, and tool grants before the user replies
+- **THEN** the resumed `general-purpose` subagent continues with the execution version, instructions, `/skills/main/` mount, and authorized tools pinned when the task bound its Agent version, without gaining newly added tools from the later Agent version.
+
+### Requirement: Identify the source and scope of general tools
+
+The platform SHALL document each general tool's capability group, implementation source, AgentOS additions, availability and accessible data. The Agent editor SHALL distinguish the five selectable system capability groups from installed wheels and MCP tools, with an inline explanation of each capability group and external operation.
+
+#### Scenario: Identify the tools available to a new Agent
+
+- **WHEN** a member compares the documented tool inventory with a new General Agent and no external grants
+- **THEN** its main model has the 22 system grants below across five capability groups plus four automatic core runtime operations (with `read_todos` retired), and no MCP resource operations. Role restrictions still apply during `general-purpose` delegation.
+
+| Model tool | Capability group | Implementation source | AgentOS scope and activation |
+| --- | --- | --- | --- |
+| `ls` | `files_read` | Deep Agents | System, list visible virtual entries |
+| `read_file` | `files_read` | Deep Agents | System, scoped thread reads and authorized read-only mounts, with AgentOS local PDF text extraction and native media delivery subject to connection settings |
+| `glob` | `files_read` | Deep Agents | System, find paths within the visible scope |
+| `grep` | `files_read` | Deep Agents | System, literal text search with empty-result evidence |
+| `write_file` | `files_write` | Deep Agents | System, writable virtual files only |
+| `edit_file` | `files_write` | Deep Agents | System, edit permitted virtual text |
+| `delete` | `files_write` | Deep Agents | System, delete permitted virtual files |
+| `apply_patch` | `files_write` | AgentOS | System, atomic edits in the virtual filesystem |
+| `export_file` | `files_write` | AgentOS | System, main Agent only, publish a snapshot to the current thread |
+| `web_search` | `web` | AgentOS with MCP client | System, public Exa search excerpts and Open-Meteo weather |
+| `web_fetch` | `web` | AgentOS | System, public page text and provenance |
+| `task` | `collaboration` | Deep Agents | System, main Agent only, delegate to built-in `general-purpose` helper (`collaboration` also authorizes `mention_agent` in multi-Agent threads) |
+| `ask_user` | `conversation` | AgentOS using LangGraph | System, persist questions and resume in the same thread |
+| `current_time` | `conversation` | AgentOS | System, local clock and IANA time zones without network access |
+| `search_history` | `conversation` | AgentOS | System, main Agent only, published messages in this thread |
+| `send_update` | `conversation` | AgentOS | System, main Agent only, in-thread progress notes |
+| `rename_thread` | `conversation` | AgentOS | System, main Agent only, owner-requested ordinary thread title |
+| `sleep` | `conversation` | AgentOS | System, bounded interruptible delay |
+| `write_todos` | Core (automatic) | LangChain | Automatic core runtime tool when any capability group is enabled |
+| `tool_search` | Core (automatic) | AgentOS | Automatic core runtime tool, search authorized tools, skills and peers |
+| `context_info` | Core (automatic) | AgentOS | Automatic core runtime tool, virtual scope, model, peers and remaining budget |
+| `compact_conversation` | Core (automatic) | Deep Agents | Automatic core runtime tool, metered manual compaction |
+| `list_mcp_resources` | MCP resource grant | AgentOS with MCP client | MCP, discover accessible resources |
+| `list_mcp_resource_templates` | MCP resource grant | AgentOS with MCP client | MCP, discover URI templates |
+| `read_mcp_resource` | MCP resource grant | AgentOS with MCP client | MCP, read an authorized resource |
+
+- **AND** the inventory attributes additional tools to their supplying wheel or MCP server, including the repository's separate GitHub review server and optional image generation tools. Skill selection alone grants no tool.
+
+### Requirement: Grant general tools independently on immutable Agent versions
+
+Only a workspace administrator SHALL change capability-group and tool selections. Each immutable version SHALL store the expanded `system_tools` list for selected `capability_groups` (`files_read`, `files_write`, `web`, `collaboration`, `conversation`): omission on create selects all five, omission on update preserves current grants, and `[]` disables all 22 system tools. Invalid combinations or retired fields SHALL return HTTP 422 without mutation.
+
+#### Scenario: Publish grants without widening existing threads
+
+- **WHEN** an administrator saves an Agent enabling only `web`, later adds `files_read` and `files_write`, then clears all capability groups
+- **THEN** each changed selection creates one new version. New tasks use that selection and older threads retain their original grants. Members can inspect settings but their direct mutation requests return HTTP 403.
+
+#### Scenario: Enforce delegated and forged calls
+
+- **WHEN** a parent lacks `web` and delegates to its `general-purpose` child, or a model emits an unoffered tool name
+- **THEN** the built-in child inherits the parent scope without `web`, no child lends a grant back, and a forged call starts no operation. Router and rubric grading never receive these grants.
+
+#### Scenario: Preserve a similarly named extension
+
+- **WHEN** a workspace already has a wheel or MCP operation named `web_fetch` or `apply_patch` and later grants a capability group containing a built-in with that model name
+- **THEN** old selections continue to resolve to their original implementations. Granting both produces distinct model names and attributable receipts, and granting either one alone cannot invoke the other.
+
+#### Scenario: Exercise existing tools alongside the new grants
+
+- **WHEN** a member uses an Agent with all five capability groups, a resource server, and a skill to plan, write, find, edit and delete a note, ask a question and delegate to `general-purpose`
+- **THEN** the model receives each selected operation once (plus the four automatic core operations). Skill files remain read-only, each used tool has attributable evidence and no optional grant enables host access.
+
+#### Scenario: Preserve explicit deselection across saves and upgrades
+
+- **WHEN** an administrator clears all five capability groups (`capability_groups: []`), saves, reopens the Agent, changes only its instructions and refreshes the catalog after MCP discovery
+- **THEN** zero system tools remain selected and an ordinary text reply works without any model tool declarations. Neither newly discovered tools nor a redraw restores a selection. Existing upgraded versions map their recorded `system_tools` deterministically onto `capability_groups` on read while retaining their pinned version snapshot on existing threads.
+
+#### Scenario: Enforce dependencies without restoring a disabled tool
+
+- **WHEN** an administrator clears `collaboration`, `conversation`, `files_read` (when `files_write` is unchecked), or `files_write` in the editor, or submits `files_write` without `files_read` or a retired `visible_system_tools` / `read_todos` payload to the API
+- **THEN** disabled capability groups omit their tools and reject forged calls, submitting `files_write` without `files_read` (`files_read_required`) or retired fields returns HTTP 422 without mutation, and required platform OAuth consent plus the isolated read-only rubric evaluator remain separate from Agent capability selection.
+
+### Requirement: Explain every tool where members choose or inspect it
+
+Agent creation, editing and read-only details SHALL show each displayed capability group's and external tool's name, source, enabled state and an adjacent plain-language description of its function, included operations, scope and relevant limits or effects. Essential descriptions MUST be visible without hovering, accessible by keyboard and announced with their control. The UI MUST safely render external descriptions and disclose missing information.
+
+#### Scenario: Understand a tool before granting it
+
+- **WHEN** a member compares the five system capability groups, a published plugin and MCP tools on desktop and phone
+- **THEN** visible descriptions distinguish read-only virtual file access (`files_read`) from file mutations and exports (`files_write`), public search/page fetching (`web`), internal helper and peer coordination (`collaboration`), and thread interaction helpers (`conversation`). Source and scope remain legible for unchecked items. Third-party text is inert. A missing external description identifies the provider and explicitly says the provider supplied no explanation.
+
+### Requirement: Keep the built-in general-purpose helper available under task
+
+The `collaboration` capability group SHALL govern both the built-in `task` helper (`general-purpose`) and multi-Agent `mention_agent` eligibility. `task` SHALL offer only `general-purpose`, inheriting the caller's permitted tools, skills and shared Run budget, and MUST NOT acquire a peer's tools, join the roster, call `mention_agent` or become a separately scheduled thread Agent.
+
+#### Scenario: Delegate internally without a configured specialist
+
+- **WHEN** a main Agent with `collaboration` delegates a short analysis to `general-purpose` and then requests a workspace Agent through `task` by name
+- **THEN** the built-in helper returns its result inside the same Run. The named workspace Agent request fails without starting work, even if that Agent belongs to the thread. The roster stays unchanged.
+
+#### Scenario: Respond directly to a simple request
+
+- **WHEN** a member addresses only a parent Agent that can answer a greeting without assistance
+- **THEN** the original thread receives its answer with zero subagent invocations.
+
+#### Scenario: Preserve explicit task deselection
+
+- **WHEN** the saved version disables `collaboration` while retaining other capability groups in a multi-Agent thread
+- **THEN** neither `task` nor `mention_agent` is offered to that Agent and forged calls to either tool are rejected.
+
+## REMOVED Requirements
+
+### Requirement: Show only member-facing system tools on Agent screens
+
+**Reason**: Replaced by the five-group `capability_groups` UI and API (`Present five system capability groups on Agent screens`), retiring the 17-vs-6 individual system tool checklist.
+**Migration**: Inspect and edit the five `capability_groups` (`files_read`, `files_write`, `web`, `collaboration`, `conversation`) on Agent creation, edit, and detail screens.
+
+### Requirement: Configure optional per-Agent Watchdog supervision mode
+
+**Reason**: Watchdog runtime supervision is simplified to a single default active supervision policy across all Agents, eliminating the per-Agent four-mode configuration matrix.
+**Migration**: Remove `watchdog_mode` from Agent create/update payloads and UI forms; use the Worker environment variable `AGENTOS_WATCHDOG_MODE=observe` only when an operator needs temporary passive logging across a Worker process.
+
+### Requirement: Preserve internal grants when saving visible selections
+
+**Reason**: Replaced by the deterministic five-group `capability_groups` contract where the four core runtime tools (`tool_search`, `context_info`, `write_todos`, `compact_conversation`) are automatically enabled whenever any capability group is selected and disabled when `capability_groups` is `[]`.
+**Migration**: Send `capability_groups` instead of `visible_system_tools` on `POST /api/agents` and `PUT /api/agents/{id}`.
+
+### Requirement: Honor specialist bindings made before retirement
+
+**Reason**: Legacy in-graph workspace specialist runtime execution (`SpecialistDefinition` and `task_delegate_versions` resolution) is retired in favor of `general-purpose` under `task` and peer collaboration via `mention_agent` in multi-Agent threads.
+**Migration**: Drain active legacy specialist runs before upgrade, enroll collaborating workspace Agents in the thread via `+ Invite Agent` / `@mention`, and use `mention_agent(wait=true)` for peer consultations; historical specialist messages and billing receipts remain preserved read-only.

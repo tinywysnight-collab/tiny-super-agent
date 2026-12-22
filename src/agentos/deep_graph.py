@@ -1,12 +1,14 @@
 """Build the stock Deep Agents graph for one authorized execution version."""
 
 import asyncio
+import contextvars
+import functools
 import json
 import posixpath
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, NotRequired
 
 from deepagents import create_deep_agent
@@ -15,16 +17,23 @@ from deepagents.backends.protocol import BackendProtocol
 from deepagents.backends.utils import create_file_data, sanitize_tool_call_id
 from deepagents.middleware import FilesystemMiddleware
 from deepagents.middleware.filesystem import FilesystemPermission, FilesystemState, FsToolName
-from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
+    GraderResponse,
     RubricEvaluation,
     RubricMiddleware,
     RubricState,
 )
-from deepagents.middleware.skills import SkillsMiddleware, disclosed_skill_tool_names
-from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT, SubAgent
-from deepagents.middleware.summarization import create_summarization_middleware
+from deepagents.middleware.skills import (
+    SkillsMiddleware,
+    SkillToolResolver,
+    disclosed_skill_tool_names,
+)
+from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT, CompiledSubAgent, SubAgent
+from deepagents.middleware.summarization import (
+    SUMMARIZATION_EVENT_KEY,
+    create_summarization_middleware,
+)
 from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
@@ -32,13 +41,18 @@ from langchain.agents.middleware import (
     ModelRequest,
     ModelResponse,
     TodoListMiddleware,
+    ToolErrorMiddleware,
+    TracePolicy,
+    configure_trace_policy,
     hook_config,
+    omit_payload,
 )
 from langchain.agents.middleware.types import PrivateStateAttr
 from langchain.tools import ToolRuntime
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphBubbleUp
@@ -66,7 +80,7 @@ from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import RecoverableToolError
 from .shared_store import shared_tool_call_context
 from .skill_backend import OperationIndex, operation_slug
-from .store import Row, Store
+from .store import Problem, Row, Store
 from .telemetry import (
     RunTelemetry,
     SpanContext,
@@ -76,26 +90,38 @@ from .telemetry import (
     new_span_id,
 )
 from .thread_files import MEDIA_MARKER_KEY
+from .tool_lifecycle import (
+    ToolLifecycleState,
+    ToolProblem,
+    bind_tool_lifecycle,
+    extract_tool_outcome,
+    locate_owning_ai,
+    set_tool_receipt_meta,
+)
 from .watchdog import (
     InFlightSlowCallMonitor,
     OperationFact,
     TurnFact,
+    WatchdogDecision,
     build_child_early_return_text,
     build_scope_unavailable_response,
     build_watchdog_interrupt_payload,
     build_watchdog_prompt_notice,
     check_virtual_path_availability,
     reconcile_checkpoint_pending_decision,
-    resolve_effective_mode,
 )
+
+configure_trace_policy(TracePolicy(process_inputs=omit_payload))
 
 LAZY_MCP_THRESHOLD = 8
 TOOL_RESULT_EVICT_TOKENS = 4000
+_DEFAULT_HUMAN_EVICT_TOKENS = 50_000
+_COMPACT_COUNT_RE = re.compile(r"Summarized (\d+) messages")
 _GRADER_FS_HINT = (
     "\n\nFull untruncated evidence is mounted in your read-only virtual filesystem: "
     "`/final_answer.md` (the complete latest candidate reply), `/tool_receipts/index.json` "
     "and `/tool_receipts/<seq>_<tool>.json` (all recorded business tool receipts, including "
-    "early turns older than 30 messages and specialist subagent calls), plus any saved "
+    "early turns older than 30 messages and general-purpose helper calls), plus any saved "
     "`/large_tool_results/` or `/conversation_history/` files. Use `read_file`, `grep`, `ls`, "
     "or `glob` whenever `<transcript>` is truncated."
 )
@@ -115,65 +141,32 @@ MAX_VIRTUAL_FILE_BYTES = 5 * 1024 * 1024
 _FRAMEWORK_TOOLS = {*_FILE_TOOLS, "task", "write_todos"}
 _RESERVED = set(RESERVED_MODEL_NAMES)
 
-
-@dataclass(frozen=True)
-class SpecialistDefinition:
-    agent_id: str
-    subagent_name: str
-    display_name: str
-    description: str
-    instructions: str
-    model: BaseChatModel
-    enabled: list[str]
-    call: BusinessCall
-    skill_mount: BackendProtocol | None = None
-    watchdog_mode: str = "inherit"
-    system_tools: tuple[str, ...] = SYSTEM_TOOL_NAMES
-    system_tools_raw: tuple[str, ...] | None = SYSTEM_TOOL_NAMES
-    extra_base_tools: tuple[BaseTool, ...] = ()
-    file_coordinator: ScopeFileCoordinator | None = None
-    compact_context: tuple[Store, Row] | None = None
+_PRELOADED_RUBRIC_RECEIPTS: contextvars.ContextVar[list[Row] | None] = contextvars.ContextVar(
+    "agentos_preloaded_rubric_receipts",
+    default=None,
+)
 
 
-def specialist_subagent_names(candidates: list[Row]) -> dict[str, str]:
-    pinned: dict[str, str] = {}
-    used: set[str] = set()
-    for c in candidates:
-        existing = c.get("subagent_name")
-        if isinstance(existing, str) and existing.strip():
-            pinned[str(c["id"])] = existing
-            used.add(existing)
-    unpinned = [c for c in candidates if str(c["id"]) not in pinned]
-    raw_slugs = {
-        str(c["id"]): (
-            re.sub(r"[^a-z0-9]+", "-", str(c["name"]).lower()).strip("-") or "specialist"
-        )
-        for c in unpinned
-    }
-    counts: dict[str, int] = {}
-    for slug in raw_slugs.values():
-        counts[slug] = counts.get(slug, 0) + 1
-    names: dict[str, str] = dict(pinned)
-    for cid, slug in raw_slugs.items():
-        if slug == "general-purpose" or counts[slug] > 1 or slug in used:
-            suffix = re.sub(r"[^a-z0-9]+", "", cid.lower())[:6] or "sub"
-            names[cid] = f"{slug}-{suffix}"
-        else:
-            names[cid] = slug
-        used.add(names[cid])
-    return names
+@functools.lru_cache(maxsize=1)
+def _cached_readonly_fs_tools() -> tuple[BaseTool, ...]:
+    """Build static read-only VFS tools once per process so `/verify` leaks zero `deepagents-glob` pools."""
+    fs = FilesystemMiddleware(
+        backend=StateBackend(),
+        tools=["ls", "read_file", "grep", "glob"],
+    )
+    return tuple(t for t in fs.tools if t.name in {"ls", "read_file", "grep", "glob"})
 
 
-class ConversationMiddleware(PatchToolCallsMiddleware):
-    @property
-    def name(self) -> str:
-        return "PatchToolCallsMiddleware"
+class SupplementDeliveryMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Deliver static resumed supplements and live main-scope supplements without overriding `PatchToolCallsMiddleware`."""
 
     def __init__(self, supplements: tuple[HumanMessage, ...]) -> None:
+        super().__init__()
         self.supplements = supplements
         self.poll_live_supplements: Callable[[], Awaitable[list[HumanMessage]]] | None = None
 
     async def abefore_model(self, state: AgentState[Any], runtime: Runtime[Any]) -> Row | None:
+        del runtime
         if state["messages"] and isinstance(state["messages"][-1], ToolMessage):
             seen = {msg.id for msg in state["messages"]}
             to_deliver = [msg for msg in self.supplements if msg.id not in seen]
@@ -186,17 +179,18 @@ class ConversationMiddleware(PatchToolCallsMiddleware):
         return None
 
 
-class _ChildConversationMiddleware(PatchToolCallsMiddleware):
+ConversationMiddleware = SupplementDeliveryMiddleware
+
+
+class _ChildSupplementDeliveryMiddleware(AgentMiddleware[Any, Any, Any]):
     """Deliver static resumed supplements to child scopes without polling main-only live supplements."""
 
-    @property
-    def name(self) -> str:
-        return "PatchToolCallsMiddleware"
-
     def __init__(self, supplements: tuple[HumanMessage, ...]) -> None:
+        super().__init__()
         self.supplements = supplements
 
     async def abefore_model(self, state: AgentState[Any], runtime: Runtime[Any]) -> Row | None:
+        del runtime
         if state["messages"] and isinstance(state["messages"][-1], ToolMessage):
             seen = {msg.id for msg in state["messages"]}
             to_deliver = [msg for msg in self.supplements if msg.id not in seen]
@@ -206,7 +200,7 @@ class _ChildConversationMiddleware(PatchToolCallsMiddleware):
 
 
 class OperationDiscovery(SkillsMiddleware[Any]):
-    """Keep disclosed MCP tools bound even after SummarizationMiddleware compacts turns."""
+    """Keep disclosed MCP tools bound across all turns (including reused `tool_call_id`s and summarization)."""
 
     def __init__(
         self,
@@ -216,12 +210,12 @@ class OperationDiscovery(SkillsMiddleware[Any]):
         tools: list[BaseTool],
         deferred_paths: dict[str, str] | None = None,
     ) -> None:
-        super().__init__(backend=backend, sources=sources, tools=tools)
+        by_name = {t.name: t for t in tools}
+        resolver: SkillToolResolver = (
+            lambda name, _rt: [by_name[name]] if name in by_name else []
+        )
+        super().__init__(backend=backend, sources=sources, tools=resolver)
         self._deferred_paths = deferred_paths or {}
-
-    @property
-    def name(self) -> str:
-        return "SkillsMiddleware"
 
     async def awrap_tool_call(
         self,
@@ -231,6 +225,7 @@ class OperationDiscovery(SkillsMiddleware[Any]):
         if request.tool is None:
             name = request.tool_call["name"]
             if name in self._deferred_paths and name not in disclosed_skill_tool_names(request.state):
+                set_tool_receipt_meta(already_receipted=True)
                 return ToolMessage(
                     content=json.dumps(
                         {
@@ -254,15 +249,10 @@ class OperationDiscovery(SkillsMiddleware[Any]):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
-        if not any(
-            m.additional_kwargs.get("lc_source") == "summarization" for m in request.messages
-        ):
-            return await super().awrap_model_call(request, handler)
-
         async def send(view: ModelRequest[Any]) -> ModelResponse[Any]:
             return await handler(view.override(messages=request.messages))
 
-        transcript = list(request.state["messages"])
+        transcript = list(request.state.get("messages", request.messages))
         turn = 0
         for index, msg in enumerate(transcript):
             if isinstance(msg, AIMessage) and msg.tool_calls:
@@ -279,12 +269,238 @@ class OperationDiscovery(SkillsMiddleware[Any]):
         return await super().awrap_model_call(request.override(messages=transcript), send)
 
 
+class AgentOSRubricMiddleware(RubricMiddleware):
+    """Propagate `FatalRunError` immediately and offload receipt loading and evaluation traces off the event loop."""
+
+    def __init__(
+        self,
+        *,
+        async_receipts_loader: Callable[[], Awaitable[list[Row]]] | None = None,
+        async_on_evaluation: Callable[[RubricEvaluation], Awaitable[None]] | None = None,
+        sync_on_evaluation: Callable[[RubricEvaluation], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._staged_evals: list[RubricEvaluation] = []
+        self._async_receipts_loader = async_receipts_loader
+        self._async_on_evaluation = async_on_evaluation
+        self._sync_on_evaluation = sync_on_evaluation
+
+        def _capture_eval(ev: RubricEvaluation) -> None:
+            if self._async_on_evaluation is not None:
+                self._staged_evals.append(ev)
+            elif self._sync_on_evaluation is not None:
+                self._sync_on_evaluation(ev)
+
+        super().__init__(on_evaluation=_capture_eval, **kwargs)
+
+    async def _agrade(
+        self,
+        state: RubricState,
+        iteration: int,
+        *,
+        context: object | None = None,
+    ) -> GraderResponse:
+        graded = await self._ainvoke_grader(state, iteration, context=context)
+        correction = self._usability_correction(state, graded)
+        if correction is None:
+            return graded
+        self._log_coverage_retry(state, iteration, correction)
+        try:
+            return await self._ainvoke_grader(state, iteration, correction, context=context)
+        except (GraphBubbleUp, FatalRunError):
+            raise
+        except Exception:  # noqa: BLE001
+            self._log_coverage_retry_failure(state, iteration, graded)
+            return graded
+
+    def _handle_grader_exception(
+        self,
+        runtime: Runtime[Any],
+        state: RubricState,
+        grading_run_id: str,
+        iteration: int,
+        exc: Exception,
+    ) -> dict[str, Any]:
+        if isinstance(exc, FatalRunError):
+            raise exc
+        return super()._handle_grader_exception(runtime, state, grading_run_id, iteration, exc)
+
+    @hook_config(can_jump_to=["model"])
+    async def aafter_agent(
+        self,
+        state: RubricState,
+        runtime: Runtime[Any],
+    ) -> dict[str, Any] | None:
+        if not state.get("rubric"):
+            return None
+        preloaded: list[Row] | None = None
+        if self._async_receipts_loader is not None:
+            preloaded = await self._async_receipts_loader()
+        self._staged_evals.clear()
+        token = _PRELOADED_RUBRIC_RECEIPTS.set(preloaded)
+        try:
+            out = await super().aafter_agent(state, runtime)
+        finally:
+            _PRELOADED_RUBRIC_RECEIPTS.reset(token)
+        if self._async_on_evaluation is not None and self._staged_evals:
+            to_flush = list(self._staged_evals)
+            self._staged_evals.clear()
+            for ev in to_flush:
+                await self._async_on_evaluation(ev)
+        return out
+
+
+async def _handle_tool_error_async(
+    exc: Exception,
+    request: ToolCallRequest,
+) -> str | None:
+    del request
+    if isinstance(exc, FatalRunError):
+        return None
+    if isinstance(exc, ToolProblem):
+        if exc.code == "superseded":
+            raise FatalRunError("superseded") from exc
+        set_tool_receipt_meta(
+            result=exc.receipt,
+            server_name=exc.server_name,
+            remote_name=exc.remote_name,
+        )
+        return exc.render_json()
+    if isinstance(exc, RecoverableToolError):
+        set_tool_receipt_meta(result={"error": exc.code})
+        return exc.payload()
+    if isinstance(exc, Problem) and exc.code == "superseded":
+        raise FatalRunError("superseded") from exc
+    return None
+
+
+def _build_tool_error_middleware() -> ToolErrorMiddleware:
+    return ToolErrorMiddleware(aon_error=_handle_tool_error_async)
+
+
+class ToolLifecycleMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Centralize `store.renew`, owning `AIMessage.id` lookup, validation receipts, and `superseded` fencing."""
+
+    def __init__(
+        self,
+        *,
+        store: Store | None,
+        run: Row | None,
+        batch_events: dict[tuple[str, str], asyncio.Event] | None = None,
+        deferred_mcp: Sequence[BaseTool] = (),
+    ) -> None:
+        super().__init__()
+        self._deferred_meta = {t.name: t.metadata or {} for t in deferred_mcp}
+        self._store = store
+        self._run = run
+        self._batch_events = batch_events
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        raw_name = str(request.tool_call.get("name") or "tool")
+        call_id = str(request.tool_call.get("id") or "")
+        raw_args = request.tool_call.get("args")
+        args_dict: Row = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        owning_ai, owning_ai_id = locate_owning_ai(request.state, call_id)
+
+        if (
+            self._store is not None
+            and self._run is not None
+            and raw_name not in _FRAMEWORK_TOOLS
+            and not await asyncio.to_thread(self._store.renew, self._run)
+        ):
+            raise FatalRunError("superseded")
+
+        tool_meta = self._deferred_meta.get(raw_name, {})
+        if isinstance(request.tool, BaseTool) and request.tool.metadata:
+            tool_meta = {**tool_meta, **request.tool.metadata}
+        st = ToolLifecycleState(
+            owning_ai=owning_ai,
+            owning_ai_id=owning_ai_id,
+            call_id=call_id,
+            receipt_args=args_dict,
+            server_name=tool_meta.get("server_name"),
+            remote_name=(
+                str(tool_meta["remote_name"])
+                if tool_meta.get("remote_name")
+                else None
+            ),
+        )
+        try:
+            with bind_tool_lifecycle(st):
+                result = await handler(request)
+        finally:
+            if self._batch_events is not None and owning_ai_id and call_id:
+                self._batch_events.setdefault((owning_ai_id, call_id), asyncio.Event()).set()
+
+        if (
+            self._store is None
+            or self._run is None
+            or st.already_receipted
+            or raw_name in _FRAMEWORK_TOOLS
+        ):
+            return result
+
+        if raw_name == "compact_conversation" and isinstance(result, Command) and isinstance(result.update, Mapping):
+            upd = result.update
+            msgs = upd.get("messages")
+            last_tm = msgs[-1] if isinstance(msgs, Sequence) and msgs and isinstance(msgs[-1], ToolMessage) else None
+            is_err = bool(last_tm is not None and last_tm.status == "error")
+            if is_err:
+                rec_payload: object = {"error": "compaction_failed"}
+            elif SUMMARIZATION_EVENT_KEY in upd:
+                m_match = _COMPACT_COUNT_RE.search(str(last_tm.content)) if last_tm is not None else None
+                rec_payload = {
+                    "compacted": True,
+                    **(
+                        {"summarized_messages": int(m_match.group(1))}
+                        if m_match is not None
+                        else {}
+                    ),
+                }
+            else:
+                rec_payload = {"compacted": False}
+        else:
+            is_err, rec_payload = extract_tool_outcome(result, st)
+
+        self_receipted = bool(tool_meta.get("self_receipted"))
+        if self_receipted and not is_err:
+            return result
+
+        logical_name = str(tool_meta.get("logical_name") or raw_name)
+        is_framework = bool(
+            tool_meta.get(
+                "framework",
+                raw_name not in MCP_RESOURCE_TOOL_NAMES and "logical_name" not in tool_meta,
+            )
+        )
+        eff_args = st.receipt_args if st.receipt_args is not None else args_dict
+        if not await asyncio.to_thread(
+            self._store.tool_call,
+            self._run,
+            logical_name,
+            eff_args,
+            rec_payload,
+            "failed" if is_err else "completed",
+            owning_ai_id,
+            call_id or None,
+            framework=is_framework,
+            server_name=st.server_name,
+            remote_name=st.remote_name,
+        ):
+            raise FatalRunError("superseded")
+        return result
+
+
 class WatchdogState(AgentState[Any]):
     watchdog_pending: NotRequired[Annotated[dict[str, Any] | None, PrivateStateAttr]]
 
 
-class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
-    """Pre-model node 1 (`watchdog_decide`): reduce settled tool batch and commit private `watchdog_pending`."""
+class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
+    """Unified pre-model Watchdog supervision middleware (`abefore_model` + checkpoint rerun reconciliation)."""
 
     state_schema = WatchdogState
 
@@ -293,25 +509,113 @@ class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         telemetry: RunTelemetry,
         *,
         stage: str,
+        budget: RunBudget | None = None,
+        is_child: bool = False,
+        is_rerun: bool = False,
+        supplements: tuple[HumanMessage, ...] = (),
         suggested_alternatives: Sequence[str] = (),
     ) -> None:
+        super().__init__()
         self.telemetry = telemetry
         self.stage = stage
+        self.budget = budget
+        self.is_child = is_child
+        self._is_rerun = is_rerun
+        self._rerun_reconciled = False
+        self.supplements = supplements
         self.suggested_alternatives: tuple[str, ...] = tuple(suggested_alternatives)
         self._turn_counts: dict[str, int] = {}
+        self._pending_pause_resume: dict[str, Any] | None = (
+            self._detect_watchdog_pause_resume() if not is_child and not is_rerun else None
+        )
 
-    async def abefore_model(
-        self,
-        state: WatchdogState,
-        runtime: Runtime[Any],
-    ) -> dict[str, Any] | None:
+    def _detect_watchdog_pause_resume(self) -> dict[str, Any] | None:
+        run = self.telemetry.run
+        if not (run.get("interrupt_id") or run.get("resume_payload")):
+            return None
+        pqs = [
+            q
+            for q in (run.get("pending_questions") or ())
+            if isinstance(q, Mapping) and q.get("kind") == "watchdog"
+        ]
+        if not pqs:
+            return None
+        resume_map = run.get("resume_payload")
+        matched: Mapping[str, Any] | None = None
+        if isinstance(resume_map, Mapping) and resume_map:
+            matched = next(
+                (q for q in pqs if str(q.get("interrupt_id") or "") in resume_map),
+                None,
+            )
+        else:
+            answered_qids = {
+                str(item.get("question_id"))
+                for item in (run.get("engine_inputs") or ())
+                if isinstance(item, Mapping) and item.get("question_id")
+            }
+            matched = next(
+                (q for q in pqs if str(q.get("question_id") or "") in answered_qids),
+                None,
+            )
+        if matched is None:
+            return None
+        wd_meta = matched.get("watchdog")
+        wd_dict = dict(wd_meta) if isinstance(wd_meta, Mapping) else {}
+        return {
+            "kind": "pause",
+            "decision_id": str(wd_dict.get("decision_id") or ""),
+            "episode_id": str(wd_dict.get("episode_id") or ""),
+            "primary_reason": str(wd_dict.get("reason") or "repeat_error"),
+            "evidence_span_ids": [
+                str(x) for x in (wd_dict.get("evidence_span_ids") or ()) if x
+            ],
+        }
+
+    def _check_pending_writes_state(self) -> str | None:
+        with self.telemetry.store.connection() as db:
+            row = db.execute(
+                """SELECT state FROM pending_tool_writes
+                   WHERE task = %s AND state IN ('uncertain', 'pending')
+                   ORDER BY CASE WHEN state = 'uncertain' THEN 0 ELSE 1 END
+                   LIMIT 1""",
+                (self.telemetry.run["task"],),
+            ).fetchone()
+            return str(row["state"]) if row is not None else None
+
+    async def _enforce_precedence(self, *, raise_on_failure: bool) -> str:
+        if not await asyncio.to_thread(self.telemetry.store.renew, self.telemetry.run):
+            if raise_on_failure:
+                raise BusinessToolError("superseded")
+            return "defer"
+        if self.budget is not None:
+            if time.monotonic() >= self.budget.deadline:
+                if raise_on_failure:
+                    raise BusinessToolError("run_deadline")
+                return "defer"
+            if self.budget.calls_reserved >= self.budget.max_model_calls:
+                if raise_on_failure:
+                    raise BusinessToolError("run_turn_limit")
+                return "defer"
+            if self.budget.input_tokens_settled >= self.budget.max_input_tokens:
+                if raise_on_failure:
+                    raise BusinessToolError("run_input_budget")
+                return "defer"
+        pw_state = await asyncio.to_thread(self._check_pending_writes_state)
+        if pw_state == "uncertain":
+            if raise_on_failure:
+                raise BusinessToolError("tool_outcome_unknown")
+            return "defer"
+        if pw_state == "pending":
+            return "defer"
+        return "ok"
+
+    def _reduce_settled_turn(self, state: WatchdogState, inv_id: str) -> WatchdogDecision | None:
         if self.telemetry.watchdog is None or self.stage == "grader":
             return None
         messages = state.get("messages", ())
         if not messages:
             return None
 
-        # Walk back past any trailing in-flight live supplements (`input-*`) and ToolMessages to locate the owning AIMessage
         tool_msgs_by_id: dict[str, ToolMessage] = {}
         owning_ai: AIMessage | None = None
         for idx in range(len(messages) - 1, -1, -1):
@@ -338,11 +642,8 @@ class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
             return None
         declared_ids = [str(tc["id"]) for tc in owning_ai.tool_calls if tc.get("id")]
         if any(cid not in tool_msgs_by_id for cid in declared_ids):
-            # Partially settled tool batch -> defer supervision until all tools settle
             return None
 
-        ctx = current_span_context()
-        inv_id = ctx.span_id if ctx is not None else self.telemetry.root_span_id
         inv_wd = self.telemetry.get_active_invocation(
             invocation_id=inv_id,
             stage=self.stage,
@@ -358,37 +659,35 @@ class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
 
         recorded_ops = self.telemetry.get_settled_ops(owning_ai.id) if owning_ai.id else []
         ops_out: list[OperationFact] = list(recorded_ops)
-        if len(ops_out) < len(owning_ai.tool_calls):
-            recorded_span_count = len(ops_out)
-            if recorded_span_count == 0:
-                for tc in owning_ai.tool_calls:
-                    cid = str(tc.get("id") or "")
-                    tm = tool_msgs_by_id.get(cid)
-                    if tm is None:
-                        continue
-                    t_name = str(tc.get("name") or tm.name or "tool")
-                    t_args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
-                    t_err: str | None = None
-                    if tm.status == "error":
-                        t_err = "tool_error"
-                        try:
-                            parsed = json.loads(str(tm.content))
-                            if isinstance(parsed, dict) and parsed.get("error"):
-                                t_err = str(parsed["error"])
-                        except ValueError:
-                            pass
-                    ops_out.append(
-                        OperationFact(
-                            tool_name=t_name,
-                            args=t_args,
-                            status="error" if tm.status == "error" else "ok",
-                            error_class=t_err,
-                            result=str(tm.content),
-                            is_todo=(t_name == "write_todos"),
-                            is_delegation=(t_name == "task"),
-                            is_file_mutation=(t_name in {"write_file", "edit_file", "delete"}),
-                        )
+        if len(ops_out) < len(owning_ai.tool_calls) and len(ops_out) == 0:
+            for tc in owning_ai.tool_calls:
+                cid = str(tc.get("id") or "")
+                tm = tool_msgs_by_id.get(cid)
+                if tm is None:
+                    continue
+                t_name = str(tc.get("name") or tm.name or "tool")
+                t_args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
+                t_err: str | None = None
+                if tm.status == "error":
+                    t_err = "tool_error"
+                    try:
+                        parsed = json.loads(str(tm.content))
+                        if isinstance(parsed, dict) and parsed.get("error"):
+                            t_err = str(parsed["error"])
+                    except ValueError:
+                        pass
+                ops_out.append(
+                    OperationFact(
+                        tool_name=t_name,
+                        args=t_args,
+                        status="error" if tm.status == "error" else "ok",
+                        error_class=t_err,
+                        result=str(tm.content),
+                        is_todo=(t_name == "write_todos"),
+                        is_delegation=(t_name == "task"),
+                        is_file_mutation=(t_name in {"write_file", "edit_file", "delete"}),
                     )
+                )
 
         tf_meta = self.telemetry.get_turn_fact(owning_ai.id)
         chat_span_id = str(tf_meta["chat_span_id"]) if tf_meta and tf_meta.get("chat_span_id") else ""
@@ -404,7 +703,7 @@ class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         t_idx = self._turn_counts.get(inv_id, 0) + 1
         self._turn_counts[inv_id] = t_idx
 
-        dec = inv_wd.evaluate_settled_turn(
+        return inv_wd.evaluate_settled_turn(
             TurnFact(
                 turn_index=t_idx,
                 chat_span_id=chat_span_id,
@@ -412,94 +711,6 @@ class WatchdogDecideMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
                 operations=tuple(ops_out),
             )
         )
-        if dec is None:
-            return None
-
-        if dec.disposition == "observed":
-            self.telemetry.watchdog.record_observation(
-                decision_id=dec.decision_id,
-                reason=dec.primary_reason,
-                stage=self.stage,
-            )
-            await self.telemetry.emit_watchdog_event(
-                parent_span_id=inv_id,
-                stage=self.stage,
-                reason=dec.primary_reason,
-                disposition="observed",
-                decision_id=dec.decision_id,
-                episode_id=dec.episode_id,
-                effective_mode=dec.effective_mode,
-                proposed_action=dec.proposed_action,
-                reasons=dec.reasons,
-                observed_value=dec.observed_value,
-                threshold=dec.threshold,
-                turn_index=dec.turn_index,
-                evidence_span_ids=dec.evidence_span_ids,
-            )
-            return None
-
-        if dec.disposition == "outcome":
-            self.telemetry.watchdog.record_outcome(
-                decision_id=dec.decision_id,
-                outcome=dec.outcome or "recovered",
-            )
-            await self.telemetry.emit_watchdog_event(
-                parent_span_id=inv_id,
-                stage=self.stage,
-                reason=dec.primary_reason,
-                disposition="outcome",
-                decision_id=dec.decision_id,
-                episode_id=dec.episode_id,
-                effective_mode=dec.effective_mode,
-                outcome=dec.outcome,
-                reasons=dec.reasons,
-                observed_value=dec.observed_value,
-                threshold=dec.threshold,
-                turn_index=dec.turn_index,
-                evidence_span_ids=dec.evidence_span_ids,
-            )
-            return {"watchdog_pending": None}
-
-        if dec.disposition == "pending_action":
-            return {"watchdog_pending": dec.to_pending_state()}
-        return None
-
-
-class WatchdogActMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
-    """Pre-model node 2 (`watchdog_act`): enforce budget/lease/write precedence, then stage notice, return child, or pause."""
-
-    state_schema = WatchdogState
-
-    def __init__(
-        self,
-        telemetry: RunTelemetry,
-        *,
-        stage: str,
-        budget: RunBudget | None = None,
-        is_child: bool = False,
-        is_rerun: bool = False,
-        supplements: tuple[HumanMessage, ...] = (),
-        suggested_alternatives: Sequence[str] = (),
-    ) -> None:
-        self.telemetry = telemetry
-        self.stage = stage
-        self.budget = budget
-        self.is_child = is_child
-        self._is_rerun = is_rerun
-        self._rerun_reconciled = False
-        self.supplements = supplements
-        self.suggested_alternatives: tuple[str, ...] = tuple(suggested_alternatives)
-
-    def _check_pending_writes_state(self) -> str | None:
-        with self.telemetry.store.connection() as db:
-            row = db.execute(
-                """SELECT state FROM pending_tool_writes
-                   WHERE task = %s AND state IN ('uncertain', 'pending')
-                   ORDER BY CASE WHEN state = 'uncertain' THEN 0 ELSE 1 END
-                   LIMIT 1""",
-                (self.telemetry.run["task"],),
-            ).fetchone()
-            return str(row["state"]) if row is not None else None
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(
@@ -507,31 +718,121 @@ class WatchdogActMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         state: WatchdogState,
         runtime: Runtime[Any],
     ) -> dict[str, Any] | None:
-        is_first_rerun = self._is_rerun and not self._rerun_reconciled
-        self._rerun_reconciled = True
-        raw_pending = state.get("watchdog_pending")
-        if raw_pending is None and not is_first_rerun:
-            return None
-
-        # Check lease, hard budgets, and uncertain writes BEFORE consuming `watchdog_pending`!
-        if raw_pending is not None:
-            if not await asyncio.to_thread(self.telemetry.store.renew, self.telemetry.run):
-                raise BusinessToolError("superseded")
-            if self.budget is not None:
-                if time.monotonic() >= self.budget.deadline:
-                    raise BusinessToolError("run_deadline")
-                if self.budget.calls_reserved >= self.budget.max_model_calls:
-                    raise BusinessToolError("run_turn_limit")
-                if self.budget.input_tokens_settled >= self.budget.max_input_tokens:
-                    raise BusinessToolError("run_input_budget")
-            pw_state = await asyncio.to_thread(self._check_pending_writes_state)
-            if pw_state == "uncertain":
-                raise BusinessToolError("tool_outcome_unknown")
-            if pw_state == "pending":
-                return None
-
+        del runtime
         ctx = current_span_context()
         inv_id = ctx.span_id if ctx is not None else self.telemetry.root_span_id
+
+        if self._pending_pause_resume is not None:
+            resuming = self._pending_pause_resume
+            self._pending_pause_resume = None
+            prec = await self._enforce_precedence(raise_on_failure=True)
+            if prec != "ok":
+                return None
+            inv_wd = self.telemetry.get_active_invocation(
+                invocation_id=inv_id,
+                stage=self.stage,
+                is_child=self.is_child,
+                suggested_alternatives=self.suggested_alternatives,
+            )
+            eff_mode = inv_wd.effective_mode if inv_wd is not None else "observe"
+            dec_id = str(resuming.get("decision_id") or "")
+            rsn = str(resuming.get("primary_reason") or "repeat_error")
+            ev_ids = [str(x) for x in (resuming.get("evidence_span_ids") or ()) if x]
+            answer = interrupt(build_watchdog_interrupt_payload(resuming))
+            if inv_wd is not None:
+                inv_wd.reset_window()
+            if self.telemetry.watchdog is not None:
+                self.telemetry.watchdog.record_outcome(
+                    decision_id=dec_id,
+                    outcome="resumed",
+                )
+                await self.telemetry.emit_watchdog_event(
+                    parent_span_id=inv_id,
+                    stage=self.stage,
+                    reason=rsn,
+                    disposition="outcome",
+                    decision_id=dec_id,
+                    episode_id=str(resuming.get("episode_id") or ""),
+                    effective_mode=eff_mode,
+                    outcome="resumed",
+                    evidence_span_ids=ev_ids,
+                )
+            seen_ids = {m.id for m in state.get("messages", ())}
+            resumed_msgs: list[Any] = [
+                HumanMessage(content=str(answer), id=f"wd-resume-{dec_id}"),
+                *(m for m in self.supplements if m.id not in seen_ids),
+            ]
+            return {"messages": resumed_msgs, "watchdog_pending": None}
+
+        prior_pending = state.get("watchdog_pending")
+        new_pending: dict[str, Any] | None = None
+        cleared_outcome = False
+
+        dec = self._reduce_settled_turn(state, inv_id)
+        if dec is not None and self.telemetry.watchdog is not None:
+            if dec.disposition == "observed":
+                self.telemetry.watchdog.record_observation(
+                    decision_id=dec.decision_id,
+                    reason=dec.primary_reason,
+                    stage=self.stage,
+                )
+                await self.telemetry.emit_watchdog_event(
+                    parent_span_id=inv_id,
+                    stage=self.stage,
+                    reason=dec.primary_reason,
+                    disposition="observed",
+                    decision_id=dec.decision_id,
+                    episode_id=dec.episode_id,
+                    effective_mode=dec.effective_mode,
+                    proposed_action=dec.proposed_action,
+                    reasons=dec.reasons,
+                    observed_value=dec.observed_value,
+                    threshold=dec.threshold,
+                    turn_index=dec.turn_index,
+                    evidence_span_ids=dec.evidence_span_ids,
+                )
+            elif dec.disposition == "outcome":
+                self.telemetry.watchdog.record_outcome(
+                    decision_id=dec.decision_id,
+                    outcome=dec.outcome or "recovered",
+                )
+                await self.telemetry.emit_watchdog_event(
+                    parent_span_id=inv_id,
+                    stage=self.stage,
+                    reason=dec.primary_reason,
+                    disposition="outcome",
+                    decision_id=dec.decision_id,
+                    episode_id=dec.episode_id,
+                    effective_mode=dec.effective_mode,
+                    outcome=dec.outcome,
+                    reasons=dec.reasons,
+                    observed_value=dec.observed_value,
+                    threshold=dec.threshold,
+                    turn_index=dec.turn_index,
+                    evidence_span_ids=dec.evidence_span_ids,
+                )
+                cleared_outcome = True
+            elif dec.disposition == "pending_action":
+                new_pending = dec.to_pending_state()
+
+        eff_pending = new_pending if new_pending is not None else (None if cleared_outcome else prior_pending)
+        is_first_rerun = self._is_rerun and not self._rerun_reconciled
+        if eff_pending is None and not is_first_rerun:
+            self._rerun_reconciled = True
+            return {"watchdog_pending": None} if (cleared_outcome and prior_pending is not None) else None
+
+        if eff_pending is not None:
+            if prior_pending is not None:
+                prec = await self._enforce_precedence(raise_on_failure=True)
+                if prec == "defer":
+                    return None
+            else:
+                prec = await self._enforce_precedence(raise_on_failure=False)
+                if prec == "defer":
+                    # Commit newly decided `watchdog_pending` into checkpoint before `awrap_model_call` enforces hard stop
+                    return {"watchdog_pending": new_pending}
+
+        self._rerun_reconciled = True
         inv_wd = self.telemetry.get_active_invocation(
             invocation_id=inv_id,
             stage=self.stage,
@@ -540,14 +841,14 @@ class WatchdogActMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         )
         eff_mode = inv_wd.effective_mode if inv_wd is not None else "observe"
         reconciled = reconcile_checkpoint_pending_decision(
-            raw_pending,
+            eff_pending,
             current_effective_mode=eff_mode,
             is_rerun=is_first_rerun,
         )
         if reconciled is None:
             if is_first_rerun and inv_wd is not None:
                 inv_wd.reset_window()
-            return {"watchdog_pending": None} if raw_pending is not None else None
+            return {"watchdog_pending": None} if prior_pending is not None else None
 
         kind = str(reconciled.get("kind") or "")
         dec_id = str(reconciled.get("decision_id") or "")
@@ -556,7 +857,7 @@ class WatchdogActMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
 
         if kind in ("nudge", "wrap_up"):
             self.telemetry.stage_prompt_notice(inv_id, reconciled)
-            return {"watchdog_pending": None}
+            return {"watchdog_pending": None} if prior_pending is not None else None
 
         if kind == "child_returned" or (kind == "pause" and self.is_child):
             if self.telemetry.watchdog is not None:
@@ -627,7 +928,56 @@ class WatchdogActMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
             ]
             return {"messages": resumed_messages, "watchdog_pending": None}
 
-        return {"watchdog_pending": None}
+        return {"watchdog_pending": None} if prior_pending is not None else None
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
+        raw_pending = (
+            request.state.get("watchdog_pending")
+            if isinstance(request.state, Mapping)
+            else None
+        )
+        is_first_rerun = self._is_rerun and not self._rerun_reconciled
+        self._rerun_reconciled = True
+        if raw_pending is not None or is_first_rerun:
+            ctx = current_span_context()
+            inv_id = ctx.span_id if ctx is not None else self.telemetry.root_span_id
+            inv_wd = self.telemetry.get_active_invocation(
+                invocation_id=inv_id,
+                stage=self.stage,
+                is_child=self.is_child,
+                suggested_alternatives=self.suggested_alternatives,
+            )
+            eff_mode = inv_wd.effective_mode if inv_wd is not None else "observe"
+            if isinstance(raw_pending, Mapping):
+                prec = await self._enforce_precedence(raise_on_failure=True)
+                if prec == "ok":
+                    reconciled = reconcile_checkpoint_pending_decision(
+                        raw_pending,
+                        current_effective_mode=eff_mode,
+                        is_rerun=is_first_rerun,
+                    )
+                    if reconciled is None:
+                        if is_first_rerun and inv_wd is not None:
+                            inv_wd.reset_window()
+                    elif str(reconciled.get("kind") or "") in ("nudge", "wrap_up"):
+                        self.telemetry.stage_prompt_notice(inv_id, reconciled)
+            elif is_first_rerun and inv_wd is not None:
+                inv_wd.reset_window()
+        return await handler(request)
+
+    async def aafter_model(
+        self,
+        state: WatchdogState,
+        runtime: Runtime[Any],
+    ) -> dict[str, Any] | None:
+        del runtime
+        if state.get("watchdog_pending") is not None:
+            return {"watchdog_pending": None}
+        return None
 
 
 class BudgetNoticeMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -780,7 +1130,7 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
 
         if raw_name == "task":
             sub_type = str(args.get("subagent_type") or "general-purpose")
-            sub_agent_id, sub_display, sub_wd_mode = self.subagent_map.get(
+            sub_agent_id, sub_display, _sub_wd_mode = self.subagent_map.get(
                 sub_type, (sub_type, sub_type, "inherit")
             )
             sub_stage = f"sub:{sub_agent_id}"
@@ -792,16 +1142,10 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
                     stage=self.stage,
                     is_child=self.stage.startswith("sub:"),
                 )
-                caller_eff = (
+                resolved_sub = (
                     caller_inv.effective_mode
                     if caller_inv is not None
-                    else self.telemetry.watchdog.main_effective_mode
-                )
-                resolved_sub = resolve_effective_mode(
-                    self.telemetry.watchdog.worker_mode,
-                    sub_wd_mode,
-                    caller_effective_mode=caller_eff,
-                    is_general_purpose_subagent=(sub_type == "general-purpose"),
+                    else self.telemetry.watchdog.worker_mode
                 )
                 sub_eff_mode = resolved_sub
                 self.telemetry.watchdog.get_or_create_invocation(
@@ -1134,7 +1478,7 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
                         mcp_server=mcp_server_name,
                         read_only=is_ro,
                         immutable_read=bool(
-                            is_ro and raw_name not in {"current_time", "context_info", "read_todos"}
+                            is_ro and raw_name not in {"current_time", "context_info"}
                         ),
                         is_todo=(raw_name in {"write_todos", "send_update"}),
                         is_file_mutation=(
@@ -1215,7 +1559,6 @@ def _extract_media_marker_from_tool_message(
 ) -> dict[str, Any] | None:
     if not isinstance(path, str) or not path.startswith((attachments + "/", generated + "/")):
         return None
-    # Text attachments can contain arbitrary JSON, including a copy of the marker.
     if path.startswith(attachments + "/") and not path.endswith((".pdf", ".png", ".jpg")):
         return None
     candidates: list[str] = []
@@ -1256,11 +1599,18 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         backend: BackendProtocol,
         receipt: FrameworkReceipt,
         saved: SavedResult | None,
+        *,
+        allowed_system_tools: Collection[str] | None = None,
     ) -> None:
+        eff_allowed = frozenset(
+            SYSTEM_TOOL_NAMES if allowed_system_tools is None else allowed_system_tools
+        )
+        human_evict = _DEFAULT_HUMAN_EVICT_TOKENS if "read_file" in eff_allowed else None
         super().__init__(
             backend=backend,
             tools=list(_FILE_TOOLS),
             tool_token_limit_before_evict=TOOL_RESULT_EVICT_TOKENS,
+            human_message_token_limit_before_evict=human_evict,
         )
         self.receipt = receipt
         self.saved = saved
@@ -1270,7 +1620,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         self.denied_globs: tuple[str, ...] = ()
         self.enabled_tools: tuple[str, ...] = ()
         self.read_only_tools: set[str] | None = None
-        self.allowed_system_tools: frozenset[str] = frozenset(SYSTEM_TOOL_NAMES)
+        self.allowed_system_tools: frozenset[str] = eff_allowed
         self.attachments_root = "/attachments"
         self.generated_root = "/generated"
         self.file_coordinator: ScopeFileCoordinator | None = None
@@ -1299,6 +1649,9 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         self.read_only_tools = set(read_only_tools) if read_only_tools is not None else None
         if allowed_system_tools is not None:
             self.allowed_system_tools = frozenset(allowed_system_tools)
+            self._human_message_token_limit_before_evict = (
+                _DEFAULT_HUMAN_EVICT_TOKENS if "read_file" in self.allowed_system_tools else None
+            )
         self.attachments_root = attachments_root.rstrip("/") or "/attachments"
         self.generated_root = generated_root.rstrip("/") or "/generated"
         self.file_coordinator = file_coordinator
@@ -1366,6 +1719,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         if not isinstance(message, AIMessage) or not message.id or not call_id:
             raise ValueError("invalid_tool_call")
         if name not in self.allowed_system_tools:
+            set_tool_receipt_meta(already_receipted=True)
             return ToolMessage(
                 content=f"Error: {name} is not a valid tool.",
                 tool_call_id=call_id,
@@ -1402,6 +1756,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         if name == "write_file":
             content_val = args.get("content") if isinstance(args, Mapping) else None
             if isinstance(content_val, str) and len(content_val.encode("utf-8")) > MAX_VIRTUAL_FILE_BYTES:
+                set_tool_receipt_meta(already_receipted=True)
                 await self.receipt(name, "failed", message.id, call_id, evidence)
                 return ToolMessage(
                     content="Error: file content exceeds the 5 MiB virtual file size limit.",
@@ -1412,6 +1767,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
             if "edit_file" not in self.allowed_system_tools and isinstance(path, str) and path.strip():
                 norm_p = posixpath.normpath("/" + path.strip().lstrip("/"))
                 if norm_p in state_files and state_files[norm_p] is not None:
+                    set_tool_receipt_meta(already_receipted=True)
                     await self.receipt(name, "failed", message.id, call_id, evidence)
                     return ToolMessage(
                         content=f"Error: cannot overwrite existing file '{norm_p}' while edit_file is disabled.",
@@ -1423,6 +1779,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
             new_str = args.get("new_string") if isinstance(args, Mapping) else None
             old_str = args.get("old_string") if isinstance(args, Mapping) else None
             if isinstance(new_str, str) and len(new_str.encode("utf-8")) > MAX_VIRTUAL_FILE_BYTES:
+                set_tool_receipt_meta(already_receipted=True)
                 await self.receipt(name, "failed", message.id, call_id, evidence)
                 return ToolMessage(
                     content="Error: edited file exceeds the 5 MiB virtual file size limit.",
@@ -1451,6 +1808,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                         else existing_text.replace(old_str, new_str, 1)
                     )
                     if len(projected.encode("utf-8")) > MAX_VIRTUAL_FILE_BYTES:
+                        set_tool_receipt_meta(already_receipted=True)
                         await self.receipt(name, "failed", message.id, call_id, evidence)
                         return ToolMessage(
                             content="Error: edited file exceeds the 5 MiB virtual file size limit.",
@@ -1572,9 +1930,10 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                             )
                 else:
                     result = await super().awrap_tool_call(request, handler)
-        except GraphBubbleUp:
+        except (GraphBubbleUp, FatalRunError):
             raise
         except Exception:
+            set_tool_receipt_meta(already_receipted=True)
             await self.receipt(name, "failed", message.id, call_id, evidence)
             raise
         finally:
@@ -1612,6 +1971,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                     additional_kwargs={"_agentos_media_ref": marker},
                 )
         failed = isinstance(result, ToolMessage) and (result.status == "error" or name == "task")
+        set_tool_receipt_meta(already_receipted=True)
         await self.receipt(name, "failed" if failed else "completed", message.id, call_id, evidence)
         return result
 
@@ -1664,7 +2024,7 @@ def _extract_offered_tool_name(tool_obj: Any) -> str | None:
 
 
 class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
-    """Late-stage scope tool filter and dispatch barrier for main, general-purpose and specialists."""
+    """Late-stage scope tool filter and dispatch barrier for main and general-purpose scopes."""
 
     def __init__(
         self,
@@ -1713,6 +2073,7 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         if name in self._deferred_wires:
             if name in disclosed_skill_tool_names(request.state):
                 return None
+            set_tool_receipt_meta(already_receipted=True)
             deferred_path = self._deferred_paths[name]
             payload = json.dumps(
                 {
@@ -1738,6 +2099,7 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
             )
             if owning_ai is not None and owning_ai.id and owning_ai.id in self._legacy_ai_ids:
                 return None
+        set_tool_receipt_meta(already_receipted=True)
         return ToolMessage(
             content=f"Error: {name} is not a valid tool.",
             tool_call_id=request.tool_call["id"] or "",
@@ -1777,6 +2139,9 @@ def ask_user(text: str, options: list[str] | None = None) -> str:
     return str(interrupt({"text": text, "options": options} if options else text))
 
 
+ask_user.metadata = {"read_only": False, "framework": True, "self_receipted": True}
+
+
 def _business_tool(
     name: str,
     definition: Row,
@@ -1789,6 +2154,7 @@ def _business_tool(
     wire = wire_name(name)
 
     async def invoke(runtime: ToolRuntime[Any, Row], **kwargs: Any) -> str | ToolMessage:
+        del kwargs
         if not runtime.tool_call_id:
             raise ValueError("invalid_tool_call")
         messages = runtime.state["messages"]
@@ -1833,17 +2199,12 @@ def _business_tool(
                         raise BusinessToolError("run_deadline") from exc
                 else:
                     await prev_ev.wait()
+        release_next = False
         try:
             request = next(c for c in message.tool_calls if c["id"] == runtime.tool_call_id)
-            try:
-                value = await call(name, request["args"], runtime.tool_call_id, message.id)
-            except RecoverableToolError as exc:
-                return ToolMessage(
-                    content=exc.payload(),
-                    tool_call_id=runtime.tool_call_id,
-                    name=wire,
-                    status="error",
-                )
+            value = await call(name, request["args"], runtime.tool_call_id, message.id)
+            release_next = True
+            set_tool_receipt_meta(already_receipted=True)
             if isinstance(value, str):
                 return value
             if (
@@ -1860,14 +2221,27 @@ def _business_tool(
             ):
                 return "\n".join(block["text"] for block in value)
             return json.dumps(value, ensure_ascii=False)
+        except RecoverableToolError:
+            release_next = True
+            raise
+        except ToolProblem as exc:
+            if exc.code != "superseded":
+                release_next = True
+            raise
         finally:
-            if batch_events is not None:
+            if release_next and batch_events is not None:
                 batch_events.setdefault(cur_key, asyncio.Event()).set()
 
-    metadata: Row = {"read_only": bool(definition.get("read_only"))}
+    metadata: Row = {
+        "read_only": bool(definition.get("read_only")),
+        "self_receipted": True,
+        "framework": False,
+        "logical_name": name,
+    }
     if "server" in definition:
         metadata.update(
             mcp_server=definition["server"],
+            remote_name=definition.get("remote_name") or definition.get("name"),
             server_name=definition.get("server_name", definition["server"]),
             mcp_usage=definition.get("mcp_usage"),
         )
@@ -1903,6 +2277,7 @@ def configure_agent_scope(
     list[str | tuple[str, str]],
     list[BaseTool],
     frozenset[str],
+    dict[tuple[str, str], asyncio.Event],
 ]:
     from .runtime import TOOL_PARAMS
 
@@ -2120,7 +2495,262 @@ def configure_agent_scope(
             mode="deny",
         ),
     ]
-    return eager_tools, permissions, sources, deferred_mcp, frozenset(legacy_bare_wires)
+    return (
+        eager_tools,
+        permissions,
+        sources,
+        deferred_mcp,
+        frozenset(legacy_bare_wires),
+        batch_events,
+    )
+
+
+@dataclass(frozen=True)
+class GraderConfig:
+    model: BaseChatModel
+    tool_receipts_loader: Callable[[], list[Row]] | None = None
+    async_tool_receipts_loader: Callable[[], Awaitable[list[Row]]] | None = None
+    on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None
+    async_on_rubric_evaluation: Callable[[RubricEvaluation], Awaitable[None]] | None = None
+
+
+@dataclass(frozen=True)
+class ScopeConfig:
+    """Unified middleware configuration for main and general-purpose scopes."""
+
+    stage: str
+    mount_scope_name: str
+    is_child: bool
+    model: BaseChatModel
+    backend: BackendProtocol
+    tools: list[BaseTool]
+    allowed_system_tools: frozenset[str]
+    framework_receipt: FrameworkReceipt
+    saved_result: SavedResult | None
+    supplement_middleware: AgentMiddleware[Any, Any, Any]
+    supplements: tuple[HumanMessage, ...]
+    budget: RunBudget | None = None
+    telemetry: RunTelemetry | None = None
+    is_rerun: bool = False
+    store: Store | None = None
+    run: Row | None = None
+    authorized_mounts: set[str] = field(default_factory=set)
+    denied_globs: Sequence[str] = ()
+    disp_enabled_tools: Sequence[str] = ()
+    read_only_tools: set[str] = field(default_factory=set)
+    suggested_alternatives: Sequence[str] = ()
+    wire_to_logical: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    subagent_map: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    read_only_wires: dict[str, bool] = field(default_factory=dict)
+    attachments_root: str = "/attachments"
+    generated_root: str = "/generated"
+    file_coordinator: ScopeFileCoordinator | None = None
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None
+    sources: list[str | tuple[str, str]] = field(default_factory=list)
+    deferred_mcp: list[BaseTool] = field(default_factory=list)
+    replay_only: frozenset[str] = frozenset()
+    legacy_bare_wires: frozenset[str] = frozenset()
+    legacy_checkpoint_ai_ids: set[str] | None = None
+    grader: GraderConfig | None = None
+    batch_events: dict[tuple[str, str], asyncio.Event] | None = None
+
+
+def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, Any]]:
+    """Build the composable middleware stack for one execution scope without duplicating assembly."""
+    mw: list[AgentMiddleware[Any, Any, Any]] = []
+    if cfg.telemetry is not None:
+        mw.append(
+            TelemetryToolMiddleware(
+                cfg.telemetry,
+                stage=cfg.stage,
+                wire_to_logical=cfg.wire_to_logical,
+                subagent_map=cfg.subagent_map,
+                read_only_wires=cfg.read_only_wires,
+            )
+        )
+    mw.extend(
+        [
+            ToolLifecycleMiddleware(
+                store=cfg.store,
+                run=cfg.run,
+                batch_events=cfg.batch_events,
+                deferred_mcp=cfg.deferred_mcp,
+            ),
+            _build_tool_error_middleware(),
+            _make_metered_fs_middleware(
+                cfg.backend,
+                cfg.framework_receipt,
+                cfg.saved_result,
+                telemetry=cfg.telemetry,
+                stage=cfg.stage,
+                authorized_mounts=cfg.authorized_mounts,
+                denied_globs=cfg.denied_globs,
+                enabled_tools=cfg.disp_enabled_tools,
+                read_only_tools=cfg.read_only_tools,
+                allowed_system_tools=cfg.allowed_system_tools,
+                attachments_root=cfg.attachments_root,
+                generated_root=cfg.generated_root,
+                file_coordinator=cfg.file_coordinator,
+                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref if not cfg.is_child else None,
+            ),
+        ]
+    )
+    if cfg.telemetry is not None:
+        mw.append(
+            WatchdogMiddleware(
+                cfg.telemetry,
+                stage=cfg.stage,
+                budget=cfg.budget,
+                is_child=cfg.is_child,
+                is_rerun=cfg.is_rerun,
+                supplements=() if cfg.is_child else cfg.supplements,
+                suggested_alternatives=cfg.suggested_alternatives,
+            )
+        )
+    mw.append(cfg.supplement_middleware)
+    if "write_todos" in cfg.allowed_system_tools:
+        mw.append(TodoListMiddleware())
+    mw.append(BudgetNoticeMiddleware(cfg.budget, cfg.telemetry, include_watchdog=True))
+
+    # Replace stock `SummarizationMiddleware` so `self._summary_model` never wraps `FatalRunError` in `RunnableRetry`
+    has_profile = isinstance(getattr(cfg.model, "profile", None), Mapping)
+    if has_profile or ("compact_conversation" in cfg.allowed_system_tools and cfg.store is not None):
+        summ = create_summarization_middleware(cfg.model, cfg.backend)
+        summ._lc_helper._summary_model = cfg.model
+        mw.append(summ)
+        if (
+            "compact_conversation" in cfg.allowed_system_tools
+            and cfg.store is not None
+            and cfg.run is not None
+        ):
+            mw.append(
+                AgentOSCompactMiddleware(
+                    summ,
+                    store=cfg.store,
+                    run=cfg.run,
+                )
+            )
+
+    if not cfg.is_child and cfg.grader is not None:
+        grader_cfg = cfg.grader
+        readonly_fs_tools = list(_cached_readonly_fs_tools())
+
+        def build_grader_state(state: RubricState, iteration: int) -> dict[str, Any]:
+            del iteration
+            raw_files = state.get("files")
+            files: dict[str, Any] = {
+                k: v
+                for k, v in (raw_files.items() if isinstance(raw_files, dict) else ())
+                if not k.startswith(("/skills/", "/mcp-tools/"))
+            }
+            latest_answer = next(
+                (
+                    m.text
+                    for m in reversed(state.get("messages", ()))
+                    if isinstance(m, AIMessage) and not m.tool_calls
+                ),
+                "",
+            )
+            files["/final_answer.md"] = create_file_data(latest_answer)
+            preloaded = _PRELOADED_RUBRIC_RECEIPTS.get()
+            if preloaded is not None:
+                receipts = preloaded
+            elif grader_cfg.tool_receipts_loader is not None:
+                receipts = grader_cfg.tool_receipts_loader()
+            else:
+                receipts = []
+            index_entries: list[Row] = []
+            for idx, rec in enumerate(receipts, start=1):
+                seq_num = int(rec.get("seq") or idx)
+                safe = re.sub(r"[^A-Za-z0-9_-]+", "_", str(rec.get("tool") or "tool"))[:48]
+                file_path = f"/tool_receipts/{seq_num:04d}_{safe}.json"
+                index_entries.append(
+                    {
+                        "seq": seq_num,
+                        "tool": rec.get("tool"),
+                        "status": rec.get("status"),
+                        "path": file_path,
+                    }
+                )
+                files[file_path] = create_file_data(
+                    json.dumps(rec, ensure_ascii=False, indent=2)
+                )
+            files["/tool_receipts/index.json"] = create_file_data(
+                json.dumps(index_entries, ensure_ascii=False, indent=2)
+            )
+            return {"files": files}
+
+        grader_mw: list[AgentMiddleware[Any, Any, Any]] = [
+            *(
+                [
+                    TelemetryToolMiddleware(
+                        cfg.telemetry,
+                        stage="grader",
+                        wire_to_logical=cfg.wire_to_logical,
+                    )
+                ]
+                if cfg.telemetry is not None
+                else []
+            ),
+            BudgetNoticeMiddleware(cfg.budget, cfg.telemetry, include_watchdog=False),
+        ]
+        grader_model = grader_cfg.model
+        if isinstance(grader_model, MeteredChatModel):
+            grader_mw.extend(grader_model.scope_middleware)
+            grader_model = grader_model.native_model
+        mw.append(
+            AgentOSRubricMiddleware(
+                model=grader_model,
+                system_prompt=GRADER_SYSTEM_PROMPT + _GRADER_FS_HINT,
+                max_iterations=2,
+                tools=readonly_fs_tools,
+                grader_middleware=grader_mw,
+                grader_state_schema=FilesystemState,
+                build_grader_state=build_grader_state,
+                async_receipts_loader=grader_cfg.async_tool_receipts_loader,
+                async_on_evaluation=grader_cfg.async_on_rubric_evaluation,
+                sync_on_evaluation=grader_cfg.on_rubric_evaluation,
+            )
+        )
+
+    effective_sys = (
+        (cfg.allowed_system_tools - {"task"})
+        if cfg.is_child
+        else cfg.allowed_system_tools
+    )
+    allowed_eager_wires = frozenset(
+        {
+            *effective_sys,
+            *(t.name for t in cfg.tools if t.name not in cfg.legacy_bare_wires),
+        }
+    )
+    deferred_paths = {
+        t.name: f"/mcp-tools/{cfg.mount_scope_name}/{operation_slug(t.name)}/SKILL.md"
+        for t in cfg.deferred_mcp
+    }
+    mw.append(
+        _ScopeToolFilterMiddleware(
+            allowed_eager_wires=allowed_eager_wires,
+            replay_only=cfg.replay_only,
+            deferred_mcp_paths=deferred_paths,
+            legacy_bare_wires=cfg.legacy_bare_wires,
+            legacy_checkpoint_ai_ids=cfg.legacy_checkpoint_ai_ids,
+        )
+    )
+    # Filter before discovery persists new grants, then meter the final prompt and tools.
+    # Keep the class name distinct: Deep Agents moves "SkillsMiddleware" to the end.
+    if cfg.sources:
+        mw.append(
+            OperationDiscovery(
+                backend=cfg.backend,
+                sources=cfg.sources,
+                tools=cfg.deferred_mcp,
+                deferred_paths=deferred_paths,
+            )
+        )
+    if isinstance(cfg.model, MeteredChatModel):
+        mw.extend(cfg.model.scope_middleware)
+    return mw
 
 
 def build_graph(
@@ -2131,16 +2761,17 @@ def build_graph(
     call: BusinessCall,
     checkpointer: BaseCheckpointSaver[Any],
     framework_receipt: FrameworkReceipt,
-    conversation: ConversationMiddleware | None = None,
+    conversation: SupplementDeliveryMiddleware | None = None,
     saved_result: SavedResult | None = None,
     skill_mount: BackendProtocol | None = None,
     extra_routes: Mapping[str, BackendProtocol] | None = None,
-    specialists: list[SpecialistDefinition] | None = None,
     subagents: list[SubAgent] | None = None,
     budget: RunBudget | None = None,
     grader_model: BaseChatModel | None = None,
     tool_receipts_loader: Callable[[], list[Row]] | None = None,
+    async_tool_receipts_loader: Callable[[], Awaitable[list[Row]]] | None = None,
     on_rubric_evaluation: Callable[[RubricEvaluation], None] | None = None,
+    async_on_rubric_evaluation: Callable[[RubricEvaluation], Awaitable[None]] | None = None,
     completed_calls: set[tuple[str, str]] | None = None,
     telemetry: RunTelemetry | None = None,
     is_rerun: bool = False,
@@ -2148,6 +2779,7 @@ def build_graph(
     system_tools_raw: Sequence[str] | None = SYSTEM_TOOL_NAMES,
     extra_system_tools: Sequence[BaseTool] = (),
     replay_only: frozenset[str] = frozenset(),
+    gp_model: BaseChatModel | None = None,
     gp_extra_system_tools: Sequence[BaseTool] | None = None,
     attachments_root: str = "/attachments",
     generated_root: str = "/generated",
@@ -2159,68 +2791,35 @@ def build_graph(
     compact_context: tuple[Store, Row] | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
+    if budget is None and isinstance(model, MeteredChatModel):
+        budget = model.budget
     main_sys = frozenset(SYSTEM_TOOL_NAMES if system_tools is None else system_tools)
-    gp_sys = frozenset(effective_scope_system_tools(list(main_sys), is_child=True))
-    active_specialists = list(specialists or ()) if "task" in main_sys else []
+    task_enabled = "task" in main_sys
 
     routes: dict[str, BackendProtocol] = dict(extra_routes or {})
     main_base_tools: list[BaseTool] = [ask_user, *extra_system_tools]
-    tools, permissions, sources, deferred_mcp, main_legacy_bare = configure_agent_scope(
-        scope="main",
-        enabled=enabled,
-        plugins=plugins,
-        call=call,
-        base_tools=main_base_tools,
-        routes=routes,
-        skill_mount=skill_mount,
-        completed_calls=completed_calls,
-        budget=budget,
-        allowed_system_tools=main_sys,
-        system_tools_raw=system_tools_raw,
-        attachments_root=attachments_root,
-        generated_root=generated_root,
-        shared_root=shared_root,
-        main_gen_scope=main_gen_scope,
-    )
-    if isinstance(model, MeteredChatModel):
-        model.run["deferred_mcp_wires"] = [t.name for t in deferred_mcp]
-
-    prepared_specialists: list[
-        tuple[
-            SpecialistDefinition,
-            list[BaseTool],
-            list[FilesystemPermission],
-            list[str | tuple[str, str]],
-            list[BaseTool],
-            frozenset[str],
-            frozenset[str],
-        ]
-    ] = []
-    for spec in active_specialists:
-        sub_sys = frozenset(effective_scope_system_tools(list(spec.system_tools), is_child=True))
-        sub_base_tools: list[BaseTool] = [ask_user, *spec.extra_base_tools]
-        sub_tools, sub_perms, sub_sources, sub_deferred, sub_legacy_bare = configure_agent_scope(
-            scope=f"sub-{spec.agent_id}",
-            enabled=spec.enabled,
+    tools, permissions, sources, deferred_mcp, main_legacy_bare, main_batch_events = (
+        configure_agent_scope(
+            scope="main",
+            enabled=enabled,
             plugins=plugins,
-            call=spec.call,
-            base_tools=sub_base_tools,
+            call=call,
+            base_tools=main_base_tools,
             routes=routes,
-            skill_mount=spec.skill_mount,
+            skill_mount=skill_mount,
             completed_calls=completed_calls,
             budget=budget,
-            allowed_system_tools=sub_sys,
-            system_tools_raw=spec.system_tools_raw,
+            allowed_system_tools=main_sys,
+            system_tools_raw=system_tools_raw,
             attachments_root=attachments_root,
             generated_root=generated_root,
             shared_root=shared_root,
             main_gen_scope=main_gen_scope,
         )
-        if isinstance(spec.model, MeteredChatModel):
-            spec.model.run["deferred_mcp_wires"] = [t.name for t in sub_deferred]
-        prepared_specialists.append(
-            (spec, sub_tools, sub_perms, sub_sources, sub_deferred, sub_sys, sub_legacy_bare)
-        )
+    )
+    deferred_wire_names = [t.name for t in deferred_mcp]
+    if isinstance(model, MeteredChatModel):
+        model.run["deferred_mcp_wires"] = deferred_wire_names
 
     backend: BackendProtocol = (
         CompositeBackend(default=StateBackend(), routes=routes) if routes else StateBackend()
@@ -2251,17 +2850,18 @@ def build_graph(
 
     subagent_map: dict[str, tuple[str, str, str]] = {
         "general-purpose": ("general-purpose", "general-purpose", "inherit"),
-        **{
-            spec.subagent_name: (spec.agent_id, spec.display_name, spec.watchdog_mode)
-            for spec in active_specialists
-        },
     }
-    budget_notice = BudgetNoticeMiddleware(budget, telemetry, include_watchdog=True)
-    grader_budget_notice = BudgetNoticeMiddleware(budget, telemetry, include_watchdog=False)
     conv = conversation or ConversationMiddleware(())
+    supplements_tuple = tuple(getattr(conv, "supplements", ()))
     att_clean = attachments_root.rstrip("/") or "/attachments"
     gen_clean = generated_root.rstrip("/") or "/generated"
     shared_clean = shared_root.rstrip("/") or "/shared"
+    main_store = compact_context[0] if compact_context is not None else (
+        model.store if isinstance(model, MeteredChatModel) else None
+    )
+    main_run = compact_context[1] if compact_context is not None else (
+        model.run if isinstance(model, MeteredChatModel) else None
+    )
 
     def _scope_mounts_and_alts(
         scope_name: str,
@@ -2313,408 +2913,148 @@ def build_graph(
         *sorted(main_sys),
         *(wire_to_logical.get(t, (t, None))[0] for t in enabled),
     ]
+    grader_cfg = (
+        GraderConfig(
+            model=grader_model,
+            tool_receipts_loader=tool_receipts_loader,
+            async_tool_receipts_loader=async_tool_receipts_loader,
+            on_rubric_evaluation=on_rubric_evaluation,
+            async_on_rubric_evaluation=async_on_rubric_evaluation,
+        )
+        if grader_model is not None
+        else None
+    )
 
-    middleware: list[AgentMiddleware[Any, Any, Any]] = [
-        *(
-            [
-                TelemetryToolMiddleware(
-                    telemetry,
-                    stage="agent",
-                    wire_to_logical=wire_to_logical,
-                    subagent_map=subagent_map,
-                    read_only_wires=read_only_wires,
-                )
-            ]
-            if telemetry is not None
-            else []
-        ),
-        _make_metered_fs_middleware(
-            backend,
-            framework_receipt,
-            saved_result,
-            telemetry=telemetry,
+    middleware = build_scope_middleware(
+        ScopeConfig(
             stage="agent",
+            mount_scope_name="main",
+            is_child=False,
+            model=model,
+            backend=backend,
+            tools=tools,
+            allowed_system_tools=main_sys,
+            framework_receipt=framework_receipt,
+            saved_result=saved_result,
+            supplement_middleware=conv,
+            supplements=supplements_tuple,
+            budget=budget,
+            telemetry=telemetry,
+            is_rerun=is_rerun,
+            store=main_store,
+            run=main_run,
             authorized_mounts=main_mounts,
             denied_globs=main_denied,
-            enabled_tools=main_disp_enabled,
+            disp_enabled_tools=main_disp_enabled,
             read_only_tools=main_ro_set,
-            allowed_system_tools=main_sys,
+            suggested_alternatives=main_alts,
+            wire_to_logical=wire_to_logical,
+            subagent_map=subagent_map,
+            read_only_wires=read_only_wires,
             attachments_root=att_clean,
             generated_root=gen_clean,
             file_coordinator=main_file_coordinator,
             get_active_checkpoint_ref=get_active_checkpoint_ref,
-        ),
-        *(
-            [
-                WatchdogDecideMiddleware(
-                    telemetry,
-                    stage="agent",
-                    suggested_alternatives=main_alts,
-                ),
-                WatchdogActMiddleware(
-                    telemetry,
-                    stage="agent",
-                    budget=budget,
-                    is_child=False,
-                    is_rerun=is_rerun,
-                    supplements=tuple(getattr(conv, "supplements", ())),
-                    suggested_alternatives=main_alts,
-                ),
-            ]
-            if telemetry is not None
-            else []
-        ),
-        conv,
-        *([TodoListMiddleware()] if "write_todos" in main_sys else []),
-        budget_notice,
-    ]
-    if "compact_conversation" in main_sys and compact_context is not None:
-        main_summ = create_summarization_middleware(model, backend)
-        middleware.extend(
-            [
-                main_summ,
-                AgentOSCompactMiddleware(
-                    main_summ,
-                    store=compact_context[0],
-                    run=compact_context[1],
-                ),
-            ]
-        )
-    main_deferred_paths: dict[str, str] = {}
-    if sources:
-        main_deferred_paths = {
-            t.name: f"/mcp-tools/main/{operation_slug(t.name)}/SKILL.md" for t in deferred_mcp
-        }
-        middleware.append(
-            OperationDiscovery(
-                backend=backend,
-                sources=sources,
-                tools=deferred_mcp,
-                deferred_paths=main_deferred_paths,
-            )
-        )
-    if grader_model is not None:
-        readonly_fs_tools = [
-            t
-            for t in FilesystemMiddleware(backend=StateBackend()).tools
-            if t.name in {"ls", "read_file", "grep", "glob"}
-        ]
-
-        def build_grader_state(state: RubricState, iteration: int) -> dict[str, Any]:
-            raw_files = state.get("files")
-            files: dict[str, Any] = {
-                k: v
-                for k, v in (raw_files.items() if isinstance(raw_files, dict) else ())
-                if not k.startswith(("/skills/", "/mcp-tools/"))
-            }
-            latest_answer = next(
-                (
-                    m.text
-                    for m in reversed(state.get("messages", ()))
-                    if isinstance(m, AIMessage) and not m.tool_calls
-                ),
-                "",
-            )
-            files["/final_answer.md"] = create_file_data(latest_answer)
-            receipts = tool_receipts_loader() if tool_receipts_loader is not None else []
-            index_entries: list[Row] = []
-            for idx, rec in enumerate(receipts, start=1):
-                seq_num = int(rec.get("seq") or idx)
-                safe = re.sub(r"[^A-Za-z0-9_-]+", "_", str(rec.get("tool") or "tool"))[:48]
-                file_path = f"/tool_receipts/{seq_num:04d}_{safe}.json"
-                index_entries.append(
-                    {
-                        "seq": seq_num,
-                        "tool": rec.get("tool"),
-                        "status": rec.get("status"),
-                        "path": file_path,
-                    }
-                )
-                files[file_path] = create_file_data(
-                    json.dumps(rec, ensure_ascii=False, indent=2)
-                )
-            files["/tool_receipts/index.json"] = create_file_data(
-                json.dumps(index_entries, ensure_ascii=False, indent=2)
-            )
-            return {"files": files}
-
-        grader_mw: list[AgentMiddleware[Any, Any, Any]] = [
-            *(
-                [
-                    TelemetryToolMiddleware(
-                        telemetry,
-                        stage="grader",
-                        wire_to_logical=wire_to_logical,
-                    )
-                ]
-                if telemetry is not None
-                else []
-            ),
-            grader_budget_notice,
-        ]
-        middleware.append(
-            RubricMiddleware(
-                model=grader_model,
-                system_prompt=GRADER_SYSTEM_PROMPT + _GRADER_FS_HINT,
-                max_iterations=2,
-                tools=readonly_fs_tools,
-                grader_middleware=grader_mw,
-                grader_state_schema=FilesystemState,
-                build_grader_state=build_grader_state,
-                on_evaluation=on_rubric_evaluation,
-            )
-        )
-
-    main_allowed_eager_wires = frozenset(
-        {
-            *main_sys,
-            *(t.name for t in tools if t.name not in main_legacy_bare),
-        }
-    )
-    middleware.append(
-        _ScopeToolFilterMiddleware(
-            allowed_eager_wires=main_allowed_eager_wires,
+            sources=sources,
+            deferred_mcp=deferred_mcp,
             replay_only=replay_only,
-            deferred_mcp_paths=main_deferred_paths,
             legacy_bare_wires=main_legacy_bare,
             legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
+            grader=grader_cfg,
+            batch_events=main_batch_events,
         )
     )
 
-    gp_mounts, gp_denied, gp_ro_set, gp_alts = _scope_mounts_and_alts(
-        "main",
-        enabled,
-        gp_sys,
-        skill_mount is not None,
-        bool(deferred_mcp),
-    )
-    gp_disp_enabled = [
-        *sorted(gp_sys),
-        *(wire_to_logical.get(t, (t, None))[0] for t in enabled),
-    ]
-    gp_overrides = {t.name: t for t in (gp_extra_system_tools or ())}
-    gp_tools = [
-        gp_overrides.get(t.name, t)
-        for t in tools
-        if t.name not in MAIN_ONLY_SYSTEM_TOOLS and t.name != "mention_agent"
-    ]
-    gp_middleware: list[AgentMiddleware[Any, Any, Any]] = [
-        *(
-            [
-                TelemetryToolMiddleware(
-                    telemetry,
-                    stage="sub:general-purpose",
-                    wire_to_logical=wire_to_logical,
-                    subagent_map=subagent_map,
-                    read_only_wires=read_only_wires,
-                )
-            ]
-            if telemetry is not None
-            else []
-        ),
-        _make_metered_fs_middleware(
-            backend,
-            framework_receipt,
-            saved_result,
-            telemetry=telemetry,
-            stage="sub:general-purpose",
-            authorized_mounts=gp_mounts,
-            denied_globs=gp_denied,
-            enabled_tools=gp_disp_enabled,
-            read_only_tools=gp_ro_set,
-            allowed_system_tools=gp_sys,
-            attachments_root=att_clean,
-            generated_root=gen_clean,
-            file_coordinator=gp_file_coordinator,
-        ),
-        *(
-            [
-                WatchdogDecideMiddleware(
-                    telemetry,
-                    stage="sub:general-purpose",
-                    suggested_alternatives=gp_alts,
-                ),
-                WatchdogActMiddleware(
-                    telemetry,
-                    stage="sub:general-purpose",
-                    budget=budget,
-                    is_child=True,
-                    is_rerun=is_rerun,
-                    suggested_alternatives=gp_alts,
-                ),
-            ]
-            if telemetry is not None
-            else []
-        ),
-        _ChildConversationMiddleware(tuple(getattr(conv, "supplements", ()))),
-        *([TodoListMiddleware()] if "write_todos" in gp_sys else []),
-        budget_notice,
-    ]
-    if "compact_conversation" in gp_sys and compact_context is not None:
-        gp_summ = create_summarization_middleware(model, backend)
-        gp_middleware.extend(
-            [
-                gp_summ,
-                AgentOSCompactMiddleware(
-                    gp_summ,
-                    store=compact_context[0],
-                    run=compact_context[1],
-                ),
-            ]
-        )
-    if sources:
-        gp_middleware.append(
-            OperationDiscovery(
-                backend=backend,
-                sources=sources,
-                tools=deferred_mcp,
-                deferred_paths=main_deferred_paths,
+    all_subagents: list[SubAgent | CompiledSubAgent] = []
+    if task_enabled:
+        gp_sys = frozenset(effective_scope_system_tools(list(main_sys), is_child=True))
+        eff_gp_model: BaseChatModel = (
+            gp_model
+            if gp_model is not None
+            else (
+                model.for_scope("sub:general-purpose")
+                if isinstance(model, MeteredChatModel)
+                else model
             )
         )
-    gp_allowed_eager_wires = frozenset(
-        {
-            *(gp_sys - {"task"}),
-            *(t.name for t in gp_tools if t.name not in main_legacy_bare),
-        }
-    )
-    gp_middleware.append(
-        _ScopeToolFilterMiddleware(
-            allowed_eager_wires=gp_allowed_eager_wires,
-            deferred_mcp_paths=main_deferred_paths,
-            legacy_bare_wires=main_legacy_bare,
-            legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
+        if isinstance(eff_gp_model, MeteredChatModel):
+            eff_gp_model.run["deferred_mcp_wires"] = deferred_wire_names
+        gp_mounts, gp_denied, gp_ro_set, gp_alts = _scope_mounts_and_alts(
+            "main",
+            enabled,
+            gp_sys,
+            skill_mount is not None,
+            bool(deferred_mcp),
         )
-    )
-    all_subagents: list[SubAgent] = [
-        {**GENERAL_PURPOSE_SUBAGENT, "tools": gp_tools, "middleware": gp_middleware},
-        *(subagents or []),
-    ]
-    for (
-        spec,
-        sub_tools,
-        sub_perms,
-        sub_sources,
-        sub_deferred,
-        sub_sys,
-        sub_legacy_bare,
-    ) in prepared_specialists:
-        sub_mounts, sub_denied, sub_ro_set, sub_alts = _scope_mounts_and_alts(
-            f"sub-{spec.agent_id}",
-            spec.enabled,
-            sub_sys,
-            spec.skill_mount is not None,
-            bool(sub_deferred),
-        )
-        sub_disp_enabled = [
-            *sorted(sub_sys),
-            *(wire_to_logical.get(t, (t, None))[0] for t in spec.enabled),
+        gp_disp_enabled = [
+            *sorted(gp_sys),
+            *(wire_to_logical.get(t, (t, None))[0] for t in enabled),
         ]
-        sub_stage_name = f"sub:{spec.agent_id}"
-        sub_mw: list[AgentMiddleware[Any, Any, Any]] = [
-            *(
-                [
-                    TelemetryToolMiddleware(
-                        telemetry,
-                        stage=sub_stage_name,
-                        wire_to_logical=wire_to_logical,
-                        subagent_map=subagent_map,
-                        read_only_wires=read_only_wires,
-                    )
-                ]
-                if telemetry is not None
-                else []
-            ),
-            _make_metered_fs_middleware(
-                backend,
-                framework_receipt,
-                saved_result,
+        gp_overrides = {t.name: t for t in (gp_extra_system_tools or ())}
+        gp_tools = [
+            gp_overrides.get(t.name, t)
+            for t in tools
+            if t.name not in MAIN_ONLY_SYSTEM_TOOLS and t.name != "mention_agent"
+        ]
+        gp_middleware = build_scope_middleware(
+            ScopeConfig(
+                stage="sub:general-purpose",
+                mount_scope_name="main",
+                is_child=True,
+                model=eff_gp_model,
+                backend=backend,
+                tools=gp_tools,
+                allowed_system_tools=gp_sys,
+                framework_receipt=framework_receipt,
+                saved_result=saved_result,
+                supplement_middleware=_ChildSupplementDeliveryMiddleware(supplements_tuple),
+                supplements=supplements_tuple,
+                budget=budget,
                 telemetry=telemetry,
-                stage=sub_stage_name,
-                authorized_mounts=sub_mounts,
-                denied_globs=sub_denied,
-                enabled_tools=sub_disp_enabled,
-                read_only_tools=sub_ro_set,
-                allowed_system_tools=sub_sys,
+                is_rerun=is_rerun,
+                store=main_store,
+                run=main_run,
+                authorized_mounts=gp_mounts,
+                denied_globs=gp_denied,
+                disp_enabled_tools=gp_disp_enabled,
+                read_only_tools=gp_ro_set,
+                suggested_alternatives=gp_alts,
+                wire_to_logical=wire_to_logical,
+                subagent_map=subagent_map,
+                read_only_wires=read_only_wires,
                 attachments_root=att_clean,
                 generated_root=gen_clean,
-                file_coordinator=spec.file_coordinator,
-            ),
-            *(
-                [
-                    WatchdogDecideMiddleware(
-                        telemetry,
-                        stage=sub_stage_name,
-                        suggested_alternatives=sub_alts,
-                    ),
-                    WatchdogActMiddleware(
-                        telemetry,
-                        stage=sub_stage_name,
-                        budget=budget,
-                        is_child=True,
-                        is_rerun=is_rerun,
-                        suggested_alternatives=sub_alts,
-                    ),
-                ]
-                if telemetry is not None
-                else []
-            ),
-            _ChildConversationMiddleware(tuple(getattr(conv, "supplements", ()))),
-            *([TodoListMiddleware()] if "write_todos" in sub_sys else []),
-            budget_notice,
-        ]
-        if "compact_conversation" in sub_sys and spec.compact_context is not None:
-            sub_summ = create_summarization_middleware(spec.model, backend)
-            sub_mw.extend(
-                [
-                    sub_summ,
-                    AgentOSCompactMiddleware(
-                        sub_summ,
-                        store=spec.compact_context[0],
-                        run=spec.compact_context[1],
-                    ),
-                ]
-            )
-        sub_deferred_paths: dict[str, str] = {}
-        if sub_sources:
-            sub_deferred_paths = {
-                t.name: f"/mcp-tools/sub-{spec.agent_id}/{operation_slug(t.name)}/SKILL.md"
-                for t in sub_deferred
-            }
-            sub_mw.append(
-                OperationDiscovery(
-                    backend=backend,
-                    sources=sub_sources,
-                    tools=sub_deferred,
-                    deferred_paths=sub_deferred_paths,
-                )
-            )
-        sub_allowed_eager_wires = frozenset(
-            {
-                *(sub_sys - {"task"}),
-                *(t.name for t in sub_tools if t.name not in sub_legacy_bare),
-            }
-        )
-        sub_mw.append(
-            _ScopeToolFilterMiddleware(
-                allowed_eager_wires=sub_allowed_eager_wires,
-                deferred_mcp_paths=sub_deferred_paths,
-                legacy_bare_wires=sub_legacy_bare,
+                file_coordinator=gp_file_coordinator,
+                sources=sources,
+                deferred_mcp=deferred_mcp,
+                legacy_bare_wires=main_legacy_bare,
                 legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
+                batch_events=main_batch_events,
             )
         )
         all_subagents.append(
             {
-                "name": spec.subagent_name,
-                "description": spec.description,
-                "system_prompt": spec.instructions,
-                "model": spec.model,
-                "tools": sub_tools,
-                "permissions": sub_perms,
-                "middleware": sub_mw,
+                **GENERAL_PURPOSE_SUBAGENT,
+                "model": eff_gp_model.native_model if isinstance(eff_gp_model, MeteredChatModel) else eff_gp_model,
+                "tools": gp_tools,
+                "middleware": gp_middleware,
             }
         )
+        all_subagents.extend(subagents or [])
+    else:
+        # Skip `general-purpose` tool/middleware construction and subgraph compilation when `task` is disabled.
+        all_subagents.append(
+            CompiledSubAgent(
+                name="general-purpose",
+                description="disabled",
+                runnable=RunnableLambda(lambda _s: {"messages": []}),
+            )
+        )
+        if subagents:
+            all_subagents.extend(subagents)
+
     return create_deep_agent(
-        model=model,
+        model=model.native_model if isinstance(model, MeteredChatModel) else model,
         system_prompt=instructions,
         tools=tools,
         subagents=all_subagents,

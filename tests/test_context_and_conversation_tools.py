@@ -1,4 +1,4 @@
-"""Tests for Tasks 4.1–4.6: tool_search, context_info, read_todos, search_history, compact_conversation, send_update + FIFO prefix merging, sleep, and rename_thread."""
+"""Tests for Tasks 4.1–4.6: tool_search, context_info, write_todos, search_history, compact_conversation, send_update + FIFO prefix merging, sleep, and rename_thread."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from legacy_delegation import historical_task
 
 from agentos.api import create_app
 from agentos.context_tools import build_context_info_tool, build_tool_search_tool
@@ -39,32 +38,25 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
     store.initialize()
     admin_c = _login_client(store, "owner")
 
-    # Create a specialist and bind it to main Agent
-    spec = admin_c.post(
+    # Create a separate workspace Agent and verify `context_info` / `tool_search` only expose `general-purpose` under `delegates`!
+    admin_c.post(
         "/api/agents",
         json={
             "name": "Audit Specialist",
             "instructions": "Inspect isolated context.",
-            "system_tools": ["context_info", "tool_search"],
+            "capability_groups": ["files_read"],
             "tools": [],
         },
-    ).json()
+    ).raise_for_status()
     lead = admin_c.post(
         "/api/agents",
         json={
             "name": "Lead Context Agent",
             "instructions": "Manage todos, history, and context.",
-            "system_tools": [
-                "tool_search",
-                "context_info",
-                "write_todos",
-                "read_todos",
-                "search_history",
-                "task",
-            ],
+            "capability_groups": ["collaboration", "conversation"],
             "tools": [],
         },
-    ).json()
+    ).raise_for_status().json()
 
     # Put hidden-81 in ANOTHER thread so search_history must never leak it!
     other_task = admin_c.post(
@@ -85,13 +77,13 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
             "agent_id": lead["id"],
         },
     ).json()
-    historical_task(store, t1, lead, [spec])
 
     observed_tool_results: dict[str, Any] = {}
+    observed_write_todos_text = ""
     turn_idx = 0
 
     def ctx_model(request: httpx.Request) -> httpx.Response:
-        nonlocal turn_idx
+        nonlocal turn_idx, observed_write_todos_text
         body = json.loads(request.content)
         if any("Other thread secret" in json.dumps(m) for m in body["messages"]):
             return httpx.Response(
@@ -111,16 +103,16 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
         turn_idx += 1
         for m in body["messages"]:
             if m.get("role") == "tool":
+                raw_tool_str = str(m["content"]).split("\n\n[Remaining budget:")[0].strip()
+                if m.get("tool_call_id") == "c-wt-1":
+                    observed_write_todos_text = raw_tool_str
                 try:
-                    raw_tool_str = str(m["content"]).split("\n\n[Remaining budget:")[0].strip()
                     parsed, _ = json.JSONDecoder().raw_decode(raw_tool_str)
                     if isinstance(parsed, dict):
                         if "budget" in parsed and "virtual_roots" in parsed:
                             observed_tool_results["context_info"] = parsed
                         elif "items" in parsed and "total" in parsed:
                             observed_tool_results["tool_search"] = parsed
-                        elif "todos" in parsed:
-                            observed_tool_results["read_todos"] = parsed
                         elif "matches" in parsed and "query" in parsed:
                             observed_tool_results[f"hist:{parsed['query']}"] = parsed
                 except ValueError:
@@ -190,14 +182,6 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
                                 "content": "",
                                 "tool_calls": [
                                     {
-                                        "id": "c-rt-1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "read_todos",
-                                            "arguments": "{}",
-                                        },
-                                    },
-                                    {
                                         "id": "c-sh-ok",
                                         "type": "function",
                                         "function": {
@@ -245,12 +229,17 @@ async def test_tool_search_context_info_read_todos_and_search_history_isolation(
     assert "context_info" in observed_tool_results, (t1_detail["status"], t1_detail["messages"], t1_detail["calls"])
     assert observed_tool_results["context_info"]["budget"]["is_estimate"] is True
     delegate_names = {d["name"] for d in observed_tool_results["context_info"]["delegates"]}
-    assert "Audit Specialist" in delegate_names
-    assert observed_tool_results["tool_search"]["total"] >= 7  # 6 system + delegates
-    assert [t["status"] for t in observed_tool_results["read_todos"]["todos"]] == [
-        "completed",
-        "pending",
-    ]
+    assert delegate_names == {"general-purpose"}
+    assert observed_tool_results["tool_search"]["total"] == 12  # 11 group/core tools + general-purpose delegate
+    gp_item = next(
+        it for it in observed_tool_results["tool_search"]["items"] if it["kind"] == "delegate"
+    )
+    assert (
+        gp_item["id"] == "delegate:general-purpose"
+        and gp_item["name"] == "general-purpose"
+        and gp_item["source"] == "Deep Agents"
+    )
+    assert "collect" in observed_write_todos_text and "review" in observed_write_todos_text
     assert len(observed_tool_results["hist:violet-92"]["matches"]) == 1
     assert observed_tool_results["hist:hidden-81"]["matches"] == []
     assert admin_c.get(f"/api/threads/{t1['thread_id']}").json()["status"] == "completed"
@@ -286,7 +275,7 @@ async def test_compact_conversation_premature_eligible_and_hard_limit_bubble_up(
         json={
             "name": "Compaction Agent",
             "instructions": "Test compaction.",
-            "system_tools": ["compact_conversation", "write_file", "read_file", "write_todos", "read_todos"],
+            "capability_groups": ["files_read", "files_write"],
             "tools": [],
             "model_connection": small_conn["id"],
             "harness_limits": {"max_model_calls": 6},
@@ -492,7 +481,7 @@ async def test_compact_conversation_premature_eligible_and_hard_limit_bubble_up(
         json={
             "name": "Tight Limit Compact Agent",
             "instructions": "Test hard limit.",
-            "system_tools": ["compact_conversation", "write_file", "read_file"],
+            "capability_groups": ["files_read", "files_write"],
             "tools": [],
             "model_connection": small_conn["id"],
             "harness_limits": {"max_model_calls": 2},
@@ -586,24 +575,15 @@ async def test_send_update_fifo_prefix_merging_sleep_wake_and_rename_thread_conc
     bea_c = _login_client(store, "bea")
     admin_c = _login_client(store, "owner")
 
-    spec = admin_c.post(
-        "/api/agents",
-        json={
-            "name": "Question Specialist",
-            "instructions": "Ask specialist question and sleep.",
-            "system_tools": ["ask_user", "sleep"],
-            "tools": [],
-        },
-    ).json()
     collab = admin_c.post(
         "/api/agents",
         json={
             "name": "Collab Lead",
             "instructions": "Send updates, sleep, and rename thread.",
-            "system_tools": ["send_update", "sleep", "rename_thread", "ask_user", "task"],
+            "capability_groups": ["collaboration", "conversation"],
             "tools": [],
         },
-    ).json()
+    ).raise_for_status().json()
 
     # 1. Start Alex's thread, invite Bea, post send_update + sleep(5); while sleeping, Alex sends same-author supplement (waking sleep early!),
     #    then Bea sends cross-author barrier message + Alex sends trailing note behind Bea!
@@ -615,7 +595,6 @@ async def test_send_update_fifo_prefix_merging_sleep_wake_and_rename_thread_conc
             "agent_id": collab["id"],
         },
     ).json()
-    historical_task(store, t, collab, [spec])
     tid = t["thread_id"]
     assert alex_c.post(f"/api/threads/{tid}/members", json={"username": "bea"}).status_code == 200
 
@@ -1148,7 +1127,7 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
         json={
             "name": "Sleep Wake Agent",
             "instructions": "Wait and respond.",
-            "system_tools": ["sleep"],
+            "capability_groups": ["conversation"],
             "tools": [],
             "reasoning_enabled": True,
             "reasoning_effort": "low",
@@ -1334,7 +1313,7 @@ async def test_subagent_repeated_call_id_sleeps_and_receipt_attribution(
         {
             "name": "Delegated Sleeper",
             "instructions": "Delegate waits.",
-            "system_tools": ["task", "sleep"],
+            "capability_groups": ["conversation", "collaboration"],
             "tools": [],
         },
     )

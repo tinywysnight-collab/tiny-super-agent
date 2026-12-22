@@ -2689,16 +2689,6 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
 .watchdog-trace-link:hover {
   text-decoration: underline;
 }
-.wd-mixed-banner {
-  margin: 8px 0 12px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid #eccb8b;
-  background: #fff9ee;
-  color: #7c4a00;
-  font-size: 13px;
-  font-weight: 600;
-}
 .wd-decision-list {
   margin: 10px 0;
   padding: 8px 10px;
@@ -2706,8 +2696,7 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
   border-radius: 8px;
   background: var(--color-canvas);
 }
-.wd-decision-list h4,
-.wd-replay-panel h4 {
+.wd-decision-list h4 {
   margin: 0 0 6px;
   font-size: 13px;
 }
@@ -2727,21 +2716,6 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
   outline: 2px solid var(--color-focus);
   background: var(--color-surface-alt);
   scroll-margin: 18px;
-}
-.wd-replay-panel {
-  margin: 10px 0;
-  padding: 10px 12px;
-  border: 1px solid var(--control-blue-stroke);
-  border-radius: 8px;
-  background: var(--color-surface-alt);
-  font-size: 12px;
-}
-.wd-replay-panel ul {
-  margin: 6px 0 0;
-  padding-inline-start: 18px;
-}
-.wd-replay-panel li + li {
-  margin-top: 4px;
 }
 
 /* Grouped system/MCP/plugin tool rows, attachments, exports, progress notes & rename cards */
@@ -2786,6 +2760,12 @@ button[data-disconnect], .connection-actions button[data-mcp-action=disconnect],
 .tool-option-desc {
   min-width: 0;
   flex: 1 1 180px;
+}
+.tool-option-ops {
+  width: 100%;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
 }
 .tool-dep-notice {
   width: 100%;

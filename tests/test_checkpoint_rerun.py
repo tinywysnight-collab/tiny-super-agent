@@ -6,7 +6,6 @@ import time
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from legacy_delegation import historical_task
 from test_deep_worker import instruction, reply
 from test_workspace import login
 
@@ -116,30 +115,16 @@ async def test_rerun_resumes_failed_parallel_subagent_without_rerunning_complete
     store.initialize()
     owner = {"id": "owner", "ws": "workspace"}
 
-    sub_a = store.save_agent(
-        owner,
-        {"name": "Sub Alpha", "instructions": "Run alpha.", "model": "", "tools": ["weather"]},
-    )
-    sub_b = store.save_agent(
-        owner,
-        {
-            "name": "Sub Beta",
-            "instructions": "Run beta.",
-            "model": "",
-            "tools": ["github_readme"],
-        },
-    )
     parent = store.save_agent(
         owner,
         {
             "name": "Coordinator",
             "instructions": "Coordinate alpha and beta.",
             "model": "",
-            "tools": [],
+            "tools": ["weather", "github_readme"],
         },
     )
     task = store.enqueue(owner, "Run alpha and beta", "sub-rr", agent=parent["id"])
-    historical_task(store, task, parent, [sub_a, sub_b])
 
     tool_counts = {"weather": 0, "github_readme": 0}
 
@@ -151,37 +136,38 @@ async def test_rerun_resumes_failed_parallel_subagent_without_rerunning_complete
 
     def transport(req: httpx.Request) -> httpx.Response:
         payload = json.loads(req.content)
-        sys_text = payload["messages"][0]["content"]
-        last = payload["messages"][-1]
-        if "Coordinate alpha and beta." in sys_text:
-            if last["role"] == "user":
-                return reply(
-                    {
-                        "tool_calls": [
-                            *instruction(
-                                "task",
-                                {"description": "Alpha work", "subagent_type": "sub-alpha"},
-                                "t-a",
-                            )["tool_calls"],
-                            *instruction(
-                                "task",
-                                {"description": "Beta work", "subagent_type": "sub-beta"},
-                                "t-b",
-                            )["tool_calls"],
-                        ]
-                    }
-                )
-            return reply({"content": "Both alpha and beta succeeded after rerun."})
-        if "Run alpha." in sys_text:
+        msgs = payload["messages"]
+        user_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "user"]
+        prompt0 = user_texts[0] if user_texts else ""
+        last = msgs[-1]
+        if prompt0.startswith("Alpha work"):
             if last["role"] == "user":
                 return reply(instruction("weather", {"city": "Shanghai"}, "ca-1"))
             return reply({"content": "Alpha result ready."})
-        assert "Run beta." in sys_text
+        if prompt0.startswith("Beta work"):
+            if last["role"] == "user":
+                return reply(instruction("github_readme", {"repo": "octo/app"}, "cb-1"))
+            if fail_beta:
+                return httpx.Response(503, headers={"Retry-After": "0"})
+            return reply({"content": "Beta result ready."})
         if last["role"] == "user":
-            return reply(instruction("github_readme", {"repo": "octo/app"}, "cb-1"))
-        if fail_beta:
-            return httpx.Response(503, headers={"Retry-After": "0"})
-        return reply({"content": "Beta result ready."})
+            return reply(
+                {
+                    "tool_calls": [
+                        *instruction(
+                            "task",
+                            {"description": "Alpha work", "subagent_type": "general-purpose"},
+                            "t-a",
+                        )["tool_calls"],
+                        *instruction(
+                            "task",
+                            {"description": "Beta work", "subagent_type": "general-purpose"},
+                            "t-b",
+                        )["tool_calls"],
+                    ]
+                }
+            )
+        return reply({"content": "Both alpha and beta succeeded after rerun."})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         assert await Worker(store, ChatModel(http), business_tool).once()
@@ -424,3 +410,135 @@ def test_peer_panel_only_accepts_known_faults_and_blocks_target_claims():
     assert not block_claim("before_continuation", first)
     assert not block_claim("before_continuation", {**resumed, "mode": "rerun"})
     assert not block_claim("released", resumed)
+
+
+async def test_zombie_worker_late_completion_keeps_rerun_blocked_and_rerun_chain_uses_single_query(
+    pg_dsn, monkeypatch
+):
+    from agentos.deep_model import BusinessToolError
+    from agentos.pending_writes import (
+        check_existing_write_across_rerun_chain,
+        complete_write,
+        release_write,
+        reserve_write,
+        write_keys,
+    )
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+
+    # 1. Worker 1 reserves pending write and stalls past lease expiry; Worker 2 reclaims and settles uncertain;
+    #    Zombie Worker 1 late complete_write / release_write fails and rerun stays blocked (409).
+    task = store.enqueue(owner, "Create cutover ticket", "nd04-1", agent="general")
+    w1_run = store.claim()
+    assert w1_run is not None
+    ck, ik = write_keys(w1_run, "weather", "c-cutover", "m-1", {"city": "Shanghai"})
+    reserve_write(store, w1_run, ck, "weather", ik, "h-cutover")
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET lease_until = 0 WHERE id = %s", (w1_run["id"],))
+
+    async def unused_tool(name, args):
+        pytest.fail("Worker 2 must not re-dispatch orphaned external write")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: pytest.fail("Worker 2 must not call model"))
+    ) as http:
+        assert await Worker(store, ChatModel(http), unused_tool).once()
+
+    # Late zombie Worker 1 receives HTTP 200 or 400 and attempts complete_write / release_write
+    with pytest.raises(BusinessToolError, match="superseded"):
+        complete_write(store, w1_run, ck, {"city": "Shanghai", "temp_c": 20})
+    with pytest.raises(BusinessToolError, match="superseded"):
+        release_write(store, w1_run, ck)
+
+    with TestClient(create_app(store), headers={"X-Workspace-Request": "1"}) as api:
+        login(api)
+        detail = api.get(f"/api/threads/{task['thread_id']}").json()
+        assert detail["status"] == "failed"
+        assert detail["messages"][-1]["text"] == "tool_outcome_unknown"
+        assert detail["can_rerun"] is False
+        assert detail["rerun_blocked_reason"] == "rerun_write_outcome_unknown"
+
+        rerun_res = api.post(f"/api/tasks/{task['id']}/rerun", json={"request_id": "nd04-rerun"})
+        assert rerun_res.status_code == 409
+        assert rerun_res.json() == {"error": "rerun_write_outcome_unknown"}
+
+        follow_res = api.post(
+            f"/api/threads/{task['thread_id']}/messages",
+            json={"text": "Check ticket status manually", "request_id": "nd04-followup"},
+        )
+        assert follow_res.status_code == 200
+        follow_run = store.claim()
+        assert follow_run is not None and follow_run["task"] == task["id"]
+        store.finish(follow_run, "completed", "Checked status manually.")
+
+    # 2. check_existing_write_across_rerun_chain resolves ancestor completed write in ONE single transaction.
+    t_chain = store.enqueue(owner, "Chain write", "nd04-chain", agent="general")
+    r_orig = store.claim()
+    assert r_orig is not None
+    orig_ck, orig_ik = write_keys(r_orig, "weather", "c-anc", "m-anc", {"city": "Tokyo"})
+    reserve_write(store, r_orig, orig_ck, "weather", orig_ik, "h-tokyo")
+    complete_write(store, r_orig, orig_ck, {"city": "Tokyo", "temp_c": 15})
+    store.finish(
+        r_orig,
+        "failed",
+        "model_http_503",
+        failed_checkpoint_ref={"lease": r_orig["lease"], "checkpoint_id": "cp-1"},
+    )
+    store.rerun(owner, t_chain["id"], "nd04-chain-rerun")
+    r_rerun = store.claim()
+    assert r_rerun is not None and r_rerun.get("resumed_from_run") == r_orig["id"]
+
+    conn_opens = 0
+    real_conn = store.connection
+
+    def counting_connection(write: bool = False):
+        nonlocal conn_opens
+        conn_opens += 1
+        return real_conn(write)
+
+    monkeypatch.setattr(store, "connection", counting_connection)
+    found, cached = check_existing_write_across_rerun_chain(
+        store, r_rerun, "weather", "c-anc", "m-anc", {"city": "Tokyo"}
+    )
+    assert found is True
+    assert cached == {"city": "Tokyo", "temp_c": 15}
+    assert conn_opens == 1
+
+
+
+@pytest.mark.parametrize("probe", ["check", "chain", "reserve"])
+def test_pending_write_promoted_to_uncertain_survives_outcome_unknown(pg_dsn, probe):
+    from agentos.deep_model import BusinessToolError
+    from agentos.pending_writes import (
+        check_existing_write,
+        check_existing_write_across_rerun_chain,
+        reserve_write,
+        write_keys,
+    )
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    store.enqueue(owner, "Create ticket", f"i22-{probe}", agent="general")
+    run = store.claim()
+    assert run is not None
+    args = {"city": "Shanghai"}
+    ck, ik = write_keys(run, "weather", "c-i22", "m-i22", args)
+    assert reserve_write(store, run, ck, "weather", ik, "h-i22") == (True, None)
+
+    with pytest.raises(BusinessToolError, match="tool_outcome_unknown"):
+        if probe == "check":
+            check_existing_write(store, run, ck)
+        elif probe == "chain":
+            check_existing_write_across_rerun_chain(store, run, "weather", "c-i22", "m-i22", args)
+        else:
+            reserve_write(store, run, ck, "weather", ik, "h-i22")
+
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT state FROM pending_tool_writes WHERE task = %s AND call_key = %s",
+            (run["task"], ck),
+        ).fetchone()
+    assert row is not None and row["state"] == "uncertain"

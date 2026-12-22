@@ -30,12 +30,11 @@ from .general_tools import (
 from .redaction import StreamRedactor, redact_text, redact_value, slice_utf8_frames
 from .watchdog import (
     SLOW_CALL_THRESHOLD_SECONDS,
-    FakeMonotonicClock,
     InvocationWatchdog,
+    MonotonicClock,
     OperationFact,
     RunWatchdogCollector,
     parse_worker_watchdog_mode,
-    resolve_effective_mode,
 )
 
 if TYPE_CHECKING:
@@ -387,6 +386,10 @@ def extract_virtual_fs_attributes(
             stripped == ""
             or stripped in ("[]", "{}")
             or lowered.startswith(("no matches found", "no files found"))
+            or (
+                lowered.startswith("virtual path '")
+                and "is not mounted in this thread's virtual filesystem" in lowered
+            )
         )
         attrs["agentos.vfs.empty_result"] = empty
         attrs["agentos.vfs.result_lines"] = 0 if not stripped else (stripped.count("\n") + 1)
@@ -608,7 +611,7 @@ class RunTelemetry:
     lease: str
     watchdog: RunWatchdogCollector | None = None
     slow_call_seconds: float = SLOW_CALL_THRESHOLD_SECONDS
-    slow_call_clock: FakeMonotonicClock | None = None
+    slow_call_clock: MonotonicClock | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _seq: int = 0
     _turn_spans: dict[str, str] = field(default_factory=dict)
@@ -632,14 +635,10 @@ class RunTelemetry:
         rsid = str(run.get("root_span_id") or root_run_span_id(run_id, lease))
         attempt = max(1, int(run.get("attempts") or 1))
         worker_mode = parse_worker_watchdog_mode()
-        main_mode = resolve_effective_mode(
-            worker_mode,
-            str(run.get("watchdog_mode") or "inherit"),
-        )
         collector = RunWatchdogCollector(
             run_id=run_id,
             worker_mode=worker_mode,
-            main_effective_mode=main_mode,
+            main_effective_mode=worker_mode,
         )
         return cls(
             store=store,

@@ -46,7 +46,7 @@ from agentos.db import (
     with_search_path,
 )
 from agentos.main import main as cli_main
-from agentos.runtime import ChatModel, ModelReply, Worker
+from agentos.runtime import ChatModel, Worker
 from agentos.sqlite_import import (
     ImportConflictError,
     ImportPreFlightError,
@@ -1422,19 +1422,12 @@ async def test_sqlite_import_checkpoints_queued_reruns_and_post_cutover_executio
 
     # (B) Pre-graph router 503 failure -> queued Rerun (`failed_checkpoint_ref = NULL`)
     task_router = src_store.enqueue(owner, "Route me automatically", "cut-route-1")
-
-    class FailingRouterModel:
-        async def route(self, model: str, text: str, agents: list[dict[str, Any]]) -> ModelReply:
-            resp = httpx.Response(503, request=httpx.Request("POST", "http://127.0.0.1/v1"))
-            resp.raise_for_status()
-            raise AssertionError  # unreachable
-
-        async def decide(
-            self, model: str, instructions: str, history: list[dict[str, Any]], tools: list[str]
-        ) -> ModelReply:
-            return ModelReply({"action": "finish", "text": "ok"}, model, 1, 1)
-
-    assert await Worker(src_store, FailingRouterModel(), weather_tool).once()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(503, headers={"Retry-After": "0"})
+        )
+    ) as http:
+        assert await Worker(src_store, ChatModel(http), weather_tool).once()
     assert src_store.thread(owner, task_router["thread_id"])["status"] == "failed"
 
     # (C) Turn 1 completes (creating checkpoint A on `thread_checkpoints`), Turn 2 runs tool + fails at rubric (checkpoint B), user queues Rerun!
@@ -1579,7 +1572,7 @@ def test_code_review_edge_cases_jsonb_null_concurrent_versioning_and_branch_clea
         store, claimed, "ck-null", "mutating_tool", "idem-null", "hash-null"
     )
     assert (is_new, existing_val) == (True, None)
-    complete_write(store, str(claimed["task"]), "ck-null", None)
+    complete_write(store, claimed, "ck-null", None)
 
     hit, cached_val = check_existing_write(store, claimed, "ck-null")
     assert (hit, cached_val) == (True, None)
@@ -2136,11 +2129,18 @@ def test_sqlite_import_retains_only_pinned_task_and_repeated_channel_has_no_pin(
         store.initialize()
     old = store.claim()
     assert old["task"] == pinned["id"]
-    (delegate,) = store.delegate_candidates(old)
-    assert delegate["version"] == 1 and delegate["instructions"] == "v1"
+    with store.connection() as db:
+        hist_pin = db.execute(
+            "SELECT version FROM task_delegate_versions WHERE task=%s AND delegate=%s",
+            (pinned["id"], notes["id"]),
+        ).fetchone()
+        assert hist_pin is not None and hist_pin["version"] == 1
+        assert not db.execute(
+            "SELECT 1 FROM task_delegate_versions WHERE task != %s",
+            (pinned["id"],),
+        ).fetchone()
     store.finish(old, "completed", "Ready")
     fresh = store.claim()
-    assert not store.delegate_candidates(fresh)
     store.finish(fresh, "completed", "Ready")
 
     mapping = tmp_path / "channel-map.yaml"
@@ -2171,6 +2171,5 @@ def test_sqlite_import_retains_only_pinned_task_and_repeated_channel_has_no_pin(
                 "SELECT 1 FROM task_delegate_versions WHERE task=%s", (task_id,)
             ).fetchone()
         channel = store.claim()
-        assert not store.delegate_candidates(channel)
         assert not store.thread(owner, channel["thread_id"])["mcp_servers"]
         store.finish(channel, "completed", "Reviewed")

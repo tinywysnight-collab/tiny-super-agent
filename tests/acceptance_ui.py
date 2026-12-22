@@ -936,36 +936,49 @@ def test_navigation_retires_previous_composer_before_router_loads(page, store):
 
 def test_builtin_search_localized_selection(page, store):
     login(page, "edit/general")
-    sys_boxes = page.locator('#tool-choices input[name="system_tools"]')
-    expect(sys_boxes).to_have_count(17)
-    for hidden in ["tool_search","context_info","write_todos","read_todos","compact_conversation","sleep"]:
-        expect(page.locator(f'[data-system-tool-row="{hidden}"]')).to_have_count(0)
-    field = page.locator('#tool-choices input[name="system_tools"][value="web_search"]')
-    fetch_field = page.locator('#tool-choices input[name="system_tools"][value="web_fetch"]')
-    expect(field).to_have_count(1)
-    expect(field).to_be_checked()
-    expect(fetch_field).to_be_checked()
-    expect(page.get_by_role("checkbox", name="Web search", exact=True)).to_be_visible()
-    expect(field.locator("..")).to_have_attribute("title", re.compile("public search query"))
-    expect(page.locator("#sys-tool-help-web_search")).to_contain_text("public search query")
-    fetch_field.uncheck()
+    cap_boxes = page.locator('#tool-choices input[name="capability_groups"]')
+    expect(cap_boxes).to_have_count(5)
+    expect(page.locator('#tool-choices input[name="system_tools"]')).to_have_count(0)
+    expect(page.locator('[name="watchdog_mode"]')).to_have_count(0)
+    for gid in ("files_read", "files_write", "web", "collaboration", "conversation"):
+        expect(page.locator(f'[data-capability-group-row="{gid}"]')).to_have_count(1)
+    web_field = page.locator('#tool-choices input[name="capability_groups"][value="web"]')
+    files_read_field = page.locator('#tool-choices input[name="capability_groups"][value="files_read"]')
+    expect(web_field).to_be_checked()
+    expect(files_read_field).to_be_checked()
+    expect(files_read_field).to_be_disabled()
+    expect(page.get_by_role("checkbox", name="Public web access", exact=True)).to_be_visible()
+    expect(page.locator("#cap-group-help-web")).to_contain_text("public web search")
+    expect(page.locator("#cap-group-help-web")).to_contain_text("web_search, web_fetch")
+    expect(page.locator("#cap-group-help-collaboration")).to_contain_text("general-purpose")
+    expect(page.locator("#cap-group-help-collaboration")).to_contain_text("multi-Agent")
+    web_field.uncheck()
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
-    expect(page.get_by_role("checkbox", name="网络搜索", exact=True)).to_be_checked()
-    expect(fetch_field).not_to_be_checked()
-    expect(field.locator("..")).to_have_attribute("title", re.compile("公开搜索查询"))
+    expect(page.get_by_role("checkbox", name="文件读取与检索", exact=True)).to_be_checked()
+    expect(files_read_field).to_be_disabled()
+    expect(web_field).not_to_be_checked()
+    expect(page.locator("#cap-group-help-collaboration")).to_contain_text("general-purpose")
+    expect(page.locator("#cap-group-help-collaboration")).to_contain_text("多 Agent")
     page.locator("#save-agent").click()
     expect(page.locator("h1")).to_have_text("General Agent")
     saved_agent = store.agents({"id": "owner", "ws": "workspace"})[0]
-    assert "web_search" in saved_agent["system_tools"]
+    assert saved_agent["capability_groups"] == [
+        "files_read",
+        "files_write",
+        "collaboration",
+        "conversation",
+    ]
+    assert "web_search" not in saved_agent["system_tools"]
     assert "web_fetch" not in saved_agent["system_tools"]
-    assert len(saved_agent["system_tools"]) == 22
-    expect(page.locator(".readonly-tool-list").first.locator("li")).to_have_count(17)
-    expect(page.locator('[data-system-tool-detail="web_fetch"]')).to_contain_text("已停用")
-    expect(page.locator('[data-system-tool-detail="web_search"]')).to_contain_text("已启用")
+    assert "write_todos" in saved_agent["system_tools"]
+    assert len(saved_agent["system_tools"]) == 20
+    expect(page.locator(".readonly-tool-list").first.locator("li")).to_have_count(5)
+    expect(page.locator('[data-capability-group-detail="web"]')).to_contain_text("已停用")
+    expect(page.locator('[data-capability-group-detail="files_read"]')).to_contain_text("已启用")
     assert saved_agent["tools"] == []
     page.reload()
-    expect(page.locator("body")).to_contain_text("网络搜索")
+    expect(page.locator("body")).to_contain_text("公开网络访问")
 
 
 def test_agent_rename_across_windows_preserves_selection_and_history(browser, base, store):
@@ -1089,7 +1102,7 @@ def test_agent_editor_omits_specialists_in_both_languages(page, store):
 @pytest.mark.usefixtures("demo_tools")
 def test_parent_routes_each_child_answer_across_windows(browser, base, store):
     owner = {"id": "owner", "ws": "workspace"}
-    repo = store.save_agent(owner, {
+    store.save_agent(owner, {
         "name": "Repository", "instructions": "Read a repository", "tools": ["github_readme"],
         "model": "",
     })
@@ -1102,11 +1115,7 @@ def test_parent_routes_each_child_answer_across_windows(browser, base, store):
             "model": "",
         },
     )
-    from legacy_delegation import historical_task
-
     task = store.enqueue(owner, "@Project Prepare the demo", "demo", agent=parent["id"])
-    general = next(a for a in store.agents(owner) if a["id"] == "general")
-    historical_task(store, task, parent, [general, repo])
     thread = task["thread_id"]
     store.add_member("teammate", "test-only")
     store.invite(owner, thread, "teammate")
@@ -3123,8 +3132,8 @@ def test_observability_watchdog_drift_filters_badges_and_replay_ui(page, store):
         ).summary(),
     )
 
-    # Task 2: Observed-only task with 3 repeat_error spans in `observe` mode (for Replay Watchdog!)
-    t_obs = store.enqueue(owner, "Observed Loop Candidate", uuid4().hex, agent="general")
+    # Task 2: Observed-only task with 3 repeat_error spans in `observe` mode
+    store.enqueue(owner, "Observed Loop Candidate", uuid4().hex, agent="general")
     r_obs = store.claim()
     for idx in (1, 2, 3):
         cs = f"c20000000000000{idx}"
@@ -3172,8 +3181,8 @@ def test_observability_watchdog_drift_filters_badges_and_replay_ui(page, store):
 
     login(page, "observability")
 
-    # 1. Mixed-mode Worker drift alert + Worker mode badges + 24h Watchdog cards
-    expect(page.locator("[data-watchdog-mixed-alert]")).to_be_visible()
+    # 1. Worker mode badges + 24h Watchdog cards (mixed-mode drift banner retired)
+    expect(page.locator("[data-watchdog-mixed-alert]")).to_have_count(0)
     expect(
         page.locator('[data-obs-worker-row="worker-enf"] [data-worker-watchdog-mode="enforce"]')
     ).to_be_visible()
@@ -3209,16 +3218,9 @@ def test_observability_watchdog_drift_filters_badges_and_replay_ui(page, store):
     expect(linked_dec).to_be_visible()
     expect(linked_dec).to_have_class(re.compile(r"is-linked"))
     expect(page.locator("[data-linked-run] .step-report")).to_contain_text("收敛总结")
-
-    # 4. Read-only Replay Watchdog on `t_obs` in `#turn-trace-inspector`
-    page.goto(f"/#thread/{t_obs['thread_id']}?trace={r_obs['trace_id']}")
-    replay_btn = page.locator(f'[data-watchdog-replay="{r_obs["id"]}"]')
-    expect(replay_btn).to_be_visible()
-    replay_btn.click()
-    replay_panel = page.locator(f'[data-watchdog-replay-panel="{r_obs["id"]}"]')
-    expect(replay_panel).to_be_visible()
-    expect(replay_panel).to_contain_text("看门狗规则模拟回放")
-    expect(replay_panel).to_contain_text("重复工具报错")
+    # Simulated Replay Watchdog button/panel is retired
+    expect(page.locator("[data-watchdog-replay]")).to_have_count(0)
+    expect(page.locator("[data-watchdog-replay-panel]")).to_have_count(0)
 
     # Mobile responsive check (390px) -> zero horizontal page overflow
     page.goto("/#observability")
@@ -3277,24 +3279,34 @@ def test_general_tools_grouped_editor_uploads_media_progress_and_rename_ui(
     mform.locator("button.primary-action").click()
     expect(page.locator("details.model-card > summary").filter(has_text="Multimodal Studio")).to_be_visible()
 
-    # 2. Create Agent screen: 17 checked system tools, external/resource unchecked, inert markup, missing-desc fallback, 360px layout
+    # 2. Create Agent screen: 5 checked capability groups, files_write -> files_read lock, external/resource unchecked, inert markup, missing-desc fallback, 360px & 390px layout
     page.goto("/#new")
-    expect(page.locator('#tool-choices input[name="system_tools"]:checked')).to_have_count(17)
+    expect(page.locator('#tool-choices input[name="capability_groups"]:checked')).to_have_count(5)
     expect(page.locator('#tool-choices input[name="tools"]:checked')).to_have_count(0)
     expect(page.locator("#tool-choices")).to_contain_text("<b>unsafe markup</b>")
     assert page.locator("#tool-choices b", has_text="unsafe markup").count() == 0
     expect(page.locator("#tool-choices")).to_contain_text("No description provided by this tool source.")
     expect(page.locator("#tool-choices")).to_contain_text("Docs & Markup · Resources")
 
-    # Uncheck read_file -> live dependency warning highlights export_file
-    page.locator('#tool-choices input[name="system_tools"][value="read_file"]').uncheck()
-    expect(page.locator('[data-system-tool-row="export_file"] .tool-dep-notice')).to_have_class(
-        re.compile(r"is-warn")
-    )
-    page.locator('#tool-choices input[name="system_tools"][value="read_file"]').check()
+    # While files_write is checked, files_read is checked & disabled with lock explanation;
+    # unchecking files_write enables files_read, and re-checking files_write checks & locks files_read again!
+    fr_box = page.locator('#tool-choices input[name="capability_groups"][value="files_read"]')
+    fw_box = page.locator('#tool-choices input[name="capability_groups"][value="files_write"]')
+    expect(fr_box).to_be_disabled()
+    expect(page.locator("[data-files-read-lock]")).to_be_visible()
+    fw_box.uncheck()
+    expect(fr_box).to_be_enabled()
+    expect(page.locator("[data-files-read-lock]")).to_be_hidden()
+    fr_box.uncheck()
+    fw_box.check()
+    expect(fr_box).to_be_checked()
+    expect(fr_box).to_be_disabled()
+    expect(page.locator("[data-files-read-lock]")).to_be_visible()
 
-    # 360px mobile check on grouped tool editor -> no horizontal page overflow
+    # 360px and 390x844 mobile checks on grouped capability editor -> no horizontal page overflow
     page.set_viewport_size({"width": 360, "height": 800})
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
+    page.set_viewport_size({"width": 390, "height": 844})
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
     page.set_viewport_size({"width": 1280, "height": 860})
 
@@ -3871,14 +3883,231 @@ def test_media_composer_preflight_and_retry(page, store):
     expect(page.locator("select[name=pdf_mode]").first).to_have_value("pdf_text")
 
 
+def test_partial_legacy_group_edit_requires_confirmation(page, store):
+    with store.connection(True) as db:
+        db.execute("UPDATE versions SET system_tools = NULL WHERE agent = 'general'")
+    login(page, "edit/general")
+    write = page.locator('#tool-choices input[value="files_write"]')
+    expect(write).to_have_js_property("indeterminate", True)
+    page.locator('#tool-choices input[value="web"]').check()
+    prompts = []
+
+    def cancel_change(dialog):
+        prompts.append(dialog.message)
+        dialog.dismiss()
+
+    page.once("dialog", cancel_change)
+    page.locator("#save-agent").click()
+    assert prompts and "partial" in prompts[0].lower()
+    assert store.agents({"id": "owner", "ws": "workspace"})[0]["version"] == 1
+
+
+def test_partial_only_legacy_grants_clear_to_empty_with_confirm_and_locale_switch(page, store):
+    owner = {"id": "owner", "ws": "workspace"}
+    with store.connection(True) as db:
+        db.execute(
+            """UPDATE versions
+               SET system_tools = '["web_fetch", "current_time"]'::jsonb
+               WHERE agent = 'general'"""
+        )
+
+    # 1. Untouched partial-only grants must remain preserved when editing only instructions.
+    login(page, "edit/general")
+    web_box = page.locator('#tool-choices input[name="capability_groups"][value="web"]')
+    conv_box = page.locator('#tool-choices input[name="capability_groups"][value="conversation"]')
+    expect(web_box).to_have_js_property("indeterminate", True)
+    expect(conv_box).to_have_js_property("indeterminate", True)
+    expect(web_box).not_to_be_checked()
+    expect(conv_box).not_to_be_checked()
+    page.locator("#definition [name=instructions]").fill("Keep legacy partial snapshot.")
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agents/general") and r.request.method == "PUT"
+    ) as keep_resp:
+        page.locator("#save-agent").click()
+    assert keep_resp.value.ok
+    assert "capability_groups" not in keep_resp.value.request.post_data_json
+    kept = store.agents(owner)[0]
+    assert kept["version"] == 2
+    assert kept["capability_groups"] == []
+    assert kept["capability_groups_partial"] == ["web", "conversation"]
+    assert kept["system_tools"] == ["web_fetch", "current_time"]
+
+    # 2. Explicitly checking and clearing both partial groups must clear indeterminate state,
+    # show the zero-system-tools warning, survive locale redraw, require confirmation, and PUT [].
+    page.goto("/#edit/general")
+    expect(web_box).to_have_js_property("indeterminate", True)
+    expect(conv_box).to_have_js_property("indeterminate", True)
+    web_box.check()
+    conv_box.check()
+    web_box.uncheck()
+    conv_box.uncheck()
+    expect(web_box).not_to_be_checked()
+    expect(conv_box).not_to_be_checked()
+    expect(web_box).to_have_js_property("indeterminate", False)
+    expect(conv_box).to_have_js_property("indeterminate", False)
+    warning = page.locator("[data-clear-system]")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("core planning and discovery operations")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(web_box).not_to_be_checked()
+    expect(conv_box).not_to_be_checked()
+    expect(web_box).to_have_js_property("indeterminate", False)
+    expect(conv_box).to_have_js_property("indeterminate", False)
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("核心规划与发现操作")
+
+    dismissed_msgs = []
+    page.once("dialog", lambda d: (dismissed_msgs.append(d.message), d.dismiss()))
+    page.locator("#save-agent").click()
+    assert dismissed_msgs
+    assert store.agents(owner)[0]["version"] == 2
+    assert store.agents(owner)[0]["system_tools"] == ["web_fetch", "current_time"]
+
+    accepted_msgs = []
+    page.once("dialog", lambda d: (accepted_msgs.append(d.message), d.accept()))
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agents/general") and r.request.method == "PUT"
+    ) as clear_resp:
+        page.locator("#save-agent").click()
+    assert accepted_msgs
+    assert clear_resp.value.ok
+    assert clear_resp.value.request.post_data_json["capability_groups"] == []
+    expect(page.locator('[data-capability-group-detail="web"]')).to_contain_text("已停用")
+    cleared = store.agents(owner)[0]
+    assert cleared["version"] == 3
+    assert cleared["capability_groups"] == []
+    assert cleared["capability_groups_partial"] == []
+    assert cleared["system_tools"] == []
+
+
+def test_core_only_legacy_grants_clear_to_empty_preserve_existing_thread_and_distinguish_empty(
+    page, store
+):
+    owner = {"id": "owner", "ws": "workspace"}
+    core_only = ["write_todos", "tool_search", "context_info", "compact_conversation"]
+    with store.connection(True) as db:
+        db.execute(
+            """UPDATE versions
+               SET system_tools = '["write_todos", "tool_search", "context_info", "compact_conversation"]'::jsonb
+               WHERE agent = 'general'"""
+        )
+
+    # Start an existing thread pinned to version 1 before any edits.
+    existing_task = store.enqueue(owner, "Pinned to core-only v1", "core-legacy-t1", agent="general")
+
+    # 1. Untouched core-only grants: 0 checked, 0 indeterminate, warning hidden; editing only instructions preserves all 4 core tools.
+    login(page, "edit/general")
+    choices = page.locator('#tool-choices input[name="capability_groups"]')
+    expect(choices).to_have_count(5)
+    for gid in ("files_read", "files_write", "web", "collaboration", "conversation"):
+        box = page.locator(f'#tool-choices input[name="capability_groups"][value="{gid}"]')
+        expect(box).not_to_be_checked()
+        expect(box).to_have_js_property("indeterminate", False)
+    warning = page.locator("[data-clear-system]")
+    expect(warning).to_be_hidden()
+
+    page.locator("#definition [name=instructions]").fill("Keep core-only legacy snapshot.")
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agents/general") and r.request.method == "PUT"
+    ) as keep_resp:
+        page.locator("#save-agent").click()
+    assert keep_resp.value.ok
+    assert "capability_groups" not in keep_resp.value.request.post_data_json
+    v2 = store.agents(owner)[0]
+    assert v2["version"] == 2
+    assert v2["capability_groups"] == []
+    assert v2["capability_groups_partial"] == []
+    assert v2["system_tools"] == core_only
+
+    # 2. Check all 5 capability groups, then uncheck write -> read -> web -> conversation -> collaboration:
+    # warning must appear, survive locale switch, require confirmation, and PUT capability_groups: [].
+    page.goto("/#edit/general")
+    for gid in ("files_read", "files_write", "web", "collaboration", "conversation"):
+        box = page.locator(f'#tool-choices input[name="capability_groups"][value="{gid}"]')
+        if not box.is_disabled():
+            box.check()
+    for gid in ("files_write", "files_read", "web", "conversation", "collaboration"):
+        page.locator(f'#tool-choices input[name="capability_groups"][value="{gid}"]').uncheck()
+
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("core planning and discovery operations")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    for gid in ("files_read", "files_write", "web", "collaboration", "conversation"):
+        box = page.locator(f'#tool-choices input[name="capability_groups"][value="{gid}"]')
+        expect(box).not_to_be_checked()
+        expect(box).to_have_js_property("indeterminate", False)
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("核心规划与发现操作")
+
+    page.locator("#definition [name=instructions]").fill("Explicitly clear core-only legacy grants.")
+    dismissed = []
+    page.once("dialog", lambda d: (dismissed.append(d.message), d.dismiss()))
+    page.locator("#save-agent").click()
+    assert dismissed
+    assert store.agents(owner)[0]["version"] == 2
+    assert store.agents(owner)[0]["system_tools"] == core_only
+
+    accepted = []
+    page.once("dialog", lambda d: (accepted.append(d.message), d.accept()))
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agents/general") and r.request.method == "PUT"
+    ) as clear_resp:
+        page.locator("#save-agent").click()
+    assert accepted
+    assert clear_resp.value.ok
+    assert clear_resp.value.request.post_data_json["capability_groups"] == []
+    v3 = store.agents(owner)[0]
+    assert v3["version"] == 3
+    assert v3["capability_groups"] == []
+    assert v3["capability_groups_partial"] == []
+    assert v3["system_tools"] == []
+
+    # Existing thread pinned to v1 retains its original 4 core tools unchanged.
+    pinned_detail = store.thread(owner, existing_task["thread_id"])
+    assert pinned_detail["version"] == 1
+    with store.connection() as db:
+        v1_row = db.execute(
+            "SELECT system_tools FROM versions WHERE agent = 'general' AND version = 1"
+        ).fetchone()
+    assert v1_row["system_tools"] == core_only
+
+    # 3. Reopen v3 (genuinely empty: system_tools == []) and verify toggling back to 0 checked
+    # treats it as an already-empty version (no warning, no confirm dialog, omits capability_groups).
+    page.goto("/#edit/general")
+    expect(warning).to_be_hidden()
+    web_box = page.locator('#tool-choices input[name="capability_groups"][value="web"]')
+    web_box.check()
+    web_box.uncheck()
+    expect(warning).to_be_hidden()
+    unexpected_dialogs = []
+    page.once("dialog", lambda d: (unexpected_dialogs.append(d.message), d.dismiss()))
+    page.locator("#definition [name=instructions]").fill("Already empty version instructions edit.")
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agents/general") and r.request.method == "PUT"
+    ) as empty_resp:
+        page.locator("#save-agent").click()
+    assert empty_resp.value.ok
+    assert not unexpected_dialogs
+    assert "capability_groups" not in empty_resp.value.request.post_data_json
+    v4 = store.agents(owner)[0]
+    assert v4["version"] == 4
+    assert v4["system_tools"] == []
+
+
 def test_clear_visible_system_tools(page, store):
     login(page, "edit/general")
-    choices = page.locator('#tool-choices input[name="system_tools"]')
-    expect(choices).to_have_count(17)
-    for choice in choices.all():
-        choice.uncheck()
+    choices = page.locator('#tool-choices input[name="capability_groups"]')
+    expect(choices).to_have_count(5)
+    # Uncheck files_write first so files_read unlocks, then clear all remaining capability groups
+    page.locator('#tool-choices input[name="capability_groups"][value="files_write"]').uncheck()
+    for gid in ("files_read", "web", "collaboration", "conversation"):
+        page.locator(f'#tool-choices input[name="capability_groups"][value="{gid}"]').uncheck()
     warning = page.locator("[data-clear-system]")
-    expect(warning).to_contain_text("internal operations")
+    expect(warning).to_contain_text("core planning and discovery operations")
     expect(warning).to_be_visible()
     choices.first.check()
     expect(warning).to_be_hidden()
@@ -3886,10 +4115,15 @@ def test_clear_visible_system_tools(page, store):
     page.locator("#account-toggle").click()
     page.locator("#locale").select_option("zh-CN")
     expect(warning).to_be_visible()
-    expect(warning).to_contain_text("内部操作")
+    expect(warning).to_contain_text("核心规划与发现操作")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
+    page.set_viewport_size({"width": 1280, "height": 800})
     page.locator("#save-agent").click()
-    expect(page.locator('[data-system-tool-detail="ls"]')).to_contain_text("已停用")
-    assert store.agents({"id": "owner", "ws": "workspace"})[0]["system_tools"] == []
+    expect(page.locator('[data-capability-group-detail="files_read"]')).to_contain_text("已停用")
+    saved_zero = store.agents({"id": "owner", "ws": "workspace"})[0]
+    assert saved_zero["capability_groups"] == []
+    assert saved_zero["system_tools"] == []
     page.goto("/#edit/general")
     expect(choices.first).not_to_be_checked()
     expect(warning).to_be_hidden()
@@ -3898,8 +4132,10 @@ def test_clear_visible_system_tools(page, store):
         lambda r: r.url.endswith("/api/agents/general") and r.method == "PUT"
     ) as captured:
         page.locator("#save-agent").click()
-    assert not {"system_tools", "visible_system_tools"}.intersection(captured.value.post_data_json)
-    expect(page.locator('[data-system-tool-detail="ls"]')).to_contain_text("已停用")
+    assert not {"system_tools", "visible_system_tools", "capability_groups", "watchdog_mode"}.intersection(
+        captured.value.post_data_json
+    )
+    expect(page.locator('[data-capability-group-detail="files_read"]')).to_contain_text("已停用")
     assert store.agents({"id": "owner", "ws": "workspace"})[0]["system_tools"] == []
 
 
