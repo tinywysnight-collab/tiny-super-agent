@@ -4,14 +4,13 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-| Change | Manual casebook | What to observe |
-| --- | --- | --- |
-| slim-model-fenced-saver-and-store-modules | [Slim model facade, lease-fenced checkpoint saver, and modular Store](slim-model-fenced-saver-and-store-modules.md) | SL-01 through SL-05 cover direct `AgentOSChatOpenAI` + `ScopeModel` middleware execution and JSON-to-SSE gateway normalization, atomic `FencedAsyncPostgresSaver` lease fencing without `O(N)` branch cloning, `checkpoint_write_journal` rollback vs `POST /api/tasks/{task}/rerun` and legacy `branch_thread_id` resumption, `agentos import-sqlite` retirement with `origin = 'import'` compatibility, and 7-module `Store` decomposition |
+No active changes.
 
 ## Archived changes
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| slim-model-fenced-saver-and-store-modules | [Slim model facade, lease-fenced checkpoint saver, and modular Store](slim-model-fenced-saver-and-store-modules.md) | SL-01 through SL-05 cover direct `AgentOSChatOpenAI` + `ScopeModel` middleware execution and JSON-to-SSE gateway normalization, atomic `FencedAsyncPostgresSaver` lease fencing without `O(N)` branch cloning, `checkpoint_write_journal` rollback vs `POST /api/tasks/{task}/rerun` and legacy `branch_thread_id` resumption, `agentos import-sqlite` retirement with `origin = 'import'` compatibility, and 7-module `Store` decomposition |
 | refactor-native-deepagent-runtime | [Native DeepAgents runtime, security hardening, and capability groups](refactor-native-deepagent-runtime.md) | ND-01 through ND-10 cover wheel upload limits and isolated plugin subprocesses, dial-pinned MCP/OAuth SSRF and RFC 8414 validation, login rate limiting, lease-fenced write reservations, native `ChatOpenAI` streaming and per-scope middlewares, unified tool lifecycle and MCP web search, `peer_waits`-aware `stage_plan`, five system capability groups, single-mode active Watchdog, and bilingual localization |
 | enable-persistent-test-ingress | [Persistent test ingress](enable-persistent-test-ingress.md) | PI-01 through PI-03 cover slot reuse, unexpected occupants, automatic route discovery and cleanup with stable development access |
 | replace-specialist-delegation-with-mention-wait | [Peer waits and specialist retirement](replace-specialist-delegation-with-mention-wait.md) | PW-01 through PW-16 cover handoffs, ordered waits, member actions, recovery, access, history and pinned specialist compatibility |

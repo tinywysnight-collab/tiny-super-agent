@@ -98,7 +98,7 @@ Operators SHALL have a documented upgrade, compatibility check, recovery and rem
 #### Scenario: Reinstall after uninstall
 
 - **WHEN** an operator removes the application release and reinstalls using the same schema and Secrets
-- **THEN** application resources are removed, operator-owned dependencies survive, and the original workspace reopens with its history and no duplicate account. Retained installation requires a compatible ready generation. A successful offline SQLite import records that generation atomically with the imported data. Failed imports cannot make a new target ready.
+- **THEN** application resources are removed, operator-owned dependencies survive, and the original workspace reopens with its history and no duplicate account. Retained installation requires a compatible ready generation marker (whether originally recorded by `bootstrap` or a historical `import`).
 
 ### Requirement: Assess sandbox runtime support independently
 
