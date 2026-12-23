@@ -13,3 +13,10 @@ dist/
 .idea/
 .DS_Store
 DISCUSSIONS.md
+/consolidate-current-specs.md
+/add-sandbox-workspaces.md
+/*.code.md
+/*.code.*.md
+/*.spec.md
+/*.spec.*.md
+/*.implementation-review.md

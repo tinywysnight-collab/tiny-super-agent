@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Persist all AgentOS workspace configuration, task queues, durable recovery state, execution receipts, partitioned event logs, and resumable graph checkpoints in PostgreSQL with row-level concurrency fencing, deadlock prevention, isolated `test`/`dev`/`uat` database lifecycles, and lossless one-time migration from legacy SQLite workspaces.
+Persist all AgentOS workspace configuration, task queues, durable recovery state, execution receipts, partitioned event logs, and resumable graph checkpoints in PostgreSQL with row-level concurrency fencing, deadlock prevention, isolated `test`/`dev`/`uat` database lifecycles, and non-destructive compatibility with previously imported workspace schemas.
 
 ## Requirements
 

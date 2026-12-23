@@ -2,9 +2,9 @@
 
 ## Scope and specifications
 
-Use [PRD.md](PRD.md) for product scope, [ARCHITECTURE.md](ARCHITECTURE.md) for component boundaries, and [GUIDELINE.md](GUIDELINE.md) for collaboration and review.
+Use [README.md](README.md) and `openspec/specs/` for product scope, [docs/DATABASE.md](docs/DATABASE.md) and [docs/KUBERNETES.md](docs/KUBERNETES.md) for storage and deployment boundaries, and [GUIDELINE.md](GUIDELINE.md) for collaboration and review.
 
-Keep a dated [project discussion log](DISCUSSIONS.md) for voice and text conversations. Record the user's question or request, the answer or decision, what actually happened, and any open work. Append later corrections and outcomes so a returning reader can follow the sequence. Link the relevant change, test or commit when available. Keep credentials and private conversation payloads out of the repository.
+Keep a dated project discussion log (`DISCUSSIONS.md`) for voice and text conversations. Record the user's question or request, the answer or decision, what actually happened, and any open work. Append later corrections and outcomes so a returning reader can follow the sequence. Link the relevant change, test or commit when available. Keep credentials and private conversation payloads out of the repository.
 
 Use `explore → new → ff → apply → verify → archive` for OpenSpec changes in this project. Run `openspec list` to find an existing change and resume at its current step.
 

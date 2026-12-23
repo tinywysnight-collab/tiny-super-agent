@@ -61,7 +61,7 @@ A protected call awaiting personal authorization SHALL release its Worker and pr
 
 - **WHEN** Worker A releases a pending request, A stops, the initiator completes authorization and Worker B starts
 - **THEN** B continues the same operation, posts the result in the original thread and records one successful tool call. Reopening the callback does not enqueue another execution.
-- **AND** a delegated call retains the original requester's identity and the child task's bound Agent tool grants.
+- **AND** a delegated or peer-consulted call retains the original requester's identity and the executing scope's pinned Agent version tool grants.
 
 #### Scenario: Decline a pending connection
 
@@ -80,8 +80,8 @@ Thread messages SHALL prominently identify the member, responding Agent, or exte
 
 #### Scenario: Read a delegated reply in the parent thread
 
-- **WHEN** a member reads a synthesized reply produced after in-process specialist subagent delegation (or views any historical delegated thread record)
-- **THEN** the parent thread displays the responding Agent's sender row with avatar, timestamp and three-line disclosure behavior, while tool calls and usage record the specialist subagent's executed operations on the run.
+- **WHEN** a member reads a synthesized reply produced after built-in `general-purpose` subagent delegation (or views any historical delegated thread record)
+- **THEN** the parent thread displays the responding Agent's sender row with avatar, timestamp and three-line disclosure behavior, while tool calls and usage record the subagent's executed operations on the run.
 
 #### Scenario: Follow an active review in the conversation
 

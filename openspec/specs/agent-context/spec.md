@@ -15,7 +15,7 @@ An Agent with at least one enabled capability group (automatically granting `too
 - **WHEN** an Agent with `files_read`, eight MCP operations, a wheel and a skill searches for a matching operation and procedure
 - **THEN** it receives the correct `/mcp-tools/main/...` and `/skills/main/...` paths and source names. The MCP operation becomes callable only after the metadata read and a later model turn (remaining unlocked across subsequent turns even if the model reuses sequential tool call IDs). Reading a skill does not change grants.
 
-#### Scenario: Separate a specialist catalog from its parent
+#### Scenario: Separate the built-in helper catalog from its parent
 
 - **WHEN** a main Agent with `collaboration` runs inside a multi-Agent thread alongside another enrolled workspace peer and delegates to its built-in `general-purpose` helper, and each invokes `tool_search`
 - **THEN** the main Agent discovers `task` (`general-purpose`) and `mention_agent`, the `general-purpose` child discovers only inherited non-main tools without `task` or `mention_agent`, neither scope discovers workspace specialists under `task`, and no scope receives another thread peer's private tools, secrets or mounts.

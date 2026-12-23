@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Give authorized Agents read-only access to public web sources, current weather and local time. Preserve source evidence with each lookup and keep network settings under Worker control.
+Give authorized Agents read-only access to public web sources and current weather, while referring local clock lookups to `current_time`. Preserve source evidence with each lookup and keep network settings under Worker control.
 
 ## Requirements
 

@@ -182,7 +182,7 @@ The platform MUST persist timestamped, observed execution events scoped to the t
 
 #### Scenario: Record Watchdog pause and child early-return end reasons in the execution log
 
-- **WHEN** an enforced run returns a blocked specialist early (`child_returned`) or ends in `waiting` at a safe Watchdog pause
+- **WHEN** an enforced run returns a blocked `general-purpose` helper early (`child_returned`) or ends in `waiting` at a safe Watchdog pause
 - **THEN** the thread's `Execution log` displays localized summary entries identifying the Watchdog child return or Watchdog pause reason alongside `Turn trace` without exposing raw tool payloads or private reasoning.
 
 ### Requirement: Share published messages across windows
@@ -297,7 +297,7 @@ The platform MUST associate the engine session with the task thread. When the Ag
 
 ### Requirement: Reconcile engine execution with platform receipts
 
-The platform MUST record model requests, actual receipts and tool evidence against their task and run, including calls made during delegation. A duplicate notification for the same call counts once. Missing usage retains the existing not-reported or partially-reported indicators.
+The platform MUST record model requests, actual receipts and tool evidence against their task and run, including calls made during delegation. A duplicate notification for the same call counts once. Available counts appear directly without a partial-report label, missing values display an em dash, and reported zeros remain numeric.
 
 #### Scenario: Duplicate events and superseded execution
 
@@ -320,7 +320,7 @@ The platform SHALL allow at most three claimed executions of one run. Its Worker
 - **THEN** after the third lease expires the queue records a single terminal failure, offers subsequent work, and each subsequent user request receives its own attempt budget
 - **AND** a late result from any previous lease cannot replace the terminal failure
 
-#### Scenario: SQLite contention during queue or lease operations
+#### Scenario: PostgreSQL contention during queue or lease operations
 
 - **WHEN** PostgreSQL reports a transient lock timeout, deadlock, serialization failure, or temporary connection interruption during claim, lease renewal, or terminal publication
 - **THEN** the Worker rolls back the failed transaction, survives, and resumes polling after contention clears, with actual committed run state and valid lease ownership determining whether work is reclaimable
@@ -385,7 +385,7 @@ Task cards and the task list SHALL display an immutable local publication time. 
 
 ### Requirement: Resolve the effective model for each conversation turn
 
-Each new member message or answer that starts execution SHALL use the current explicit connection of the assigned Agent, or the workspace default if inherited. The system SHALL persist the selection when it accepts that input for the assigned Agent. A routing model call SHALL use the workspace default and the assigned Agent SHALL use its own effective connection once selected. A delegated Agent's initial turn SHALL resolve its own model at dispatch.
+Each new member turn (or ordinary `waiting` reply without an open peer wait) SHALL bind the assigned Agent's explicit connection or the workspace default when inherited. Resuming a caller parked on `mention_agent(wait=true)` or a pre-snapshotted stage item SHALL preserve its recorded model binding. Router uses the workspace default, `general-purpose` shares its caller's bound connection, and a newly dispatched `mention_agent` peer resolves its own connection at dispatch.
 
 #### Scenario: Continue a reviewed PR with another model
 
@@ -394,13 +394,13 @@ Each new member message or answer that starts execution SHALL use the current ex
 
 #### Scenario: Change the model while a turn is active
 
-- **WHEN** the author changes a model after a message has been accepted but before its queued, running or recovered execution completes
-- **THEN** all provider requests for that Agent turn use the recorded connection and model. The next accepted user follow-up resolves the new selection.
+- **WHEN** an administrator changes an Agent's model from connection v1 to v2 after a turn is accepted—including while queued, running, recovered, pre-snapshotted for a later stage, or parked on `mention_agent(wait=true)` alongside an `ask_user` question answered either before or after the peers finish
+- **THEN** all provider requests and the single resumed continuation for that active or parked turn use the recorded v1 connection and model, and only the next independent user turn after completion resolves v2.
 
 #### Scenario: Change the inherited default
 
 - **WHEN** the administrator changes the default and users send new messages to an inheriting Agent and an explicitly configured Agent
-- **THEN** only the inheriting Agent follows the new default. A Router model call uses the new default and a delegated specialist uses its own effective connection.
+- **THEN** only the inheriting Agent follows the new default. A Router model call uses the new default, the built-in `general-purpose` helper shares its caller's bound connection, and a peer Agent dispatched via `mention_agent` uses its own effective connection.
 
 ### Requirement: Preserve model attribution across a switch
 
@@ -454,7 +454,7 @@ A task submission MAY include one standalone `/verify <criteria>` line outside f
 
 #### Scenario: Inspect offloaded evidence, early small tool receipts, and long outputs
 
-- **WHEN** a task with `/verify` invokes a business tool (directly or in a specialist subagent) returning a 200-character receipt on turn 1, runs more than 30 subsequent messages without triggering large-result eviction or summarization, and produces a final report longer than 4,000 characters
+- **WHEN** a task with `/verify` invokes a business tool (directly or in a `general-purpose` subagent) returning a 200-character receipt on turn 1, runs more than 30 subsequent messages without triggering large-result eviction or summarization, and produces a final report longer than 4,000 characters
 - **THEN** the rubric grader reads `/tool_receipts/`, `/large_tool_results/`, `/conversation_history/`, and `/final_answer.md` via its read-only virtual file tools (`ls`, `read_file`, `grep`, `glob`) to verify all evidence without write access to thread files.
 
 #### Scenario: Deliver the latest response on ordinary grader failure or exhausted iterations
@@ -483,7 +483,7 @@ The Worker SHALL atomically pre-reserve model calls and estimated input tokens b
 
 #### Scenario: Ephemeral tail budget and context-window notice leaves stable prefix unmodified
 
-- **WHEN** an Agent, specialist subagent, or rubric grader executes turns within a run and remaining calls, cumulative input tokens, single-request context window space, or seconds change across turns
+- **WHEN** an Agent, `general-purpose` subagent, or rubric grader executes turns within a run and remaining calls, cumulative input tokens, single-request context window space, or seconds change across turns
 - **THEN** each outgoing model request appends the remaining call, input-budget, available context-window, and time cues (plus progressive wrap-up guidance near limits) only to an ephemeral copy of the final message, leaving `SystemMessage`, `messages[:-1]`, and saved checkpoint messages unmodified.
 
 #### Scenario: Preserve unverified candidate report when budget expires during grading
@@ -573,7 +573,7 @@ A main Agent with `rename_thread` SHALL be able to rename only its current ordin
 #### Scenario: Confirm or decline a new title
 
 - **WHEN** the creator requests the title "Source comparison" and confirms the proposed change in the original conversation
-- **THEN** the thread heading, Router card, task list and conversation tree show the title after refresh. A declined proposal, stale confirmation, invitee, specialist or Channel task cannot rename a thread.
+- **THEN** the thread heading, Router card, task list and conversation tree show the title after refresh. A declined proposal, stale confirmation, invitee, built-in `general-purpose` subagent or Channel task cannot rename a thread.
 
 ### Requirement: Attribute new tool effects and prevent duplicate delivery
 
