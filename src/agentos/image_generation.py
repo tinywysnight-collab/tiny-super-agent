@@ -1,0 +1,1545 @@
+"""Built-in Gemini image generation and multi-turn reference-image editing tool."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import contextlib
+import json
+import posixpath
+import re
+import threading
+import time
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from pathlib import PurePosixPath
+from typing import Any
+
+import httpx
+from langchain.tools import ToolRuntime
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+
+from . import model_connections, model_recovery, model_stream
+from .db import TxConn, jsonb
+from .deep_model import FatalRunError, RunBudget, wire_tokens
+from .execution_log import record
+from .general_tools import (
+    sanitize_tool_diagnostic_args,
+    sanitize_tool_diagnostic_result,
+)
+from .store import Problem, Row, Store, uid
+from .store_types import DEFAULT_MAX_IMAGE_CALLS, _ExpiredRunLeaseError
+from .thread_files import MAX_GENERATED_IMAGE_BYTES, validate_file_bytes
+from .tool_lifecycle import (
+    ToolProblem,
+    locate_owning_ai_id,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
+
+ALLOWED_ASPECT_RATIOS: tuple[str, ...] = (
+    "1:1",
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3",
+)
+ALLOWED_IMAGE_SIZES: tuple[str, ...] = ("1K", "2K")
+MAX_PROMPT_CHARS = 4000
+MAX_SOURCE_IMAGES = 4
+ESTIMATED_TOKENS_PER_SOURCE_IMAGE = 258
+GEMINI_IMAGE_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+
+_SAFETY_REASONS: frozenset[str] = frozenset(
+    {
+        "IMAGE_SAFETY",
+        "SAFETY",
+        "PROHIBITED_CONTENT",
+        "IMAGE_PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "RECITATION",
+    }
+)
+
+# Test-only deterministic failover hooks (Tasks 2.3 & 4.1)
+_before_commit_hook: Callable[[TxConn, Row], None] | None = None
+_after_commit_hook: Callable[[Row, dict[str, Any]], None] | None = None
+_pause_renewal_hook: Callable[[Row], bool] | None = None
+
+
+GENERATE_IMAGE_DESCRIPTION = (
+    "Generate a new PNG or JPEG image from a text prompt, or edit 1–4 authorized thread "
+    "PNG/JPEG images (`source_images` virtual paths under `/attachments/...` or caller-owned "
+    "`/generated/...`), saving the generated file under the active `/generated/...` directory."
+)
+
+GENERATE_IMAGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "prompt": {
+            "type": "string",
+            "description": "Non-empty image generation or editing instruction (1–4000 characters).",
+        },
+        "source_images": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": MAX_SOURCE_IMAGES,
+            "description": (
+                "Optional ordered list of 0–4 authorized PNG/JPEG virtual file paths "
+                "(e.g. `/attachments/<id>/source.png` or `/generated/<scope>/<id>.png`)."
+            ),
+        },
+        "aspect_ratio": {
+            "type": "string",
+            "enum": list(ALLOWED_ASPECT_RATIOS),
+            "description": "Optional output aspect ratio.",
+        },
+        "size": {
+            "type": "string",
+            "enum": list(ALLOWED_IMAGE_SIZES),
+            "description": "Optional output resolution tier (`1K` or `2K`).",
+        },
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+
+def get_image_calls_reserved(store: Store, run: Row) -> int:
+    """Return durable `runs.image_calls_reserved` on `budget_owner`."""
+    owner_id = str(run.get("budget_owner") or run["id"])
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT COALESCE(image_calls_reserved, 0) AS n FROM runs WHERE id = %s",
+            (owner_id,),
+        ).fetchone()
+    return int(row["n"]) if row is not None else 0
+
+
+def _normalize_source_virtual_path(raw_path: Any, *, index: int = 0) -> str:
+    if not isinstance(raw_path, str):
+        raise ToolProblem(
+            "invalid_source_image",
+            f"source_images[{index}] must be a valid virtual path string.",
+        )
+    trimmed = raw_path.strip()
+    lowered = trimmed.lower()
+    if (
+        not trimmed
+        or len(trimmed) > 512
+        or trimmed.startswith(("http://", "https://", "file://", "data:"))
+        or "://" in trimmed
+        or "data:" in lowered
+        or ";base64," in lowered
+        or "\\" in trimmed
+        or trimmed.endswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed)
+    ):
+        raise ToolProblem(
+            "invalid_source_image",
+            f"source_images[{index}] must be a clean thread virtual file path.",
+        )
+    rel = trimmed if trimmed.startswith("/") else "/" + trimmed
+    parts = [seg for seg in rel.split("/") if seg != ""]
+    if not parts or any(seg in (".", "..") for seg in parts):
+        raise ToolProblem(
+            "invalid_source_image",
+            f"Path traversal segments are not permitted in source_images[{index}].",
+        )
+    if any(
+        len(seg) > 128 or not all(ch.isalnum() or ch in "._-" for ch in seg)
+        for seg in parts
+    ):
+        raise ToolProblem(
+            "invalid_source_image",
+            f"source_images[{index}] contains unsupported characters; expected a clean thread virtual path.",
+        )
+    return posixpath.normpath("/" + "/".join(parts))
+
+
+_IMAGE_SIZE_ECHO_CUTOFF_RE = re.compile(
+    r"(?:\b(?:received|echoed|original|raw|sent|input)\s+(?:request|payload|body)\b"
+    r"|\brequest\s*(?:body|payload)?\s*[:=]"
+    r"|\{)",
+    re.IGNORECASE,
+)
+_PROMPT_CONTENT_ERROR_RE = re.compile(
+    r"(?:\b(?:invalid|malformed|empty|blocked|unsafe)\s+(?:prompt|contents?|text|source_images?)\b"
+    r"|\bprompt\s+(?:syntax|is\s+invalid|too\s+long|empty)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_IMAGE_SIZE_REJECT_RE = re.compile(
+    r"(?:"
+    r"['\"`]?(?<![A-Za-z0-9_])(?:imageSize|image_size)(?![A-Za-z0-9_])['\"`]?\s+"
+    r"(?:is\s+)?(?:not\s+supported|unsupported|not\s+allowed|not\s+recognized|"
+    r"unrecognized|not\s+permitted|not\s+available|unknown|invalid|"
+    r"cannot\s+be\s+set|cannot\s+find\s+field)\b"
+    r"|"
+    r"\b(?:(?:unknown|unsupported|unrecognized|invalid)"
+    r"(?:\s+(?:name|field|parameter|argument|option|value))?|"
+    r"cannot\s+find\s+field)"
+    r"(?:\s*:\s*|\s+)"
+    r"(?:[A-Za-z0-9_]+\.)*['\"`]?(?<![A-Za-z0-9_])(?:imageSize|image_size)(?![A-Za-z0-9_])['\"`]?(?!\s*=)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _field_targets_image_size(field_path: str) -> bool:
+    segs = [
+        s.rstrip("]").strip()
+        for s in re.split(r"[./\[]", field_path.strip())
+        if s.rstrip("]").strip()
+    ]
+    if not segs:
+        return False
+    return segs[-1].lower() in ("imagesize", "image_size")
+
+
+def _message_explicitly_rejects_image_size(raw_msg: str) -> bool:
+    m = _IMAGE_SIZE_ECHO_CUTOFF_RE.search(raw_msg)
+    head = raw_msg[: m.start()] if m is not None else raw_msg
+    if _PROMPT_CONTENT_ERROR_RE.search(head):
+        return False
+    return _EXPLICIT_IMAGE_SIZE_REJECT_RE.search(head) is not None
+
+
+def _is_image_size_400(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code != 400:
+        return False
+    parsed_json: object = ...
+    with contextlib.suppress(httpx.HTTPError, UnicodeDecodeError, ValueError):
+        parsed_json = exc.response.json()
+    if parsed_json is not ...:
+        if not isinstance(parsed_json, Mapping):
+            return False
+        explicit_fields: list[str] = []
+        error_texts: list[str] = []
+        err_obj = parsed_json.get("error")
+        if isinstance(err_obj, Mapping):
+            msg = err_obj.get("message")
+            if isinstance(msg, str):
+                error_texts.append(msg)
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for det in details:
+                    if not isinstance(det, Mapping):
+                        continue
+                    det_field = det.get("field")
+                    if isinstance(det_field, str) and det_field.strip():
+                        explicit_fields.append(det_field)
+                    for dk in ("message", "description"):
+                        dv = det.get(dk)
+                        if isinstance(dv, str):
+                            error_texts.append(dv)
+                    fvs = det.get("fieldViolations")
+                    if isinstance(fvs, list):
+                        for fv in fvs:
+                            if not isinstance(fv, Mapping):
+                                continue
+                            fv_field = fv.get("field")
+                            if isinstance(fv_field, str) and fv_field.strip():
+                                explicit_fields.append(fv_field)
+                            fv_desc = fv.get("description")
+                            if isinstance(fv_desc, str):
+                                error_texts.append(fv_desc)
+        elif isinstance(err_obj, str):
+            error_texts.append(err_obj)
+        for top_key in ("message", "detail"):
+            top_val = parsed_json.get(top_key)
+            if isinstance(top_val, str):
+                error_texts.append(top_val)
+        if explicit_fields:
+            return any(_field_targets_image_size(f) for f in explicit_fields)
+        return any(_message_explicitly_rejects_image_size(t) for t in error_texts)
+    try:
+        raw_text = exc.response.text
+    except (httpx.HTTPError, UnicodeDecodeError, ValueError):
+        return False
+    return _message_explicitly_rejects_image_size(raw_text)
+
+
+class _PreSendCancelledError(Exception):
+    """Internal signal rolling back an unsent request reservation when its awaiting coroutine is cancelled."""
+
+
+def _extract_gemini_image_and_note(
+    payload: Mapping[str, Any],
+) -> tuple[bytes | None, str | None, str | None, bool]:
+    """Return `(raw_bytes, mime_type, text_note, safety_blocked)` from a Gemini `generateContent` JSON dict."""
+    prompt_fb = payload.get("promptFeedback")
+    if isinstance(prompt_fb, Mapping):
+        block_reason = str(prompt_fb.get("blockReason") or "").strip().upper()
+        if block_reason:
+            return None, None, None, True
+
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return None, None, None, False
+
+    for cand in candidates:
+        if not isinstance(cand, Mapping):
+            continue
+        fin = str(cand.get("finishReason") or "").strip().upper()
+        if fin in _SAFETY_REASONS or "SAFETY" in fin or "PROHIBITED" in fin:
+            return None, None, None, True
+
+    selected_bytes: bytes | None = None
+    selected_mime: str | None = None
+    for cand in candidates:
+        if not isinstance(cand, Mapping):
+            continue
+        content = cand.get("content")
+        parts = content.get("parts") if isinstance(content, Mapping) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, Mapping) or bool(part.get("thought")):
+                continue
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, Mapping):
+                raw_b64 = inline.get("data")
+                raw_mime = str(
+                    inline.get("mimeType") or inline.get("mime_type") or ""
+                ).strip().lower()
+                if isinstance(raw_b64, str) and raw_b64:
+                    try:
+                        decoded = base64.b64decode(raw_b64, validate=True)
+                    except (binascii.Error, ValueError):
+                        return b"", raw_mime or "application/octet-stream", None, False
+                    selected_bytes = decoded
+                    selected_mime = raw_mime
+        if selected_bytes is not None:
+            return selected_bytes, selected_mime, None, False
+
+    return None, None, None, False
+
+
+def build_generate_image_tool(
+    *,
+    store: Store,
+    run: Row,
+    http: httpx.AsyncClient,
+    image_binding: Mapping[str, Any],
+    budget: RunBudget,
+    execution_scope: str,
+    effective_agent_id: str,
+    attachments_root: str,
+    generated_root: str,
+    main_gen_scope: str,
+    allowed_system_tools: Collection[str],
+    primary_input_media: Sequence[str],
+    max_image_calls: int = DEFAULT_MAX_IMAGE_CALLS,
+    get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]],
+) -> BaseTool:
+    sys_set = frozenset(allowed_system_tools)
+    att_clean = attachments_root.rstrip("/") or "/attachments"
+    gen_clean = generated_root.rstrip("/") or "/generated"
+    own_agent_scope = f"main-{effective_agent_id}" if effective_agent_id else "main"
+    allowed_gen_scopes: frozenset[str] = frozenset({"main", main_gen_scope, own_agent_scope})
+    eff_max_calls = max(1, min(32, int(max_image_calls or DEFAULT_MAX_IMAGE_CALLS)))
+    visual_check_available = ("read_file" in sys_set) and ("image" in set(primary_input_media))
+    pinned_rev = image_binding.get("revision")
+    pinned_model = str(image_binding.get("model") or "")
+    pinned_media = frozenset(str(m) for m in (image_binding.get("input_media") or ()))
+
+    image_run_meta: Row = {
+        **run,
+        "model": pinned_model,
+        "revision": pinned_rev,
+        "connection_id": image_binding.get("connection_id"),
+        "connection_name": image_binding.get("connection_name"),
+    }
+    budget_owner = str(run.get("budget_owner") or run["id"])
+
+    def _err(
+        code: str,
+        msg: str,
+        extra: Mapping[str, Any] | None = None,
+    ) -> ToolProblem:
+        detail: dict[str, Any] = {
+            "error": code,
+            "message": msg,
+            **(dict(extra) if extra else {}),
+        }
+        return ToolProblem(code, msg, payload=detail, receipt=detail)
+
+    def _check_existing_effect(effect_key: str) -> dict[str, Any] | None:
+        with store.connection() as db:
+            candidate_ids = [
+                str(r["id"])
+                for r in db.execute(
+                    "SELECT id FROM runs WHERE budget_owner = %s",
+                    (budget_owner,),
+                ).fetchall()
+            ]
+            for extra_rid in (run.get("id"), run.get("resumed_from_run")):
+                if extra_rid and str(extra_rid) not in candidate_ids:
+                    candidate_ids.append(str(extra_rid))
+            existing = db.execute(
+                """SELECT result_json
+                   FROM tool_effects
+                   WHERE run = ANY(%s) AND effect_key = %s
+                   ORDER BY (run = %s) DESC, created DESC
+                   LIMIT 1""",
+                (candidate_ids, effect_key, str(run["id"])),
+            ).fetchone()
+            if existing is None or not isinstance(existing["result_json"], Mapping):
+                return None
+            stored = dict(existing["result_json"])
+            fid = stored.get("file_id")
+            if not isinstance(fid, str) or not fid:
+                return None
+            f_exists = db.execute(
+                "SELECT 1 FROM thread_files WHERE id = %s AND task = %s AND role = 'generated'",
+                (fid, run["task"]),
+            ).fetchone()
+            return stored if f_exists is not None else None
+
+    def _resolve_source_images_sync(norm_paths: Sequence[str]) -> list[tuple[str, bytes]]:
+        if not norm_paths:
+            return []
+        if "read_file" not in sys_set:
+            raise _err(
+                "read_file_required",
+                "Reading reference source_images requires files_read permission.",
+            )
+        resolved: list[tuple[str, bytes]] = []
+        with store.connection() as db:
+            for idx, vpath in enumerate(norm_paths):
+                if vpath.startswith(att_clean + "/"):
+                    sub = [s for s in vpath[len(att_clean) :].split("/") if s]
+                    if len(sub) != 2:
+                        raise _err(
+                            "source_image_not_found",
+                            f"Reference attachment at source_images[{idx}] was not found in this thread (expected {att_clean}/<file_id>/source.<ext>).",
+                            {"index": idx},
+                        )
+                    fid, fname = sub
+                    row = db.execute(
+                        """SELECT mime_type, suffix, content
+                           FROM thread_files
+                           WHERE id = %s AND task = %s AND role = 'upload'""",
+                        (fid, run["task"]),
+                    ).fetchone()
+                    if row is None or fname != f"source{row['suffix']}":
+                        raise _err(
+                            "source_image_not_found",
+                            f"Reference attachment at source_images[{idx}] was not found in this thread (expected {att_clean}/<file_id>/source.<ext>).",
+                            {"index": idx},
+                        )
+                    mime = str(row["mime_type"])
+                    if mime not in ("image/png", "image/jpeg"):
+                        raise _err(
+                            "unsupported_source_image_type",
+                            f"source_images[{idx}] only accepts PNG and JPEG images.",
+                            {"index": idx},
+                        )
+                    resolved.append((mime, bytes(row["content"])))
+                elif vpath.startswith(gen_clean + "/"):
+                    sub = [s for s in vpath[len(gen_clean) :].split("/") if s]
+                    if len(sub) != 2 or sub[0] not in allowed_gen_scopes or not effective_agent_id:
+                        raise _err(
+                            "source_image_not_found",
+                            f"Authorized generated image at source_images[{idx}] was not found for this Agent in this thread (expected {gen_clean}/<scope>/<file_id>.<ext>).",
+                            {"index": idx},
+                        )
+                    g_scope, fname = sub
+                    gen_id = PurePosixPath(fname).stem
+                    row = db.execute(
+                        """SELECT tf.mime_type, tf.suffix, tf.content
+                           FROM thread_files tf
+                           JOIN tasks t ON t.id = tf.task
+                           JOIN runs orig_run ON orig_run.id = tf.run
+                           WHERE tf.id = %s
+                             AND tf.task = %s
+                             AND tf.role = 'generated'
+                             AND tf.scope = %s
+                             AND tf.run IS NOT NULL
+                             AND COALESCE(orig_run.agent_id, t.agent_id) = %s""",
+                        (gen_id, run["task"], g_scope, effective_agent_id),
+                    ).fetchone()
+                    if row is None or fname != f"{gen_id}{row['suffix']}":
+                        raise _err(
+                            "source_image_not_found",
+                            f"Authorized generated image at source_images[{idx}] was not found for this Agent in this thread (expected {gen_clean}/<scope>/<file_id>.<ext>).",
+                            {"index": idx},
+                        )
+                    mime = str(row["mime_type"])
+                    if mime not in ("image/png", "image/jpeg"):
+                        raise _err(
+                            "unsupported_source_image_type",
+                            f"source_images[{idx}] only accepts PNG and JPEG images.",
+                            {"index": idx},
+                        )
+                    resolved.append((mime, bytes(row["content"])))
+                else:
+                    raise _err(
+                        "invalid_source_image",
+                        f"Reference path at source_images[{idx}] must reside under {att_clean}/<file_id>/source.<ext> or {gen_clean}/<scope>/<file_id>.<ext>.",
+                        {"index": idx},
+                    )
+        return resolved
+
+    def _is_guard_cancelled(
+        cancel_guard: tuple[threading.Lock, dict[str, bool]] | None,
+    ) -> bool:
+        if cancel_guard is None:
+            return False
+        g_lock, g_state = cancel_guard
+        with g_lock:
+            return bool(g_state["cancelled"])
+
+    def _undo_unsent_reservation(req_id: str, *, release_image_slot: bool) -> None:
+        """Idempotently undo an unsent physical request (and optional logical slot) keyed by `req_id`."""
+        lock_ids = sorted({budget_owner, str(run["id"])})
+        with store.connection(True) as db:
+            db.execute(
+                "SELECT id FROM runs WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+                (lock_ids,),
+            ).fetchall()
+            deleted = db.execute(
+                """DELETE FROM run_events
+                   WHERE run = %s AND kind = 'model_request' AND data->>'request_id' = %s
+                   RETURNING seq""",
+                (run["id"], req_id),
+            ).fetchone()
+            if deleted is None:
+                return
+            if release_image_slot:
+                db.execute(
+                    """UPDATE runs
+                       SET image_calls_reserved = GREATEST(0, COALESCE(image_calls_reserved, 0) - 1)
+                       WHERE id = %s""",
+                    (budget_owner,),
+                )
+            db.execute(
+                """UPDATE run_model_requests
+                   SET count = GREATEST(0, count - 1)
+                   WHERE run = %s AND model = %s""",
+                (run["id"], pinned_model),
+            )
+            db.execute(
+                "DELETE FROM run_model_requests WHERE run = %s AND model = %s AND count <= 0",
+                (run["id"], pinned_model),
+            )
+
+    def _reserve_slot_and_trace_request(
+        req_id: str,
+        estimated_input: int,
+        cancel_guard: tuple[threading.Lock, dict[str, bool]] | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically fence lease, reserve 1 logical image slot on `budget_owner`, and trace Attempt 1."""
+        lock_ids = sorted({budget_owner, str(run["id"])})
+        try:
+            with store.connection(True) as db:
+                rows = {
+                    str(r["id"]): r
+                    for r in db.execute(
+                        """SELECT id, state, lease, lease_until,
+                                  COALESCE(image_calls_reserved, 0) AS image_calls_reserved
+                           FROM runs
+                           WHERE id = ANY(%s)
+                           ORDER BY id
+                           FOR UPDATE""",
+                        (lock_ids,),
+                    ).fetchall()
+                }
+                cur_run = rows.get(str(run["id"]))
+                owner_row = rows.get(budget_owner)
+                now = time.time()
+                if (
+                    cur_run is None
+                    or owner_row is None
+                    or cur_run["state"] != "running"
+                    or cur_run["lease"] != run["lease"]
+                    or cur_run["lease_until"] is None
+                    or now >= float(cur_run["lease_until"])
+                ):
+                    raise Problem(409, "superseded")
+
+                if _is_guard_cancelled(cancel_guard):
+                    raise _PreSendCancelledError
+
+                used_now = int(owner_row["image_calls_reserved"] or 0)
+                if used_now >= eff_max_calls:
+                    return False, used_now
+
+                new_used = used_now + 1
+                db.execute(
+                    "UPDATE runs SET image_calls_reserved = %s WHERE id = %s",
+                    (new_used, budget_owner),
+                )
+                db.execute(
+                    """INSERT INTO run_model_requests (run, model, count)
+                       VALUES (%s, %s, 1)
+                       ON CONFLICT (run, model) DO UPDATE
+                       SET count = run_model_requests.count + 1""",
+                    (run["id"], pinned_model),
+                )
+                trace_data: dict[str, Any] = {
+                    "request_id": req_id,
+                    "stage": "image_gen",
+                    "model": pinned_model,
+                    "estimated_input": estimated_input,
+                    "attempt": 1,
+                }
+                if image_run_meta.get("connection_id"):
+                    trace_data["connection_id"] = image_run_meta["connection_id"]
+                    trace_data["connection_name"] = image_run_meta["connection_name"]
+                record(db, run["id"], "model_request", trace_data)
+                if time.time() >= float(cur_run["lease_until"]):
+                    raise _ExpiredRunLeaseError
+                if _is_guard_cancelled(cancel_guard):
+                    raise _PreSendCancelledError
+        except _PreSendCancelledError:
+            return False, -1
+
+        if cancel_guard is not None:
+            g_lock, g_state = cancel_guard
+            with g_lock:
+                g_state["committed"] = True
+                should_undo = g_state["cancelled"]
+            if should_undo:
+                _undo_unsent_reservation(req_id, release_image_slot=True)
+                return False, -1
+        return True, new_used
+
+    def _record_retry_request(
+        req_id: str,
+        estimated_input: int,
+        cancel_guard: tuple[threading.Lock, dict[str, bool]] | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically fence lease and record Attempt 2 physical `run_model_requests` + `model_request` event."""
+        try:
+            with store.connection(True) as db:
+                accepted, lease_until = store._lock_and_check_lease(db, run)
+                if not accepted or lease_until is None:
+                    raise Problem(409, "superseded")
+                if _is_guard_cancelled(cancel_guard):
+                    raise _PreSendCancelledError
+                db.execute(
+                    """INSERT INTO run_model_requests (run, model, count)
+                       VALUES (%s, %s, 1)
+                       ON CONFLICT (run, model) DO UPDATE
+                       SET count = run_model_requests.count + 1""",
+                    (run["id"], pinned_model),
+                )
+                trace_data: dict[str, Any] = {
+                    "request_id": req_id,
+                    "stage": "image_gen",
+                    "model": pinned_model,
+                    "estimated_input": estimated_input,
+                    "attempt": 2,
+                }
+                if image_run_meta.get("connection_id"):
+                    trace_data["connection_id"] = image_run_meta["connection_id"]
+                    trace_data["connection_name"] = image_run_meta["connection_name"]
+                record(db, run["id"], "model_request", trace_data)
+                if time.time() >= lease_until:
+                    raise _ExpiredRunLeaseError
+                if _is_guard_cancelled(cancel_guard):
+                    raise _PreSendCancelledError
+        except _PreSendCancelledError:
+            return False, -1
+
+        if cancel_guard is not None:
+            g_lock, g_state = cancel_guard
+            with g_lock:
+                g_state["committed"] = True
+                should_undo = g_state["cancelled"]
+            if should_undo:
+                _undo_unsent_reservation(req_id, release_image_slot=False)
+                return False, -1
+        return True, 0
+
+    async def _await_fenced_reservation(
+        fn: Callable[
+            [str, int, tuple[threading.Lock, dict[str, bool]] | None],
+            tuple[bool, int],
+        ],
+        req_id: str,
+        estimated_input: int,
+        *,
+        release_image_slot: bool,
+    ) -> tuple[bool, int]:
+        guard: tuple[threading.Lock, dict[str, bool]] = (
+            threading.Lock(),
+            {"cancelled": False, "committed": False},
+        )
+        res_task = asyncio.create_task(
+            asyncio.to_thread(fn, req_id, estimated_input, guard)
+        )
+        try:
+            return await asyncio.shield(res_task)
+        except asyncio.CancelledError:
+            g_lock, g_state = guard
+            with g_lock:
+                g_state["cancelled"] = True
+                already_committed = g_state["committed"]
+            if already_committed:
+                while True:
+                    try:
+                        await asyncio.shield(
+                            asyncio.create_task(
+                                asyncio.to_thread(
+                                    _undo_unsent_reservation,
+                                    req_id,
+                                    release_image_slot=release_image_slot,
+                                )
+                            )
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        continue
+            else:
+                while not res_task.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.shield(res_task)
+                with contextlib.suppress(BaseException):
+                    res_task.result()
+            raise
+
+    def _record_billed_failed_response(
+        req_id: str,
+        inp: int | None,
+        out: int | None,
+        cached: int | None,
+        error_code: str,
+    ) -> None:
+        try:
+            with store.connection(True) as db:
+                accepted, lease_until = store._lock_and_check_lease(db, run)
+                if not accepted or lease_until is None:
+                    raise Problem(409, "superseded")
+                cur = db.execute(
+                    """INSERT INTO model_calls (
+                           id, run, model, input, output, cached_input, price_revision
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (run, id) DO NOTHING""",
+                    (req_id, run["id"], pinned_model, inp, out, cached, pinned_rev),
+                )
+                if cur.rowcount:
+                    record(
+                        db,
+                        run["id"],
+                        "model_response",
+                        {
+                            "model": pinned_model,
+                            "call_id": req_id,
+                            "stage": "image_gen",
+                            "error": error_code,
+                            **(
+                                {
+                                    "connection_id": image_run_meta["connection_id"],
+                                    "connection_name": image_run_meta["connection_name"],
+                                }
+                                if image_run_meta.get("connection_id")
+                                else {}
+                            ),
+                            "input": inp,
+                            "output": out,
+                            "cached_input": cached,
+                        },
+                    )
+                if time.time() >= lease_until:
+                    raise _ExpiredRunLeaseError
+        except _ExpiredRunLeaseError as exc:
+            raise Problem(409, "superseded") from exc
+
+    async def invoke_generate_image(
+        runtime: ToolRuntime[None, Any],
+        prompt: Any = "",
+        source_images: Any = None,
+        aspect_ratio: Any = None,
+        size: Any = None,
+    ) -> str | ToolMessage:
+        call_id = str(runtime.tool_call_id or "")
+        model_id = locate_owning_ai_id(runtime.state, call_id)
+        raw_args: dict[str, Any] = {"prompt": prompt}
+        if source_images is not None:
+            raw_args["source_images"] = source_images
+        if aspect_ratio is not None:
+            raw_args["aspect_ratio"] = aspect_ratio
+        if size is not None:
+            raw_args["size"] = size
+        set_tool_receipt_meta(args=raw_args)
+
+        effect_key = (
+            f"generate_image:{execution_scope}:{model_id or 'turn'}:{call_id or uid()}"
+        )
+
+        # 1. Pre-dispatch replay deduplication across Worker failover / checkpoint replay
+        replayed = await asyncio.to_thread(_check_existing_effect, effect_key)
+        if replayed is not None:
+            set_tool_receipt_meta(already_receipted=True)
+            return json.dumps(replayed, ensure_ascii=False)
+
+        if pinned_rev is None or not pinned_model:
+            raise _err(
+                "image_generation_not_configured",
+                "No Gemini image model connection is bound to this Agent version.",
+            )
+
+        # 2. Validate prompt, aspect_ratio, size, source_images, and outbound input_media gate
+        if not isinstance(prompt, str):
+            raise _err("invalid_prompt", "prompt must be a non-empty string.")
+        trimmed_prompt = prompt.strip()
+        if not trimmed_prompt or len(trimmed_prompt) > MAX_PROMPT_CHARS:
+            raise _err(
+                "invalid_prompt",
+                f"prompt must contain 1–{MAX_PROMPT_CHARS} non-whitespace characters.",
+            )
+
+        norm_ratio: str | None = None
+        if aspect_ratio is not None:
+            if not isinstance(aspect_ratio, str) or aspect_ratio not in ALLOWED_ASPECT_RATIOS:
+                raise _err(
+                    "invalid_aspect_ratio",
+                    f"aspect_ratio must be one of {', '.join(ALLOWED_ASPECT_RATIOS)}.",
+                )
+            norm_ratio = aspect_ratio
+
+        norm_size: str | None = None
+        if size is not None:
+            if not isinstance(size, str) or size not in ALLOWED_IMAGE_SIZES:
+                raise _err(
+                    "invalid_size",
+                    f"size must be one of {', '.join(ALLOWED_IMAGE_SIZES)}.",
+                )
+            norm_size = size
+
+        norm_source_paths: list[str] = []
+        if source_images is not None:
+            if not isinstance(source_images, list):
+                raise _err(
+                    "invalid_source_image",
+                    "source_images must be an array of up to 4 virtual file paths.",
+                )
+            if len(source_images) > MAX_SOURCE_IMAGES:
+                raise _err(
+                    "too_many_source_images",
+                    f"source_images accepts at most {MAX_SOURCE_IMAGES} reference images.",
+                )
+            for idx, item in enumerate(source_images):
+                norm_p = _normalize_source_virtual_path(item, index=idx)
+                if norm_p in norm_source_paths:
+                    raise _err(
+                        "duplicate_source_image",
+                        f"Duplicate reference path at source_images[{idx}]; each entry must reference a distinct file.",
+                        {"index": idx},
+                    )
+                norm_source_paths.append(norm_p)
+
+        if norm_source_paths and "image" not in pinned_media:
+            raise _err(
+                "image_input_not_enabled",
+                "Reference image editing (source_images) is not enabled on the bound Gemini image model connection.",
+            )
+
+        resolved_sources = await asyncio.to_thread(
+            _resolve_source_images_sync, norm_source_paths
+        )
+
+        # 3. Resolve pinned provider credentials & check image_gen-scoped cooldown
+        base_url, api_key = await asyncio.to_thread(
+            model_connections.provider, store, int(pinned_rev)
+        )
+        img_scope = model_recovery.binding_scope(image_run_meta, base_url, api_key)
+        cooled = await asyncio.to_thread(
+            model_recovery.blocked, store, image_run_meta, img_scope, "image_gen"
+        )
+        if cooled is not None:
+            raise _err(
+                "image_model_cooldown",
+                "The bound Gemini image model connection is temporarily in quota cooldown.",
+            )
+
+        # 4. Reserve RunBudget BEFORE touching durable runs.image_calls_reserved
+        est_tokens = wire_tokens(trimmed_prompt) + (
+            ESTIMATED_TOKENS_PER_SOURCE_IMAGE * len(resolved_sources)
+        )
+        reserved_est = budget.reserve(est_tokens)
+        req_id = uid()
+        attempt_dispatched = False
+        attempt_settled = False
+        try:
+            try:
+                slot_ok, new_reserved = await _await_fenced_reservation(
+                    _reserve_slot_and_trace_request,
+                    req_id,
+                    reserved_est,
+                    release_image_slot=True,
+                )
+            except _ExpiredRunLeaseError as exc:
+                raise FatalRunError("superseded") from exc
+            except Problem as exc:
+                if exc.code == "superseded":
+                    raise FatalRunError("superseded") from exc
+                raise
+
+            if not slot_ok:
+                budget.settle(
+                    reserved_est, None, dispatched=False, retain_estimate=False
+                )
+                attempt_settled = True
+                raise _err(
+                    "image_call_limit_reached",
+                    f"Reached the per-run image generation limit ({eff_max_calls}).",
+                    {
+                        "remaining_image_calls": 0,
+                        "max_image_calls": eff_max_calls,
+                    },
+                )
+
+            attempt_dispatched = True
+            with budget._lock:
+                budget.image_calls_reserved = max(
+                    budget.image_calls_reserved, new_reserved
+                )
+
+            # Build Gemini generateContent wire request
+            clean_base = base_url.rstrip("/")
+            if clean_base.endswith("/v1beta"):
+                endpoint = f"{clean_base}/models/{pinned_model}:generateContent"
+            else:
+                endpoint = f"{clean_base}/v1beta/models/{pinned_model}:generateContent"
+
+            headers: dict[str, str] = {"Content-Type": "application/json"}
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+
+            parts: list[dict[str, Any]] = [
+                {
+                    "inlineData": {
+                        "mimeType": src_mime,
+                        "data": base64.b64encode(src_bytes).decode("ascii"),
+                    }
+                }
+                for src_mime, src_bytes in resolved_sources
+            ]
+            parts.append({"text": trimmed_prompt})
+
+            def _build_body(include_size: bool) -> dict[str, Any]:
+                img_cfg: dict[str, Any] = {}
+                if norm_ratio is not None:
+                    img_cfg["aspectRatio"] = norm_ratio
+                if include_size and norm_size is not None:
+                    img_cfg["imageSize"] = norm_size
+                gen_cfg: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+                if img_cfg:
+                    gen_cfg["imageConfig"] = img_cfg
+                return {
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": gen_cfg,
+                }
+
+            stop_renew = asyncio.Event()
+
+            async def _renew_loop() -> None:
+                while not stop_renew.is_set():
+                    try:
+                        await asyncio.wait_for(stop_renew.wait(), timeout=0.5)
+                        return
+                    except TimeoutError:
+                        pass
+                    hook = _pause_renewal_hook
+                    if hook is not None and hook(run):
+                        continue
+                    await asyncio.to_thread(store.renew, run)
+
+            renew_task = asyncio.create_task(_renew_loop())
+            resp: httpx.Response | None = None
+            attempt_no = 1
+            try:
+                try:
+                    resp = await http.post(
+                        endpoint,
+                        headers=headers,
+                        json=_build_body(include_size=True),
+                        follow_redirects=False,
+                        timeout=GEMINI_IMAGE_TIMEOUT,
+                    )
+                    if 300 <= resp.status_code < 400:
+                        raise httpx.HTTPStatusError(
+                            "Redirects are not allowed",
+                            request=resp.request,
+                            response=resp,
+                        )
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc_1:
+                    if norm_size is not None and _is_image_size_400(exc_1):
+                        # Targeted one-time imageSize strip retry
+                        await asyncio.to_thread(
+                            store.trace,
+                            image_run_meta,
+                            "model_attempt_failed",
+                            {
+                                "request_id": req_id,
+                                "stage": "image_gen",
+                                "model": pinned_model,
+                                "error": "image_size_unsupported",
+                                "attempt": 1,
+                            },
+                        )
+                        budget.settle(
+                            reserved_est,
+                            None,
+                            dispatched=True,
+                            retain_estimate=False,
+                        )
+                        attempt_settled = True
+
+                        if not await asyncio.to_thread(store.renew, run):
+                            raise FatalRunError("superseded") from exc_1
+                        if (
+                            await asyncio.to_thread(
+                                model_recovery.blocked,
+                                store,
+                                image_run_meta,
+                                img_scope,
+                                "image_gen",
+                            )
+                            is not None
+                        ):
+                            raise _err(
+                                "image_model_cooldown",
+                                "The bound Gemini image model connection entered quota cooldown.",
+                            ) from exc_1
+
+                        reserved_est = budget.reserve(est_tokens)
+                        attempt_dispatched = False
+                        attempt_settled = False
+                        req_id = uid()
+                        attempt_no = 2
+                        try:
+                            await _await_fenced_reservation(
+                                _record_retry_request,
+                                req_id,
+                                reserved_est,
+                                release_image_slot=False,
+                            )
+                        except _ExpiredRunLeaseError as exc_2:
+                            raise FatalRunError("superseded") from exc_2
+                        except Problem as exc_2:
+                            if exc_2.code == "superseded":
+                                raise FatalRunError("superseded") from exc_2
+                            raise
+                        attempt_dispatched = True
+                        resp = await http.post(
+                            endpoint,
+                            headers=headers,
+                            json=_build_body(include_size=False),
+                            follow_redirects=False,
+                            timeout=GEMINI_IMAGE_TIMEOUT,
+                        )
+                        if 300 <= resp.status_code < 400:
+                            raise httpx.HTTPStatusError(
+                                "Redirects are not allowed",
+                                request=resp.request,
+                                response=resp,
+                            ) from exc_1
+                        resp.raise_for_status()
+                    else:
+                        raise
+            except httpx.HTTPError as http_exc:
+                kind, cls_code, _ = model_recovery.classify(http_exc, False)
+                await asyncio.to_thread(
+                    store.trace,
+                    image_run_meta,
+                    "model_attempt_failed",
+                    {
+                        "request_id": req_id,
+                        "stage": "image_gen",
+                        "model": pinned_model,
+                        "error": cls_code,
+                        "attempt": attempt_no,
+                    },
+                )
+                budget.settle(
+                    reserved_est, None, dispatched=True, retain_estimate=False
+                )
+                attempt_settled = True
+
+                status_code = (
+                    http_exc.response.status_code
+                    if isinstance(http_exc, httpx.HTTPStatusError)
+                    else None
+                )
+                if status_code in (402, 429):
+                    opened = await asyncio.to_thread(
+                        model_recovery.open_cooldown,
+                        store,
+                        img_scope,
+                        http_exc,
+                        run=image_run_meta,
+                    )
+                    if opened is not None:
+                        raise _err(
+                            "image_model_quota_exceeded",
+                            "Image generation quota is exhausted on the bound Gemini connection.",
+                        ) from http_exc
+                    raise _err(
+                        "image_model_rate_limited",
+                        "Image generation rate limit reached; retry shortly.",
+                    ) from http_exc
+                if status_code in (401, 403):
+                    raise _err(
+                        "image_model_auth_failed",
+                        "Image generation authentication failed on the bound Gemini connection.",
+                    ) from http_exc
+                if status_code is not None and 400 <= status_code < 500:
+                    raise _err(
+                        "image_request_rejected",
+                        "Image generation request was rejected by the upstream Gemini model.",
+                        {"status_code": status_code},
+                    ) from http_exc
+                if kind == "timeout":
+                    raise _err(
+                        "image_model_timeout",
+                        "Image generation timed out waiting for the upstream Gemini model.",
+                    ) from http_exc
+                raise _err(
+                    "image_model_unavailable",
+                    "Image generation service failed or is temporarily unavailable.",
+                ) from http_exc
+            finally:
+                stop_renew.set()
+                with contextlib.suppress(BaseException):
+                    await renew_task
+
+            assert resp is not None
+            try:
+                raw_json = resp.json()
+            except ValueError as exc:
+                await asyncio.to_thread(
+                    store.trace,
+                    image_run_meta,
+                    "model_attempt_failed",
+                    {
+                        "request_id": req_id,
+                        "stage": "image_gen",
+                        "model": pinned_model,
+                        "error": "invalid_json_response",
+                        "attempt": attempt_no,
+                    },
+                )
+                budget.settle(
+                    reserved_est, None, dispatched=True, retain_estimate=False
+                )
+                attempt_settled = True
+                raise _err(
+                    "invalid_generated_image",
+                    "Image model returned a malformed non-JSON payload.",
+                ) from exc
+
+            if not isinstance(raw_json, Mapping):
+                await asyncio.to_thread(
+                    store.trace,
+                    image_run_meta,
+                    "model_attempt_failed",
+                    {
+                        "request_id": req_id,
+                        "stage": "image_gen",
+                        "model": pinned_model,
+                        "error": "invalid_json_structure",
+                        "attempt": attempt_no,
+                    },
+                )
+                budget.settle(
+                    reserved_est, None, dispatched=True, retain_estimate=False
+                )
+                attempt_settled = True
+                raise _err(
+                    "invalid_generated_image",
+                    "Image model returned an unexpected response structure.",
+                )
+
+            usage_meta = raw_json.get("usageMetadata")
+            has_usage = isinstance(usage_meta, Mapping)
+            inp: int | None = None
+            out: int | None = None
+            cached: int | None = None
+            if isinstance(usage_meta, Mapping):
+                inp, out, cached = model_stream.extract_usage(
+                    {"usage": dict(usage_meta)}, "gemini"
+                )
+            budget.settle(
+                reserved_est,
+                inp,
+                dispatched=True,
+                retain_estimate=(inp is None),
+            )
+            attempt_settled = True
+
+            img_bytes, raw_mime, _unused_note, safety_blocked = (
+                _extract_gemini_image_and_note(raw_json)
+            )
+
+            async def _bill_failure_if_needed(err_code: str) -> None:
+                if not has_usage:
+                    return
+                try:
+                    await asyncio.to_thread(
+                        _record_billed_failed_response,
+                        req_id,
+                        inp,
+                        out,
+                        cached,
+                        err_code,
+                    )
+                except Problem as exc:
+                    if exc.code == "superseded":
+                        raise FatalRunError("superseded") from exc
+                    raise
+
+            if safety_blocked or img_bytes is None:
+                err_c = (
+                    "image_safety_blocked"
+                    if safety_blocked
+                    else "image_generation_empty"
+                )
+                await _bill_failure_if_needed(err_c)
+                if safety_blocked:
+                    raise _err(
+                        "image_safety_blocked",
+                        "Image generation was blocked by safety filters. Revise the prompt and try again.",
+                    )
+                raise _err(
+                    "image_generation_empty",
+                    "Image model returned no image output.",
+                )
+
+            clean_mime = (raw_mime or "").split(";", 1)[0].strip().lower()
+            if clean_mime == "image/png":
+                ext = ".png"
+            elif clean_mime in ("image/jpeg", "image/jpg", "image/pjpeg"):
+                clean_mime = "image/jpeg"
+                ext = ".jpg"
+            else:
+                await _bill_failure_if_needed("invalid_generated_image")
+                raise _err(
+                    "invalid_generated_image",
+                    "Image model returned an unsupported MIME type (only PNG and JPEG are permitted).",
+                )
+
+            if len(img_bytes) > MAX_GENERATED_IMAGE_BYTES:
+                await _bill_failure_if_needed("generated_image_too_large")
+                raise _err(
+                    "generated_image_too_large",
+                    "Generated image exceeds the 15 MiB limit.",
+                    {"limit_bytes": MAX_GENERATED_IMAGE_BYTES},
+                )
+
+            temp_name = f"generated{ext}"
+            try:
+                verified = await asyncio.to_thread(
+                    validate_file_bytes,
+                    temp_name,
+                    img_bytes,
+                    declared_content_type=clean_mime,
+                    allowed_suffixes=(".png", ".jpg", ".jpeg"),
+                    max_bytes=MAX_GENERATED_IMAGE_BYTES,
+                )
+            except Problem as val_exc:
+                mapped_code = (
+                    "generated_image_too_large"
+                    if val_exc.code == "upload_too_large"
+                    else (
+                        "image_dimensions_exceeded"
+                        if val_exc.code == "image_dimensions_exceeded"
+                        else "invalid_generated_image"
+                    )
+                )
+                await _bill_failure_if_needed(mapped_code)
+                raise _err(
+                    mapped_code,
+                    f"Generated image failed validation ({mapped_code}).",
+                ) from val_exc
+
+            active_ref = await get_active_checkpoint_ref()
+
+            def _atomic_commit_image() -> dict[str, Any]:
+                try:
+                    with store.connection(True) as db:
+                        accepted, lease_until = store._lock_and_check_lease(db, run)
+                        if not accepted or lease_until is None:
+                            raise Problem(409, "superseded")
+
+                        candidate_ids = [
+                            str(r["id"])
+                            for r in db.execute(
+                                "SELECT id FROM runs WHERE budget_owner = %s",
+                                (budget_owner,),
+                            ).fetchall()
+                        ]
+                        for extra_rid in (run.get("id"), run.get("resumed_from_run")):
+                            if extra_rid and str(extra_rid) not in candidate_ids:
+                                candidate_ids.append(str(extra_rid))
+                        existing = db.execute(
+                            """SELECT result_json
+                               FROM tool_effects
+                               WHERE run = ANY(%s) AND effect_key = %s
+                               ORDER BY (run = %s) DESC, created DESC
+                               LIMIT 1""",
+                            (candidate_ids, effect_key, str(run["id"])),
+                        ).fetchone()
+                        if existing is not None and isinstance(
+                            existing["result_json"], Mapping
+                        ):
+                            if active_ref is not None:
+                                db.execute(
+                                    """UPDATE runs
+                                       SET active_checkpoint_ref = %s
+                                       WHERE id = %s AND lease = %s AND state = 'running'""",
+                                    (jsonb(dict(active_ref)), run["id"], run["lease"]),
+                                )
+                            if time.time() >= lease_until:
+                                raise _ExpiredRunLeaseError
+                            return dict(existing["result_json"])
+
+                        file_id = uid()
+                        disp_name = f"generated_{file_id[:8]}{verified['suffix']}"
+                        now_ts = time.time()
+                        db.execute(
+                            """INSERT INTO thread_files (
+                                   id, ws, creator, task, run, message_seq, role, scope,
+                                   digest, display_name, mime_type, suffix, width, height,
+                                   page_count, size_bytes, created, expires_at, content
+                               ) VALUES (
+                                   %s, %s, %s, %s, %s, NULL, 'generated', %s,
+                                   %s, %s, %s, %s, %s, %s,
+                                   NULL, %s, %s, NULL, %s
+                               )""",
+                            (
+                                file_id,
+                                run["ws"],
+                                run["author"],
+                                run["task"],
+                                run["id"],
+                                main_gen_scope,
+                                verified["digest"],
+                                disp_name,
+                                verified["mime_type"],
+                                verified["suffix"],
+                                verified["width"],
+                                verified["height"],
+                                verified["size_bytes"],
+                                now_ts,
+                                verified["content"],
+                            ),
+                        )
+
+                        cur_mc = db.execute(
+                            """INSERT INTO model_calls (
+                                   id, run, model, input, output, cached_input, price_revision
+                               ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                               ON CONFLICT (run, id) DO NOTHING""",
+                            (
+                                req_id,
+                                run["id"],
+                                pinned_model,
+                                inp,
+                                out,
+                                cached,
+                                pinned_rev,
+                            ),
+                        )
+                        if cur_mc.rowcount:
+                            record(
+                                db,
+                                run["id"],
+                                "model_response",
+                                {
+                                    "model": pinned_model,
+                                    "call_id": req_id,
+                                    "stage": "image_gen",
+                                    **(
+                                        {
+                                            "connection_id": image_run_meta[
+                                                "connection_id"
+                                            ],
+                                            "connection_name": image_run_meta[
+                                                "connection_name"
+                                            ],
+                                        }
+                                        if image_run_meta.get("connection_id")
+                                        else {}
+                                    ),
+                                    "input": inp,
+                                    "output": out,
+                                    "cached_input": cached,
+                                },
+                            )
+
+                        owner_cur = db.execute(
+                            "SELECT COALESCE(image_calls_reserved, 0) AS n FROM runs WHERE id = %s",
+                            (budget_owner,),
+                        ).fetchone()
+                        used_total = (
+                            int(owner_cur["n"]) if owner_cur is not None else 1
+                        )
+                        remaining_calls = max(0, eff_max_calls - used_total)
+                        virtual_path = (
+                            f"{gen_clean}/{main_gen_scope}/{file_id}{verified['suffix']}"
+                        )
+                        result_payload: dict[str, Any] = {
+                            "path": virtual_path,
+                            "file_id": file_id,
+                            "display_name": disp_name,
+                            "mime_type": verified["mime_type"],
+                            "suffix": verified["suffix"],
+                            "width": verified["width"],
+                            "height": verified["height"],
+                            "size_bytes": verified["size_bytes"],
+                            "digest": verified["digest"],
+                            "model": pinned_model,
+                            "visual_check_available": visual_check_available,
+                            "visual_check_notice": (
+                                "Inspect the generated image with read_file before exporting if visual verification is needed."
+                                if visual_check_available
+                                else "Primary chat model does not accept image input; pixel visual inspection via read_file is unavailable."
+                            ),
+                            "remaining_image_calls": remaining_calls,
+                            "max_image_calls": eff_max_calls,
+                        }
+
+                        db.execute(
+                            """INSERT INTO tool_effects (
+                                   run, effect_key, tool, scope, model_turn, call_id,
+                                   result_json, wake_at, created
+                               ) VALUES (%s, %s, 'generate_image', %s, %s, %s, %s, NULL, %s)""",
+                            (
+                                run["id"],
+                                effect_key,
+                                execution_scope,
+                                model_id or None,
+                                call_id or None,
+                                jsonb(result_payload),
+                                now_ts,
+                            ),
+                        )
+                        if active_ref is not None:
+                            db.execute(
+                                """UPDATE runs
+                                   SET active_checkpoint_ref = %s
+                                   WHERE id = %s AND lease = %s AND state = 'running'""",
+                                (jsonb(dict(active_ref)), run["id"], run["lease"]),
+                            )
+
+                        safe_args = sanitize_tool_diagnostic_args(
+                            "generate_image", raw_args, framework=True
+                        )
+                        safe_res = sanitize_tool_diagnostic_result(
+                            "generate_image", result_payload, framework=True
+                        )
+                        if model_id is not None and call_id:
+                            inserted = db.execute(
+                                """INSERT INTO tool_calls (
+                                       run, name, args, result, status, model_turn, call_id,
+                                       framework, server_name, remote_name
+                                   ) VALUES (%s, 'generate_image', %s, %s, 'completed', %s, %s, TRUE, NULL, NULL)
+                                   ON CONFLICT (run, model_turn, call_id)
+                                       WHERE model_turn IS NOT NULL AND call_id IS NOT NULL
+                                       DO UPDATE SET
+                                           args = EXCLUDED.args,
+                                           result = EXCLUDED.result,
+                                           status = 'completed'
+                                   RETURNING seq""",
+                                (
+                                    run["id"],
+                                    jsonb(safe_args),
+                                    jsonb(safe_res),
+                                    model_id,
+                                    call_id,
+                                ),
+                            ).fetchone()
+                        else:
+                            inserted = db.execute(
+                                """INSERT INTO tool_calls (
+                                       run, name, args, result, status, model_turn, call_id,
+                                       framework, server_name, remote_name
+                                   ) VALUES (%s, 'generate_image', %s, %s, 'completed', %s, %s, TRUE, NULL, NULL)
+                                   RETURNING seq""",
+                                (
+                                    run["id"],
+                                    jsonb(safe_args),
+                                    jsonb(safe_res),
+                                    model_id or None,
+                                    call_id or None,
+                                ),
+                            ).fetchone()
+                        assert inserted is not None
+                        ev_payload: dict[str, Any] = {
+                            "name": "generate_image",
+                            "status": "completed",
+                            "receipt": int(inserted["seq"]),
+                        }
+                        if call_id:
+                            ev_payload["id"] = call_id
+                        if model_id is not None:
+                            ev_payload["model_turn"] = model_id
+                        record(db, run["id"], "tool_result", ev_payload)
+
+                        b_hook = _before_commit_hook
+                        if b_hook is not None:
+                            b_hook(db, run)
+
+                        recheck = db.execute(
+                            "SELECT state, lease, lease_until FROM runs WHERE id = %s",
+                            (run["id"],),
+                        ).fetchone()
+                        if (
+                            recheck is None
+                            or recheck["state"] != "running"
+                            or recheck["lease"] != run["lease"]
+                            or recheck["lease_until"] is None
+                            or time.time() >= float(recheck["lease_until"])
+                            or time.time() >= lease_until
+                        ):
+                            raise _ExpiredRunLeaseError
+
+                        return result_payload
+                except _ExpiredRunLeaseError as exc:
+                    raise Problem(409, "superseded") from exc
+
+            try:
+                committed = await asyncio.to_thread(_atomic_commit_image)
+            except Problem as exc:
+                if exc.code == "superseded":
+                    raise FatalRunError("superseded") from exc
+                raise _err(exc.code, f"Failed to persist generated image ({exc.code}).") from exc
+
+            set_tool_receipt_meta(already_receipted=True)
+            a_hook = _after_commit_hook
+            if a_hook is not None:
+                a_hook(run, committed)
+            return json.dumps(committed, ensure_ascii=False)
+        finally:
+            if not attempt_settled:
+                budget.settle(
+                    reserved_est,
+                    None,
+                    dispatched=attempt_dispatched,
+                    retain_estimate=False,
+                )
+
+    return StructuredTool.from_function(
+        coroutine=wrap_standalone_lifecycle(
+            store=store,
+            run=run,
+            tool_name="generate_image",
+            framework=True,
+            self_receipted=True,
+            fn=invoke_generate_image,
+        ),
+        name="generate_image",
+        description=GENERATE_IMAGE_DESCRIPTION,
+        args_schema=GENERATE_IMAGE_SCHEMA,
+        infer_schema=False,
+        metadata={"read_only": False, "framework": True, "self_receipted": True},
+    )

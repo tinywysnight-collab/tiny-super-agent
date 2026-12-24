@@ -192,6 +192,8 @@ class HarnessLimits(Payload):
 class Definition(AgentName):
     model_connection: Id | None = None
     fallback_model_connection: Id | None = None
+    image_model_connection: str | None = Field(default=None, max_length=180)
+    max_image_calls: int = Field(default=8, ge=1, le=32)
     api_compatibility: ApiCompatibility | None = None
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
@@ -430,9 +432,10 @@ def create_app(store: Store) -> FastAPI:
     def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         if {"capability_groups", "system_tools"} <= body.model_fields_set:
             raise Problem(422, "invalid_input")
-        omitted = ({"capability_groups", "system_tools", "tools"} - body.model_fields_set) | {
-            "api_compatibility"
-        }
+        omitted = (
+            {"capability_groups", "system_tools", "tools", "image_model_connection", "max_image_calls"}
+            - body.model_fields_set
+        ) | {"api_compatibility"}
         payload = body.model_dump(exclude=omitted)
         return store.save_agent(user, payload)
 
@@ -453,6 +456,8 @@ def create_app(store: Store) -> FastAPI:
             "model",
             "model_connection",
             "fallback_model_connection",
+            "image_model_connection",
+            "max_image_calls",
             "reasoning_enabled",
             "reasoning_effort",
             "harness_limits",

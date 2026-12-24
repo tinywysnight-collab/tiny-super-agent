@@ -148,6 +148,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                               COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(p.reasoning_effort, 'medium') AS default_reasoning_effort,
                               p.fallback_connection AS fallback_model_connection,
+                              p.image_connection AS image_model_connection,
+                              COALESCE(p.max_image_calls, 8) AS max_image_calls,
                               COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                               COALESCE(p.max_model_calls, 80) AS max_model_calls,
                               COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,
@@ -1129,6 +1131,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 "system_tools": norm_sys,
                 "system_tools_raw": parsed_sys,
                 "tools": norm_ext,
+                "image_binding": binding(db, str(row["id"]), "image_gen"),
                 "history": history,
             }
         )
@@ -1353,6 +1356,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     """SELECT COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(reasoning_effort, 'medium') AS default_reasoning_effort,
                               fallback_connection AS fallback_model_connection,
+                              image_connection AS image_model_connection,
+                              COALESCE(max_image_calls, 8) AS max_image_calls,
                               COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
                               COALESCE(max_model_calls, 80) AS max_model_calls,
                               COALESCE(max_run_seconds, 1800) AS max_run_seconds
@@ -1417,6 +1422,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     checkpoint_input_seq=cp_row["input_seq"] if cp_row else None,
                     peer_updates=peer_updates,
                     history=rebuilt_history,
+                    image_binding=binding(db, run["id"], "image_gen"),
                     **(dict(policy) if policy else {}),
                 )
                 return True
@@ -1467,6 +1473,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 """SELECT COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
                           COALESCE(reasoning_effort, 'medium') AS default_reasoning_effort,
                           fallback_connection AS fallback_model_connection,
+                          image_connection AS image_model_connection,
+                          COALESCE(max_image_calls, 8) AS max_image_calls,
                           COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
                           COALESCE(max_model_calls, 80) AS max_model_calls,
                           COALESCE(max_run_seconds, 1800) AS max_run_seconds
@@ -1543,6 +1551,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 system_tools_raw=parsed_sys,
                 tools=norm_ext,
                 history=rebuilt_assign_history,
+                image_binding=binding(db, run["id"], "image_gen"),
                 **(dict(policy) if policy else {}),
             )
             return True

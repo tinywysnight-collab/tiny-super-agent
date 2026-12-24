@@ -34,6 +34,7 @@ from .skill_backend import ReadOnlyMount
 from .store import Problem, Row, Store, one, uid
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB per file
+MAX_GENERATED_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MiB per generated/exported PNG/JPEG
 MAX_STAGED_USER_BYTES = 20 * 1024 * 1024  # 20 MiB staged per uploader
 MAX_ATTACHMENTS_PER_MESSAGE = 2
 MAX_IMAGE_PIXELS = 16_000_000
@@ -110,6 +111,7 @@ def validate_file_bytes(
     *,
     declared_content_type: str | None = None,
     allowed_suffixes: Collection[str] | None = None,
+    max_bytes: int = MAX_UPLOAD_BYTES,
 ) -> dict[str, Any]:
     """Synchronously validate binary/text file content, dimensions, page count, and MIME match."""
     display_name, raw_suffix = sanitize_display_filename(raw_name)
@@ -118,7 +120,7 @@ def validate_file_bytes(
     size_bytes = len(raw_bytes)
     if size_bytes <= 0:
         raise Problem(422, "empty_upload")
-    if size_bytes > MAX_UPLOAD_BYTES:
+    if size_bytes > max_bytes:
         raise Problem(413, "upload_too_large")
 
     canonical_mime, permitted_mimes = _ALLOWED_SUFFIX_MIMES[raw_suffix]
@@ -506,6 +508,12 @@ def _attachment_header_value(display_name: str) -> str:
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
+def _inline_header_value(display_name: str) -> str:
+    ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', "_", display_name).strip("_") or "preview"
+    encoded = quote(display_name, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
 def mount_thread_file_routes(
     app: FastAPI,
     store: Store,
@@ -566,6 +574,7 @@ def mount_thread_file_routes(
         thread: str,
         file_id: str,
         user: Annotated[Row, Depends(auth)],
+        disposition: str | None = Query(None, max_length=16),
     ) -> Response:
         with store.connection() as db:
             t = one(
@@ -578,7 +587,7 @@ def mount_thread_file_routes(
             ):
                 raise Problem(404, "not_found")
             f_row = db.execute(
-                """SELECT display_name, mime_type, content
+                """SELECT role, display_name, mime_type, content
                    FROM thread_files
                    WHERE id = %s
                      AND task = %s
@@ -590,14 +599,28 @@ def mount_thread_file_routes(
             raw = bytes(f_row["content"])
             disp_name = str(f_row["display_name"])
             mime = str(f_row["mime_type"])
+            role = str(f_row["role"])
+        allow_inline = (
+            disposition == "inline"
+            and role == "export"
+            and mime in ("image/png", "image/jpeg")
+        )
         return Response(
             content=raw,
             media_type=mime,
             headers={
-                "Content-Disposition": _attachment_header_value(disp_name),
+                "Content-Disposition": (
+                    _inline_header_value(disp_name)
+                    if allow_inline
+                    else _attachment_header_value(disp_name)
+                ),
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "private, no-store",
-                "Content-Security-Policy": "sandbox",
+                "Content-Security-Policy": (
+                    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
+                    if allow_inline
+                    else "sandbox"
+                ),
             },
         )
 
@@ -763,20 +786,56 @@ class ThreadAttachmentsBackend(ReadOnlyMount):
 
 
 class ThreadGeneratedBackend(ReadOnlyMount):
-    """Read-only virtual mount at `{generated_root}/` exposing `<scope>/<id>.<ext>` for MCP generated media."""
+    """Read-only virtual mount at `{generated_root}/` exposing `<scope>/<id>.<ext>` for caller-produced generated media."""
 
-    def __init__(self, store: Store, task_id: str, mount_root: str) -> None:
+    def __init__(
+        self,
+        store: Store,
+        task_id: str,
+        mount_root: str,
+        *,
+        effective_agent_id: str | None = None,
+    ) -> None:
         self.store = store
         self.task_id = task_id
         self.mount_root = mount_root.rstrip("/") or "/generated"
+        self.effective_agent_id = effective_agent_id
+        self.allowed_scopes: frozenset[str] | None = (
+            frozenset({"main", f"main-{effective_agent_id}"})
+            if effective_agent_id
+            else (frozenset() if effective_agent_id == "" else None)
+        )
 
     def _list_scope_meta(self, scope: str | None = None) -> list[dict[str, Any]]:
+        if self.allowed_scopes is not None:
+            if not self.effective_agent_id:
+                return []
+            if scope is not None and scope not in self.allowed_scopes:
+                return []
+            target_scopes = [scope] if scope else sorted(self.allowed_scopes)
+            with self.store.connection() as db:
+                rows = db.execute(
+                    """SELECT tf.id, tf.scope, tf.display_name, tf.mime_type, tf.suffix,
+                              tf.width, tf.height, tf.page_count, tf.size_bytes
+                       FROM thread_files tf
+                       JOIN tasks t ON t.id = tf.task
+                       JOIN runs orig_run ON orig_run.id = tf.run
+                       WHERE tf.task = %s
+                         AND tf.role = 'generated'
+                         AND tf.scope = ANY(%s)
+                         AND tf.run IS NOT NULL
+                         AND COALESCE(orig_run.agent_id, t.agent_id) = %s
+                       ORDER BY tf.created, tf.id""",
+                    (self.task_id, target_scopes, self.effective_agent_id),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
         with self.store.connection() as db:
             if scope:
                 rows = db.execute(
                     """SELECT id, scope, display_name, mime_type, suffix, width, height, page_count, size_bytes
                        FROM thread_files
-                       WHERE task = %s AND role = 'generated' AND scope = %s
+                       WHERE task = %s AND role = 'generated' AND scope = %s AND run IS NOT NULL
                        ORDER BY created, id""",
                     (self.task_id, scope),
                 ).fetchall()
@@ -784,7 +843,7 @@ class ThreadGeneratedBackend(ReadOnlyMount):
                 rows = db.execute(
                     """SELECT id, scope, display_name, mime_type, suffix, width, height, page_count, size_bytes
                        FROM thread_files
-                       WHERE task = %s AND role = 'generated'
+                       WHERE task = %s AND role = 'generated' AND run IS NOT NULL
                        ORDER BY created, id""",
                     (self.task_id,),
                 ).fetchall()
@@ -832,14 +891,34 @@ class ThreadGeneratedBackend(ReadOnlyMount):
         if parsed is None:
             return ReadResult(error="Generated file not found")
         scope_seg, fname = parsed
+        if self.allowed_scopes is not None and (
+            not self.effective_agent_id or scope_seg not in self.allowed_scopes
+        ):
+            return ReadResult(error="Generated file not found")
         stem = PurePosixPath(fname).stem
         with self.store.connection() as db:
-            meta = db.execute(
-                """SELECT id, scope, display_name, mime_type, suffix, width, height, page_count, size_bytes
-                   FROM thread_files
-                   WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s""",
-                (stem, self.task_id, scope_seg),
-            ).fetchone()
+            if self.allowed_scopes is not None:
+                meta = db.execute(
+                    """SELECT tf.id, tf.scope, tf.display_name, tf.mime_type, tf.suffix,
+                              tf.width, tf.height, tf.page_count, tf.size_bytes
+                       FROM thread_files tf
+                       JOIN tasks t ON t.id = tf.task
+                       JOIN runs orig_run ON orig_run.id = tf.run
+                       WHERE tf.id = %s
+                         AND tf.task = %s
+                         AND tf.role = 'generated'
+                         AND tf.scope = %s
+                         AND tf.run IS NOT NULL
+                         AND COALESCE(orig_run.agent_id, t.agent_id) = %s""",
+                    (stem, self.task_id, scope_seg, self.effective_agent_id),
+                ).fetchone()
+            else:
+                meta = db.execute(
+                    """SELECT id, scope, display_name, mime_type, suffix, width, height, page_count, size_bytes
+                       FROM thread_files
+                       WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s AND run IS NOT NULL""",
+                    (stem, self.task_id, scope_seg),
+                ).fetchone()
         if meta is None or fname != f"{meta['id']}{meta['suffix']}":
             return ReadResult(error="Generated file not found")
         full_vpath = f"{self.mount_root}/{scope_seg}/{fname}"

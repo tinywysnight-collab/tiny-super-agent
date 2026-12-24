@@ -6,6 +6,7 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 | Change | Manual casebook | What to observe |
 | --- | --- | --- |
+| add-image-generation | [Built-in Gemini image generation and multi-turn editing acceptance](add-image-generation.md) | IG-01 through IG-07 cover Gemini `kind="image"` connection locking and idle-session `stage="image_gen"` pinning, dynamic `generate_image` exposure and reserved wire names, text-to-image and `media_rejected` vs `media_fallback_incompatible` paths, outbound `input_media` gating and multi-Agent producer isolation, `RunBudget`/token metering with `imageSize`-only retries and hook-driven failover, `15 MiB` exports and `role='export'`-only inline previews, and the standard `image-gen` Skill with bilingual preview controls. |
 | add-native-model-protocols | [Native model protocols acceptance](add-native-model-protocols.md) | MP-01 through MP-06 cover connection-scoped OpenAI/Anthropic/Gemini protocols and credential isolation, retired Agent `api_compatibility` without version drift, reasoning bounds and isolated signature/ID replay with NULL-safe usage, native multimodal delivery and fallbacks, 30s retry windows vs cross-Worker quota cooldowns, and CJK-adjacent streaming credential redaction. |
 
 ## Archived changes

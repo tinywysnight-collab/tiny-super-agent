@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import copy
 import gzip
+import hashlib
+import io
 import json
 import re
+import struct
 import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -16,6 +20,169 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from PIL import Image
+
+_SYNTH_IMAGE_CACHE: dict[tuple[str, str, int | None], bytes] = {}
+
+
+def synthesize_stub_image(
+    preset: str = "1K",
+    *,
+    mime_type: str = "image/png",
+    exact_bytes: int | None = None,
+    seed: int = 1,
+) -> tuple[bytes, str]:
+    """Build deterministic PNG/JPEG payloads including 8 MiB, 15 MiB, 15 MiB + 1 B, and >16 MP headers."""
+    norm_preset = preset.strip()
+    if norm_preset in ("max_pixels_exceeded", "bomb"):
+        ihdr_data = struct.pack(">IIBBBBB", 5000, 5000, 8, 2, 0, 0, 0)
+        ihdr_crc = zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF
+        iend_crc = zlib.crc32(b"IEND") & 0xFFFFFFFF
+        raw_bomb = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + ihdr_data
+            + struct.pack(">I", ihdr_crc)
+            + struct.pack(">I", 0)
+            + b"IEND"
+            + struct.pack(">I", iend_crc)
+        )
+        return raw_bomb, "image/png"
+
+    target_size = exact_bytes
+    if target_size is None:
+        if norm_preset == "1MiB":
+            target_size = 1024 * 1024
+        elif norm_preset == "8MiB":
+            target_size = 8 * 1024 * 1024
+        elif norm_preset == "15MiB":
+            target_size = 15_728_640
+        elif norm_preset in ("15MiB+1", "15MiB_plus_1"):
+            target_size = 15_728_641
+
+    eff_mime = "image/jpeg" if (mime_type == "image/jpeg" or norm_preset.lower() == "jpeg") else "image/png"
+    cache_key = (norm_preset, eff_mime, target_size)
+    if target_size is not None and target_size >= 1024 * 1024 and cache_key in _SYNTH_IMAGE_CACHE:
+        return _SYNTH_IMAGE_CACHE[cache_key], eff_mime
+
+    color = (
+        (37 * seed + 40) % 251,
+        (73 * seed + 90) % 251,
+        (113 * seed + 140) % 251,
+    )
+    width, height = (32, 32) if norm_preset == "2K" else (16, 16)
+    buf = io.BytesIO()
+    img = Image.new("RGB", (width, height), color=color)
+    if eff_mime == "image/jpeg":
+        img.save(buf, format="JPEG", quality=92)
+        return buf.getvalue(), eff_mime
+
+    img.save(buf, format="PNG")
+    base = buf.getvalue()
+    if target_size is None:
+        return base, eff_mime
+    if target_size < len(base) + 12:
+        raise ValueError(f"exact_bytes={target_size} smaller than minimal PNG envelope")
+    pad_len = target_size - len(base) - 12
+    chunk_type = b"prIv"
+    chunk_data = bytes([65 + (seed % 26)]) * pad_len
+    crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+    ancillary = struct.pack(">I", len(chunk_data)) + chunk_type + chunk_data + struct.pack(">I", crc)
+    out = base[:-12] + ancillary + base[-12:]
+    if target_size >= 1024 * 1024:
+        _SYNTH_IMAGE_CACHE[cache_key] = out
+    return out, eff_mime
+
+
+def _extract_generated_paths_from_openai_body(body: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        raw_c = msg.get("content")
+        if isinstance(raw_c, list):
+            txt = "".join(
+                str(b.get("text", ""))
+                for b in raw_c
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        elif isinstance(raw_c, str):
+            txt = raw_c
+        else:
+            continue
+        cleaned = txt.split("\n\n[Remaining budget:", 1)[0].strip()
+        if not cleaned.startswith("{"):
+            continue
+        try:
+            obj = json.loads(cleaned)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("path"), str) and obj["path"].startswith("/"):
+            paths.append(obj["path"])
+    return paths
+
+
+def _substitute_placeholders(val: Any, gen_paths: list[str]) -> Any:
+    if isinstance(val, str):
+        if val == "__LAST_GENERATED_PATH__" and gen_paths:
+            return gen_paths[-1]
+        m = re.fullmatch(r"__GENERATED_PATH_(\d+)__", val)
+        if m:
+            idx = int(m.group(1))
+            if 0 <= idx < len(gen_paths):
+                return gen_paths[idx]
+        return val
+    if isinstance(val, list):
+        return [_substitute_placeholders(x, gen_paths) for x in val]
+    if isinstance(val, dict):
+        return {k: _substitute_placeholders(v, gen_paths) for k, v in val.items()}
+    return val
+
+
+def _inspect_and_redact_gemini_json(parsed_json: Any) -> tuple[Any, list[str], list[dict[str, Any]]]:
+    """Extract ordered SHA-256 digests of Gemini inlineData parts and redact raw base64 in state."""
+    if not isinstance(parsed_json, dict):
+        return parsed_json, [], []
+    contents = parsed_json.get("contents")
+    if not isinstance(contents, list):
+        return parsed_json, [], []
+    redacted = copy.deepcopy(parsed_json)
+    digests: list[str] = []
+    part_order: list[dict[str, Any]] = []
+    for msg in redacted.get("contents") or []:
+        if not isinstance(msg, dict):
+            continue
+        for part in msg.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            inl_key = "inlineData" if "inlineData" in part else ("inline_data" if "inline_data" in part else None)
+            if inl_key is not None and isinstance(part.get(inl_key), dict):
+                inl = part[inl_key]
+                mime = str(inl.get("mimeType") or inl.get("mime_type") or "")
+                b64_raw = str(inl.get("data") or "")
+                try:
+                    raw_bytes = base64.b64decode(b64_raw)
+                except ValueError:
+                    raw_bytes = b""
+                sha = hashlib.sha256(raw_bytes).hexdigest()
+                digests.append(sha)
+                part_order.append(
+                    {
+                        "kind": "inlineData",
+                        "mimeType": mime,
+                        "sha256": sha,
+                        "size_bytes": len(raw_bytes),
+                    }
+                )
+                inl["data"] = f"<redacted:sha256:{sha}:{len(raw_bytes)}>"
+            elif "text" in part and isinstance(part.get("text"), str):
+                part_order.append({"kind": "text", "text": part["text"]})
+            elif "functionCall" in part and isinstance(part.get("functionCall"), dict):
+                part_order.append({"kind": "functionCall", "name": part["functionCall"].get("name")})
+            elif "functionResponse" in part and isinstance(part.get("functionResponse"), dict):
+                part_order.append({"kind": "functionResponse", "name": part["functionResponse"].get("name")})
+    return redacted, digests, part_order
 
 
 def _auto_structured_args(schema: dict[str, Any], prompt_text: str) -> dict[str, Any]:
@@ -205,6 +372,7 @@ class ProtocolStub:
                 parsed_json = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 parsed_json = None
+        redacted_json, inline_digests, part_order = _inspect_and_redact_gemini_json(parsed_json)
         headers = {k.lower(): v for k, v in request.headers.items()}
         entry: dict[str, Any] = {
             "method": request.method,
@@ -213,34 +381,56 @@ class ProtocolStub:
             "subpath": subpath,
             "query": request.url.query,
             "headers": headers,
-            "json": parsed_json,
+            "json": redacted_json,
+            "inline_data_digests": inline_digests,
+            "part_order": part_order,
             "raw_body": raw_body.decode("utf-8", errors="replace") if parsed_json is None else None,
         }
         self.requests.append(entry)
         self.by_prefix.setdefault(prefix, []).append(entry)
         return entry
 
-    def pop_fault(self, prefix: str) -> dict[str, Any] | None:
+    def pop_fault(self, prefix: str, prompt_text: str = "") -> dict[str, Any] | None:
         for idx, rule in enumerate(self.faults):
-            if rule.prefix in (prefix, "*"):
-                spec = dict(rule.spec)
-                if rule.count > 0:
-                    rule.count -= 1
-                    if rule.count == 0:
-                        self.faults.pop(idx)
-                return spec
+            if rule.prefix not in (prefix, "*"):
+                continue
+            match_sub = rule.spec.get("match_prompt")
+            if isinstance(match_sub, str) and match_sub and match_sub not in prompt_text:
+                continue
+            spec = dict(rule.spec)
+            if rule.count > 0:
+                rule.count -= 1
+                if rule.count == 0:
+                    self.faults.pop(idx)
+            return spec
         return None
 
-    def state(self) -> dict[str, Any]:
+    def state(self, *, redact_headers: bool = False) -> dict[str, Any]:
+        if not redact_headers:
+            reqs = self.requests
+            by_pref = self.by_prefix
+        else:
+            secret_hdrs = {"authorization", "x-api-key", "x-goog-api-key"}
+
+            def _clean_entry(e: dict[str, Any]) -> dict[str, Any]:
+                hdrs = {
+                    k: ("<redacted>" if k in secret_hdrs else v)
+                    for k, v in (e.get("headers") or {}).items()
+                }
+                return {**e, "headers": hdrs}
+
+            reqs = [_clean_entry(e) for e in self.requests]
+            by_pref = {p: [_clean_entry(e) for e in items] for p, items in self.by_prefix.items()}
+
         return {
-            "total_requests": len(self.requests),
+            "total_requests": len(reqs),
             "redirect_sink_count": self.redirect_sink_count,
             "pending_holds": sorted(self._hold_waiters),
             "armed_faults": [
                 {"prefix": f.prefix, "kind": f.kind, "count": f.count} for f in self.faults
             ],
-            "by_prefix": self.by_prefix,
-            "requests": self.requests,
+            "by_prefix": by_pref,
+            "requests": reqs,
         }
 
 
@@ -371,6 +561,10 @@ def _build_openai_response(
     tool_calls = spec.get("tool_calls")
     if tool_calls is None and forced is not None:
         tool_calls = [forced]
+    if isinstance(tool_calls, list) and tool_calls:
+        gen_paths = _extract_generated_paths_from_openai_body(body)
+        if gen_paths:
+            tool_calls = _substitute_placeholders(tool_calls, gen_paths)
     text = str(spec.get("text", "" if tool_calls else "Stub OpenAI response"))
     reasoning = spec.get("thinking") or spec.get("reasoning")
     finish_reason = str(
@@ -710,6 +904,126 @@ def _build_gemini_response(
     body: dict[str, Any],
     spec: dict[str, Any],
 ) -> Response:
+    gen_cfg = body.get("generationConfig") or body.get("generation_config") or {}
+    raw_mods = (
+        gen_cfg.get("responseModalities") or gen_cfg.get("response_modalities")
+        if isinstance(gen_cfg, dict)
+        else None
+    )
+    modalities = [str(m).upper() for m in raw_mods] if isinstance(raw_mods, list) else []
+    kind = str(spec.get("kind") or "")
+    wants_image = (
+        not is_stream_endpoint
+        and (
+            "IMAGE" in modalities
+            or kind in ("gemini_image", "image_safety", "corrupt_image")
+            or "image_preset" in spec
+            or "exact_bytes" in spec
+        )
+    )
+
+    if kind == "image_safety":
+        safety_usage = spec.get(
+            "usage",
+            {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 40,
+                "totalTokenCount": 140,
+            },
+        )
+        doc_safety: dict[str, Any] = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": []},
+                    "finishReason": "IMAGE_SAFETY",
+                    "index": 0,
+                }
+            ],
+            "modelVersion": model_name,
+        }
+        if safety_usage is not None:
+            doc_safety["usageMetadata"] = safety_usage
+        return JSONResponse(doc_safety)
+
+    if kind == "corrupt_image":
+        corrupt_usage = spec.get(
+            "usage",
+            {
+                "promptTokenCount": 90,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 30,
+                "totalTokenCount": 120,
+            },
+        )
+        corrupt_mime = str(spec.get("mime_type") or "image/png")
+        corrupt_b64 = base64.b64encode(b"NOT_A_VALID_IMAGE_PAYLOAD").decode("ascii")
+        doc_corrupt: dict[str, Any] = {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "Synthesized output."},
+                            {"inlineData": {"mimeType": corrupt_mime, "data": corrupt_b64}},
+                        ],
+                    },
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "modelVersion": model_name,
+        }
+        if corrupt_usage is not None:
+            doc_corrupt["usageMetadata"] = corrupt_usage
+        return JSONResponse(doc_corrupt)
+
+    if wants_image:
+        img_seq = int(stub.next_id("img").split("_")[-1])
+        preset = str(spec.get("image_preset") or "1K")
+        exact_b = int(spec["exact_bytes"]) if spec.get("exact_bytes") is not None else None
+        req_mime = str(spec.get("mime_type") or "image/png")
+        img_bytes, out_mime = synthesize_stub_image(
+            preset,
+            mime_type=req_mime,
+            exact_bytes=exact_b,
+            seed=int(spec.get("seed", img_seq)),
+        )
+        img_usage = spec.get(
+            "usage",
+            {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 1000,
+                "totalTokenCount": 1100,
+            },
+        )
+        img_parts: list[dict[str, Any]] = []
+        note = spec.get("text", "Synthesized raster image.")
+        if isinstance(note, str) and note:
+            img_parts.append({"text": note})
+        img_parts.append(
+            {
+                "inlineData": {
+                    "mimeType": out_mime,
+                    "data": base64.b64encode(img_bytes).decode("ascii"),
+                }
+            }
+        )
+        doc_img: dict[str, Any] = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": img_parts},
+                    "finishReason": str(spec.get("finish_reason") or "STOP"),
+                    "index": 0,
+                }
+            ],
+            "modelVersion": model_name,
+        }
+        if img_usage is not None:
+            doc_img["usageMetadata"] = img_usage
+        return JSONResponse(doc_img)
+
     mode = str(spec.get("mode") or ("sse" if is_stream_endpoint else "json"))
     forced = (
         _detect_gemini_forced_tool(body)
@@ -722,7 +1036,6 @@ def _build_gemini_response(
     has_text_key = "text" in spec
     text = str(spec.get("text", "" if tool_calls else "Stub Gemini response"))
     thinking = spec.get("thinking")
-    gen_cfg = body.get("generationConfig") or body.get("generation_config") or {}
     t_cfg = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
     if (
         thinking is None
@@ -926,8 +1239,8 @@ def create_stub_app(stub: ProtocolStub | None = None) -> FastAPI:
         return JSONResponse({"ok": True})
 
     @app.get("/__ctl/state")
-    async def ctl_state() -> JSONResponse:
-        return JSONResponse(state.state())
+    async def ctl_state(redact_headers: bool = False) -> JSONResponse:
+        return JSONResponse(state.state(redact_headers=redact_headers))
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE"])
     async def dispatch(full_path: str, request: Request) -> Response:
@@ -1002,7 +1315,13 @@ def create_stub_app(stub: ProtocolStub | None = None) -> FastAPI:
             return JSONResponse({"error": f"Unrecognized stub path: {path}"}, status_code=404)
 
         body = entry["json"] if isinstance(entry["json"], dict) else {}
-        fault = state.pop_fault(prefix) or {}
+        if protocol == "openai":
+            prompt_for_match = _extract_prompt_text_openai(body)
+        elif protocol == "anthropic":
+            prompt_for_match = _extract_prompt_text_anthropic(body)
+        else:
+            prompt_for_match = _extract_prompt_text_gemini(body)
+        fault = state.pop_fault(prefix, prompt_for_match) or {}
         kind = fault.get("kind")
 
         if kind == "hold":
@@ -1014,6 +1333,63 @@ def create_stub_app(stub: ProtocolStub | None = None) -> FastAPI:
 
         if fault.get("delay_seconds"):
             await asyncio.sleep(float(fault["delay_seconds"]))
+
+        if kind == "reject_image_size_400":
+            gen_cfg_chk = body.get("generationConfig") or body.get("generation_config") or {}
+            img_cfg_chk = (
+                gen_cfg_chk.get("imageConfig") or gen_cfg_chk.get("image_config") or {}
+                if isinstance(gen_cfg_chk, dict)
+                else {}
+            )
+            if isinstance(img_cfg_chk, dict) and (
+                "imageSize" in img_cfg_chk or "image_size" in img_cfg_chk
+            ):
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": str(
+                                fault.get("message")
+                                or "Invalid argument: imageSize is not supported"
+                            ),
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                    status_code=400,
+                )
+            next_after_strip = fault.get("then")
+            fault = next_after_strip if isinstance(next_after_strip, dict) else {}
+            kind = fault.get("kind")
+
+        if kind == "rate_limit_429":
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": 429,
+                        "message": str(
+                            fault.get("message")
+                            or "Resource exhausted: requests per minute rate limit exceeded"
+                        ),
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+                status_code=429,
+            )
+
+        if kind == "quota_429":
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": 429,
+                        "message": str(
+                            fault.get("message")
+                            or "Quota exceeded for daily limit and billing plan"
+                        ),
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+                status_code=429,
+            )
 
         if kind == "http_error":
             status = int(fault.get("status", 500))

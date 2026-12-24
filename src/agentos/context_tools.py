@@ -136,6 +136,7 @@ def build_tool_search_tool(
     delegates: Sequence[Mapping[str, Any]],
     lazy_mcp_active: bool,
     mention_agent_enabled: bool = False,
+    generate_image_enabled: bool = False,
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
     read_ok = "read_file" in sys_set
@@ -240,6 +241,27 @@ def build_tool_search_tool(
                         "source": smeta["source"],
                         "description": sdesc,
                         "read_only": bool(smeta["read_only"]),
+                        "callable_now": True,
+                        "discovery_path": None,
+                    },
+                )
+            )
+        if generate_image_enabled:
+            entries.append(
+                (
+                    1,
+                    "generate_image",
+                    {
+                        "id": "generate_image",
+                        "name": "generate_image",
+                        "wire_name": "generate_image",
+                        "kind": "system",
+                        "source": "AgentOS",
+                        "description": (
+                            "Generate a new PNG or JPEG image from a text prompt, or edit 1–4 "
+                            "authorized thread PNG/JPEG images via the bound Gemini image model."
+                        ),
+                        "read_only": False,
                         "callable_now": True,
                         "discovery_path": None,
                     },
@@ -477,6 +499,10 @@ def build_context_info_tool(
     peer_agents: Sequence[Mapping[str, Any]] = (),
     hop_index: int = 0,
     max_hops: int = 3,
+    image_binding: Mapping[str, Any] | None = None,
+    max_image_calls: int = 8,
+    generated_root: str = "/generated",
+    main_gen_scope: str = "main",
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
     schema: dict[str, Any] = {
@@ -509,6 +535,47 @@ def build_context_info_tool(
             if not is_child
             else []
         )
+        has_img_gen = bool(image_binding and image_binding.get("revision") is not None)
+        img_info: dict[str, Any] = {"enabled": False}
+        rem_img_calls: int | None = None
+        if has_img_gen and image_binding is not None:
+            from .image_generation import get_image_calls_reserved
+
+            img_used = await asyncio.to_thread(get_image_calls_reserved, store, run)
+            eff_max_img = max(1, min(32, int(max_image_calls or 8)))
+            rem_img_calls = max(0, eff_max_img - img_used)
+            gen_clean = generated_root.rstrip("/") or "/generated"
+            vis_ok = ("read_file" in sys_set) and ("image" in set(input_media))
+            img_info = {
+                "enabled": True,
+                "model": str(image_binding["model"]),
+                "connection_name": (
+                    str(image_binding["connection_name"])
+                    if image_binding.get("connection_name")
+                    else None
+                ),
+                "input_media": list(image_binding.get("input_media") or ()),
+                "visual_check_available": vis_ok,
+                "generated_root": f"{gen_clean}/{main_gen_scope}/",
+                "remaining_image_calls": rem_img_calls,
+                "max_image_calls": eff_max_img,
+            }
+
+        budget_info: dict[str, Any] = {
+            "remaining_model_calls": rem_calls,
+            "max_model_calls": budget.max_model_calls,
+            "remaining_input_tokens_estimate": rem_tokens,
+            "max_input_tokens": budget.max_input_tokens,
+            "context_window_tokens_available_estimate": free_ctx,
+            "remaining_seconds_estimate": round(rem_secs, 1),
+            "max_run_seconds": budget.max_run_seconds,
+            "sleep_seconds_remaining": max(0, MAX_SLEEP_RUN_SECONDS - sleep_used),
+            "is_estimate": True,
+        }
+        if rem_img_calls is not None:
+            budget_info["remaining_image_calls"] = rem_img_calls
+            budget_info["max_image_calls"] = img_info["max_image_calls"]
+
         payload: dict[str, Any] = {
             "agent": {
                 "id": agent_id,
@@ -524,6 +591,7 @@ def build_context_info_tool(
                 "context_window_tokens": int(context_window),
                 "input_media": list(input_media),
             },
+            "image_generation": img_info,
             "virtual_roots": sorted(set(virtual_roots)),
             "delegates": visible_delegates,
             "thread_peers": visible_peers,
@@ -532,17 +600,7 @@ def build_context_info_tool(
                 "max_hops": int(max_hops),
                 "remaining_hops": max(0, int(max_hops) - int(hop_index)),
             },
-            "budget": {
-                "remaining_model_calls": rem_calls,
-                "max_model_calls": budget.max_model_calls,
-                "remaining_input_tokens_estimate": rem_tokens,
-                "max_input_tokens": budget.max_input_tokens,
-                "context_window_tokens_available_estimate": free_ctx,
-                "remaining_seconds_estimate": round(rem_secs, 1),
-                "max_run_seconds": budget.max_run_seconds,
-                "sleep_seconds_remaining": max(0, MAX_SLEEP_RUN_SECONDS - sleep_used),
-                "is_estimate": True,
-            },
+            "budget": budget_info,
         }
         set_tool_receipt_meta(
             args={},

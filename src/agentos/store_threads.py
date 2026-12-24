@@ -311,13 +311,20 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
         agent_id: str,
         version: int,
     ) -> dict[str, Any]:
-        from .model_connections import resolve
+        from .model_connections import resolve, resolve_image
 
-        del task_id, version
+        del task_id
         setting = resolve(db, ws, self.cfg.default_model, agent_id)
-        return {
+        snap: dict[str, Any] = {
             "agent": {"revision": setting.get("revision"), "model": setting["model"]},
         }
+        img_setting = resolve_image(db, ws, agent_id, version=version)
+        if img_setting is not None:
+            snap["image_gen"] = {
+                "revision": img_setting.get("revision"),
+                "model": img_setting["model"],
+            }
+        return snap
 
     @staticmethod
     def _apply_model_binding_snapshot(
@@ -336,6 +343,16 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 run_id,
                 "agent",
                 {"revision": ag.get("revision"), "model": str(ag["model"])},
+                agent=agent_id,
+                version=version,
+            )
+        img = snapshot.get("image_gen")
+        if isinstance(img, Mapping):
+            bind(
+                db,
+                run_id,
+                "image_gen",
+                {"revision": img.get("revision"), "model": str(img["model"])},
                 agent=agent_id,
                 version=version,
             )

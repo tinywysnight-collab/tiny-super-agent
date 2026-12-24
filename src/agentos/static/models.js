@@ -16,10 +16,15 @@ export function protocolLabel(protocol, t) {
   return t("protocolOpenai");
 }
 
+export function kindLabel(kind, t) {
+  return kind === "image" ? t("kindImage") : t("kindChat");
+}
+
 export function modelSelector(agent, catalog, t, esc) {
   const select = (condition) => condition ? " selected" : "";
   const legacy = agent?.model && !agent.model_connection;
-  const options = (catalog.model_connections || []).map(c =>
+  const chatConnections = (catalog.model_connections || []).filter((c) => (c.kind || "chat") !== "image");
+  const options = chatConnections.map(c =>
     '<option value="' + esc(c.id) + '"' + select(agent?.model_connection === c.id) + '>' +
     esc(c.name + " · " + c.model) + '</option>');
   return '<select name="model_connection"><option value="">' +
@@ -29,29 +34,52 @@ export function modelSelector(agent, catalog, t, esc) {
 }
 
 export function modelPolicy(agent, catalog, t, esc) {
-  const options = (catalog.model_connections || []).map(c =>
-    '<option value="' + esc(c.id) + '"' + (agent?.fallback_model_connection === c.id ? ' selected' : '') +
-    '>' + esc(c.name + " · " + c.model) + '</option>');
+  const allConnections = catalog.model_connections || [];
+  const chatOptions = allConnections
+    .filter((c) => (c.kind || "chat") !== "image")
+    .map(c =>
+      '<option value="' + esc(c.id) + '"' + (agent?.fallback_model_connection === c.id ? ' selected' : '') +
+      '>' + esc(c.name + " · " + c.model) + '</option>');
+  const imageOptions = allConnections
+    .filter((c) => c.kind === "image")
+    .map(c =>
+      '<option value="' + esc(c.id) + '"' + (agent?.image_model_connection === c.id ? ' selected' : '') +
+      '>' + esc(c.name + " · " + c.model) + '</option>');
   const enabled = Boolean(agent?.reasoning_enabled);
   const effort = agent?.reasoning_effort || "medium";
+  const hasImageConn = Boolean(agent?.image_model_connection);
+  const maxImgCalls = Number.isInteger(agent?.max_image_calls) ? agent.max_image_calls : 8;
   const effortOption = (value, label) =>
     '<option value="' + value + '"' + (effort === value ? ' selected' : '') + '>' + t(label) + '</option>';
-  return '<details class="panel"><summary>' + t("modelPolicy") + '</summary><label class="check"><input name="reasoning_enabled" type="checkbox"' +
+  return '<details class="panel"' + (hasImageConn ? ' open' : '') + '><summary>' + t("modelPolicy") + '</summary><label class="check"><input name="reasoning_enabled" type="checkbox"' +
     (enabled ? ' checked' : '') + '>' + t("reasoningEnabled") + '</label><label>' +
     t("reasoningEffort") + '<select name="reasoning_effort"' + (enabled ? '' : ' disabled') + '>' +
     effortOption("low", "effortLow") + effortOption("medium", "effortMedium") +
     effortOption("high", "effortHigh") + effortOption("max", "effortMax") +
     '</select></label><label>' +
     t("fallbackModel") + '<select name="fallback_model_connection"><option value="">' + t("noFallback") +
-    '</option>' + options.join("") + '</select></label></details>';
+    '</option>' + chatOptions.join("") + '</select></label>' +
+    '<div class="agent-image-policy" data-agent-image-policy><label>' +
+    t("imageModelConnection") + '<select name="image_model_connection"><option value="">' + t("noImageModel") +
+    '</option>' + imageOptions.join("") + '</select></label><label>' +
+    t("maxImageCalls") + '<input type="number" name="max_image_calls" min="1" max="32" step="1" required value="' +
+    esc(String(maxImgCalls)) + '"' + (hasImageConn ? '' : ' disabled') + '></label>' +
+    '<small class="field-hint" data-image-files-warn' + (hasImageConn ? '' : ' hidden') + '>' +
+    esc(t("imageRequiresFilesNote")) + '</small></div></details>';
 }
 
 export function modelPage(catalog, admin, t, esc, icon) {
   const connections = catalog.model_connections || [];
   const pdfMode = media => media.includes("pdf_text") ? "pdf_text" : media.includes("pdf") ? "pdf" : "";
   const pdfLabels = { "": "pdfDisabled", pdf_text: "pdfExtract", pdf: "pdfOriginal" };
-  const mediaSummary = (media = []) =>
-    [media.includes("image") ? t("inputMediaImage") : t("imagesDisabled"), t(pdfLabels[pdfMode(media)])].join(" · ");
+  const mediaSummary = (media = [], kind = "chat") =>
+    kind === "image"
+      ? (media.includes("image") ? t("inputMediaImage") : t("imagesDisabled"))
+      : [media.includes("image") ? t("inputMediaImage") : t("imagesDisabled"), t(pdfLabels[pdfMode(media)])].join(" · ");
+  const kindChoices = [
+    ["chat", "kindChat"],
+    ["image", "kindImage"],
+  ];
   const protoChoices = [
     ["openai", "protocolOpenai"],
     ["anthropic", "protocolAnthropic"],
@@ -59,20 +87,24 @@ export function modelPage(catalog, admin, t, esc, icon) {
   ];
   if (!admin) {
     const cards = connections.map(c => {
+      const kind = c.kind === "image" ? "image" : "chat";
       const rates = [
         c.input_rate != null ? t("ordinaryRate") + ": " + c.input_rate : "",
         c.cached_rate != null ? t("cacheRate") + ": " + c.cached_rate : "",
         c.output_rate != null ? t("outputRate") + ": " + c.output_rate : "",
       ].filter(Boolean).join(" · ");
-      const mediaList = mediaSummary(c.input_media);
+      const mediaList = mediaSummary(c.input_media, kind);
       const protoText = protocolLabel(c.protocol, t);
-      return '<article class="panel model-card model-readonly"><div class="model-readonly-head">' +
+      const kindText = kindLabel(kind, t);
+      return '<article class="panel model-card model-readonly" data-connection-kind="' + esc(kind) + '"><div class="model-readonly-head">' +
         '<span class="model-symbol">' + icon("model") + '</span><span class="model-card-info"><strong>' +
         esc(c.name) + '</strong><small>' + esc(c.model) + '</small></span>' +
         (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
+        '<span class="scope-badge" data-kind-badge>' + esc(kindText) + '</span>' +
         '<span class="scope-badge" data-protocol-badge>' + esc(protoText) + '</span>' +
         '<span class="scope-badge">' + t(c.configured ? "keyConfigured" : "keyNotConfigured") + '</span></div>' +
-        '<dl class="connection-meta"><div><dt>' + t("modelProtocol") + '</dt><dd>' + esc(protoText) + '</dd></div>' +
+        '<dl class="connection-meta"><div><dt>' + t("modelKind") + '</dt><dd>' + esc(kindText) + '</dd></div>' +
+        '<div><dt>' + t("modelProtocol") + '</dt><dd>' + esc(protoText) + '</dd></div>' +
         '<div><dt>' + t("modelUrl") + '</dt><dd>' + esc(c.base_url) + '</dd></div>' +
         '<div><dt>' + t("contextWindow") + '</dt><dd>' + esc(String(c.context_window ?? 128000)) + '</dd></div>' +
         '<div><dt>' + t("inputMediaHeading") + '</dt><dd>' + esc(mediaList) + '</dd></div>' +
@@ -88,17 +120,25 @@ export function modelPage(catalog, admin, t, esc, icon) {
     (required ? ' required' : '') + (type === 'password' ? ' autocomplete="new-password"' : '') +
     ' value="' + esc(value) + '"></label>';
   const form = (c = {}) => {
+    const kind = c.kind === "image" ? "image" : "chat";
+    const isImage = kind === "image";
     const media = Array.isArray(c.input_media) ? c.input_media : [];
-    const proto = c.protocol || "openai";
+    const proto = isImage ? "gemini" : (c.protocol || "openai");
     const defaultUrl = PROTOCOL_DEFAULTS[proto] || PROTOCOL_DEFAULTS.openai;
     const hintKey = PROTOCOL_HINT_KEYS[proto] || "protocolUrlHintOpenai";
     return '<form class="model-connection" data-id="' + esc(c.id || "") +
+      '" data-orig-kind="' + esc(kind) +
       '" data-orig-protocol="' + esc(proto) +
       '" data-orig-url="' + esc(c.base_url || "") +
       '" data-configured="' + (c.configured ? "1" : "") + '">' +
       field("name", "name", c.name || "") +
+      '<label>' + t("modelKind") + '<select name="kind">' +
+      kindChoices.map(([val, key]) => '<option value="' + val + '"' + (kind === val ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
+      '</select><small class="field-hint" data-image-kind-note' + (isImage ? '' : ' hidden') + '>' +
+      esc(t("imageProtocolLockedNote")) + '</small></label>' +
       '<label>' + t("modelProtocol") + '<select name="protocol">' +
-      protoChoices.map(([val, key]) => '<option value="' + val + '"' + (proto === val ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
+      protoChoices.map(([val, key]) => '<option value="' + val + '"' + (proto === val ? ' selected' : '') +
+        (isImage && val !== "gemini" ? ' disabled' : '') + '>' + t(key) + '</option>').join("") +
       '</select></label>' +
       '<label>' + t("modelUrl") + '<input type="url" name="base_url" required placeholder="' + esc(defaultUrl) +
       '" value="' + esc(c.base_url || "") + '"><small class="field-hint" data-protocol-url-hint>' +
@@ -106,28 +146,34 @@ export function modelPage(catalog, admin, t, esc, icon) {
       field("model", "model", c.model || "") +
       '<label><span data-api-key-label>' + t(c.configured ? "replaceModelKey" : "modelKey") +
       '</span><input type="password" name="api_key" autocomplete="new-password" value=""></label>' +
-      '<label>' + t("contextWindow") + '<input type="number" min="128" step="1" required name="context_window" value="' +
+      '<label data-context-window-row' + (isImage ? ' hidden' : '') + '>' + t("contextWindow") +
+      '<input type="number" min="128" step="1" required name="context_window" value="' +
       esc(c.context_window ?? 128000) + '"></label>' +
       '<fieldset class="model-media-fieldset"><legend>' + t("inputMediaHeading") + '</legend>' +
       '<label class="check"><input type="checkbox" name="input_media" value="image"' + (media.includes("image") ? ' checked' : '') + '>' + t("inputMediaImage") + '</label>' +
-      '<label>' + t("inputMediaPdf") + '<select name="pdf_mode">' +
+      '<small class="field-hint" data-image-media-note' + (isImage ? '' : ' hidden') + '>' + esc(t("imageInputMediaNote")) + '</small>' +
+      '<div data-pdf-media-row' + (isImage ? ' hidden' : '') + '><label>' + t("inputMediaPdf") + '<select name="pdf_mode"' + (isImage ? ' disabled' : '') + '>' +
       Object.entries(pdfLabels).map(([value, key]) => '<option value="' + value + '"' +
         (pdfMode(media) === value ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
-      '</select></label><small class="field-hint">' + t("pdfModeHelp") + '</small>' +
+      '</select></label><small class="field-hint">' + t("pdfModeHelp") + '</small></div>' +
       '</fieldset>' +
       '<details><summary>' + t("pricingOptional") + '</summary>' +
       field("input_rate", "ordinaryRate", c.input_rate ?? "", "number", false) +
       field("cached_rate", "cacheRate", c.cached_rate ?? "", "number", false) +
       field("output_rate", "outputRate", c.output_rate ?? "", "number", false) + '</details>' +
-      '<label class="check"><input name="default" type="checkbox"' + (c.is_default ? ' checked' : '') + '>' +
+      '<label class="check" data-default-model-row' + (isImage ? ' hidden' : '') + '><input name="default" type="checkbox"' +
+      (!isImage && c.is_default ? ' checked' : '') + (isImage ? ' disabled' : '') + '>' +
       t("defaultModel") + '</label><button class="primary-action">' + icon("check") + t("save") + '</button></form>';
   };
-  const cards = connections.map(c =>
-    '<details class="panel model-card"><summary><span class="model-symbol">' + icon("model") +
-    '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' +
-    esc(protocolLabel(c.protocol, t) + " · " + c.model + " · " + mediaSummary(c.input_media)) +
-    '</small></span>' + (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
-    icon("chevron") + '</summary>' + form(c) + '</details>');
+  const cards = connections.map(c => {
+    const kind = c.kind === "image" ? "image" : "chat";
+    return '<details class="panel model-card" data-connection-kind="' + esc(kind) + '"><summary><span class="model-symbol">' + icon("model") +
+      '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' +
+      esc(kindLabel(kind, t) + " · " + protocolLabel(c.protocol, t) + " · " + c.model + " · " + mediaSummary(c.input_media, kind)) +
+      '</small></span><span class="scope-badge" data-kind-badge>' + esc(kindLabel(kind, t)) + '</span>' +
+      (c.is_default ? '<span class="model-default">' + t("defaultModel") + '</span>' : '') +
+      icon("chevron") + '</summary>' + form(c) + '</details>';
+  });
   return '<h1>' + t("models") + '</h1>' + cards.join("") +
     '<details class="panel model-card"' + (cards.length ? '' : ' open') + '><summary>' +
     icon("plus") + t("addModel") + '</summary>' + form() + '</details>';

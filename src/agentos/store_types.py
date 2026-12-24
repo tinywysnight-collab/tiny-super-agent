@@ -74,6 +74,7 @@ RESERVED_TOOL_NAMES = (*RETIRED_TOOL_NAMES, "ask_user", WEB_SEARCH, BUILTIN_SEAR
 DEFAULT_MAX_INPUT_TOKENS = 2_000_000
 DEFAULT_MAX_MODEL_CALLS = 80
 DEFAULT_MAX_RUN_SECONDS = 1800
+DEFAULT_MAX_IMAGE_CALLS = 8
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
@@ -119,6 +120,8 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                            COALESCE(p.reasoning_effort, 'medium') AS reasoning_effort,
                            p.fallback_connection AS fallback_model_connection,
+                           p.image_connection AS image_model_connection,
+                           COALESCE(p.max_image_calls, 8) AS max_image_calls,
                            COALESCE(p.max_input_tokens, 2000000) AS max_input_tokens,
                            COALESCE(p.max_model_calls, 80) AS max_model_calls,
                            COALESCE(p.max_run_seconds, 1800) AS max_run_seconds,

@@ -14,10 +14,19 @@ from .db import TxConn, jsonb
 from .store import Row, Store
 
 DEFAULT_CONTEXT_WINDOW = 128000
+ConnectionKind = Literal["chat", "image"]
+VALID_KINDS: tuple[str, ...] = ("chat", "image")
 ModelProtocol = Literal["openai", "anthropic", "gemini"]
 VALID_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 InputModality = Literal["image", "pdf", "pdf_text"]
 VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf", "pdf_text")
+
+
+def normalize_kind(raw: Any) -> ConnectionKind:
+    val = str(raw or "chat").strip().lower()
+    if val == "image":
+        return "image"
+    return "chat"
 
 
 def normalize_protocol(raw: Any) -> ModelProtocol:
@@ -48,6 +57,7 @@ def normalize_input_media(raw: Any) -> list[str]:
 
 class ConnectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=180)
+    kind: ConnectionKind = "chat"
     protocol: ModelProtocol = "openai"
     base_url: str
     model: str = Field(min_length=1, max_length=180)
@@ -64,12 +74,15 @@ def catalog(db: TxConn, ws: str) -> list[Row]:
     return [
         dict(row)
         | {
+            "kind": normalize_kind(row.get("kind")),
             "protocol": normalize_protocol(row.get("protocol")),
             "input_media": normalize_input_media(row.get("input_media")),
         }
         for row in db.execute(
             """
-        SELECT c.id, v.name, COALESCE(v.protocol, 'openai') AS protocol,
+        SELECT c.id, v.name,
+               COALESCE(v.kind, 'chat') AS kind,
+               COALESCE(v.protocol, 'openai') AS protocol,
                v.base_url, v.model,
                COALESCE(v.context_window, 128000) AS context_window,
                COALESCE(v.input_media, '[]'::jsonb) AS input_media,
@@ -96,6 +109,8 @@ def resolve(
     agent: str | None = None,
     version: int | None = None,
 ) -> Row:
+    from .store import Problem
+
     choice = (
         db.execute(
             """
@@ -116,11 +131,13 @@ def resolve(
         return {
             "model": choice["model"],
             "revision": None,
+            "kind": "chat",
             "protocol": "openai",
             "context_window": DEFAULT_CONTEXT_WINDOW,
         }
     row = db.execute(
         """SELECT v.model, v.revision,
+                  COALESCE(v.kind, 'chat') AS kind,
                   COALESCE(v.protocol, 'openai') AS protocol,
                   COALESCE(v.context_window, 128000) AS context_window
         FROM model_connections c
@@ -129,16 +146,69 @@ def resolve(
           AND c.id = COALESCE(%s, (SELECT connection FROM workspace_model_defaults WHERE ws = %s))""",
         (ws, conn, ws),
     ).fetchone()
+    if row and normalize_kind(row.get("kind")) != "chat":
+        raise Problem(422, "invalid_model_connection_kind")
     return (
-        dict(row) | {"protocol": normalize_protocol(row.get("protocol"))}
+        dict(row)
+        | {
+            "kind": "chat",
+            "protocol": normalize_protocol(row.get("protocol")),
+        }
         if row
         else {
             "model": default,
             "revision": None,
+            "kind": "chat",
             "protocol": "openai",
             "context_window": DEFAULT_CONTEXT_WINDOW,
         }
     )
+
+
+def resolve_image(
+    db: TxConn,
+    ws: str,
+    agent: str,
+    version: int | None = None,
+) -> Row | None:
+    from .store import Problem
+
+    row = db.execute(
+        """SELECT p.image_connection,
+                  v.revision, v.model, v.name AS connection_name,
+                  COALESCE(v.kind, 'chat') AS kind,
+                  COALESCE(v.protocol, 'openai') AS protocol,
+                  COALESCE(v.input_media, '[]'::jsonb) AS input_media
+           FROM versions ver
+           JOIN agents a ON a.id = ver.agent
+           LEFT JOIN version_reasoning_policy p
+             ON p.agent = ver.agent AND p.version = ver.version
+           LEFT JOIN model_connections c
+             ON c.id = p.image_connection AND c.ws = a.ws
+           LEFT JOIN model_connection_revisions v
+             ON v.revision = c.current_revision
+           WHERE ver.agent = %s AND a.ws = %s AND (%s::integer IS NULL OR ver.version = %s)
+           ORDER BY ver.version DESC
+           LIMIT 1""",
+        (agent, ws, version, version),
+    ).fetchone()
+    if row is None or not row["image_connection"]:
+        return None
+    if (
+        row["revision"] is None
+        or normalize_kind(row.get("kind")) != "image"
+        or normalize_protocol(row.get("protocol")) != "gemini"
+    ):
+        raise Problem(422, "invalid_model_connection_kind")
+    return {
+        "revision": int(row["revision"]),
+        "model": str(row["model"]),
+        "kind": "image",
+        "protocol": "gemini",
+        "input_media": normalize_input_media(row.get("input_media")),
+        "connection_id": str(row["image_connection"]),
+        "connection_name": str(row["connection_name"]),
+    }
 
 
 def bind(
@@ -148,13 +218,36 @@ def bind(
     setting: Row,
     agent: str | None = None,
     version: int | None = None,
+    *,
+    image_version: int | None = None,
 ) -> None:
+    from .store import Problem
+
+    rev_id = setting.get("revision")
+    if rev_id is not None:
+        rev_meta = db.execute(
+            """SELECT COALESCE(kind, 'chat') AS kind,
+                      COALESCE(protocol, 'openai') AS protocol
+               FROM model_connection_revisions
+               WHERE revision = %s""",
+            (rev_id,),
+        ).fetchone()
+        if rev_meta is None:
+            raise Problem(422, "invalid_model_connection")
+        rev_kind = normalize_kind(rev_meta["kind"])
+        rev_proto = normalize_protocol(rev_meta["protocol"])
+        if stage == "image_gen":
+            if rev_kind != "image" or rev_proto != "gemini":
+                raise Problem(422, "invalid_model_connection_kind")
+        elif rev_kind != "chat":
+            raise Problem(422, "invalid_model_connection_kind")
+
     db.execute(
         """INSERT INTO run_model_bindings (run, stage, revision, model)
            VALUES (%s, %s, %s, %s)
            ON CONFLICT (run, stage) DO UPDATE
            SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
-        (run, stage, setting["revision"], setting["model"]),
+        (run, stage, rev_id, setting["model"]),
     )
     fallback_stage = (
         "fallback"
@@ -164,9 +257,10 @@ def bind(
         else None
     )
     if fallback_stage is not None:
-        db.execute(
-            """INSERT INTO run_model_bindings (run, stage, revision, model)
-               SELECT %s, %s, v.revision, v.model
+        fb_row = db.execute(
+            """SELECT p.fallback_connection,
+                      v.revision, v.model,
+                      COALESCE(v.kind, 'chat') AS kind
                FROM runs r
                JOIN tasks t ON t.id = r.task
                JOIN version_reasoning_policy p
@@ -175,18 +269,67 @@ def bind(
                     %s::integer,
                     (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = COALESCE(%s::text, t.agent_id))
                 )
-               JOIN model_connections c ON c.id = p.fallback_connection AND c.ws = t.ws
-               JOIN model_connection_revisions v ON v.revision = c.current_revision
-               WHERE r.id = %s AND v.revision IS DISTINCT FROM %s::bigint
-               ON CONFLICT (run, stage) DO UPDATE
-               SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
-            (run, fallback_stage, agent, version, agent, run, setting["revision"]),
-        )
+               LEFT JOIN model_connections c ON c.id = p.fallback_connection AND c.ws = t.ws
+               LEFT JOIN model_connection_revisions v ON v.revision = c.current_revision
+               WHERE r.id = %s""",
+            (agent, version, agent, run),
+        ).fetchone()
+        if fb_row is not None and fb_row["fallback_connection"] is not None:
+            if fb_row["revision"] is None or normalize_kind(fb_row["kind"]) != "chat":
+                raise Problem(422, "invalid_model_connection_kind")
+            if int(fb_row["revision"]) != rev_id:
+                db.execute(
+                    """INSERT INTO run_model_bindings (run, stage, revision, model)
+                       VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (run, stage) DO UPDATE
+                       SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
+                    (run, fallback_stage, int(fb_row["revision"]), str(fb_row["model"])),
+                )
+    if stage == "agent":
+        eff_image_ver = image_version if image_version is not None else version
+        img_row = db.execute(
+            """SELECT p.image_connection,
+                      v.revision, v.model,
+                      COALESCE(v.kind, 'chat') AS kind,
+                      COALESCE(v.protocol, 'openai') AS protocol
+               FROM runs r
+               JOIN tasks t ON t.id = r.task
+               LEFT JOIN version_reasoning_policy p
+                 ON p.agent = COALESCE(%s::text, t.agent_id)
+                AND p.version = COALESCE(
+                    %s::integer,
+                    (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = COALESCE(%s::text, t.agent_id))
+                )
+               LEFT JOIN model_connections c ON c.id = p.image_connection AND c.ws = t.ws
+               LEFT JOIN model_connection_revisions v ON v.revision = c.current_revision
+               WHERE r.id = %s""",
+            (agent, eff_image_ver, agent, run),
+        ).fetchone()
+        if img_row is None or img_row["image_connection"] is None:
+            db.execute(
+                "DELETE FROM run_model_bindings WHERE run = %s AND stage = 'image_gen'",
+                (run,),
+            )
+        else:
+            if (
+                img_row["revision"] is None
+                or normalize_kind(img_row["kind"]) != "image"
+                or normalize_protocol(img_row["protocol"]) != "gemini"
+            ):
+                raise Problem(422, "invalid_model_connection_kind")
+            db.execute(
+                """INSERT INTO run_model_bindings (run, stage, revision, model)
+                   VALUES (%s, 'image_gen', %s, %s)
+                   ON CONFLICT (run, stage) DO UPDATE
+                   SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
+                (run, int(img_row["revision"]), str(img_row["model"])),
+            )
 
 
 def binding(db: TxConn, run: str, stage: str) -> Row:
     row = db.execute(
         """SELECT b.model, b.revision,
+                  COALESCE(v.kind, 'chat') AS kind,
                   COALESCE(v.protocol, 'openai') AS protocol,
                   COALESCE(v.context_window, 128000) AS context_window,
                   COALESCE(v.input_media, '[]'::jsonb) AS input_media,
@@ -199,6 +342,10 @@ def binding(db: TxConn, run: str, stage: str) -> Row:
     if not row:
         return {}
     out = dict(row)
+    default_kind: ConnectionKind = "image" if stage == "image_gen" else "chat"
+    out["kind"] = (
+        normalize_kind(out.get("kind")) if out.get("revision") is not None else default_kind
+    )
     out["protocol"] = (
         normalize_protocol(out.get("protocol")) if out.get("revision") is not None else "openai"
     )
@@ -274,9 +421,18 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 name: getattr(body, name)
                 for name in ("input_rate", "cached_rate", "output_rate")
             }
+            kind: ConnectionKind = body.kind
             protocol: str = body.protocol
             media_list = normalize_input_media(body.input_media)
-            if cid is None:
+            is_new = cid is None
+            if is_new:
+                if kind == "image":
+                    if protocol != "gemini":
+                        raise Problem(422, "image_protocol_unsupported")
+                    if body.default:
+                        raise Problem(422, "image_connection_cannot_be_default")
+                    if any(m != "image" for m in media_list):
+                        raise Problem(422, "invalid_input")
                 cid = uuid4().hex
                 db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES (%s, %s, 0)", (cid, ws))
             else:
@@ -287,6 +443,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 old = one(
                     db,
                     """SELECT v.secret, v.base_url,
+                              COALESCE(v.kind, 'chat') AS kind,
                               COALESCE(v.protocol, 'openai') AS protocol,
                               COALESCE(v.context_window, 128000) AS context_window,
                               COALESCE(v.input_media, '[]'::jsonb) AS input_media,
@@ -297,27 +454,73 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     WHERE c.id = %s AND c.ws = %s""",
                     (cid, ws),
                 )
+                if "kind" not in body.model_fields_set:
+                    kind = normalize_kind(old["kind"])
                 if "protocol" not in body.model_fields_set:
                     protocol = normalize_protocol(old["protocol"])
                 if "context_window" not in body.model_fields_set:
                     window = old["context_window"]
                 if "input_media" not in body.model_fields_set:
                     media_list = normalize_input_media(old["input_media"])
+                if kind == "image":
+                    in_chat_use = (
+                        db.execute(
+                            """SELECT 1
+                               WHERE EXISTS (
+                                   SELECT 1 FROM workspace_model_defaults d
+                                   WHERE d.ws = %s AND d.connection = %s
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM version_model_connections m
+                                   JOIN agents a ON a.id = m.agent
+                                   WHERE a.ws = %s AND m.connection = %s
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM version_reasoning_policy p
+                                   JOIN agents a ON a.id = p.agent
+                                   WHERE a.ws = %s AND p.fallback_connection = %s
+                               )""",
+                            (ws, cid, ws, cid, ws, cid),
+                        ).fetchone()
+                        is not None
+                    )
+                    if in_chat_use:
+                        raise Problem(422, "connection_in_use_for_chat")
+                    if protocol != "gemini":
+                        raise Problem(422, "image_protocol_unsupported")
+                    if body.default:
+                        raise Problem(422, "image_connection_cannot_be_default")
+                    if any(m != "image" for m in media_list):
+                        raise Problem(422, "invalid_input")
+                else:
+                    in_image_use = (
+                        db.execute(
+                            """SELECT 1 FROM version_reasoning_policy p
+                               JOIN agents a ON a.id = p.agent
+                               WHERE a.ws = %s AND p.image_connection = %s
+                               LIMIT 1""",
+                            (ws, cid),
+                        ).fetchone()
+                        is not None
+                    )
+                    if in_image_use:
+                        raise Problem(422, "connection_in_use_for_image")
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if (
                     not has_replacement_key
                     and old["base_url"] == base
                     and normalize_protocol(old["protocol"]) == protocol
+                    and normalize_kind(old["kind"]) == kind
                     and old["secret"] is not None
                 ):
                     secret = bytes(old["secret"])
             rev_row = db.execute(
                 """INSERT INTO model_connection_revisions (
-                       connection, name, protocol, base_url, model, secret, context_window, input_media
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                       connection, name, kind, protocol, base_url, model, secret, context_window, input_media
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                    RETURNING revision""",
-                (cid, body.name, protocol, base, body.model, secret, window, jsonb(media_list)),
+                (cid, body.name, kind, protocol, base, body.model, secret, window, jsonb(media_list)),
             ).fetchone()
             assert rev_row is not None
             rev = int(rev_row["revision"])
