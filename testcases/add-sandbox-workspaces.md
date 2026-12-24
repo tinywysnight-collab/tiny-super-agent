@@ -47,6 +47,8 @@ Spec scenarios
 
 ## SW-02 — Pin execution and select a mixed roster
 
+> For the current single-switch Agent sandbox grant (`sandbox_enabled`), simplified thread-inspector project controls, retained-project history reuse, and approved HTTPS profile gating, also run [simplify-sandbox-controls.md](simplify-sandbox-controls.md) (`SC-01`..`SC-14`) and [enable-approved-sandbox-https.md](enable-approved-sandbox-https.md) (`AH-01`..`AH-05`).
+
 Spec scenarios
 
 - `agent-configuration` / Save a version without widening existing access

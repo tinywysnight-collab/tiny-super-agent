@@ -4,12 +4,14 @@ Test the VM/local-process deployment on one machine. The main flow runs one API 
 
 ## Prepare an isolated installation
 
-Use a new **zsh** terminal at the repository root, a free port 5195, Python 3.12+, uv, SQLite, and two independent browser profiles. For live model cases configure server-side GLM-5.4 and outbound weather/GitHub access as described in `testcases/README.md`. Use the same terminal throughout this setup so that its QA paths and process IDs are available. Start with a new QA directory each time a case asks for a fresh installation.
+Use a new **zsh** terminal at the repository root, a free port 5195, Python 3.12+, uv, PostgreSQL (`agentos_test`), and two independent browser profiles. For live model cases configure server-side GLM-5.4 and outbound weather access as described in `testcases/README.md`. Use the same terminal throughout this setup so that its QA paths and process IDs are available. Start with a new disposable schema in `agentos_test` each time a case asks for a fresh installation.
 
 ```zsh
 uv sync --locked
 export AGENTOS_WHEEL_QA="$(mktemp -d "${TMPDIR:-/tmp}/agentos-wheel.XXXXXX")"
-export AGENTOS_DB="$AGENTOS_WHEEL_QA/workspace.sqlite3"
+export AGENTOS_WHEEL_SCHEMA="qa_wheel_$(date +%s)"
+export AGENTOS_DB="postgresql:///agentos_test?options=-csearch_path%3D${AGENTOS_WHEEL_SCHEMA}"
+export AGENTOS_CREDENTIAL_KEY="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 export AGENTOS_API_URL=http://127.0.0.1:5195
 export AGENTOS_HOST=127.0.0.1 AGENTOS_HTTPS=0 AGENTOS_USER=owner
 read -rs 'AGENTOS_PASSWORD?Choose the QA owner password: '
@@ -35,11 +37,11 @@ start_qa_worker() {
 }
 ```
 
-Open `http://127.0.0.1:5195/`. Sign in as `owner` in the administrator profile and as `teammate` in the author profile. Inspect processes and installs read-only as needed:
+Open `http://127.0.0.1:5195/`. Sign in as `owner` (workspace & plugin administrator) in the first profile and as `teammate` (member) in the second profile. Inspect processes and installs read-only in PostgreSQL as needed:
 
 ```zsh
-sqlite3 -readonly -header "$AGENTOS_DB" 'SELECT worker_id,instance,phase FROM plugin_workers ORDER BY worker_id'
-sqlite3 -readonly -header "$AGENTOS_DB" 'SELECT worker_id,instance,target,status,attempt FROM plugin_installs ORDER BY digest,worker_id,attempt'
+psql "$AGENTOS_DB" -c 'SELECT worker_id, instance, phase FROM plugin_workers ORDER BY worker_id'
+psql "$AGENTOS_DB" -c 'SELECT worker_id, instance, target, status, attempt FROM plugin_installs ORDER BY digest, worker_id, attempt'
 ```
 
 ## WHEEL-01: Upload once and check authorization at partial readiness
@@ -58,9 +60,9 @@ sqlite3 -readonly -header "$AGENTOS_DB" 'SELECT worker_id,instance,target,status
    ```
 
    Repeat the first read-only query until both Workers show `active`. Record their distinct IDs and instances.
-2. As **teammate**, create **QA Clock** with instructions `Ask for a city before looking up weather. Use convert_timezone only when enabled.` Enable **Current weather** only, save and note v1. Start a conversation and send `What is the current weather at the venue? Ask me for the city.` Keep the **Waiting for your reply** thread URL and question ID. Open **Edit** in one author window and **Create agent** in another. Enter an unsaved instruction suffix on Edit and a name and instructions on Create. Keep a built-in tool checked and a text field focused. Record the model field in each form.
-3. As **owner**, open **Tool plugins**. Use **Python wheel (.whl)** to select the file at `$QA_WHEEL` (use `printf '%s\n' "$QA_WHEEL"` in the terminal to see the path). Click **Upload wheel** once. The release is `agentos-timezone`, v1.0.0. It lists both original targets. Wait for **1/2 Workers ready**, A **Ready** and B **Failed**. The failure mentions environment creation. Compare the digest in the release response to `$QA_DIGEST`.
-4. Check the two already-open author forms. **Time zone converter** is absent and **Current weather** is still selectable. From a separate author tab use browser DevTools to check the save API:
+2. As **owner**, create **QA Clock** with instructions `Ask for a city before looking up weather. Use convert_timezone only when enabled.` Keep the **Web** and **Conversation** capability groups enabled, leave external tools unchecked, save and note v1. As **teammate**, start a conversation and send `What is the current weather at the venue? Ask me for the city.` Keep the **Waiting for your reply** thread URL and question ID. In two **owner** editor tabs, open **Edit** in one tab and **Create agent** in another. Enter an unsaved instruction suffix on Edit and a name and instructions on Create. Keep a capability group checked and a text field focused. Record the model field in each form.
+3. As **owner**, open **Platform → Plugins**. Use **Python wheel (.whl)** to select the file at `$QA_WHEEL` (use `printf '%s\n' "$QA_WHEEL"` in the terminal to see the path). Click **Upload wheel** once. The release is `agentos-timezone`, v1.0.0. It lists both original targets. Wait for **1/2 Workers ready**, A **Ready** and B **Failed**. The failure mentions environment creation. Compare the digest in the release response to `$QA_DIGEST`.
+4. Check the two already-open **owner** editor forms. **Time zone converter** is absent and the **Web** capability group is still selected. From a separate **owner** tab use browser DevTools to check the save API (while also confirming `teammate` receives HTTP 403 on `POST /api/agents`):
 
    ```js
    const requestHeaders = {"Content-Type": "application/json", "X-Workspace-Request": "1"}
@@ -101,7 +103,7 @@ sqlite3 -readonly -header "$AGENTOS_DB" 'SELECT worker_id,instance,target,status
 2. As **owner** click **Retry** on **qa-b**. Wait for B's new attempt to reach **Ready**. Expect **Published** and **2/2 Workers ready**. Run the install query: B's attempt increased by one and A's attempt stayed the same.
 3. Without reloading Edit, check that **Time zone converter** appears unchecked. Continue typing in the focused instructions field; your new text appends to the draft. Restore the Create tab to Online. The open Create form must acquire the same unchecked option after reconnecting. Check its draft name, instructions, model and earlier tool selections. Open the Agent list separately. Nothing created the draft Agent or a new version of **QA Clock**.
 4. As **teammate** open `/api/tools` and inspect the response. `convert_timezone` appears once. Its definition has `time`, `source_zone` and `target_zone` parameters. In **Tool plugins**, upload the identical wheel again as **owner**. Check the digest and that there is still a single release.
-5. In the author Edit form check **Time zone converter** alongside **Current weather** and save. **QA Clock** advances from v1 to v2. Record the newly authorized tool list.
+5. In the **owner** Edit form check **Time zone converter** alongside the existing **Web** and **Conversation** capability groups and save. **QA Clock** advances from v1 to v2. Record the newly authorized tool list.
 
 **Evidence.** Save the attempt numbers before/after, one release at 2/2, both preserved drafts, the catalog entry and the saved Agent version. For comparison of two simultaneously online forms, repeat WHEEL-01/02 in a fresh installation, leaving both tabs Online at step 1.
 
@@ -112,7 +114,7 @@ sqlite3 -readonly -header "$AGENTOS_DB" 'SELECT worker_id,instance,target,status
 1. Open **QA Clock** v2, click **Start conversation**, and submit `Use convert_timezone once. Convert 2026-01-12 09:00 from Asia/Shanghai to America/New_York. Report the resulting local date and time. If the tool is unavailable, report that and finish.`
 2. When the task completes, open **Tool calls** and **Execution log**. Find one successful business receipt named `convert_timezone`. Compare its arguments and returned data. Expect the three values from the prompt, `local_time` equal to `2026-01-11 20:00`, and `timezone` equal to `America/New_York`. Verify the result in the same thread, one conversion call and model usage attributable to that run.
 3. In the **original v1 thread**, answer its pending question with the same conversion request. The task still belongs to v1. Inspect the resumed model request's offered business tools and all receipts. Weather is still authorized. The new tool is absent and the thread has zero accepted conversion receipts, even if the model can infer a time. Refresh and compare both threads' counts.
-4. For a separate live check of existing tools use `uv run python tests/acceptance_tool_wheels.py --builtins-only` with Chrome, the configured model and outbound network. It creates a separate workspace, suspends weather for a city, finishes a GitHub README read and resumes the original weather request. For the GitHub repository boundary, run `uv run pytest -v tests/test_repository_scope.py::test_refuse_mismatched_read_before_any_tool_in_batch`. The fixture requests a different repository from the user-authorized one and checks that no business call executes.
+4. For an automated browser E2E check of wheel publication and built-in tools against an isolated `agentos_test` schema, run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run python tests/acceptance_tool_wheels.py --builtins-only` with Chrome, the configured model and outbound network.
 
 **Evidence.** Retain both thread URLs, Agent versions, original question ID, resumed run ID, plugin parameters, result and per-thread tool counts. Mark a network/provider error separately from a successful plugin conversion.
 
@@ -189,7 +191,7 @@ PY
 
 ## WHEEL-07: Fence old reports after retry and preserve attempts on upgrade
 
-**Prerequisites.** Use a repository-root terminal with the synced QA dependencies. These controlled API cases use temporary SQLite databases and an in-process Worker service identity so the tester can submit old and new reports in an exact order. No live Worker should point at these temporary databases.
+**Prerequisites.** Use a repository-root terminal with the synced QA dependencies. These controlled API cases use disposable schemas inside PostgreSQL `agentos_test` (`AGENTOS_TEST_DB_URL=postgresql:///agentos_test`) and an in-process Worker service identity so the tester can submit old and new reports in an exact order. No live Worker should point at these disposable schemas.
 
 1. Start the retry case in the Python debugger with `uv run pytest -qs --trace tests/test_plugin_api.py::test_retry_fences_previous_reports_and_replays_current_ack`. At the first debugger prompt type `list`. Use `list <line>` with a source line from `rg -n 'original =|retry =|success =|release,|assert.*published' tests/test_plugin_api.py` to locate the assertion after the retry and the final release assertion. Set a breakpoint with `b <line>` on the line beginning `success =` and another on the final assertion checking that the release is published. Type `c`.
 2. At the first breakpoint inspect `p original["attempt"], retry["attempt"]` and `p worker("heartbeat")["releases"]`. The new attempt is larger and still pending. The fixture has already replayed a late success, a late failure and a legacy failure. None ended the current attempt. Type `p client.get("/api/tools").json()["tools"]`: the test tool `clock` is absent.

@@ -90,30 +90,32 @@ Use only synthetic files. Save `note.txt` containing `North`, a PNG with `GREEN-
 
 **Evidence** Record download statuses, matching checksums, denied calls and the file list.
 
-## MP-07 — Distinguish the 17 visible choices from the six internal operations
+## MP-07 — Configure the five capability groups alongside external MCP and plugin tools
 
-**Scenarios** also cover “Understand a tool before granting it”, “Compare tool descriptions on a phone and desktop” and “Preserve visible tool state while redrawing the form”.
+> Individual system tool checkboxes (`visible_system_tools` / `read_todos`) were replaced by the five capability groups (`files_read`, `files_write`, `web`, `collaboration`, `conversation`) expanding to the 22-tool system catalog; see [refactor-native-deepagent-runtime.md](refactor-native-deepagent-runtime.md) (`ND-08`) for full capability-group matrix checks.
 
-**Setup** Use owner and Alex, English and Simplified Chinese, desktop and 375-pixel width. Use the published external tools of the fixture workspace.
+**Scenarios** cover “Understand a tool before granting it”, “Compare tool descriptions on a phone and desktop” and “Preserve capability-group and external tool state while redrawing the form”.
 
-1. As owner create Reader with instructions `Read requested documents.` Count system controls, check keyboard descriptions and compare external groups. Turn off Web fetch and select one MCP operation. Change language, refresh the catalog and save.
-2. Reopen as owner and inspect details as Alex. Compare the visible list with the Agent API. Check planning call evidence in a controlled run.
-3. Inspect the narrow layout and external descriptions. Replay the save as Alex.
+**Setup** Use `owner` (administrator) and `Alex` (member), English and Simplified Chinese, desktop and 375-pixel width. Use the published external tools of the fixture workspace.
 
-**Expected** The 17 public tools start checked and external choices unchecked. Tool discovery, context, reading and writing plans, compaction and waiting have no rows or dependency labels. Saved grants include six internal defaults. Unchecked visible operations are identified in details. Descriptions, source, accessible state and drafts survive redraws. Actual planning calls remain attributable. Alex receives 403.
+1. As `owner` create `Reader` with instructions `Read requested documents.` Count the five capability-group checkboxes (`files_read`, `files_write`, `web`, `collaboration`, `conversation`), check keyboard descriptions, turn off `web` and `files_write`, and select one external MCP operation. Change language, refresh the catalog and save.
+2. Reopen as `owner` and inspect details read-only as `Alex`. Compare the saved `capability_groups` and `system_tools` (including the 4 automatic core tools `write_todos`, `tool_search`, `context_info`, `compact_conversation`) with `GET /api/agents`. Check planning call evidence in a controlled run.
+3. Inspect the narrow layout and external descriptions. Replay the save as `Alex` (`403`).
 
-**Evidence** Save redacted control counts, API grant counts, descriptions, disabled states and a receipt ID.
+**Expected** All five capability groups start checked on create and external choices start unchecked. Selecting at least one capability group automatically includes the four core runtime tools (`write_todos`, `tool_search`, `context_info`, `compact_conversation`). Descriptions, source, accessible state and drafts survive redraws and language switches. `Alex` sees read-only details and receives HTTP 403 on mutations.
 
-## MP-08 — Preserve custom and historical permissions through a partial edit
+**Evidence** Save redacted capability-group selections, `GET /api/agents` `system_tools` counts, descriptions, and HTTP statuses.
 
-**Scenarios** include “Explicitly clear all system access”, “Reject ambiguous or invalid visible selections” and “Preserve explicit deselection across saves and upgrades”.
+## MP-08 — Preserve partial historical grants and enforce `capability_groups` validation
 
-**Setup** Owner opens two tabs on Reader. Use the full grant API via authenticated replay of the edit request. Use the controlled catalog test in `tests/test_general_tools_catalog.py` for historical null versions.
+**Scenarios** include “Explicitly clear all system access”, “Reject ambiguous or invalid capability-group selections” and “Preserve explicit deselection across saves and upgrades”.
 
-1. Save a full `system_tools` set of `["ls","read_file","sleep"]` without the visible field. Reload the first tab. Remove `sleep` via the full API in the second tab. Uncheck Read file in the first tab and save.
-2. Clear the last system choice. Check the warning then recheck one before clearing again. Save, reopen, edit only instructions and save. Enable Current time alone.
-3. Submit duplicate IDs, `["sleep"]` and both fields together as visible edits. Save a version with only an internal grant via the full API and change only the instructions in the UI. Run `uv run pytest -v tests/test_general_tools_catalog.py`.
+**Setup** `owner` opens two tabs on `Reader`. Use authenticated `PUT /api/agents/{id}` replays and `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -v tests/test_general_tools_catalog.py`.
 
-**Expected** The stale form never restores a revoked grant. A deliberate empty set saves no system tools. Later re-enabling one grants only that tool. External selections stay independent. Invalid requests return 422 without creating versions. Internal-only and historical grants survive unrelated edits and old threads stay pinned.
+1. Save `"capability_groups": []` to clear all 22 system tools, reopen, edit only instructions (omitting `capability_groups`), and verify `"capability_groups": []` (`system_tools = []`) is preserved while independent external `tools` remain intact.
+2. Verify invalid payloads (`["files_write"]` without `"files_read"`, duplicate/unknown group IDs, combining `capability_groups` and `system_tools`, or sending retired `visible_system_tools` or `read_todos`) return HTTP 422 without creating a new version.
+3. Seed or load a historical partial `system_tools` version (`capability_groups_partial`), confirm editing instructions preserves the partial grant, and run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -v tests/test_general_tools_catalog.py`.
 
-**Evidence** Record warnings, old and new version numbers, ordered grants and HTTP statuses.
+**Expected** `"capability_groups": []` disables all 22 system tools and omits `"tools"`/`"tool_choice"` when external `tools` is also empty. Omitting `capability_groups` on edit preserves existing grants (including historical partial grants until confirmed replacement). Invalid or retired fields return HTTP 422 without creating versions, and existing threads stay pinned.
+
+**Evidence** Record old and new version numbers, `capability_groups` / `system_tools` arrays, HTTP 422 error payloads, and pytest results.

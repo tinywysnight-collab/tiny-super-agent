@@ -4,7 +4,7 @@
 
 Use a disposable workspace. Follow `README.md` to start the API and Worker on the same fresh database with a test model. Sign in as a plugin administrator who can edit and run Agents. Start the loopback provider with `uv run python tests/mcp_fixture.py --port 5190`. Open `http://127.0.0.1:5190/`. Reset it before each case. The provider exposes anonymous inventory endpoints at `/east` and `/west`, and PR tools at `/bearer`. The provider page lists open and merged PRs, quantities and calls. Register the bearer endpoint using the fixture token `alice-write`. Reset initially leaves the provider write grant disabled. Select the write operation for Alice to grant it. Keep all simulated writes on this fixture.
 
-Follow the setup in `testcases/add-http-mcp-connections.md` for discovery and the separate Execution and Sync connections. Use the provider page to identify each endpoint and test identity. For each case record the thread, Agent version, final reply, relevant Tool calls and matching provider ledger entries. Exclude credentials. An unavailable dependency is an unexecuted step.
+Follow the setup in `testcases/add-http-mcp-connections.md` for discovery and personal Execution credentials under **Personal → Personal Settings** (`#settings`). Use the provider page to identify each endpoint and test identity. For each case record the thread, Agent version, final reply, relevant Tool calls and matching provider ledger entries. Exclude credentials. An unavailable dependency is an unexecuted step.
 
 ### INS-01 — Use a new capability without changing the platform prompt
 
@@ -15,9 +15,9 @@ Follow the setup in `testcases/add-http-mcp-connections.md` for discovery and th
 
 ### INS-02 — Use built-in guidance in a mixed-capability thread
 
-1. Register the fixture GitHub server. Connect as Alice for Execution. Configure **Mixed Assistant** with built-in weather, public README and the fixture PR diff tool. Open a new thread. This case needs reachable weather and public README providers.
-2. Ask “Give me the current weather in Shanghai and the Flask installation step documented in the pallets/flask README. Cite the README.” Match the weather location, observation time, units and conditions to its receipt. Match the installation evidence and source link to the README receipt. An excerpt supports only claims about the excerpt.
-3. In the same thread ask “Using the saved README, repeat the installation step.” Check the citation and the absence of a fresh README read for this turn.
+1. Register the fixture GitHub server under **Platform → MCP Servers** (`#connections`). Connect as Alice for Execution under **Personal → Personal Settings** (`#settings`). Configure **Mixed Assistant** with the **Web** capability group (`web_search` and `web_fetch`) and the fixture PR diff tool. Open a new thread. This case needs reachable weather and public HTTPS endpoints.
+2. Ask “Give me the current weather in Shanghai and use `web_fetch` on `https://raw.githubusercontent.com/pallets/flask/main/README.rst` to quote the Flask summary or installation link, citing the fetched URL.” Match the weather location, observation time, units and conditions to its `web_search` receipt. Match the quoted text and source URL to the `web_fetch` receipt.
+3. In the same thread ask “Using the fetched text already in context, repeat the Flask link without fetching again.” Check the citation and the absence of a fresh `web_fetch` call for this turn.
 4. Ask “Now read the diff for demo/billing PR 17 and list its changed files.” Compare the filenames against the fixture diff and the new receipt. Record the three replies and which tool each turn used.
 
 ### INS-03 — Review first and merge only on explicit request

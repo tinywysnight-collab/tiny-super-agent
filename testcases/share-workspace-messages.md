@@ -26,7 +26,7 @@ Follow `testcases/README.md` to provision the disposable workspace on port 5194.
 
 ## SHARE-03 — Reconcile visible usage and task diagnostics for each account
 
-**Set up.** Keep A1 and B signed in, and C uninvited. Use the fixture and seeded examples in `testcases/build-agent-workspace-mvp.md`, cases MVP-04, MVP-06, MVP-07 and MVP-10. Those cases give commands to create controlled receipts, a partially reported retry and a historical task in the disposable QA database. Capture the actual thread IDs so each comparison uses the same sample.
+**Set up.** Keep A1 and B signed in, and C uninvited. Use the interactive model fixture (`testcases/model_fixture.py`) in `testcases/README.md` (plus historical seed notes in `openspec/changes/archive/2026-12-08-build-agent-workspace-mvp/testcases.md` if needed) to create controlled receipts, a partially reported retry (`http 503` followed by `say OK`), a two-city `web_search` weather batch (`{"kind":"weather","query":"Shanghai"}` and `{"kind":"weather","query":"New York, US"}`), and an invalid arguments batch in the disposable PostgreSQL `agentos_test` QA schema. Capture the actual thread IDs so each comparison uses the same sample.
 
 1. As A1 run the missing-receipt/retry and historical pricing fixtures. Open each sample in **Tasks** and record its model requests, distinct receipts, reported tokens, priced receipts and estimated USD cost. For the timeout then successful retry with 11 input and 2 output tokens expect two recorded requests, one receipt and 13 known tokens, flagged partially reported. For pre-logging history expect a coverage notice. For mixed prices compare known cache discounts and standard-rate inputs with the fixture figures; unknown-rate receipts stay outside the priced subtotal.
 2. Leave C's **Tasks** open. Note settled totals for A1 and B. Have A1 invite B to just the retry sample. B's totals gain only that task's contribution, A1's totals stay steady, and C receives neither a new task nor a usage increase. Refresh twice and check that the same receipts count once. Open the task in A1 and B and compare **Usage by model**. Switch B to Simplified Chinese, verify the numbers stay the same under translated labels, then switch back.
@@ -40,20 +40,19 @@ Follow `testcases/README.md` to provision the disposable workspace on port 5194.
 ## SHARE-04 — Verify account boundaries and upgrade an old private thread
 
 1. In C stay signed in as the uninvited `outsider`. While A1 and B post in S, inspect C's **Router** and **Tasks**: S and P stay absent and usage stays at baseline. Opening S by its exact URL gives no thread or composer. In A1 use **Invite a teammate** with `qa-no-such-member`. Expect **No workspace member has that username.** The roster does not change.
-2. For the distinct cross-workspace check, prepare a foreign account in this disposable database. In a spare terminal set the same `AGENTOS_QA_DIR` and `AGENTOS_DB` as terminal A. Run the following fixture once. It creates a non-login directory entry in another workspace so that the creator can test the invitation using a real username.
+2. For the distinct cross-workspace check, prepare a foreign account in this disposable `agentos_test` PostgreSQL schema. In a spare terminal set the same `AGENTOS_DB` as terminal A and run the following fixture once. It creates a non-login directory entry in another workspace so that the creator can test the invitation using a real username.
 
    ```sh
    uv run python - <<'PY'
    import os
-   import sqlite3
-   from pathlib import Path
-   qa = Path(os.environ["AGENTOS_QA_DIR"]).resolve()
-   db = Path(os.environ["AGENTOS_DB"]).resolve()
-   assert qa.name.startswith("agentos-manual.") and db == qa / "workspace.sqlite3" and db.is_file()
-   with sqlite3.connect(db) as conn:
-       conn.execute("INSERT OR IGNORE INTO workspaces(id) VALUES ('qa-other')")
+   import psycopg
+   from agentos.db import assert_test_database_dsn
+   dsn = os.environ["AGENTOS_DB"]
+   assert assert_test_database_dsn(dsn)["dbname"] == "agentos_test"
+   with psycopg.connect(dsn, autocommit=True) as conn:
+       conn.execute("INSERT INTO workspaces(id) VALUES ('qa-other') ON CONFLICT DO NOTHING")
        conn.execute(
-           "INSERT OR IGNORE INTO users(id, ws, username, password) VALUES (?, ?, ?, ?)",
+           "INSERT INTO users(id, ws, username, password) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
            ("qa-foreign-user", "qa-other", "qa-foreign-user", "unused"),
        )
        assert conn.execute("SELECT ws FROM users WHERE username = 'qa-foreign-user'").fetchone() == ("qa-other",)
@@ -61,16 +60,13 @@ Follow `testcases/README.md` to provision the disposable workspace on port 5194.
    ```
 
 3. In the still-open owner dialog correct the username to `qa-foreign-user` and submit. Expect the same missing-workspace-member message. Inspect S's roster to confirm the foreign name was not added. As B, open S and verify the creator-only invitation action remains unavailable to the invited member.
-4. To reproduce the historical migration without an old personal database, in a spare terminal run the following from the repository root. The named regression constructs the single-user layout, inserts original messages/receipts, applies the real migration, and provisions two fixture users. Open a separate QA API on free port 5195 against its migrated data.
+4. To verify historical single-user upgrade preservation in an isolated disposable `agentos_test` schema, run:
 
    ```zsh
-   migrated_case_dir="$(mktemp -d "${TMPDIR:-/tmp}/agentos-share-legacy.XXXXXX")"
-   uv run pytest -q tests/test_shared_store.py::test_upgrade_preserves_private_history_and_submission_ids --basetemp="$migrated_case_dir/pytest"
-   migrated_case_db="$(find "$migrated_case_dir/pytest" -type f -name old.db -print -quit)"
-   test -f "$migrated_case_db" && AGENTOS_DB="$migrated_case_db" AGENTOS_HOST=127.0.0.1 AGENTOS_HTTPS=0 uv run agentos serve --port 5195
+   AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -q tests/test_shared_store.py::test_upgrade_preserves_private_history_and_submission_ids
    ```
 
-5. In fresh separate browser profiles sign in to `http://127.0.0.1:5195/` as fixture creator `alice` with password `pw`, and member `bob` with password `pwd`. Open `/#thread/thread` there. Alice should see the user message `original`, the Agent reply `done` and the known 6 tokens. Bob's **Tasks** starts empty and direct access fails. In Alice's member panel invite `bob`. Bob can now enter the same thread and see the original history. Stop the API on port 5195 after the check.
+5. Confirm the regression passes and verifies that the upgraded thread preserves the user message `original`, the Agent reply `done`, the recorded 6 tokens, private visibility before invitation, and shared history visibility once `bob` is invited.
 
 **Evidence.** Save the uninvited account's empty view, the failed foreign-name invitation with unchanged membership, and screenshots of the historical thread before and after the invitation. Record both the fixture outcome and the browser observations.
 

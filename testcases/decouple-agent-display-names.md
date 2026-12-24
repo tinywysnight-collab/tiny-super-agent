@@ -6,7 +6,7 @@ Use this casebook with the live workspace. Start the isolated API and one Worker
 
 **Prerequisites.** An empty QA workspace, a working model and Open-Meteo access. Use the English interface initially.
 
-1. In B, open **Agents**, choose **Create agent**, enter `QA Weather` and set the instructions to `Use Current weather for current conditions. If the city is missing, ask for it and wait.` Enable **Current weather** and save. Open the detail page and record the ID from `#agent/<id>`, version v1, model and enabled tools.
+1. In B, open **Agents**, choose **Create agent**, enter `QA Weather` and set the instructions to `Use web_search with kind="weather" for current conditions. If the city is missing, ask for it and wait.` Keep the **Web** and **Conversation** capability groups enabled and save. Open the detail page and record the ID from `#agent/<id>`, version v1, model and enabled capability groups.
 2. In A, open **Router**, use **Mention an agent** to select **QA Weather**, and send `Check the current weather at the venue. Ask me for the city.` Open its task card and wait for **Waiting for your reply**. Record the precise question text. In the response to `GET /api/threads/<thread_id>` record the task `id`, `thread_id`, `agent_id`, `version` and `question_id`. Save the messages and first run's execution events for comparison.
 3. In B, edit just the instructions by appending `Include the observation time.` Save and check that the version becomes v2. Edit again, append `Include the temperature unit.`, save and check for v3. In A the task must still be waiting on v1.
 4. In B, change only the name to `QA Travel` and save. Inspect the write request: `PATCH /api/agents/<id>` carries the name. The list and detail page show **QA Travel**, v3, and the same instructions, model and tools as immediately before the rename. Open Edit and save the same name again. Reopen the detail page and confirm v3.
@@ -68,19 +68,24 @@ Use this casebook with the live workspace. Start the isolated API and one Worker
 
 **Prerequisites.** Start a **fresh, disposable** QA environment with its own API and Worker using the shared setup. Repeat NAME-01 steps 1 through 3 only. The resulting Agent is still named **QA Weather**, its latest definition is v3, and its thread is still waiting on v1. Record the five identifiers and latest name. Run all commands below in the QA terminals with the database path from that setup.
 
-1. Stop the QA Worker and QA API with Ctrl+C. Keep the QA directory and any checkpoints. Confirm that `AGENTOS_DB` is the disposable `workspace.sqlite3` you just prepared, then recreate the historical schema in that database. The guard and backup use the directory made by the shared setup.
+1. Stop the QA Worker and QA API with Ctrl+C. Confirm that `AGENTOS_DB` targets your disposable schema inside PostgreSQL `agentos_test`, then simulate the pre-`display_name` table layout inside that disposable schema:
 
    ```zsh
-   if [[ -n "$AGENTOS_QA_DIR" && "$AGENTOS_DB" == "$AGENTOS_QA_DIR/workspace.sqlite3" && -f "$AGENTOS_DB" ]]; then
-     sqlite3 "$AGENTOS_DB" ".backup '$AGENTOS_QA_DIR/before-name-migration.sqlite3'" &&
-       sqlite3 "$AGENTOS_DB" 'ALTER TABLE agents DROP COLUMN display_name'
-   fi
-   sqlite3 -readonly "$AGENTOS_DB" 'PRAGMA table_info(agents)'
+   uv run python - <<'PY'
+   import os, psycopg
+   from agentos.db import assert_test_database_dsn
+   dsn = os.environ["AGENTOS_DB"]
+   assert assert_test_database_dsn(dsn)["dbname"] == "agentos_test"
+   with psycopg.connect(dsn, autocommit=True) as conn:
+       conn.execute("ALTER TABLE agents DROP COLUMN IF EXISTS display_name")
+       cols = [r[0] for r in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'agents'").fetchall()]
+       assert "display_name" not in cols, cols
+   PY
    ```
 
-2. Verify that the column is absent. Run `uv run agentos init` in the same directory, restart the QA API on its original port and restart the QA Worker against the same database. In B sign in and open the recorded `#agent/<id>`. Expect **QA Weather** from the latest version and v3. **General Agent** is still present. In A open the saved thread and confirm v1 and the original pending question ID.
+2. Verify that `display_name` is absent. Run `uv run agentos init` against the same `AGENTOS_DB`, restart the QA API on its original port and restart the QA Worker against the same database. In B sign in and open the recorded `#agent/<id>`. Expect **QA Weather** from the latest version and v3. **General Agent** is still present. In A open the saved thread and confirm v1 and the original pending question ID.
 3. Rename the Agent to `QA Travel`, save twice and confirm the same ID and v3. Run `uv run agentos init` again with the same QA database. Refresh B. It still shows **QA Travel**. In A answer `Shanghai` on the original question and wait for the weather receipt. Compare the task, thread, Agent ID, v1 and referenced question ID with your saved values.
-4. Run `uv run pytest -v tests/test_workspace.py::test_upgrade_agent_names_from_latest_version_once` for an independent check using three distinct version-name snapshots. The fixture asserts the latest name is used initially and all historical names, old task references and foreign keys survive. For the live cross-assistant acceptance from the archived change, run `uv run python tests/acceptance_tool_wheels.py --builtins-only` from the repository root with the live model, internet access and Chrome. It creates its own workspace. Capture the weather and README receipts separately from the controlled cases.
+4. Run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -v tests/test_workspace.py::test_upgrade_agent_names_from_latest_version_once` for an independent check using three distinct version-name snapshots. The fixture asserts the latest name is used initially and all historical names, old task references and foreign keys survive. For the browser E2E wheel and built-in tool check, run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run python tests/acceptance_tool_wheels.py --builtins-only` from the repository root with the live model, internet access and Chrome.
 
 5. If repeating the original engineering acceptance, run the project checks from the repository root: `uv sync --locked`, `uv run ruff check src/ tests/`, `uv run mypy --strict src/`, `uv run pytest tests/ --cov=src/agentos --cov-report=term-missing` and `uv build`. Record each exit status and the reported coverage alongside the live evidence.
 

@@ -89,11 +89,11 @@ Use an isolated database and an owner account with plugin administrator access. 
 
 1. In a fresh QA workspace, request weather without specifying a city. Observe the publication and assignment times in Router. Open the thread and record the times next to the user's request and the Agent's question.
 2. Wait until the next minute, reply with Shanghai and let the Agent finish. Check all four messages show a local time. Hover to see the full local date and time. Refresh and switch languages. Each message must still represent the same instant.
-3. Repeat with a delegated task; inspect both its child thread and the question or result shown in the parent. Compare times for the same message. Record the thread URLs and screenshots.
-4. From the repository root run `uv run pytest -q tests/test_shared_store.py` to exercise a disposable old-format database. Verify surviving history retains its message order and labels estimated run times or the task publication time when an original send timestamp is unavailable.
+3. Repeat with a multi-Agent `@mention` consultation or a `task` subagent run; inspect the resulting messages and trace timestamps shown in the thread. Record the thread URLs and screenshots.
+4. From the repository root run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -q tests/test_shared_store.py` to exercise historical message timestamp preservation in a disposable schema. Verify surviving history retains its message order and labels estimated run times or the task publication time when an original send timestamp is unavailable.
 
 ## BR-14 — Identify a mention candidate by its initial and name
 
-1. As an owner, configure a Travel Agent with weather and GitHub README tools, and another Agent with a Chinese display name. Open Router at 390 pixels wide and type an at-sign.
+1. As `owner` (administrator), configure a Travel Agent with the **Web** and **Files read** capability groups enabled, and another Agent with a Chinese display name. Open Router at 390 pixels wide and type an at-sign.
 2. Check that each row shows the first letter or Chinese character in an avatar before the Agent name. Verify that neither tool labels nor tool counts appear. Try a long name and check the menu stays within the viewport.
 3. Use the arrow keys and Enter to choose an Agent. Confirm its full name is inserted and the draft stays editable. Repeat by clicking the Chinese-named Agent. Record the selected names and the phone screenshot.

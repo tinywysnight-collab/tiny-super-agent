@@ -4,7 +4,7 @@
 
 Run from the repository root against the implementation of this change. The fixture launcher and its controls below are deliverables in the task list. They are not production API routes. For controlled runs, set `AGENTOS_TEST_DB_URL` to the local PostgreSQL `agentos_test` database, run `uv sync --locked`, then `uv run python tests/acceptance_general_tools.py serve`. The launcher must refuse any other database, allocate disposable schemas, start the real API and Worker on free loopback ports and print the workspace and local fixture panel URLs. Keep the process open. Use Stop and clean up in the panel at the end. Confirm cleanup removed only the generated test schemas. Never point this procedure at dev or UAT.
 
-- Use Reset case in the local panel for each ID. It seeds the named inputs, a fresh General Agent, editable Research Agent, restricted Specialist, a private ordinary thread, a Channel thread and a previous-version workspace. Sign in separately as workspace administrator Admin, task creator Alex, invited Bea and uninvited administrator Chris. The panel shows disposable sign-in details. Use a separate browser context per identity.
+- Use Reset case in the local panel for each ID. It seeds the named inputs, a fresh General Agent (5 capability groups / 22 built-in `system_tools`), editable Research Agent, restricted peer Agent (plus historical pinned-specialist compatibility rows where tested), a private ordinary thread, a Channel thread and a previous-version workspace. Sign in separately as workspace administrator Admin, task creator Alex, invited Bea and uninvited administrator Chris. The panel shows disposable sign-in details. Use a separate browser context per identity. (Configurable workspace specialist bindings on new Agent versions were retired in [replace-specialist-delegation-with-mention-wait.md](replace-specialist-delegation-with-mention-wait.md) in favor of the built-in `general-purpose` subagent via `task` and multi-Agent `mention_agent` peers, and the 22-tool / 5-capability-group catalog is verified in [refactor-native-deepagent-runtime.md](refactor-native-deepagent-runtime.md) `ND-08`.)
 - Select a case ID and the named variant before submitting its prompt. The panel drives a scripted model and controlled HTTP, DNS and MCP responses, with counters, sanitized transport summaries, upload controls, clock controls and Worker pause, restart and takeover. It must exercise real authorization, persistence, graph dispatch and UI. It cannot inject successful receipts. Use built-in demo files from the panel download area and the test endpoints it prints. Use the panel's authenticated request form for explicit API retries. Never weaken production destination checks to allow loopback.
 - Unless specified, use Alex in a new Research Agent thread with all system tools selected. Use the thread's Tool calls, Execution log and Turn Trace Inspector, then reload to compare durable state. For failure variants use a new task unless a step says to continue. Keep the case ID, outcome, revision, task and run IDs, observed calls and redacted evidence. Never save credentials or private request bodies. Mark blocked or unexecuted steps explicitly.
 - Separately perform the real-service run per `README.md` with a fresh disposable test schema and the same DB settings for API and Worker. Run `uv run agentos init`, `uv run agentos serve --port 5184` and `uv run agentos worker` in their respective terminals, then `uv run python tests/acceptance.py http://127.0.0.1:5184`. Repeat GT-03 with an approved public documentation URL, GT-08 with a compatible model and GT-11 with the sample CSV. Record actual model and tool receipts separately from scripted outcomes. Do not report a live pass on mock evidence.
@@ -20,23 +20,23 @@ Run from the repository root against the implementation of this change. The fixt
 
 **Prerequisites and roles**
 
-Admin and Alex. Use the fresh workspace, the Checklist skill, one resource server and Specialist.
+Admin and Alex. Use the fresh workspace, the Checklist skill, one resource server and the **Collaboration** capability group (`task` built-in `general-purpose` helper).
 
 **Actions**
 
-1. Open General Agent and the new Agent form. Compare the names and counts to the tool inventory in the implementation's `README.md`.
-2. Save Research with the system defaults and one ordinary MCP operation. As Alex send “List my available tools”. Compare the panel's declared schemas. Then add the skill, resource access and Specialist to a new version.
-3. Start a new task with “Plan a note, write red in /notes/a.txt, list /notes, find it by name and content, change it to blue and read it back, ask which word to keep, then delegate a check and delete the note.” Answer “blue”. Inspect the receipt sequence.
+1. Open General Agent and the new Agent form. Compare the 5 capability groups and 22 `system_tools` to the tool inventory in `README.md`.
+2. Save Research with the 5 capability-group defaults and one ordinary MCP operation. As Alex send “List my available tools”. Compare the panel's declared schemas. Then add the skill and resource access to a new version.
+3. Start a new task with “Plan a note, write red in /notes/a.txt, list /notes, find it by name and content, change it to blue and read it back, ask which word to keep, then delegate a verification check via `task` and delete the note.” Answer “blue”. Inspect the receipt sequence.
 
 **Expected results**
 
-The fresh selection contains 23 system tools and zero external operations. The first Research version adds one external schema. The combined version retains each selected callable once, with three resource schemas. Planning, writing, ls, glob, grep, edit, read, clarification, delegation and deletion succeed. The skill stays read-only. No host command is offered.
+The fresh selection contains 5 capability groups (22 system tools) and zero external operations. The first Research version adds one external schema. The combined version retains each selected callable once, with three resource schemas. Planning, writing, ls, glob, grep, edit, read, clarification, built-in `general-purpose` delegation and deletion succeed. The skill stays read-only. No host command is offered.
 
 **Evidence to record**
 
 Selection counts, schema names, question ID, ordered operations and final listing.
 
-## GT-02 — Pin a version and separate specialist authority
+## GT-02 — Pin a version and isolate helper and extension authority
 
 **Spec scenarios**
 
@@ -48,17 +48,17 @@ Selection counts, schema names, question ID, ordered operations and final listin
 
 **Prerequisites and roles**
 
-Admin, Alex and Bea. Enable the GitHub fixture, a wheel called web_fetch, the matching MCP name and a research specialist with Web fetch.
+Admin, Alex and Bea. Enable the GitHub fixture, a wheel called `web_fetch`, and the matching MCP name.
 
 **Actions**
 
-1. Create Repository Reader with instructions “Explain the README”, select only the GitHub read operation externally, bind the research specialist and clear both Web fetch and Apply patch. Start “Ask which file before reading it” and leave the question open.
-2. Save a new version with Web fetch and the two same-named extensions, then another with Apply patch too. Answer “README.md” in the old thread. In the previous-version workspace, resume a pre-upgrade checkpoint granting only the `web_fetch` wheel with a pending bare `web_fetch` call, then test a new post-upgrade model turn attempting bare `web_fetch` while built-in Web fetch is off. In a fresh thread use Collision to exercise all three names. Clear both system tools and compare a new thread.
-3. Remove the colliding extensions, keep the specialist and open a fresh thread. Select Delegation and request “Ask both helpers to open the sample page, then ask the specialist a follow-up”. Try Forged fetch on the parent and the general-purpose helper in separate tasks. From Bea attempt an Agent update.
+1. Create Repository Reader with instructions “Explain the README”, select only the GitHub read operation externally, and clear the **Web** and **Files write** capability groups (`web_fetch` and `apply_patch` off; keep `files_read`, `collaboration`, and `conversation` on). Start “Ask which file before reading it” and leave the question open.
+2. Save a new version enabling **Web** and the two same-named extensions, then another enabling **Files write** (`apply_patch`) too. Answer “README.md” in the old thread. In the previous-version workspace, resume a pre-upgrade checkpoint granting only the `web_fetch` wheel with a pending bare `web_fetch` call, then test a new post-upgrade model turn attempting bare `web_fetch` while built-in `web_fetch` is off. In a fresh thread use Collision to exercise all three names. Clear all five capability groups (`"capability_groups": []`) and compare a new thread.
+3. Remove the colliding extensions and open a fresh thread (or invite an authorized peer in a multi-Agent thread). Verify that `general-purpose` inherits only the parent's non-main permissions while forged `web_fetch` calls on an ungranted parent or `general-purpose` helper fail before any network dispatch. From Bea attempt an Agent update (`403`).
 
 **Expected results**
 
-The old version keeps its GitHub operation, original instructions and no built-in fetch. Resuming the pre-upgrade bare-wheel checkpoint executes the wheel once with zero built-in fetch calls and attributes the receipt to the plugin, while a new post-upgrade model turn rejects bare `web_fetch` unless the built-in is granted. Each selection change publishes once. Extension and platform requests reach only their own target. Only the authorized specialist fetches for the restricted parent. Forgery causes no outbound call. Bea gets 403.
+The old version keeps its GitHub operation, original instructions and no built-in fetch. Resuming the pre-upgrade bare-wheel checkpoint executes the wheel once with zero built-in fetch calls and attributes the receipt to the plugin, while a new post-upgrade model turn rejects bare `web_fetch` unless the **Web** group is granted. Each selection change publishes once. Extension and platform requests reach only their own target. Forgery causes no outbound call. Bea gets 403.
 
 **Evidence to record**
 
@@ -158,11 +158,11 @@ Admin and Alex. Prepare sample.png, source.pdf and draft.txt. Select Drop accept
 
 1. In Router attach draft.txt, remove it, select sample.png and source.pdf, and send “Keep these sources”. Reload after the simulated disconnect and retry the same submission.
 2. Replay the accepted request with the attachment order reversed. Reopen the task and compare published files.
-3. Restart the Worker. In a reply ask “Read the original sources”. Next, as Admin save three separate presets: (a) Direct question Agent with only `read_file` and `ask_user` (`ls`, `glob` and `grep` off); (b) Delegating parent with only `task` (`read_file`, `ls`, `glob` and `grep` off) bound to a specialist with only `read_file` and `ask_user`; and (c) Question-only Agent with only `ask_user` (`read_file` off). For each preset, as Alex pause on `ask_user`, restart the Worker, and answer attaching `draft.txt`. Record the bound version, active scope and declared tools on each turn. Try an attachment on the dedicated new-task page too.
+3. Restart the Worker. In a reply ask “Read the original sources”. Next, verify attachment path disclosure across three distinct grant profiles (including historical partial-grant rows in `tests/test_thread_files_and_patch.py`): (a) Direct question Agent with `files_read` + `conversation` (`read_file` and `ask_user` enabled); (b) Delegating parent invoking the built-in `general-purpose` helper (`task`) where `read_file` is enabled; and (c) Question-only Agent with `conversation` only (`files_read` off, so `read_file` is disabled). For each preset, as Alex pause on `ask_user`, restart the Worker, and answer attaching `draft.txt`. Record the bound version, active scope and declared tools on each turn. Try an attachment on the dedicated new-task page too.
 
 **Expected results**
 
-One initial message and run have two files in order. The changed replay returns 409. Removed content is absent. Original files remain usable after restart and a new task gets independent paths. Across Worker restarts with `ls`/`glob`/`grep` disabled, preset (a)'s main Agent and preset (b)'s specialist each receive the attachment path once via their `ask_user` tool result and read `draft.txt` (while preset (b)'s parent has no `read_file`), and preset (c) omits the attachment path completely.
+One initial message and run have two files in order. The changed replay returns 409. Removed content is absent. Original files remain usable after restart and a new task gets independent paths. Across Worker restarts, presets with `read_file` receive the attachment path once via their `ask_user` tool result and read `draft.txt`, whereas preset (c) (`read_file` disabled) omits the attachment path completely.
 
 **Evidence to record**
 
@@ -301,11 +301,11 @@ Hashes, download disposition and thread delivery count.
 
 **Prerequisites and roles**
 
-Alex. Disable Web search and Web fetch. Set the clock to 2026-01-12 01:00 UTC and select Specialist.
+Alex. Disable the **Web** capability group (`web_search` and `web_fetch` off) while keeping **Collaboration** (`task`) enabled. Set the clock to 2026-01-12 01:00 UTC.
 
 **Actions**
 
-1. Ask “Check context before delegating. List reachable helpers and remaining budget.” Compare with the model step and ask the specialist to inspect its own context.
+1. Ask “Check context before delegating. List reachable helpers and remaining budget.” Compare with the model step and ask the `general-purpose` helper via `task` to inspect its own `context_info()`.
 2. Ask “Give UTC and Asia/Shanghai time, then try Invalid/Zone”. Inspect network counters.
 
 **Expected results**
@@ -397,13 +397,13 @@ Message types, status sequence, turn inputs and question ID.
 
 **Prerequisites and roles**
 
-Alex. Use Timed waits and a permitted parallel specialist.
+Alex. Use Timed waits and the built-in `general-purpose` helper (`task`).
 
 **Actions**
 
 1. Ask “Wait five seconds before checking the next step”. Send “Continue now” after one second and watch the active run.
 2. Use Parallel limit to request four five-second waits from the same run and then try zero and six seconds. Repeat with a two-second remaining run deadline.
-3. Use Reused delegation ID so two consecutive parent turns each invoke the specialist with the same call ID `task_1` and request a five-second wait inside the specialist; interrupt Worker A right after the second specialist wait commits its reservation and let Worker B take over. Separately use Cancel during wait and main-Agent Takeover during wait. Check reserved seconds and remaining sleep duration before and after each interruption.
+3. Use Reused delegation ID so two consecutive parent turns each invoke `task` (`general-purpose`) with the same call ID `task_1` and request a five-second wait inside the helper; interrupt Worker A right after the second helper wait commits its reservation and let Worker B take over. Separately use Cancel during wait and main-Agent Takeover during wait. Check reserved seconds and remaining sleep duration before and after each interruption.
 
 **Expected results**
 
@@ -428,11 +428,11 @@ Alex, Bea and a mapped member. Start an ordinary task with the prompt “Compare
 
 1. Ask “Rename this thread to Source comparison”. Switch language while the proposed title is visible. Try confirming from Bea and via a free-text message reply. Decline as Alex and verify the old title.
 2. Repeat and confirm as Alex. Retry with the same `request_id`, then replay the consumed `question_id` under a new `request_id`. Inspect the heading, Router card and prompt, tree, task list and original message after refresh.
-3. Use Concurrent proposals to emit two `rename_thread` proposals (“Source comparison” and “Alternate title”) alongside a parallel specialist `ask_user` question in one batch: confirm the first as Alex, restart the Worker, attempt to confirm the second (now superseded) proposal, then answer the specialist question and continue chatting. Separately have invited Bea ask the Agent to rename the thread, and try a specialist rename call and a Channel thread rename. Switch language on the error and an earlier delivered report.
+3. Use Concurrent proposals to emit two `rename_thread` proposals (“Source comparison” and “Alternate title”) alongside a parallel `general-purpose` subagent `ask_user` question in one batch: confirm the first as Alex, restart the Worker, attempt to confirm the second (now superseded) proposal, then answer the subagent question and continue chatting. Separately have invited Bea ask the Agent to rename the thread, and try a `general-purpose` subagent `rename_thread` call and a Channel thread rename. Switch language on the error and an earlier delivered report.
 
 **Expected results**
 
-Non-owner confirmation returns 403 while leaving the proposal open for Alex, and free-text message replies cannot confirm it. Only one current owner confirmation changes the title; the same-`request_id` retry is idempotent and the new-`request_id` replay returns 409 with no additional effect. In the concurrent-proposal batch, confirming the first proposal atomically supersedes the sibling rename interrupt (returning 409 on a subsequent confirm attempt after restart with zero stranded rename waits) while keeping the specialist `ask_user` question answerable. Non-creator, specialist, stale and Channel rename requests are denied. The original prompt text and task ID remain. System labels change language, while filenames, updates, proposals and downloads stay identical.
+Non-owner confirmation returns 403 while leaving the proposal open for Alex, and free-text message replies cannot confirm it. Only one current owner confirmation changes the title; the same-`request_id` retry is idempotent and the new-`request_id` replay returns 409 with no additional effect. In the concurrent-proposal batch, confirming the first proposal atomically supersedes the sibling rename interrupt (returning 409 on a subsequent confirm attempt after restart with zero stranded rename waits) while keeping the subagent `ask_user` question answerable. Non-creator, subagent, stale and Channel rename requests are denied. The original prompt text and task ID remain. System labels change language, while filenames, updates, proposals and downloads stay identical.
 
 **Evidence to record**
 
@@ -527,13 +527,13 @@ Both viewport captures, accessible name and help, saved arrays, declaration coun
 
 **Prerequisites and roles**
 
-Admin and Alex. Use the One disabled panel matrix with all 23 system names, eight MCP operations, a skill, an attachment and a specialist.
+Admin and Alex. Use the capability-group matrix (`files_read`, `files_write`, `web`, `collaboration`, `conversation` expanding to 22 system tools), eight MCP operations, a skill, and an attachment.
 
 **Actions**
 
-1. For each row clear only that system checkbox, save and launch the corresponding prompt shown in the panel. Compare model schemas, then use Force disabled call in a fresh task. Re-enable before the next row.
-2. With `read_file` off, verify real graph initialization succeeds, request a skill reference, attachment read and an authorized MCP call (confirming all eight selected MCP tools bind directly without deferred `tool_not_enabled` unlock), and try a forged `read_file` call. Separately as Admin test `write_file`-only initialization on a standalone main Agent (`["write_file"]`) and on delegated children using a parent with `["task", "write_file"]` bound to a specialist with only `["write_file"]`, recording each turn's version, executing scope and declared tool list. Check absence of mounts and the preview of a large result. Turn reads on again for a later version.
-3. With task, ask_user, write_todos, edit_file and delete disabled in turn, request delegation, required question, checklist creation, overwrite and a mixed patch with deletion. Check a personal consent flow and an isolated rubric check separately.
+1. For each capability group clear that group (`files_write` also cleared when clearing `files_read`, since `files_write` without `files_read` returns HTTP 422 `files_read_required`), save and launch the corresponding prompt shown in the panel. Compare model schemas, then use Force disabled call in a fresh task. Re-enable before the next row.
+2. With `files_read` (and `files_write`) off, verify real graph initialization succeeds, request a skill reference, attachment read and an authorized MCP call (confirming all eight selected MCP tools bind directly without deferred `tool_not_enabled` unlock), and try a forged `read_file` call. Check absence of read-only virtual mounts and the preview of a large result. Re-enable `files_read` for a later version, and run `AGENTOS_TEST_DB_URL=postgresql:///agentos_test uv run pytest -q tests/test_general_tools_catalog.py` to exercise historical partial `system_tools` combinations (`capability_groups_partial`).
+3. With `collaboration` (`task`), `conversation` (`ask_user`), `"capability_groups": []` (`write_todos` off), and `files_write` (`edit_file`/`delete`/`apply_patch`) disabled in turn, request delegation, required question, checklist creation, overwrite and a mixed patch with deletion. Check a personal consent flow and an isolated rubric check separately.
 
 **Expected results**
 

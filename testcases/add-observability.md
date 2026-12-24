@@ -94,11 +94,11 @@ These cases verify OpenTelemetry GenAI (`gen_ai.*`)-aligned hierarchical trace c
 - **Spec scenarios**:
   - *Inspect a multi-turn run with reasoning, parallel subagents, framework tools, and rubric grading* (`observability`)
   - *Scrub split streaming credentials and isolate superseded Worker lease attempts* (`observability`)
-- **Prerequisites & role**: Signed in as `owner` at `http://127.0.0.1:5194/` (`$OBS_SCHEMA`). Configure model connection `Fixture Primary` (`http://127.0.0.1:5190/v1/primary`, model `glm-primary`), specialist Agents `SpecReviewer` and `SecReviewer` bound as SubAgents on `LeadReviewer`, and the read-only `read_pr` tool from `http://127.0.0.1:5190/anonymous`. Enable reasoning and the tool for the lead and specialists. Use the registered tool name in the fixture script.
+- **Prerequisites & role**: Signed in as `owner` at `http://127.0.0.1:5194/` (`$OBS_SCHEMA`). Configure model connection `Fixture Primary` (`http://127.0.0.1:5190/v1/primary`, model `glm-primary`), `LeadReviewer` with the **Collaboration** capability group (`task` built-in `general-purpose` subagent enabled) and the read-only `read_pr` tool from `http://127.0.0.1:5190/anonymous`. Enable extended reasoning on `LeadReviewer`. Use the registered tool name in the fixture script.
 - **Actions**:
   1. Configure `POST http://127.0.0.1:5190/fixture/model/state` with a multi-turn SSE `script` on `primary`:
      - Turn 1 uses the four `reasoning_chunks` and `read_pr` body from `test_hierarchical_genai_spans_parallel_subagents_vfs_empty_result_ask_user_and_cooldowns` in `tests/test_observability.py` with `chunk_delay_ms: 200`. Keep the Chinese prefix and suffix directly adjacent to the split token, split the bearer and cookie values across chunks, and keep ordinary Chinese text after the cookie line break. Request `grep` on the unmounted virtual path `"src/auth.py"` for `401` with no matching files. Call `read_pr` with `repo` set to `demo/billing`, `number` set to `18` and the synthetic provider key between the Chinese markers in `body`.
-     - Turn 2: dispatches `SpecReviewer` and `SecReviewer` in parallel via `task`;
+     - Turn 2: dispatches two parallel `general-purpose` SubAgent tasks (`SpecReview` and `SecReview`) via `task`;
      - Turn 3 + Grader: synthesizes the final report and completes `/verify Check evidence completeness` rubric grading.
   2. Dispatch the task to `LeadReviewer` using a complete two-line prompt (first line task body, second line standalone `/verify` directive, as required by `parse_verify_directive`):
      ```text
