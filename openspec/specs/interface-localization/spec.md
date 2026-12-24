@@ -174,3 +174,12 @@ The live UI SHALL present profile and execution controls, project assignment and
 - **THEN** the UI uses current evidence for startup and execution. It shows installation only for a recognized dependency installation. An ambiguous shell command receives a generic running status. A terminal event, replay or thread switch cannot leave stale progress or expose command text. Overlapping Runs and calls keep distinct activity. Staging alone never implies execution. Compound commands always get a generic label.
 - **AND** after reconnecting, both the owner and authorized members see progress only for the current operation, Run attempt and project generation. A superseded phase disappears even when an operation ID is reused.
 - **AND** switching languages during a pending operation preserves the selected thread, unsent text, participant choices and confirmation state. It does not repeat a mutation.
+
+### Requirement: Localize image connection controls, inline image previews, and download actions
+
+The workspace UI SHALL localize Model Connection `kind` (`Chat` vs `Image generation`), Agent `image_model_connection` and `max_image_calls` controls, `generate_image` status/error notices, and exported thread image preview cards (zoom and Download actions) in English and Simplified Chinese. Switching languages MUST update system labels in place while preserving unsaved form inputs, active threads, unsent drafts, open previews, and filenames.
+
+#### Scenario: Switch languages while configuring an image connection and previewing an exported image
+
+- **WHEN** an administrator edits a `kind="image"` connection and an Agent's `image_model_connection` with unsaved changes, and a thread member opens an exported PNG's zoom preview with an unsent reply draft while switching between English and Simplified Chinese
+- **THEN** connection purpose badges, Agent image-model labels, preview/close/download controls, and image-limit error notices switch immediately to the selected language while preserving unsaved configuration fields, the open image preview, original filenames, and the unsent draft.

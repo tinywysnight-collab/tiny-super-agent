@@ -68,7 +68,7 @@ An Agent granted `apply_patch` SHALL be able to add, update, move and delete ord
 
 ### Requirement: Deliver immutable files inside the current thread
 
-An authorized main Agent SHALL use `export_file(path)` to deliver a bounded snapshot of an ordinary supported text file (from its private working root or the thread's `/shared/` directory), a validated generated image or a validated project deliverable as a downloadable thread file. Access MUST follow current thread visibility rules, rejecting protected sources, oversized output and URLs, and keeping delivered snapshots immutable.
+An authorized main Agent SHALL use `export_file(path)` to deliver an immutable snapshot of a supported virtual text file (`<= 5 MiB`, private or `/shared/`), a caller-produced (`runs.agent_id`) validated generated PNG/JPEG (`<= 15 MiB` in `{generated_root}/main/` or `{generated_root}/main-<agent_id>/`; uploads stay `<= 5 MiB`), or a validated project deliverable. Only `role='export'` PNG/JPEG snapshots SHALL support authenticated inline preview alongside download.
 
 #### Scenario: Turn a data attachment into a downloadable report
 
@@ -92,6 +92,16 @@ An authorized main Agent SHALL use `export_file(path)` to deliver a bounded snap
 #### Scenario: Reject an unsafe project export
 - **WHEN** a caller targets a symlink, foreign scope, invalid or disguised file, unsupported format, path outside the assigned project, file exceeding 5 MiB, changed source during capture or expired lease
 - **THEN** no snapshot is published, the source stays intact and the caller receives a safe reason. A valid corrected file can be submitted in a new call.
+
+#### Scenario: Export a high-resolution generated image up to 15 MiB while keeping uploads at 5 MiB
+
+- **WHEN** a member tests `POST /api/uploads` at exact `5 MiB` (`5,242,880` bytes) and `5 MiB + 1 B` (`5,242,881` bytes), and an image-enabled Agent generates and exports both an `8 MiB` lossless `2K` PNG and an exact `15 MiB` (`15,728,640`-byte) PNG while also exercising `15 MiB + 1 B` (`15,728,641` bytes), pixel-limit excess, and `>5 MiB` text export attempts
+- **THEN** the `5 MiB` upload succeeds while `5 MiB + 1 B` and `>5 MiB` text exports fail (`413 upload_too_large` / `export_too_large`), both the `8 MiB` and `15 MiB` generated PNGs persist in `thread_files(role='generated')` and publish byte-identical `role='export'` snapshots through `apply_patch_tool.py` and `thread_files.py`, and `15 MiB + 1 B` or pixel-exceeded upstream payloads fail safely without partial rows.
+
+#### Scenario: Preview and download an exported thread image safely
+
+- **WHEN** a thread contains a raw uploaded PNG (`role='upload'`), an unexported generated PNG (`role='generated'`), an exported PNG (`role='export'`), and an exported Markdown/PDF file, and an authorized participant, a member whose thread access was revoked, an uninvited workspace colleague, and a foreign-workspace user request `?disposition=inline` and default download URLs
+- **THEN** only the `role='export'` PNG (and JPEG) returns `Content-Disposition: inline` (with `Content-Security-Policy` sandbox headers, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`), renders an inline thumbnail with click-to-zoom preview, and downloads exact bytes; the raw `role='upload'` PNG and non-image exports enforce `Content-Disposition: attachment` even with `?disposition=inline`; the unexported `role='generated'` ID returns HTTP 404; and uninvited, revoked, or foreign-workspace users receive HTTP 404 on every endpoint.
 
 ### Requirement: Route attachments only to compatible Agents
 

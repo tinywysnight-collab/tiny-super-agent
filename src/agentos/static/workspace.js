@@ -1,7 +1,7 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=89768d96283f";
+import { copy } from "./strings.js?v=7ff831d958e3";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=485771f3a0c7";
+import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=4f2d39c262d0";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
@@ -28,6 +28,14 @@ let sandboxPoliciesOpen = false;
 const root = document.querySelector("#app");
 const notice = document.querySelector("#notice");
 const inviteDialog = document.querySelector("#invite-dialog");
+let zoomDialog = document.querySelector("#image-zoom-dialog");
+if (!zoomDialog) {
+  zoomDialog = document.createElement("dialog");
+  zoomDialog.id = "image-zoom-dialog";
+  zoomDialog.setAttribute("aria-labelledby", "image-zoom-title");
+  document.body.append(zoomDialog);
+}
+let activeZoomExport = null;
 let lastInvitee = "";
 const esc = (value) =>
   String(value ?? "").replace(
@@ -263,6 +271,8 @@ const iconPaths = {
   review: "M9 4h10v8 M6 4H4v16h8 M8 8h7 M8 12h3 M14 18l2 2 5-6",
   inbox: "M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5",
   upload: "M12 16V3m-5 5 5-5 5 5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  download: "M12 3v13m-5-5 5 5 5-5 M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2",
+  zoom: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16 M21 21l-4.35-4.35 M11 8v6 M8 11h6",
   pull: "M6 5v14 M18 19v-7a5 5 0 0 0-5-5h-2 M14 4l-3 3 3 3 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M18 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   plus: "M12 5v14M5 12h14",
   layout: "M3 5h18v14H3z M9 5v14",
@@ -563,18 +573,84 @@ function messageAttachmentsHtml(d, attachments) {
     icon("file") + '<span>' + esc(att.display_name) + '</span><small>' + esc(formatBytes(att.size_bytes)) + '</small></a>'
   ).join("") + '</div>';
 }
+function isExportPreviewableImage(exp) {
+  return Boolean(exp && (exp.mime_type === "image/png" || exp.mime_type === "image/jpeg"));
+}
+function renderImageZoomModalContent() {
+  if (!activeZoomExport || !zoomDialog) return;
+  const focusedId = zoomDialog.contains(document.activeElement) ? document.activeElement.id : "";
+  const exp = activeZoomExport;
+  const downloadHref = "/api/threads/" + encodeURIComponent(exp.threadId) + "/files/" + encodeURIComponent(exp.id);
+  const inlineSrc = downloadHref + "?disposition=inline";
+  const dims = exp.width && exp.height ? exp.width + "×" + exp.height + " · " : "";
+  zoomDialog.innerHTML =
+    '<div class="image-zoom-shell" data-zoom-modal-file="' + esc(exp.id) + '">' +
+    '<div class="image-zoom-head"><div class="image-zoom-meta"><h2 id="image-zoom-title">' + esc(t("zoomImageTitle")) +
+    '</h2><strong data-zoom-filename>' + esc(exp.display_name) + '</strong><small>' +
+    esc(dims + exp.mime_type + " · " + formatBytes(exp.size_bytes)) + '</small></div>' +
+    '<div class="image-zoom-actions">' +
+    '<label class="image-zoom-language">' + icon("globe") + '<span>' + esc(t("language")) + '</span>' + lang("zoom-locale") + '</label>' +
+    '<a class="btn" data-zoom-download="' + esc(exp.id) + '" href="' +
+    esc(downloadHref) + '" download="' + esc(exp.display_name) + '">' + icon("download") +
+    '<span>' + esc(t("downloadFile")) + '</span></a>' +
+    '<button type="button" id="image-zoom-close" aria-label="' + esc(t("closePreview")) + '" title="' +
+    esc(t("closePreview")) + '">' + icon("close") + '<span>' + esc(t("closePreview")) + '</span></button></div></div>' +
+    '<div class="image-zoom-stage"><img src="' + esc(inlineSrc) + '" alt="' + esc(exp.display_name) + '"></div></div>';
+  if (focusedId) {
+    zoomDialog.querySelector("#" + CSS.escape(focusedId))?.focus({ preventScroll: true });
+  }
+}
+function openImageZoomModal(threadId, exp) {
+  if (!isExportPreviewableImage(exp)) return;
+  activeZoomExport = {
+    threadId,
+    id: exp.id,
+    display_name: exp.display_name,
+    mime_type: exp.mime_type,
+    size_bytes: exp.size_bytes,
+    width: exp.width,
+    height: exp.height,
+  };
+  renderImageZoomModalContent();
+  if (!zoomDialog.open) zoomDialog.showModal();
+  zoomDialog.querySelector("#image-zoom-close")?.focus();
+}
+function closeImageZoomModal({ restoreFocus = true } = {}) {
+  const prev = activeZoomExport;
+  activeZoomExport = null;
+  if (zoomDialog?.open) zoomDialog.close();
+  zoomDialog?.replaceChildren();
+  if (restoreFocus && prev && path() === "thread/" + prev.threadId) {
+    $('[data-zoom-export="' + CSS.escape(prev.id) + '"]')?.focus({ preventScroll: true });
+  }
+}
 function renderThreadExports(d) {
   if (!Array.isArray(d.exports) || !d.exports.length) return "";
   return '<section class="thread-exports" id="thread-exports"><h2>' + esc(t("exportedFilesHeading")) + '</h2><div class="export-cards">' +
     d.exports.map((exp) => {
       const originLabel = exp.source_scope === "sandbox" ? t("sbOriginSandbox") : t("sbOriginThread");
+      const sourceScope = exp.source_scope || "thread";
+      const downloadHref = "/api/threads/" + encodeURIComponent(d.thread_id) + "/files/" + encodeURIComponent(exp.id);
+      const dims = exp.width && exp.height ? exp.width + "×" + exp.height + " · " : "";
       const meta = [
         exp.agent_name,
-        exp.mime_type + " · " + formatBytes(exp.size_bytes),
+        dims + exp.mime_type + " · " + formatBytes(exp.size_bytes),
       ].filter(Boolean).join(" · ");
+      if (isExportPreviewableImage(exp)) {
+        const inlineSrc = downloadHref + "?disposition=inline";
+        return '<article class="export-card export-image-card" data-export-card="' + esc(exp.id) + '" data-source-scope="' + esc(sourceScope) + '">' +
+          '<button type="button" class="export-image-preview-btn" data-zoom-export="' + esc(exp.id) +
+          '" aria-label="' + esc(t("previewImage") + ": " + exp.display_name) + '">' +
+          '<img class="export-image-thumb" src="' + esc(inlineSrc) + '" alt="' + esc(exp.display_name) + '" loading="lazy">' +
+          '<span class="export-zoom-pill">' + icon("zoom") + '<span>' + esc(t("previewImage")) + '</span></span></button>' +
+          '<div class="export-image-footer"><div class="export-image-info"><strong>' + esc(exp.display_name) +
+          '<span class="export-origin-pill">' + esc(originLabel) + '</span></strong><small>' + esc(meta) + '</small></div>' +
+          '<a class="btn export-download-btn" data-export-download="' + esc(exp.id) + '" data-source-scope="' + esc(sourceScope) +
+          '" href="' + esc(downloadHref) + '" download="' + esc(exp.display_name) + '">' + icon("download") +
+          '<span>' + esc(t("downloadFile")) + '</span></a></div></article>';
+      }
       return '<a class="export-card" data-export-download="' + esc(exp.id) + '" data-source-scope="' +
-        esc(exp.source_scope || "thread") + '" href="/api/threads/' +
-        encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(exp.id) + '" download="' + esc(exp.display_name) + '">' +
+        esc(sourceScope) + '" href="' + esc(downloadHref) + '" download="' + esc(exp.display_name) + '">' +
         icon("file") + '<strong>' + esc(exp.display_name) + '<span class="export-origin-pill">' +
         esc(originLabel) + '</span></strong><small>' + esc(meta) + '</small></a>';
     }).join("") + '</div></section>';
@@ -2165,7 +2241,20 @@ function syncCapabilityGroupState(form) {
   }
   const filesWriteBox = form.querySelector('input[name="capability_groups"][value="files_write"]');
   const filesReadBox = form.querySelector('input[name="capability_groups"][value="files_read"]');
-  if (filesWriteBox?.checked && filesReadBox) {
+  const imgConnSelect = form.elements.image_model_connection;
+  const maxImgInput = form.elements.max_image_calls;
+  const hasImgConn = Boolean(imgConnSelect?.value);
+  if (maxImgInput) maxImgInput.disabled = !hasImgConn;
+  const imgWarn = form.querySelector("[data-image-files-warn]");
+  if (imgWarn) imgWarn.hidden = !hasImgConn;
+  if (hasImgConn && filesWriteBox) {
+    filesWriteBox.indeterminate = false;
+    filesWriteBox.checked = true;
+    filesWriteBox.disabled = true;
+  } else if (filesWriteBox) {
+    filesWriteBox.disabled = false;
+  }
+  if ((filesWriteBox?.checked || hasImgConn) && filesReadBox) {
     filesReadBox.indeterminate = false;
     filesReadBox.checked = true;
     filesReadBox.disabled = true;
@@ -2173,7 +2262,7 @@ function syncCapabilityGroupState(form) {
     filesReadBox.disabled = false;
   }
   const lockNotice = form.querySelector("[data-files-read-lock]");
-  if (lockNotice) lockNotice.hidden = !filesWriteBox?.checked;
+  if (lockNotice) lockNotice.hidden = !(filesWriteBox?.checked || hasImgConn);
   const checkedGroups = new Set(
     Array.from(form.querySelectorAll('input[name="capability_groups"]:checked'), (el) => el.value)
   );
@@ -2389,13 +2478,22 @@ function body() {
           (live ? statusPill(live.status) : '') + '</div>' + icon("chevron") + '</a>';
       }).join("") + '</div>'
     );
-  if (view === "agent" && a)
+  if (view === "agent" && a) {
+    const imgConn = a.image_model_connection
+      ? (catalog.model_connections || []).find((c) => c.id === a.image_model_connection)
+      : null;
+    const imgSummary = a.image_model_connection
+      ? (imgConn ? imgConn.name + " · " + imgConn.model : a.image_model_connection) +
+        " (" + (a.max_image_calls ?? 8) + ")"
+      : t("noImageModel");
     return (
       title(a.name, "v" + a.version + " · " + a.effective_model) +
       "<section><h2>" +
       t("instructions") +
       "</h2><p>" +
       esc(a.instructions) +
+      "</p><h2>" + t("imageGenerationHeading") + "</h2><p data-agent-image-summary>" +
+      esc(imgSummary) +
       "</p><h2>" +
       t("tools") +
       "</h2>" +
@@ -2412,6 +2510,7 @@ function body() {
         : "") +
       "</section>"
     );
+  }
   if (user.admin && (view === "new" || (view === "edit" && a)))
     return (
       title(t(view === "new" ? "newAgent" : "edit")) +
@@ -2759,6 +2858,13 @@ function draw() {
     }
   }
   syncCapabilityGroupState($("#definition"));
+  if (activeZoomExport && zoomDialog?.open) {
+    if (path() === "thread/" + activeZoomExport.threadId) {
+      renderImageZoomModalContent();
+    } else {
+      closeImageZoomModal({ restoreFocus: false });
+    }
+  }
 }
 async function readThread(p) {
   if (!p.startsWith("thread/")) return null;
@@ -3134,6 +3240,10 @@ root.addEventListener("change", async (e) => {
     e.target.form.elements.reasoning_effort.disabled = !e.target.checked;
     return;
   }
+  if (e.target.matches("#definition [name=image_model_connection]")) {
+    syncCapabilityGroupState(e.target.form);
+    return;
+  }
   if (e.target.id === "turn-reasoning-effort") {
     reasoningEfforts.set(path(), e.target.value);
     return;
@@ -3165,8 +3275,10 @@ root.addEventListener("change", async (e) => {
     return;
   }
   if (!["locale", "settings-locale"].includes(e.target.id)) return;
-  const next = e.target.value,
-    form = $("#definition"),
+  await switchWorkspaceLocale(e.target.value, e.target.id);
+});
+async function switchWorkspaceLocale(next, sourceId = "") {
+  const form = $("#definition"),
     savedDef = form
       ? {
           policyOpen: Boolean(form.querySelector("details.panel")?.open),
@@ -3251,10 +3363,13 @@ root.addEventListener("change", async (e) => {
       }
       syncCapabilityGroupState(nextDef);
     }
+    if (sourceId === "zoom-locale" && zoomDialog?.open) {
+      zoomDialog.querySelector("#zoom-locale")?.focus({ preventScroll: true });
+    }
   } catch (err) {
     report(err);
   }
-});
+}
 root.addEventListener("click", async (e) => {
   if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   if (e.target.closest("#attach-file-btn")) {
@@ -3269,6 +3384,12 @@ root.addEventListener("click", async (e) => {
   const retryAttach = e.target.closest("[data-attach-retry]");
   if (retryAttach) {
     await retryComposerAttachment(retryAttach.closest("[data-question-files]")?.dataset.questionFiles || path(), retryAttach.dataset.attachRetry);
+    return;
+  }
+  const zoomBtn = e.target.closest("[data-zoom-export]");
+  if (zoomBtn && detail && path() === "thread/" + detail.thread_id) {
+    const exp = (detail.exports || []).find((item) => item.id === zoomBtn.dataset.zoomExport);
+    if (exp) openImageZoomModal(detail.thread_id, exp);
     return;
   }
   const renameBtn = e.target.closest("[data-rename-decision]");
@@ -3743,6 +3864,29 @@ inviteDialog.addEventListener("click", (e) => {
 inviteDialog.addEventListener("close", () => {
   if (!inviteDialog.open) inviteDialog.replaceChildren();
 });
+zoomDialog.addEventListener("click", (e) => {
+  if (e.target === zoomDialog || e.target.closest("#image-zoom-close")) {
+    closeImageZoomModal({ restoreFocus: true });
+  }
+});
+zoomDialog.addEventListener("change", async (e) => {
+  if (e.target.id === "zoom-locale") {
+    await switchWorkspaceLocale(e.target.value, "zoom-locale");
+  }
+});
+zoomDialog.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  closeImageZoomModal({ restoreFocus: true });
+});
+zoomDialog.addEventListener("close", () => {
+  if (zoomDialog.open) return;
+  const prev = activeZoomExport;
+  activeZoomExport = null;
+  zoomDialog.replaceChildren();
+  if (prev && path() === "thread/" + prev.threadId) {
+    $('[data-zoom-export="' + CSS.escape(prev.id) + '"]')?.focus({ preventScroll: true });
+  }
+});
 inviteDialog.addEventListener("submit", async (e) => {
   e.preventDefault();
   const thread = inviteDialog.dataset.thread;
@@ -3805,7 +3949,36 @@ async function answerChild(form, choice) {
 }
 function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
   if (!form) return;
-  const proto = form.elements.protocol?.value || "openai";
+  const kind = form.elements.kind?.value === "image" ? "image" : "chat";
+  const isImage = kind === "image";
+  const protoSelect = form.elements.protocol;
+  if (protoSelect) {
+    for (const opt of protoSelect.options) {
+      opt.disabled = isImage && opt.value !== "gemini";
+    }
+    if (isImage && protoSelect.value !== "gemini") {
+      protoSelect.value = "gemini";
+    }
+  }
+  const kindNote = form.querySelector("[data-image-kind-note]");
+  if (kindNote) kindNote.hidden = !isImage;
+  const imgMediaNote = form.querySelector("[data-image-media-note]");
+  if (imgMediaNote) imgMediaNote.hidden = !isImage;
+  const pdfRow = form.querySelector("[data-pdf-media-row]");
+  if (pdfRow) pdfRow.hidden = isImage;
+  if (form.elements.pdf_mode) {
+    form.elements.pdf_mode.disabled = isImage;
+    if (isImage) form.elements.pdf_mode.value = "";
+  }
+  const ctxRow = form.querySelector("[data-context-window-row]");
+  if (ctxRow) ctxRow.hidden = isImage;
+  const defRow = form.querySelector("[data-default-model-row]");
+  if (defRow) defRow.hidden = isImage;
+  if (form.elements.default) {
+    form.elements.default.disabled = isImage;
+    if (isImage) form.elements.default.checked = false;
+  }
+  const proto = protoSelect?.value || "openai";
   const urlInput = form.elements.base_url;
   const canonicalUrl = PROTOCOL_DEFAULTS[proto] || PROTOCOL_DEFAULTS.openai;
   if (urlInput) {
@@ -3819,6 +3992,7 @@ function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
   if (hintEl) hintEl.textContent = t(PROTOCOL_HINT_KEYS[proto] || "protocolUrlHintOpenai");
   if (form.dataset.configured === "1") {
     const sameEndpoint =
+      kind === (form.dataset.origKind || "chat") &&
       proto === (form.dataset.origProtocol || "openai") &&
       (urlInput?.value.trim() || "") === (form.dataset.origUrl || "");
     const keyLbl = form.querySelector("[data-api-key-label]");
@@ -3831,6 +4005,10 @@ root.addEventListener("input", (e) => {
   }
 });
 root.addEventListener("change", (e) => {
+  if (e.target.matches(".model-connection [name=kind]")) {
+    syncModelConnectionForm(e.target.form, { prefillUrl: true });
+    return;
+  }
   if (e.target.matches(".model-connection [name=protocol]")) {
     syncModelConnectionForm(e.target.form, { prefillUrl: true });
     return;
@@ -3937,9 +4115,16 @@ root.addEventListener("submit", async (e) => {
     }
     if (f.matches(".model-connection")) {
       const id = f.dataset.id;
-      v.default = f.elements.default.checked;
-      v.input_media = new FormData(f).getAll("input_media");
-      if (v.pdf_mode) v.input_media.push(v.pdf_mode);
+      v.kind = f.elements.kind?.value === "image" ? "image" : "chat";
+      if (v.kind === "image") {
+        v.protocol = "gemini";
+        v.default = false;
+        v.input_media = new FormData(f).getAll("input_media").filter((m) => m === "image");
+      } else {
+        v.default = Boolean(f.elements.default?.checked);
+        v.input_media = new FormData(f).getAll("input_media");
+        if (v.pdf_mode) v.input_media.push(v.pdf_mode);
+      }
       delete v.pdf_mode;
       v.context_window = v.context_window === "" || v.context_window == null ? 128000 : Number(v.context_window);
       for (const key of ["input_rate", "cached_rate", "output_rate"]) {
@@ -4084,12 +4269,19 @@ root.addEventListener("submit", async (e) => {
       v.model = v.model_connection === "legacy" ? boundAgent?.model : "";
       if (!v.model_connection || v.model_connection === "legacy") v.model_connection = null;
       const fallbackConn = v.fallback_model_connection || null;
+      const imageConn = f.elements.image_model_connection?.value || null;
+      const rawMaxImg = f.elements.max_image_calls?.value;
+      const maxImgCalls = rawMaxImg !== undefined && rawMaxImg !== ""
+        ? Number(rawMaxImg)
+        : (boundAgent?.max_image_calls ?? 8);
       const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
       const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
       const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
+      const supportsImagePolicy = !boundAgent || Object.hasOwn(boundAgent, "image_model_connection");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
+        ...(supportsImagePolicy || imageConn ? { image_model_connection: imageConn, max_image_calls: maxImgCalls } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         ...(!id || capChanged ? { capability_groups: selectedCapGroups } : {}),
         tools: v.tools, skill_ids: v.skill_ids,
@@ -4126,7 +4318,7 @@ root.addEventListener("submit", async (e) => {
           if (id) definition.expected_version = boundAgent.version;
         }
       }
-      const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
+      const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=image_model_connection], [name=max_image_calls], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -4324,6 +4516,7 @@ root.addEventListener("submit", async (e) => {
 window.addEventListener("hashchange", () => {
   lastInvitee = "";
   inviteDialog.close();
+  closeImageZoomModal({ restoreFocus: false });
   composing = false;
   notice.hidden = true;
   load().catch(report);
@@ -4448,6 +4641,7 @@ function endSession() {
   releases = null;
   catalogDirty = false;
   inviteDialog.close();
+  closeImageZoomModal({ restoreFocus: false });
   user = null;
   tasks = [];
   detail = null;

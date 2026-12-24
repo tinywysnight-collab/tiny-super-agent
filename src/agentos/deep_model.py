@@ -580,8 +580,10 @@ class RunBudget:
     max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS
     max_model_calls: int = DEFAULT_MAX_MODEL_CALLS
     max_run_seconds: int = DEFAULT_MAX_RUN_SECONDS
+    max_image_calls: int = 8
     started_at: float = field(default_factory=time.monotonic)
     calls_reserved: int = 0
+    image_calls_reserved: int = 0
     input_tokens_reserved: int = 0
     input_tokens_settled: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -589,6 +591,7 @@ class RunBudget:
     @classmethod
     def from_run(cls, run: Row, store: Store | None = None) -> "RunBudget":
         used_calls = 0
+        used_image_calls = int(run.get("image_calls_reserved") or 0)
         used_tokens = 0
         started_at = time.monotonic()
         if store is not None and run.get("id"):
@@ -629,12 +632,20 @@ class RunBudget:
                     used_calls = int(row["calls"] or 0)
                     used_tokens = int(row["settled"] or 0) + int(row["pending"] or 0)
                     started_at -= float(row["elapsed"] or 0)
+                owner_img = db.execute(
+                    "SELECT COALESCE(image_calls_reserved, 0) AS n FROM runs WHERE id = %s",
+                    (owner,),
+                ).fetchone()
+                if owner_img is not None:
+                    used_image_calls = int(owner_img["n"] or 0)
         return cls(
             max_input_tokens=int(run.get("max_input_tokens") or DEFAULT_MAX_INPUT_TOKENS),
             max_model_calls=int(run.get("max_model_calls") or DEFAULT_MAX_MODEL_CALLS),
             max_run_seconds=int(run.get("max_run_seconds") or DEFAULT_MAX_RUN_SECONDS),
+            max_image_calls=int(run.get("max_image_calls") or 8),
             started_at=started_at,
             calls_reserved=used_calls,
+            image_calls_reserved=used_image_calls,
             input_tokens_reserved=used_tokens,
             input_tokens_settled=used_tokens,
         )

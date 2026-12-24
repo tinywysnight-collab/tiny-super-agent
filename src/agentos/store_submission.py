@@ -1380,6 +1380,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                 stage,
                 setting,
                 agent=eff_agent,
+                image_version=eff_ver if eff_agent is not None else None,
             )
             display_name = (
                 str(

@@ -144,6 +144,8 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS included_in_run TEXT REFERENCES runs(i
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS active_checkpoint_ref JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS sleep_seconds_reserved INTEGER NOT NULL DEFAULT 0
     CHECK (sleep_seconds_reserved >= 0 AND sleep_seconds_reserved <= 15);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS image_calls_reserved INTEGER NOT NULL DEFAULT 0
+    CHECK (image_calls_reserved >= 0);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_payload JSONB;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS agent_id TEXT REFERENCES agents(id);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS version INTEGER;
@@ -267,6 +269,9 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
     revision BIGSERIAL PRIMARY KEY,
     connection TEXT NOT NULL REFERENCES model_connections(id),
     name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat'
+        CONSTRAINT model_connection_revisions_kind_check
+        CHECK (kind IN ('chat', 'image')),
     protocol TEXT NOT NULL DEFAULT 'openai'
         CONSTRAINT model_connection_revisions_protocol_check
         CHECK (protocol IN ('openai', 'anthropic', 'gemini')),
@@ -278,6 +283,7 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
 );
 ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS input_media JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS protocol TEXT NOT NULL DEFAULT 'openai';
+ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'chat';
 
 DO $$
 BEGIN
@@ -293,6 +299,19 @@ BEGIN
         ALTER TABLE model_connection_revisions
             ADD CONSTRAINT model_connection_revisions_protocol_check
             CHECK (protocol IN ('openai', 'anthropic', 'gemini'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'model_connection_revisions'
+           AND c.conname = 'model_connection_revisions_kind_check'
+    ) THEN
+        ALTER TABLE model_connection_revisions
+            ADD CONSTRAINT model_connection_revisions_kind_check
+            CHECK (kind IN ('chat', 'image'));
     END IF;
 END $$;
 
@@ -331,6 +350,10 @@ CREATE TABLE IF NOT EXISTS version_reasoning_policy (
     reasoning_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     reasoning_effort TEXT NOT NULL DEFAULT 'medium',
     fallback_connection TEXT REFERENCES model_connections(id),
+    image_connection TEXT REFERENCES model_connections(id),
+    max_image_calls INTEGER NOT NULL DEFAULT 8
+        CONSTRAINT version_reasoning_policy_max_image_calls_check
+        CHECK (max_image_calls >= 1 AND max_image_calls <= 32),
     max_input_tokens INTEGER NOT NULL DEFAULT 2000000,
     max_model_calls INTEGER NOT NULL DEFAULT 80,
     max_run_seconds INTEGER NOT NULL DEFAULT 1800,
@@ -341,6 +364,25 @@ CREATE TABLE IF NOT EXISTS version_reasoning_policy (
 );
 ALTER TABLE version_reasoning_policy ADD COLUMN IF NOT EXISTS watchdog_mode TEXT NOT NULL DEFAULT 'inherit'
     CHECK (watchdog_mode IN ('inherit', 'observe', 'nudge', 'enforce'));
+ALTER TABLE version_reasoning_policy ADD COLUMN IF NOT EXISTS image_connection TEXT REFERENCES model_connections(id);
+ALTER TABLE version_reasoning_policy ADD COLUMN IF NOT EXISTS max_image_calls INTEGER NOT NULL DEFAULT 8;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'version_reasoning_policy'
+           AND c.conname = 'version_reasoning_policy_max_image_calls_check'
+    ) THEN
+        ALTER TABLE version_reasoning_policy
+            ADD CONSTRAINT version_reasoning_policy_max_image_calls_check
+            CHECK (max_image_calls >= 1 AND max_image_calls <= 32);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS model_cooldowns (
     scope TEXT PRIMARY KEY,
@@ -945,11 +987,56 @@ CREATE TABLE IF NOT EXISTS thread_files (
     width INTEGER,
     height INTEGER,
     page_count INTEGER,
-    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 5242880),
+    size_bytes INTEGER NOT NULL,
     created DOUBLE PRECISION NOT NULL,
     expires_at DOUBLE PRECISION,
-    content BYTEA NOT NULL
+    content BYTEA NOT NULL,
+    CONSTRAINT thread_files_size_bytes_role_check CHECK (
+        size_bytes >= 0
+        AND (
+            (role = 'upload' AND size_bytes <= 5242880)
+            OR (role IN ('generated', 'export') AND size_bytes <= 15728640)
+        )
+    )
 );
+
+DO $$
+DECLARE
+    tf_oid OID := to_regclass(format('%I.thread_files', current_schema()));
+    legacy_con RECORD;
+BEGIN
+    IF tf_oid IS NOT NULL THEN
+        FOR legacy_con IN
+            SELECT c.conname
+              FROM pg_constraint c
+              JOIN pg_attribute a
+                ON a.attrelid = c.conrelid
+               AND a.attname = 'size_bytes'
+               AND NOT a.attisdropped
+             WHERE c.conrelid = tf_oid
+               AND c.contype = 'c'
+               AND c.conname != 'thread_files_size_bytes_role_check'
+               AND a.attnum = ANY(c.conkey)
+        LOOP
+            EXECUTE format('ALTER TABLE thread_files DROP CONSTRAINT %I', legacy_con.conname);
+        END LOOP;
+        IF NOT EXISTS (
+            SELECT 1
+              FROM pg_constraint c
+             WHERE c.conrelid = tf_oid
+               AND c.conname = 'thread_files_size_bytes_role_check'
+        ) THEN
+            ALTER TABLE thread_files
+                ADD CONSTRAINT thread_files_size_bytes_role_check CHECK (
+                    size_bytes >= 0
+                    AND (
+                        (role = 'upload' AND size_bytes <= 5242880)
+                        OR (role IN ('generated', 'export') AND size_bytes <= 15728640)
+                    )
+                );
+        END IF;
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_thread_files_owner_staged
     ON thread_files (ws, creator, created)

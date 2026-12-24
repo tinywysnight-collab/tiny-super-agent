@@ -27,6 +27,7 @@ from .general_tools import (
 from .store_bootstrap import _StoreBootstrapMixin
 from .store_types import (
     CURRENT_AGENTS,
+    DEFAULT_MAX_IMAGE_CALLS,
     DEFAULT_MAX_INPUT_TOKENS,
     DEFAULT_MAX_MODEL_CALLS,
     DEFAULT_MAX_RUN_SECONDS,
@@ -610,6 +611,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
             "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
             "fallback_model_connection": item.get("fallback_model_connection"),
+            "image_model_connection": item.get("image_model_connection"),
+            "max_image_calls": int(item.get("max_image_calls") or DEFAULT_MAX_IMAGE_CALLS),
             "harness_limits": limits,
         }
         if effective_model is not None:
@@ -643,6 +646,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             return {"id": agent_id, "name": name, "version": current["version"]}
 
     def save_agent(self, user: Row, data: Row, agent_id: str | None = None) -> Row:
+        from .model_connections import normalize_kind, normalize_protocol
+
         data = {k: v for k, v in data.items() if k != "api_compatibility"}
         with self.connection(True) as db:
             if agent_id:
@@ -660,31 +665,73 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 data = data | {"model": current["model"]}
             elif not current and "model" not in data:
                 data = data | {"model": ""}
-            connection = data.get("model_connection")
+            raw_conn = data.get("model_connection")
+            connection = (str(raw_conn).strip() or None) if raw_conn is not None else None
             if current and "model_connection" not in data and current["model"] == data["model"]:
                 connection = current["model_connection"]
-            if connection:
-                linked = db.execute(
-                    """SELECT v.model
-                       FROM model_connections c
-                       JOIN model_connection_revisions v ON c.current_revision = v.revision
-                       WHERE c.id = %s AND c.ws = %s""",
-                    (connection, user["ws"]),
-                ).fetchone()
-                if linked is None:
-                    raise Problem(422, "invalid_model_connection")
-                data = data | {"model": linked["model"], "model_connection": connection}
             if current and "fallback_model_connection" not in data:
                 fallback = current["fallback_model_connection"]
             else:
-                fallback = data.get("fallback_model_connection")
-            if fallback:
-                exists = db.execute(
-                    "SELECT 1 FROM model_connections WHERE id = %s AND ws = %s",
-                    (fallback, user["ws"]),
-                ).fetchone()
-                if exists is None:
+                raw_fb = data.get("fallback_model_connection")
+                fallback = (str(raw_fb).strip() or None) if raw_fb is not None else None
+            if "image_model_connection" in data:
+                raw_img = data.get("image_model_connection")
+                if raw_img is not None and not isinstance(raw_img, str):
+                    raise Problem(422, "invalid_input")
+                image_connection = (raw_img.strip() or None) if isinstance(raw_img, str) else None
+            elif current:
+                image_connection = current.get("image_model_connection")
+            else:
+                image_connection = None
+            if "max_image_calls" in data:
+                raw_mic = data["max_image_calls"]
+                if not isinstance(raw_mic, int) or isinstance(raw_mic, bool) or not (1 <= raw_mic <= 32):
+                    raise Problem(422, "invalid_max_image_calls")
+                max_image_calls = int(raw_mic)
+            elif current:
+                max_image_calls = int(current.get("max_image_calls") or DEFAULT_MAX_IMAGE_CALLS)
+            else:
+                max_image_calls = DEFAULT_MAX_IMAGE_CALLS
+
+            referenced_cids = sorted(
+                {str(cid) for cid in (connection, fallback, image_connection) if cid}
+            )
+            locked_conns: dict[str, Row] = {}
+            if referenced_cids:
+                locked_rows = db.execute(
+                    """SELECT c.id, v.model,
+                              COALESCE(v.kind, 'chat') AS kind,
+                              COALESCE(v.protocol, 'openai') AS protocol
+                       FROM model_connections c
+                       JOIN model_connection_revisions v ON c.current_revision = v.revision
+                       WHERE c.id = ANY(%s) AND c.ws = %s
+                       ORDER BY c.id
+                       FOR SHARE OF c""",
+                    (referenced_cids, user["ws"]),
+                ).fetchall()
+                locked_conns = {str(r["id"]): dict(r) for r in locked_rows}
+            if connection:
+                linked = locked_conns.get(str(connection))
+                if linked is None:
                     raise Problem(422, "invalid_model_connection")
+                if normalize_kind(linked["kind"]) != "chat":
+                    raise Problem(422, "invalid_model_connection_kind")
+                data = data | {"model": linked["model"], "model_connection": connection}
+            if fallback:
+                fb_linked = locked_conns.get(str(fallback))
+                if fb_linked is None:
+                    raise Problem(422, "invalid_model_connection")
+                if normalize_kind(fb_linked["kind"]) != "chat":
+                    raise Problem(422, "invalid_model_connection_kind")
+            if image_connection:
+                img_linked = locked_conns.get(str(image_connection))
+                if img_linked is None:
+                    raise Problem(422, "invalid_model_connection")
+                if (
+                    normalize_kind(img_linked["kind"]) != "image"
+                    or normalize_protocol(img_linked["protocol"]) != "gemini"
+                ):
+                    raise Problem(422, "invalid_image_model_connection")
             reasoning_enabled = bool(
                 data["reasoning_enabled"]
                 if "reasoning_enabled" in data
@@ -859,9 +906,15 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             grant = validate_grant(db, user, data, current, cap_groups)
             data.pop("expected_version", None)
             data["sandbox_profile"] = grant
+            if image_connection is not None and not (
+                "files_read" in cap_groups and "files_write" in cap_groups
+            ):
+                raise Problem(422, "image_requires_file_capabilities")
             data = data | {
                 "model_connection": connection,
                 "fallback_model_connection": fallback,
+                "image_model_connection": image_connection,
+                "max_image_calls": max_image_calls,
                 "reasoning_enabled": reasoning_enabled,
                 "reasoning_effort": reasoning_effort,
                 "harness_limits": limits,
@@ -883,6 +936,9 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     and current["model"] == data["model"]
                     and current["model_connection"] == connection
                     and current["fallback_model_connection"] == fallback
+                    and current.get("image_model_connection") == image_connection
+                    and int(current.get("max_image_calls") or DEFAULT_MAX_IMAGE_CALLS)
+                    == max_image_calls
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
                     and prior_limits == limits
@@ -932,8 +988,9 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             db.execute(
                 """INSERT INTO version_reasoning_policy (
                        agent, version, api_compatibility, reasoning_enabled, reasoning_effort,
-                       fallback_connection, max_input_tokens, max_model_calls, max_run_seconds
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       fallback_connection, image_connection, max_image_calls,
+                       max_input_tokens, max_model_calls, max_run_seconds
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
@@ -941,6 +998,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     bool(reasoning_enabled),
                     reasoning_effort,
                     fallback,
+                    image_connection,
+                    max_image_calls,
                     limits["max_input_tokens"],
                     limits["max_model_calls"],
                     limits["max_run_seconds"],

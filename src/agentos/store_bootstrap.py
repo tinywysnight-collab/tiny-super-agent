@@ -168,6 +168,7 @@ class _StoreBootstrapMixin:
             ("runs", "included_in_run"),
             ("runs", "active_checkpoint_ref"),
             ("runs", "sleep_seconds_reserved"),
+            ("runs", "image_calls_reserved"),
             ("runs", "resume_payload"),
             ("runs", "agent_id"),
             ("runs", "version"),
@@ -205,9 +206,12 @@ class _StoreBootstrapMixin:
             ("mcp_waits", "run"),
             ("model_connection_revisions", "input_media"),
             ("model_connection_revisions", "protocol"),
+            ("model_connection_revisions", "kind"),
             ("mcp_servers", "supports_resources"),
             ("mcp_servers", "resource_identity_gen"),
             ("version_reasoning_policy", "watchdog_mode"),
+            ("version_reasoning_policy", "image_connection"),
+            ("version_reasoning_policy", "max_image_calls"),
             ("worker_heartbeats", "watchdog_mode"),
             ("model_cooldowns", "ws"),
             ("model_cooldowns", "revision"),
@@ -244,9 +248,22 @@ class _StoreBootstrapMixin:
                          )"""
                 ).fetchall()
             }
-            if not set(required_tables).issubset(present_tables) or not set(
-                required_columns
-            ).issubset(present_cols):
+            has_role_size_check = (
+                db.execute(
+                    """SELECT 1
+                       FROM pg_constraint c
+                       WHERE c.conrelid = to_regclass(format('%I.thread_files', current_schema()))
+                         AND c.conname = 'thread_files_size_bytes_role_check'"""
+                ).fetchone()
+                is not None
+                if "thread_files" in present_tables
+                else False
+            )
+            if (
+                not set(required_tables).issubset(present_tables)
+                or not set(required_columns).issubset(present_cols)
+                or not has_role_size_check
+            ):
                 db.execute(ddl)
                 db.execute(
                     """UPDATE runs

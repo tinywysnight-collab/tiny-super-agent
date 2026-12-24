@@ -966,10 +966,19 @@ class ScopeExtraToolsConfig:
     hop_index: int = 0
     max_hops: int = 3
     staged_handoffs: list[dict[str, Any]] | None = None
+    http: httpx.AsyncClient | None = None
+    image_binding: Mapping[str, Any] | None = None
+    max_image_calls: int = 8
+    effective_agent_id: str = ""
 
 
 def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]:
     chosen = set(cfg.system_tools)
+    has_image_gen = bool(
+        cfg.image_binding is not None
+        and cfg.image_binding.get("revision") is not None
+        and cfg.http is not None
+    )
     mcp_tool_count = sum(
         1
         for tid in cfg.enabled_external_tools
@@ -1033,6 +1042,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
                 delegates=cfg.delegates if not cfg.is_child else (),
                 lazy_mcp_active=lazy_mcp_active,
                 mention_agent_enabled=bool(cfg.is_main and cfg.mention_agent_enabled),
+                generate_image_enabled=has_image_gen,
             )
         )
     if "context_info" in chosen:
@@ -1057,6 +1067,31 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
                 peer_agents=cfg.peer_agents,
                 hop_index=cfg.hop_index,
                 max_hops=cfg.max_hops,
+                image_binding=cfg.image_binding,
+                max_image_calls=cfg.max_image_calls,
+                generated_root=cfg.generated_root,
+                main_gen_scope=cfg.main_gen_scope,
+            )
+        )
+    if has_image_gen and cfg.http is not None and cfg.image_binding is not None:
+        from .image_generation import build_generate_image_tool
+
+        built.append(
+            build_generate_image_tool(
+                store=cfg.store,
+                run=cfg.run,
+                http=cfg.http,
+                image_binding=cfg.image_binding,
+                budget=cfg.budget,
+                execution_scope="sub:general-purpose" if cfg.is_child else "main",
+                effective_agent_id=cfg.effective_agent_id,
+                attachments_root=cfg.attachments_root,
+                generated_root=cfg.generated_root,
+                main_gen_scope=cfg.main_gen_scope,
+                allowed_system_tools=chosen,
+                primary_input_media=cfg.input_media,
+                max_image_calls=cfg.max_image_calls,
+                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
             )
         )
     if "sleep" in chosen:
@@ -1803,6 +1838,13 @@ async def execute_graph(
                 }
             ]
 
+            effective_agent_id = str(run.get("agent_id") or run.get("task_agent_id") or "")
+            image_binding_map: Mapping[str, Any] | None = (
+                dict(run["image_binding"])
+                if isinstance(run.get("image_binding"), Mapping)
+                else None
+            )
+            max_image_calls_cfg = int(run.get("max_image_calls") or 8)
             main_agent_name = str(run.get("agent_name") or run.get("agent_id") or "Agent")
             main_extra_sys = build_scope_extra_system_tools(
                 ScopeExtraToolsConfig(
@@ -1842,6 +1884,10 @@ async def execute_graph(
                     hop_index=hop_index,
                     max_hops=max_hops,
                     staged_handoffs=staged_handoffs,
+                    http=chat.http,
+                    image_binding=image_binding_map,
+                    max_image_calls=max_image_calls_cfg,
+                    effective_agent_id=effective_agent_id,
                 )
             )
             gp_extra_sys: list[BaseTool] | None = (
@@ -1881,6 +1927,10 @@ async def execute_graph(
                         peer_agents=active_roster,
                         hop_index=hop_index,
                         max_hops=max_hops,
+                        http=chat.http,
+                        image_binding=image_binding_map,
+                        max_image_calls=max_image_calls_cfg,
+                        effective_agent_id=effective_agent_id,
                     )
                 )
                 if task_enabled
@@ -1891,7 +1941,10 @@ async def execute_graph(
                     store, str(run["task"]), attachments_root
                 ),
                 f"{generated_root}/": ThreadGeneratedBackend(
-                    store, str(run["task"]), generated_root
+                    store,
+                    str(run["task"]),
+                    generated_root,
+                    effective_agent_id=effective_agent_id,
                 ),
                 f"{shared_root}/": shared_backend,
             }
@@ -1932,6 +1985,7 @@ async def execute_graph(
                 generated_root=generated_root,
                 shared_root=shared_root,
                 main_gen_scope=main_gen_scope,
+                effective_agent_id=effective_agent_id,
                 legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
                 main_file_coordinator=main_file_coordinator,
                 gp_file_coordinator=gp_file_coordinator,

@@ -140,6 +140,7 @@ RESERVED_MODEL_NAMES: frozenset[str] = frozenset(
     {
         *SYSTEM_TOOL_NAMES,
         *MCP_RESOURCE_TOOL_NAMES,
+        "generate_image",
         "mention_agent",
         "read_todos",
         "read_skill",
@@ -519,6 +520,7 @@ def resolve_persisted_call_target(
     normalized_system_tools: Sequence[str],
     external_tools: Sequence[str],
     framework: bool = False,
+    has_image_generation: bool = False,
 ) -> tuple[Literal["system", "external", "mcp_resource", "unknown"], str]:
     """Resolve a persisted checkpoint ToolCall or historical receipt name against the pinned version."""
     alias_to_ext = {
@@ -537,8 +539,11 @@ def resolve_persisted_call_target(
         and call_name in external_tools
         and not call_name.startswith(MCP_RESOURCE_GRANT_PREFIX)
         and (system_tools_raw is None or call_name not in normalized_system_tools)
+        and not (call_name == "generate_image" and has_image_generation)
     ):
         return ("external", call_name)
+    if call_name == "generate_image" and has_image_generation:
+        return ("system", "generate_image")
     if call_name in normalized_system_tools:
         return ("system", call_name)
     return ("unknown", call_name)
@@ -744,6 +749,37 @@ def sanitize_tool_diagnostic_args(
         if isinstance(opts, list):
             out["option_count"] = len(opts)
         return out
+    if tool_name == "generate_image":
+        if isinstance(raw_args.get("prompt"), str):
+            out["prompt_chars"] = len(str(raw_args["prompt"]).strip())
+        srcs = raw_args.get("source_images")
+        if isinstance(srcs, list):
+            out["source_image_count"] = len(srcs)
+            if not srcs:
+                out["source_images"] = []
+            else:
+                clean_srcs = [
+                    vp
+                    for p in srcs[:10]
+                    if (vp := _clean_diagnostic_virtual_path(p)) is not None
+                ]
+                if clean_srcs:
+                    out["source_images"] = clean_srcs
+        ar = raw_args.get("aspect_ratio")
+        if (
+            isinstance(ar, str)
+            and 1 <= len(ar) <= 16
+            and all(ch.isalnum() or ch in ":._-" for ch in ar)
+        ):
+            out["aspect_ratio"] = ar
+        sz = raw_args.get("size")
+        if (
+            isinstance(sz, str)
+            and 1 <= len(sz) <= 16
+            and all(ch.isalnum() or ch in "._-" for ch in sz)
+        ):
+            out["size"] = sz
+        return out
     if tool_name in MCP_RESOURCE_TOOL_NAMES:
         for key in ("server", "server_id", "uri"):
             val = raw_args.get(key)
@@ -757,6 +793,30 @@ def sanitize_tool_diagnostic_args(
     # External MCP / wheel tools: preserve structured arguments while stripping URL query strings and binary blobs.
     scrubbed = _scrub_external_diagnostic_value(raw_args)
     return scrubbed if isinstance(scrubbed, dict) else {}
+
+
+def _clean_diagnostic_virtual_path(raw_path: Any) -> str | None:
+    if not isinstance(raw_path, str):
+        return None
+    trimmed = raw_path.strip()
+    if (
+        not trimmed
+        or len(trimmed) > 256
+        or not trimmed.startswith("/")
+        or trimmed.endswith("/")
+    ):
+        return None
+    parts = [seg for seg in trimmed.split("/") if seg]
+    if len(parts) < 2 or len(parts) > 8:
+        return None
+    for seg in parts:
+        if (
+            seg in (".", "..")
+            or len(seg) > 64
+            or not all(ch.isalnum() or ch in "._-" for ch in seg)
+        ):
+            return None
+    return "/" + "/".join(parts)
 
 
 def _scrub_external_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
@@ -861,10 +921,36 @@ def sanitize_tool_diagnostic_result(
             safe_reason = allowed_web_error_reason(tool_name, err, parsed.get("reason"))
             if safe_reason is not None:
                 out_err["reason"] = safe_reason
-            for safe_key in ("status_code", "path", "tool", "server", "limit_bytes", "max_seconds"):
+            for safe_key in (
+                "status_code",
+                "path",
+                "tool",
+                "server",
+                "limit_bytes",
+                "max_seconds",
+                "remaining_image_calls",
+                "max_image_calls",
+            ):
                 if safe_key in parsed and isinstance(parsed[safe_key], (str, int, float, bool)):
                     out_err[safe_key] = parsed[safe_key]
             return out_err
+        if tool_name == "generate_image":
+            return {
+                k: parsed[k]
+                for k in (
+                    "path",
+                    "file_id",
+                    "mime_type",
+                    "width",
+                    "height",
+                    "size_bytes",
+                    "digest",
+                    "model",
+                    "visual_check_available",
+                    "remaining_image_calls",
+                )
+                if k in parsed and isinstance(parsed[k], (str, int, float, bool))
+            }
         if tool_name == "web_fetch":
             return {
                 k: (

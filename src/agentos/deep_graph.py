@@ -2387,6 +2387,7 @@ def configure_agent_scope(
     generated_root: str = "/generated",
     shared_root: str = "/shared",
     main_gen_scope: str = "main",
+    effective_agent_id: str | None = None,
 ) -> tuple[
     list[BaseTool],
     list[FilesystemPermission],
@@ -2402,6 +2403,7 @@ def configure_agent_scope(
     eager_tools: list[BaseTool] = [
         t for t in base_tools if t.name not in SYSTEM_TOOL_DEFINITIONS or t.name in sys_set
     ]
+    base_tool_names = {t.name for t in eager_tools}
     batch_events: dict[tuple[str, str], asyncio.Event] = {}
     business_wires = {
         wire_name(name)
@@ -2433,9 +2435,10 @@ def configure_agent_scope(
             )
             eager_tools.append(wrapped)
             if (
-                system_tools_raw is None
+                (system_tools_raw is None or name == "generate_image")
                 and name in RESERVED_MODEL_NAMES
                 and name not in sys_set
+                and name not in base_tool_names
                 and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
             ):
                 legacy_tool = StructuredTool.from_function(
@@ -2501,13 +2504,15 @@ def configure_agent_scope(
     att_root = attachments_root.rstrip("/") or "/attachments"
     gen_root = generated_root.rstrip("/") or "/generated"
     shared_clean = shared_root.rstrip("/") or "/shared"
-    gen_scope_name = main_gen_scope if scope == "main" else scope
-    gen_allowed_paths = [
-        f"{gen_root}/{gen_scope_name}",
-        f"{gen_root}/{gen_scope_name}/**",
-    ]
-    if scope == "main" and gen_scope_name != "main":
-        gen_allowed_paths.extend([f"{gen_root}/main", f"{gen_root}/main/**"])
+    if scope == "main":
+        allowed_gen_scopes = {"main", main_gen_scope}
+        if effective_agent_id:
+            allowed_gen_scopes.add(f"main-{effective_agent_id}")
+    else:
+        allowed_gen_scopes = {scope}
+    gen_allowed_paths: list[str] = []
+    for g_sc in sorted(allowed_gen_scopes):
+        gen_allowed_paths.extend([f"{gen_root}/{g_sc}", f"{gen_root}/{g_sc}/**"])
     media_rules: list[FilesystemPermission] = []
     if read_enabled:
         media_rules.append(
@@ -2936,6 +2941,7 @@ def build_graph(
     generated_root: str = "/generated",
     shared_root: str = "/shared",
     main_gen_scope: str = "main",
+    effective_agent_id: str | None = None,
     legacy_checkpoint_ai_ids: set[str] | None = None,
     main_file_coordinator: ScopeFileCoordinator | None = None,
     gp_file_coordinator: ScopeFileCoordinator | None = None,
@@ -2966,6 +2972,7 @@ def build_graph(
             generated_root=generated_root,
             shared_root=shared_root,
             main_gen_scope=main_gen_scope,
+            effective_agent_id=effective_agent_id,
         )
     )
     deferred_wire_names = [t.name for t in deferred_mcp]
@@ -2981,6 +2988,7 @@ def build_graph(
         for name in SYSTEM_TOOL_NAMES
     }
     read_only_wires["mention_agent"] = False
+    read_only_wires["generate_image"] = False
     for res_tool_name in MCP_RESOURCE_TOOL_NAMES:
         read_only_wires[res_tool_name] = True
     for tool_id, tool_def in plugins.items():
@@ -3030,10 +3038,14 @@ def build_graph(
             mounts.add(f"/mcp-tools/{scope_name}/")
         if read_ok:
             mounts.add(f"{att_clean}/")
-            eff_gen_sc = main_gen_scope if scope_name == "main" else scope_name
-            mounts.add(f"{gen_clean}/{eff_gen_sc}/")
-            if scope_name == "main" and eff_gen_sc != "main":
-                mounts.add(f"{gen_clean}/main/")
+            if scope_name == "main":
+                allowed_gen_scopes = {"main", main_gen_scope}
+                if effective_agent_id:
+                    allowed_gen_scopes.add(f"main-{effective_agent_id}")
+                for g_sc in sorted(allowed_gen_scopes):
+                    mounts.add(f"{gen_clean}/{g_sc}/")
+            else:
+                mounts.add(f"{gen_clean}/{scope_name}/")
         for extra_k in (extra_routes or ()):
             ek = str(extra_k)
             if ek.startswith((f"{att_clean}/", f"{gen_clean}/")) and not read_ok:

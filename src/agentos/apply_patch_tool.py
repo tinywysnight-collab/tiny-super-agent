@@ -19,7 +19,7 @@ from .db import TxConn
 from .deep_model import BusinessToolError, RunBudget
 from .shared_store import SharedThreadBackend, apply_exact_hunks, normalize_shared_key
 from .store import Problem, Row, Store, uid
-from .thread_files import MAX_UPLOAD_BYTES, validate_file_bytes
+from .thread_files import MAX_GENERATED_IMAGE_BYTES, MAX_UPLOAD_BYTES, validate_file_bytes
 from .tool_lifecycle import (
     ToolProblem,
     locate_owning_ai,
@@ -252,6 +252,7 @@ def validate_strict_virtual_file_path(
     generated_root: str,
     allow_generated_main: bool = False,
     main_gen_scope: str = "main",
+    effective_agent_id: str | None = None,
 ) -> str:
     """Validate a strict canonical virtual file path, rejecting traversal, aliases, directories and protected roots."""
     if not isinstance(raw_path, str):
@@ -276,6 +277,8 @@ def validate_strict_virtual_file_path(
 
     gen_clean = generated_root.rstrip("/") or "/generated"
     allowed_gen_scopes = {"main", main_gen_scope}
+    if effective_agent_id:
+        allowed_gen_scopes.add(f"main-{effective_agent_id}")
     if allow_generated_main and norm.startswith(gen_clean + "/"):
         sub_parts = [s for s in norm[len(gen_clean) :].split("/") if s]
         if len(sub_parts) == 2 and sub_parts[0] in allowed_gen_scopes:
@@ -734,6 +737,7 @@ def build_export_file_tool(
                 budget=budget,
             )
 
+        eff_agent_id = str(run.get("agent_id") or run.get("task_agent_id") or "")
         try:
             norm_path = validate_strict_virtual_file_path(
                 path,
@@ -741,6 +745,7 @@ def build_export_file_tool(
                 generated_root=generated_root,
                 allow_generated_main=True,
                 main_gen_scope=main_gen_scope,
+                effective_agent_id=eff_agent_id or None,
             )
         except Problem as exc:
             raise _export_err(
@@ -756,31 +761,71 @@ def build_export_file_tool(
             gen_id = PurePosixPath(fname).stem
 
             def _load_generated_row() -> Row | None:
+                if not eff_agent_id:
+                    return None
                 with store.connection() as db:
                     return db.execute(
-                        """SELECT display_name, mime_type, suffix, width, height, size_bytes, digest, content
-                           FROM thread_files
-                           WHERE id = %s AND task = %s AND role = 'generated' AND scope = %s""",
-                        (gen_id, run["task"], gen_scope),
+                        """SELECT tf.display_name, tf.mime_type, tf.suffix, tf.width, tf.height,
+                                  tf.size_bytes, tf.digest, tf.content
+                           FROM thread_files tf
+                           JOIN tasks t ON t.id = tf.task
+                           JOIN runs orig_run ON orig_run.id = tf.run
+                           WHERE tf.id = %s
+                             AND tf.task = %s
+                             AND tf.role = 'generated'
+                             AND tf.scope = %s
+                             AND tf.run IS NOT NULL
+                             AND COALESCE(orig_run.agent_id, t.agent_id) = %s""",
+                        (gen_id, run["task"], gen_scope, eff_agent_id),
                     ).fetchone()
 
             gen_row = await asyncio.to_thread(_load_generated_row)
             if gen_row is None or fname != f"{gen_id}{gen_row['suffix']}":
                 raise _export_err("file_not_found", f"Generated file not found: {norm_path}")
             raw_bytes = bytes(gen_row["content"])
-            if len(raw_bytes) > MAX_UPLOAD_BYTES:
-                raise _export_err("export_too_large", "File exceeds the 5 MiB export limit.")
-            verified = {
-                "display_name": str(gen_row["display_name"] or fname),
-                "mime_type": str(gen_row["mime_type"]),
-                "suffix": str(gen_row["suffix"]),
-                "width": gen_row["width"],
-                "height": gen_row["height"],
-                "page_count": None,
-                "size_bytes": int(gen_row["size_bytes"]),
-                "digest": str(gen_row["digest"]),
-                "content": raw_bytes,
-            }
+            gen_mime = str(gen_row["mime_type"])
+            gen_sfx = str(gen_row["suffix"]).lower()
+            is_gen_img = gen_mime in ("image/png", "image/jpeg") and gen_sfx in (
+                ".png",
+                ".jpg",
+                ".jpeg",
+            )
+            max_gen_bytes = MAX_GENERATED_IMAGE_BYTES if is_gen_img else MAX_UPLOAD_BYTES
+            if len(raw_bytes) > max_gen_bytes:
+                limit_label = "15 MiB" if is_gen_img else "5 MiB"
+                raise _export_err(
+                    "export_too_large",
+                    f"File exceeds the {limit_label} export limit.",
+                )
+            if is_gen_img:
+                try:
+                    verified = await asyncio.to_thread(
+                        validate_file_bytes,
+                        str(gen_row["display_name"] or fname),
+                        raw_bytes,
+                        declared_content_type=gen_mime,
+                        allowed_suffixes=(".png", ".jpg", ".jpeg"),
+                        max_bytes=MAX_GENERATED_IMAGE_BYTES,
+                    )
+                except Problem as exc:
+                    err_code = (
+                        "export_too_large" if exc.code == "upload_too_large" else exc.code
+                    )
+                    raise _export_err(
+                        err_code, f"Export validation failed ({err_code})."
+                    ) from exc
+            else:
+                verified = {
+                    "display_name": str(gen_row["display_name"] or fname),
+                    "mime_type": gen_mime,
+                    "suffix": str(gen_row["suffix"]),
+                    "width": gen_row["width"],
+                    "height": gen_row["height"],
+                    "page_count": None,
+                    "size_bytes": int(gen_row["size_bytes"]),
+                    "digest": str(gen_row["digest"]),
+                    "content": raw_bytes,
+                }
         elif shared_backend is not None and norm_path.startswith(shared_clean + "/"):
             rel_shared = normalize_shared_key(norm_path[len(shared_clean) :])
             shared_res = await asyncio.to_thread(shared_backend.read_text_with_revision, rel_shared)
