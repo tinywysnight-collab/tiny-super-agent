@@ -19,6 +19,8 @@ When answering a question, give the direct answer first. Mention an exception on
 **Minimum code that solves the problem. Nothing speculative.**
 
 - No features beyond what was asked.
+- Don't reinvent the wheel. Reuse standard library modules, native capabilities already provided by installed frameworks and dependencies, and existing project helpers before writing custom wrappers, parsers, or parallel abstractions.
+- Reserve custom infrastructure strictly for domain-specific invariants that existing libraries do not solve; if a mature dependency is genuinely needed, propose adding it rather than hand-rolling a partial clone.
 - No abstractions for single-use code.
 - No "flexibility" or "configurability" that wasn't requested.
 - Implement the happy path by default. Assume valid inputs and available dependencies unless the user or the applicable specification requires otherwise.

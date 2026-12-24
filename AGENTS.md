@@ -28,6 +28,7 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 ## Python and dependencies
 
 - Use Python 3.12+, four-space indentation, PEP 8 and type annotations compatible with strict mypy. Keep dependencies in [pyproject.toml](pyproject.toml) and update `uv.lock` with uv.
+- Do not reinvent the wheel. Reuse Python standard-library modules, native primitives from locked dependencies in [pyproject.toml](pyproject.toml) (such as FastAPI, LangChain/LangGraph, DeepAgents, MCP SDK, psycopg, pytest and Playwright), and existing helpers in `src/agentos/` instead of building custom wrappers, bespoke protocols, hand-rolled parsers or parallel abstractions. Restrict custom infrastructure to project-specific invariants (such as lease fencing, security boundaries and workspace isolation), and propose a vetted dependency rather than re-implementing commodity functionality.
 - Use `asyncio` and the existing `httpx.AsyncClient` for model and tool calls. Keep blocking PostgreSQL `psycopg` pool work off the event loop and transactions short. Release the transaction before awaiting a provider, follow the canonical lock hierarchy in [docs/DATABASE.md](docs/DATABASE.md), and use `FOR UPDATE SKIP LOCKED` for multi-Worker queue claiming.
 
 ## Tests and verification
