@@ -11,9 +11,14 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+import anthropic
 import httpx
+import httpx2
 import openai
+from google.genai import errors as genai_errors
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_google_genai._common import GoogleGenerativeAIError
 from pydantic import BaseModel, Field
 
 from . import web_search
@@ -147,11 +152,13 @@ class ChatModel:
             self.key = keyfile.read_text().strip()
         self.default_base = self.base
         self.default_key = self.key
+        self.protocol = "openai"
+        self.default_protocol = "openai"
 
     async def _router_scope_model(self, store: Store, run: Row) -> ScopeModel:
         budget = await asyncio.to_thread(RunBudget.from_run, run, store)
         router_run = dict(run) | {
-            "api_compatibility": "openai",
+            "protocol": str(run.get("protocol") or self.protocol or "openai"),
             "reasoning_enabled": False,
             "tools": [],
         }
@@ -336,6 +343,8 @@ def database_busy(error: BaseException) -> bool:
 def run_failure_code(error: Exception) -> str:
     if isinstance(error, FatalRunError):
         return error.code
+    if isinstance(error, ContextOverflowError):
+        return "context_window_exceeded"
     if isinstance(error, Problem) and error.code in {
         "credential_key_missing",
         "credential_key_invalid",
@@ -347,11 +356,28 @@ def run_failure_code(error: Exception) -> str:
         "attachment_read_disabled",
     }:
         return error.code
-    if isinstance(error, httpx.HTTPStatusError):
+    if isinstance(error, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
         return f"model_http_{error.response.status_code}"
-    if isinstance(error, openai.APIStatusError):
+    if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)):
         return f"model_http_{error.status_code}"
-    if isinstance(error, (httpx.HTTPError, openai.APIError, ValueError, KeyError, TypeError)):
+    if isinstance(error, genai_errors.APIError) and isinstance(error.code, int):
+        return f"model_http_{error.code}"
+    if isinstance(error.__cause__, genai_errors.APIError) and isinstance(error.__cause__.code, int):
+        return f"model_http_{error.__cause__.code}"
+    if isinstance(
+        error,
+        (
+            httpx.HTTPError,
+            httpx2.HTTPError,
+            openai.APIError,
+            anthropic.APIError,
+            genai_errors.APIError,
+            GoogleGenerativeAIError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ),
+    ):
         return "model_failed"
     return "run_failed"
 
@@ -572,6 +598,7 @@ class Worker:
 
             chat = copy(self.model)
             chat.base, chat.key = await asyncio.to_thread(provider, self.store, run["revision"])
+            chat.protocol = str(run.get("protocol") or "openai")
             return chat
         return self.model
 

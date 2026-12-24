@@ -69,7 +69,7 @@ def test_agent_reasoning_fallback_and_harness_limits_lifecycle(workspace):
         .json()
     )
     assert created["version"] == 1
-    assert created["api_compatibility"] == "openai"
+    assert "api_compatibility" not in created
     assert created["reasoning_enabled"] is True
     assert created["reasoning_effort"] == "high"
     assert created["fallback_model_connection"] == backup["id"]
@@ -93,6 +93,7 @@ def test_agent_reasoning_fallback_and_harness_limits_lifecycle(workspace):
         .json()
     )
     assert updated["version"] == 2
+    assert "api_compatibility" not in updated
     assert updated["reasoning_enabled"] is True
     assert updated["reasoning_effort"] == "high"
     assert updated["fallback_model_connection"] == backup["id"]
@@ -104,6 +105,7 @@ def test_agent_reasoning_fallback_and_harness_limits_lifecycle(workspace):
 
     listed = api.get("/api/agents").raise_for_status().json()
     found = next(a for a in listed if a["id"] == created["id"])
+    assert "api_compatibility" not in found
     assert found["reasoning_enabled"] is True
     assert found["reasoning_effort"] == "high"
     assert found["fallback_model_connection"] == backup["id"]
@@ -283,7 +285,7 @@ async def test_reasoning_wire_execution_fallback_and_claude_rejection(workspace)
     req_event = next(e["data"] for e in d1["execution_log"][0]["events"] if e["kind"] == "model_request")
     assert req_event["reasoning_effort"] == "high"
 
-    # Claude compatibility fails immediately without calling the OpenAI endpoint.
+    # Historical `'claude'` api_compatibility rows execute normally under the bound connection's protocol.
     claude_agent = (
         api.post(
             "/api/agents",
@@ -298,6 +300,12 @@ async def test_reasoning_wire_execution_fallback_and_claude_rejection(workspace)
         .raise_for_status()
         .json()
     )
+    assert "api_compatibility" not in claude_agent
+    with store.connection(True) as db:
+        db.execute(
+            "UPDATE version_reasoning_policy SET api_compatibility = 'claude' WHERE agent = %s AND version = %s",
+            (claude_agent["id"], claude_agent["version"]),
+        )
     t3 = api.post(
         "/api/tasks",
         json={"text": "Hello", "request_id": "claude-run", "agent_id": claude_agent["id"]},
@@ -305,10 +313,10 @@ async def test_reasoning_wire_execution_fallback_and_claude_rejection(workspace)
     before_calls = len(seen_efforts)
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
         assert await Worker(store, ChatModel(http), noop_tool).once()
-    assert len(seen_efforts) == before_calls
+    assert len(seen_efforts) == before_calls + 1
     d3 = api.get("/api/threads/" + t3["thread_id"]).raise_for_status().json()
-    assert d3["status"] == "failed"
-    assert d3["messages"][-1]["text"] == "claude_api_not_supported"
+    assert d3["status"] == "completed"
+    assert d3["messages"][-1]["text"] == "4"
 
 
 async def test_cross_worker_quota_cooldown_and_fallback_failover(workspace):
@@ -432,3 +440,102 @@ async def test_cross_worker_quota_cooldown_and_fallback_failover(workspace):
     assert any(e["kind"] == "model_fallback" for e in d2["execution_log"][0]["events"])
     assert d2["usage"]["estimated_usd"] == pytest.approx(0.002)
     assert d3["status"] == "failed" and d3["messages"][-1]["text"] == "model_quota_credit"
+
+
+def test_legacy_claude_api_compatibility_omitted_and_no_version_bump_on_rename(workspace):
+    store, api = workspace
+    conn = (
+        api.post(
+            "/api/model-connections",
+            json={
+                "name": "Claude Conn",
+                "base_url": "https://claude.example",
+                "model": "claude-sonnet-4-6",
+                "default": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    created = (
+        api.post(
+            "/api/agents",
+            json={
+                "name": "Legacy Claude Bot",
+                "instructions": "Initial v1",
+                "tools": [],
+                "model_connection": conn["id"],
+                "api_compatibility": "claude",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert "api_compatibility" not in created
+    assert created["version"] == 1
+
+    # Bump once to version 2 and seed historical `'claude'` in `version_reasoning_policy`.
+    v2 = (
+        api.put(
+            f"/api/agents/{created['id']}",
+            json={
+                "name": "Legacy Claude Bot",
+                "instructions": "Instructions at v2",
+                "tools": [],
+                "model_connection": conn["id"],
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert v2["version"] == 2
+    assert "api_compatibility" not in v2
+    with store.connection(True) as db:
+        db.execute(
+            "UPDATE version_reasoning_policy SET api_compatibility = 'claude' WHERE agent = %s AND version = 2",
+            (created["id"],),
+        )
+
+    # Rename-only PUT omitting api_compatibility MUST keep version == 2!
+    r_rename = (
+        api.put(
+            f"/api/agents/{created['id']}",
+            json={
+                "name": "Legacy Claude Bot Renamed",
+                "instructions": "Instructions at v2",
+                "tools": [],
+                "model_connection": conn["id"],
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert r_rename["version"] == 2
+    assert "api_compatibility" not in r_rename
+
+    # Identical resave sending legacy `"api_compatibility": "openai"` or `"claude"` MUST also keep version == 2!
+    for compat_val in ("claude", "openai"):
+        r_noop = (
+            api.put(
+                f"/api/agents/{created['id']}",
+                json={
+                    "name": "Legacy Claude Bot Renamed",
+                    "instructions": "Instructions at v2",
+                    "tools": [],
+                    "model_connection": conn["id"],
+                    "api_compatibility": compat_val,
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert r_noop["version"] == 2
+        assert "api_compatibility" not in r_noop
+
+    patched = (
+        api.patch(f"/api/agents/{created['id']}", json={"name": "Legacy Claude Patched"})
+        .raise_for_status()
+        .json()
+    )
+    assert patched["version"] == 2
+    assert "api_compatibility" not in patched

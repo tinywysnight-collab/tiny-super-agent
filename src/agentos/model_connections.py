@@ -14,8 +14,19 @@ from .db import TxConn, jsonb
 from .store import Row, Store
 
 DEFAULT_CONTEXT_WINDOW = 128000
+ModelProtocol = Literal["openai", "anthropic", "gemini"]
+VALID_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 InputModality = Literal["image", "pdf", "pdf_text"]
 VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf", "pdf_text")
+
+
+def normalize_protocol(raw: Any) -> ModelProtocol:
+    val = str(raw or "openai").strip().lower()
+    if val == "anthropic":
+        return "anthropic"
+    if val == "gemini":
+        return "gemini"
+    return "openai"
 
 
 def normalize_input_media(raw: Any) -> list[str]:
@@ -37,6 +48,7 @@ def normalize_input_media(raw: Any) -> list[str]:
 
 class ConnectionInput(BaseModel):
     name: str = Field(min_length=1, max_length=180)
+    protocol: ModelProtocol = "openai"
     base_url: str
     model: str = Field(min_length=1, max_length=180)
     api_key: SecretStr | None = None
@@ -50,10 +62,15 @@ class ConnectionInput(BaseModel):
 
 def catalog(db: TxConn, ws: str) -> list[Row]:
     return [
-        dict(row) | {"input_media": normalize_input_media(row.get("input_media"))}
+        dict(row)
+        | {
+            "protocol": normalize_protocol(row.get("protocol")),
+            "input_media": normalize_input_media(row.get("input_media")),
+        }
         for row in db.execute(
             """
-        SELECT c.id, v.name, v.base_url, v.model,
+        SELECT c.id, v.name, COALESCE(v.protocol, 'openai') AS protocol,
+               v.base_url, v.model,
                COALESCE(v.context_window, 128000) AS context_window,
                COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                p.input_rate, p.cached_rate, p.output_rate,
@@ -96,9 +113,16 @@ def resolve(
     )
     conn = choice["connection"] if choice else None
     if choice and choice["model"] and not conn:
-        return {"model": choice["model"], "revision": None, "context_window": DEFAULT_CONTEXT_WINDOW}
+        return {
+            "model": choice["model"],
+            "revision": None,
+            "protocol": "openai",
+            "context_window": DEFAULT_CONTEXT_WINDOW,
+        }
     row = db.execute(
-        """SELECT v.model, v.revision, COALESCE(v.context_window, 128000) AS context_window
+        """SELECT v.model, v.revision,
+                  COALESCE(v.protocol, 'openai') AS protocol,
+                  COALESCE(v.context_window, 128000) AS context_window
         FROM model_connections c
         JOIN model_connection_revisions v ON v.revision = c.current_revision
         WHERE c.ws = %s
@@ -106,9 +130,14 @@ def resolve(
         (ws, conn, ws),
     ).fetchone()
     return (
-        dict(row)
+        dict(row) | {"protocol": normalize_protocol(row.get("protocol"))}
         if row
-        else {"model": default, "revision": None, "context_window": DEFAULT_CONTEXT_WINDOW}
+        else {
+            "model": default,
+            "revision": None,
+            "protocol": "openai",
+            "context_window": DEFAULT_CONTEXT_WINDOW,
+        }
     )
 
 
@@ -157,7 +186,9 @@ def bind(
 
 def binding(db: TxConn, run: str, stage: str) -> Row:
     row = db.execute(
-        """SELECT b.model, b.revision, COALESCE(v.context_window, 128000) AS context_window,
+        """SELECT b.model, b.revision,
+                  COALESCE(v.protocol, 'openai') AS protocol,
+                  COALESCE(v.context_window, 128000) AS context_window,
                   COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                   v.name AS connection_name, v.connection AS connection_id
         FROM run_model_bindings b
@@ -168,6 +199,9 @@ def binding(db: TxConn, run: str, stage: str) -> Row:
     if not row:
         return {}
     out = dict(row)
+    out["protocol"] = (
+        normalize_protocol(out.get("protocol")) if out.get("revision") is not None else "openai"
+    )
     out["input_media"] = (
         normalize_input_media(out.get("input_media")) if out.get("revision") is not None else []
     )
@@ -229,15 +263,18 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             )
         ):
             raise Problem(422, "invalid_model_url")
-        secret: bytes | None = None
-        if body.api_key and body.api_key.get_secret_value():
-            secret = _cipher().encrypt(body.api_key.get_secret_value().encode())
+        raw_api_key = body.api_key.get_secret_value() if body.api_key is not None else ""
+        has_replacement_key = bool(raw_api_key)
+        secret: bytes | None = (
+            _cipher().encrypt(raw_api_key.encode()) if has_replacement_key else None
+        )
         ws = user["ws"]
         with store.connection(True) as db:
             rates = {
                 name: getattr(body, name)
                 for name in ("input_rate", "cached_rate", "output_rate")
             }
+            protocol: str = body.protocol
             media_list = normalize_input_media(body.input_media)
             if cid is None:
                 cid = uuid4().hex
@@ -249,7 +286,9 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 )
                 old = one(
                     db,
-                    """SELECT v.secret, v.base_url, COALESCE(v.context_window, 128000) AS context_window,
+                    """SELECT v.secret, v.base_url,
+                              COALESCE(v.protocol, 'openai') AS protocol,
+                              COALESCE(v.context_window, 128000) AS context_window,
                               COALESCE(v.input_media, '[]'::jsonb) AS input_media,
                               p.input_rate, p.cached_rate, p.output_rate
                     FROM model_connections c
@@ -258,20 +297,27 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     WHERE c.id = %s AND c.ws = %s""",
                     (cid, ws),
                 )
+                if "protocol" not in body.model_fields_set:
+                    protocol = normalize_protocol(old["protocol"])
                 if "context_window" not in body.model_fields_set:
                     window = old["context_window"]
                 if "input_media" not in body.model_fields_set:
                     media_list = normalize_input_media(old["input_media"])
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
-                if body.api_key is None and old["base_url"] == base and old["secret"] is not None:
+                if (
+                    not has_replacement_key
+                    and old["base_url"] == base
+                    and normalize_protocol(old["protocol"]) == protocol
+                    and old["secret"] is not None
+                ):
                     secret = bytes(old["secret"])
             rev_row = db.execute(
                 """INSERT INTO model_connection_revisions (
-                       connection, name, base_url, model, secret, context_window, input_media
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                       connection, name, protocol, base_url, model, secret, context_window, input_media
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                    RETURNING revision""",
-                (cid, body.name, base, body.model, secret, window, jsonb(media_list)),
+                (cid, body.name, protocol, base, body.model, secret, window, jsonb(media_list)),
             ).fetchone()
             assert rev_row is not None
             rev = int(rev_row["revision"])

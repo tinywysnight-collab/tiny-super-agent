@@ -4,7 +4,9 @@ Use this index to find a change's manual casebook and start an isolated workspac
 
 ## Active changes
 
-No active changes.
+| Change | Manual casebook | What to observe |
+| --- | --- | --- |
+| add-native-model-protocols | [Native model protocols acceptance](add-native-model-protocols.md) | MP-01 through MP-06 cover connection-scoped OpenAI/Anthropic/Gemini protocols and credential isolation, retired Agent `api_compatibility` without version drift, reasoning bounds and isolated signature/ID replay with NULL-safe usage, native multimodal delivery and fallbacks, 30s retry windows vs cross-Worker quota cooldowns, and CJK-adjacent streaming credential redaction. |
 
 ## Archived changes
 

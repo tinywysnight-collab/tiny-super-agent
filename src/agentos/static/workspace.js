@@ -1,7 +1,7 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=ab12c7411a0f";
+import { copy } from "./strings.js?v=97799082e2f2";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy } from "./models.js?v=719887eb6b64";
+import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=485771f3a0c7";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=85de22df98a6";
@@ -3036,9 +3036,11 @@ root.addEventListener("change", async (e) => {
       nextForm.querySelector("details").open = previous.querySelector("details").open;
       for (const field of nextForm.querySelectorAll("[name]")) {
         const old = previous.elements.namedItem(field.name);
+        if (!old) continue;
         if (field.type === "checkbox") field.checked = old.checked;
         else field.value = old.value;
       }
+      syncModelConnectionForm(nextForm, { prefillUrl: false });
     }
     const nextDef = $("#definition");
     if (savedDef && nextDef) {
@@ -3619,7 +3621,42 @@ async function answerChild(form, choice) {
     childRepliesInFlight.delete(key);
   }
 }
+function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
+  if (!form) return;
+  const proto = form.elements.protocol?.value || "openai";
+  const urlInput = form.elements.base_url;
+  const canonicalUrl = PROTOCOL_DEFAULTS[proto] || PROTOCOL_DEFAULTS.openai;
+  if (urlInput) {
+    const cur = urlInput.value.trim();
+    if (prefillUrl && (!cur || Object.values(PROTOCOL_DEFAULTS).includes(cur))) {
+      urlInput.value = canonicalUrl;
+    }
+    urlInput.placeholder = canonicalUrl;
+  }
+  const hintEl = form.querySelector("[data-protocol-url-hint]");
+  if (hintEl) hintEl.textContent = t(PROTOCOL_HINT_KEYS[proto] || "protocolUrlHintOpenai");
+  if (form.dataset.configured === "1") {
+    const sameEndpoint =
+      proto === (form.dataset.origProtocol || "openai") &&
+      (urlInput?.value.trim() || "") === (form.dataset.origUrl || "");
+    const keyLbl = form.querySelector("[data-api-key-label]");
+    if (keyLbl) keyLbl.textContent = t(sameEndpoint ? "replaceModelKey" : "replaceKeyOnEndpointChange");
+  }
+}
+root.addEventListener("input", (e) => {
+  if (e.target.matches(".model-connection [name=base_url]")) {
+    syncModelConnectionForm(e.target.form, { prefillUrl: false });
+  }
+});
 root.addEventListener("change", (e) => {
+  if (e.target.matches(".model-connection [name=protocol]")) {
+    syncModelConnectionForm(e.target.form, { prefillUrl: true });
+    return;
+  }
+  if (e.target.matches(".model-connection [name=base_url]")) {
+    syncModelConnectionForm(e.target.form, { prefillUrl: false });
+    return;
+  }
   if (e.target.matches("#register-mcp [name=auth], #register-mcp [name=url]")) {
     const form = e.target.form;
     const auth = form.elements.auth.value;
@@ -3867,18 +3904,16 @@ root.addEventListener("submit", async (e) => {
       const fallbackConn = v.fallback_model_connection || null;
       const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
       const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
-      const apiCompat = v.api_compatibility || "openai";
       const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
-        ...(supportsPolicy || apiCompat !== "openai" ? { api_compatibility: apiCompat } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
         ...(!id || capChanged ? { capability_groups: selectedCapGroups } : {}),
         tools: v.tools, skill_ids: v.skill_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
+      const configChanged = skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")

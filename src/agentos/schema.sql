@@ -267,6 +267,9 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
     revision BIGSERIAL PRIMARY KEY,
     connection TEXT NOT NULL REFERENCES model_connections(id),
     name TEXT NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'openai'
+        CONSTRAINT model_connection_revisions_protocol_check
+        CHECK (protocol IN ('openai', 'anthropic', 'gemini')),
     base_url TEXT NOT NULL,
     model TEXT NOT NULL,
     secret BYTEA,
@@ -274,6 +277,24 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
     input_media JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS input_media JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS protocol TEXT NOT NULL DEFAULT 'openai';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_constraint c
+          JOIN pg_class r ON r.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = r.relnamespace
+         WHERE n.nspname = current_schema()
+           AND r.relname = 'model_connection_revisions'
+           AND c.conname = 'model_connection_revisions_protocol_check'
+    ) THEN
+        ALTER TABLE model_connection_revisions
+            ADD CONSTRAINT model_connection_revisions_protocol_check
+            CHECK (protocol IN ('openai', 'anthropic', 'gemini'));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS workspace_model_defaults (
     ws TEXT PRIMARY KEY REFERENCES workspaces(id),

@@ -179,6 +179,7 @@ class _StoreBootstrapMixin:
             ("mcp_waits", "agent_id"),
             ("mcp_waits", "run"),
             ("model_connection_revisions", "input_media"),
+            ("model_connection_revisions", "protocol"),
             ("mcp_servers", "supports_resources"),
             ("mcp_servers", "resource_identity_gen"),
             ("version_reasoning_policy", "watchdog_mode"),

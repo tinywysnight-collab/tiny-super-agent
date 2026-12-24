@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, NotRequired
+from typing import Annotated, Any, NotRequired, cast
 
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StateBackend
@@ -52,6 +52,7 @@ from langchain.tools import ToolRuntime
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -2629,12 +2630,50 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
         mw.append(TodoListMiddleware())
     mw.append(BudgetNoticeMiddleware(cfg.budget, cfg.telemetry, include_watchdog=True))
 
+    effective_sys = (
+        (cfg.allowed_system_tools - {"task"})
+        if cfg.is_child
+        else cfg.allowed_system_tools
+    )
+    allowed_eager_wires = frozenset(
+        {
+            *effective_sys,
+            *(t.name for t in cfg.tools if t.name not in cfg.legacy_bare_wires),
+        }
+    )
+    deferred_paths = {
+        t.name: f"/mcp-tools/{cfg.mount_scope_name}/{operation_slug(t.name)}/SKILL.md"
+        for t in cfg.deferred_mcp
+    }
+
     # Replace stock `SummarizationMiddleware` so `self._summary_model` never wraps `FatalRunError` in `RunnableRetry`
     has_profile = isinstance(getattr(cfg.model, "profile", None), Mapping)
     if has_profile or ("compact_conversation" in cfg.allowed_system_tools and cfg.store is not None):
+        permitted_for_count = allowed_eager_wires | frozenset(deferred_paths)
+
+        def _filtered_token_counter(
+            messages: Any,
+            *,
+            tools: Sequence[Any] | None = None,
+            _permitted: frozenset[str] = permitted_for_count,
+        ) -> int:
+            active_tools = (
+                [t for t in tools if _extract_offered_tool_name(t) in _permitted]
+                if tools
+                else None
+            )
+            return count_tokens_approximately(messages, tools=active_tools)
+
         raw_model = cfg.model.native_model if isinstance(cfg.model, ScopeModel) else cfg.model
-        summ = create_summarization_middleware(raw_model, cfg.backend)
-        summ._lc_helper._summary_model = cfg.model  # type: ignore[assignment]
+        summ = create_summarization_middleware(
+            raw_model,
+            cfg.backend,
+            token_counter=_filtered_token_counter,
+        )
+        summ._lc_helper._summary_model = cast(
+            "Any",
+            cfg.model.for_compaction() if isinstance(cfg.model, ScopeModel) else cfg.model,
+        )
         mw.append(summ)
         if (
             "compact_conversation" in cfg.allowed_system_tools
@@ -2733,21 +2772,6 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             )
         )
 
-    effective_sys = (
-        (cfg.allowed_system_tools - {"task"})
-        if cfg.is_child
-        else cfg.allowed_system_tools
-    )
-    allowed_eager_wires = frozenset(
-        {
-            *effective_sys,
-            *(t.name for t in cfg.tools if t.name not in cfg.legacy_bare_wires),
-        }
-    )
-    deferred_paths = {
-        t.name: f"/mcp-tools/{cfg.mount_scope_name}/{operation_slug(t.name)}/SKILL.md"
-        for t in cfg.deferred_mcp
-    }
     mw.append(
         _ScopeToolFilterMiddleware(
             allowed_eager_wires=allowed_eager_wires,

@@ -4475,3 +4475,97 @@ def test_peer_cancelled_log_translates_reason(page, store):
     page.locator("#locale").select_option("zh-CN")
     expect(log).to_contain_text("已被用户新消息抢占取消")
     expect(page.locator("[data-pending-question]")).to_have_count(0)
+
+
+def test_model_protocol_selector_draft_preservation_and_no_api_compatibility(
+    page, store, monkeypatch
+):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store.add_member("alice", "test-only")
+
+    login(page, "models")
+    add_form = page.locator("form.model-connection").first
+    expect(add_form.locator("[name=protocol]")).to_have_value("openai")
+
+    # Switching protocol prefills canonical default URLs when blank or untouched default
+    add_form.locator("[name=protocol]").select_option("anthropic")
+    expect(add_form.locator("[name=base_url]")).to_have_value("https://api.anthropic.com")
+    expect(add_form.locator("[data-protocol-url-hint]")).to_contain_text("https://api.anthropic.com")
+
+    add_form.locator("[name=protocol]").select_option("gemini")
+    expect(add_form.locator("[name=base_url]")).to_have_value(
+        "https://generativelanguage.googleapis.com"
+    )
+    add_form.locator("[name=name]").fill("Unsaved Gemini Draft")
+    add_form.locator("[name=model]").fill("gemini-2.5-pro")
+
+    # Toggle UI language to Simplified Chinese and confirm unsaved protocol & inputs survive
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    add_form_zh = page.locator("form.model-connection").first
+    expect(add_form_zh.locator("[name=protocol]")).to_have_value("gemini")
+    expect(add_form_zh.locator("[name=name]")).to_have_value("Unsaved Gemini Draft")
+    expect(add_form_zh.locator("[name=base_url]")).to_have_value(
+        "https://generativelanguage.googleapis.com"
+    )
+    expect(add_form_zh.locator("[data-protocol-url-hint]")).to_contain_text(
+        "默认地址：https://generativelanguage.googleapis.com"
+    )
+
+    # Custom non-default base_url is NOT overwritten when switching protocol
+    add_form_zh.locator("[name=base_url]").fill("http://127.0.0.1:18980/anthropic")
+    add_form_zh.locator("[name=protocol]").select_option("anthropic")
+    expect(add_form_zh.locator("[name=base_url]")).to_have_value("http://127.0.0.1:18980/anthropic")
+    add_form_zh.locator("[name=name]").fill("Claude Primary")
+    add_form_zh.locator("[name=model]").fill("claude-sonnet-4-6")
+    add_form_zh.locator("[name=api_key]").fill("sk-ant-ui-test")
+    add_form_zh.locator("button.primary-action").click()
+
+    expect(page.locator("details.model-card > summary").filter(has_text="Claude Primary")).to_contain_text(
+        "Anthropic · claude-sonnet-4-6"
+    )
+
+    # Switch back to English and verify Agent create, edit, and detail views have zero api_compatibility controls
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    for route in ("edit/general", "agent/general"):
+        page.goto("/#" + route)
+        expect(page.locator("[name=api_compatibility]")).to_have_count(0)
+
+    # Create a reasoning-enabled Agent and verify per-turn effort + unsent Chinese draft survive locale toggles
+    page.goto("/#agents")
+    page.locator("#new-agent").click()
+    expect(page.locator("[name=api_compatibility]")).to_have_count(0)
+    page.locator("#definition [name=name]").fill("Polyglot Analyst")
+    page.locator("#definition [name=instructions]").fill("Analyze carefully.")
+    page.locator("#definition details.panel summary").click()
+    page.locator("#definition [name=reasoning_enabled]").check()
+    page.locator("#definition [name=reasoning_effort]").select_option("high")
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+    page.locator("#start-agent").click()
+
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("high")
+    page.locator("#turn-reasoning-effort").select_option("low")
+    page.locator("#composer").fill("请用中文分析跨协议模型的推理预算")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
+    expect(page.locator("#composer")).to_have_value("请用中文分析跨协议模型的推理预算")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    expect(page.locator("#turn-reasoning-effort")).to_have_value("low")
+    expect(page.locator("#composer")).to_have_value("请用中文分析跨协议模型的推理预算")
+
+    # Non-admin member `alice` sees read-only protocol badges with zero edit forms or api_compatibility controls
+    page.locator("#account-toggle").click()
+    page.locator("#logout").click()
+    expect(page.locator("#login [name=username]")).to_be_visible()
+    login(page, "models", username="alice")
+    page.get_by_role("link", name="Model connections").click()
+    readonly_card = page.locator(".model-readonly").filter(has_text="Claude Primary")
+    expect(readonly_card).to_be_visible()
+    expect(readonly_card.locator("[data-protocol-badge]")).to_have_text("Anthropic")
+    expect(page.locator("form.model-connection")).to_have_count(0)

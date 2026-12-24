@@ -417,6 +417,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             parsed_sys, raw_tools, legacy_search_digest=legacy_search_digest
         )
         item.pop("watchdog_mode", None)
+        item.pop("api_compatibility", None)
         result = item | {
             "capability_groups": capability_groups_for_system_tools(norm_sys),
             "capability_groups_partial": partial_capability_groups(norm_sys),
@@ -427,7 +428,6 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 if isinstance(item["skill_ids"], str)
                 else list(item["skill_ids"])
             ),
-            "api_compatibility": str(item.get("api_compatibility") or "openai"),
             "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
             "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
             "fallback_model_connection": item.get("fallback_model_connection"),
@@ -464,6 +464,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             return {"id": agent_id, "name": name, "version": current["version"]}
 
     def save_agent(self, user: Row, data: Row, agent_id: str | None = None) -> Row:
+        data = {k: v for k, v in data.items() if k != "api_compatibility"}
         with self.connection(True) as db:
             if agent_id:
                 one(
@@ -505,11 +506,6 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 ).fetchone()
                 if exists is None:
                     raise Problem(422, "invalid_model_connection")
-            api_compat = str(
-                data["api_compatibility"]
-                if "api_compatibility" in data
-                else (current["api_compatibility"] if current else "openai")
-            )
             reasoning_enabled = bool(
                 data["reasoning_enabled"]
                 if "reasoning_enabled" in data
@@ -682,7 +678,6 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             data = data | {
                 "model_connection": connection,
                 "fallback_model_connection": fallback,
-                "api_compatibility": api_compat,
                 "reasoning_enabled": reasoning_enabled,
                 "reasoning_effort": reasoning_effort,
                 "harness_limits": limits,
@@ -703,7 +698,6 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     and current["model"] == data["model"]
                     and current["model_connection"] == connection
                     and current["fallback_model_connection"] == fallback
-                    and current["api_compatibility"] == api_compat
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
                     and prior_limits == limits
@@ -757,7 +751,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 (
                     agent_id,
                     version,
-                    api_compat,
+                    "openai",
                     bool(reasoning_enabled),
                     reasoning_effort,
                     fallback,
