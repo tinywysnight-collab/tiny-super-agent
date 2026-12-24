@@ -1,0 +1,88 @@
+{{- $v := .Values }}
+{{- if $v.enabled }}
+{{- if not (and $v.inventoryImage $v.cacheIP (regexMatch "@sha256:[a-f0-9]{64}$" $v.image) (regexMatch "^[a-f0-9]{64}$" $v.certificate)) }}{{ fail "A pinned sandbox build and operator image are required" }}{{ end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sandbox-inventory}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: sandbox-inventory, namespace: {{ $v.boxes }}}
+rules:
+  - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get, create, delete]}
+  - {apiGroups: [""], resources: [pods], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sandbox-inventory, namespace: {{ $v.boxes }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-inventory}
+subjects:
+  - {kind: ServiceAccount, name: sandbox-inventory, namespace: {{ .Release.Namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: package-inspector}
+rules:
+  - {apiGroups: [""], resources: [services], resourceNames: [osb-packages], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: package-inspector}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: package-inspector}
+subjects:
+  - {kind: ServiceAccount, name: sandbox-inventory, namespace: {{ .Release.Namespace }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: inventory-ingress}
+spec:
+  podSelector: {matchLabels: {app: sandbox-inventory}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ $v.workers }}}}
+          podSelector: {matchLabels: {agentos.io/sandbox-client: "true"}}
+      ports: [{port: 5185}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sandbox-inventory}
+spec:
+  selector: {app: sandbox-inventory}
+  ports: [{port: 5185}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sandbox-inventory}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: sandbox-inventory}}
+  template:
+    metadata:
+      labels: {app: sandbox-inventory}
+    spec:
+      serviceAccountName: sandbox-inventory
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: inventory
+          image: {{ $v.inventoryImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "uvicorn", "agentos.sandbox_inventory:app", "--host", "0.0.0.0", "--port", "5185", "--no-access-log"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+          env:
+            - {name: AGENTOS_SANDBOX_ENABLED, value: "1"}
+            - {name: AGENTOS_SANDBOX_NAMESPACE, value: {{ $v.boxes | quote }}}
+            - {name: AGENTOS_SANDBOX_IMAGE, value: {{ $v.image | quote }}}
+            - {name: AGENTOS_SANDBOX_CACHE_NAMESPACE, value: {{ .Release.Namespace | quote }}}
+            - {name: AGENTOS_SANDBOX_CACHE_IP, value: {{ $v.cacheIP | quote }}}
+            - {name: AGENTOS_SANDBOX_CERT_SHA256, value: {{ $v.certificate | quote }}}
+            - name: AGENTOS_SANDBOX_INVENTORY_KEY
+              valueFrom: {secretKeyRef: {name: {{ $v.operatorSecret }}, key: AGENTOS_SANDBOX_INVENTORY_KEY}}
+          volumeMounts:
+            - {name: trust, mountPath: /trust, readOnly: true}
+      volumes:
+        - name: trust
+          secret:
+            secretName: {{ $v.packageSecret }}
+            items: [{key: tls.crt, path: cache.crt}]
+{{- end }}

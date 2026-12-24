@@ -565,6 +565,7 @@ def reconcile_revoked_channel_waits(
         if conn.execute("SELECT 1 FROM channel_threads LIMIT 1").fetchone() is None:
             return 0
         from . import peer_waits
+        from .sandbox_journal import fence_revoked
 
         reconciled = 0
         chains = conn.execute(
@@ -583,6 +584,7 @@ def reconcile_revoked_channel_waits(
                 "SELECT id FROM tasks WHERE id = %s FOR UPDATE SKIP LOCKED", (task_id,)
             ).fetchone():
                 continue
+            fence_revoked(conn, task_id, member)
             peer_waits.invalidate(store, conn, task_id, "channel_access_revoked", member=member)
             store._recompute_task_status(conn, task_id)
             store.promote_next_deferred_channel_event(conn, task_id)
@@ -627,6 +629,7 @@ def reconcile_revoked_channel_waits(
             if str(w["question"]) not in active_qs:
                 continue
 
+            fence_revoked(conn, task_id, member)
             handled_pairs.add((task_id, eff_agent))
             conn.execute(
                 """UPDATE mcp_waits
@@ -661,14 +664,16 @@ def reconcile_revoked_channel_waits(
                     (task_id, str(locked["agent_id"]), eff_agent),
                 ).fetchone()
             if waiting_run is not None:
+                sandbox_wait = bool(waiting_run.get("sandbox_target"))
+                reason = "channel_access_revoked" if sandbox_wait else "mcp_connection_required"
                 conn.execute(
                     """UPDATE runs
                        SET state = 'failed',
-                           error_code = 'mcp_connection_required',
+                           error_code = %s,
                            lease = NULL,
                            lease_until = NULL
                        WHERE id = %s""",
-                    (waiting_run["id"],),
+                    (reason, waiting_run["id"]),
                 )
                 if waiting_run.get("work_item_id"):
                     conn.execute(
@@ -687,7 +692,8 @@ def reconcile_revoked_channel_waits(
                     conn,
                     dict(waiting_run),
                     "failed",
-                    "mcp_connection_required",
+                    reason,
+                    suppress_message=sandbox_wait,
                 )
             else:
                 store._recompute_task_status(conn, task_id)

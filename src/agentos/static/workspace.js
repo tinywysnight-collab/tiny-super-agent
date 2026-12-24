@@ -1,10 +1,10 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=ab12c7411a0f";
+import { copy } from "./strings.js?v=380bd62e2ee4";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy } from "./models.js?v=719887eb6b64";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
-import { skillPage, previewContents, skillChoices } from "./skills.js?v=85de22df98a6";
+import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
 import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=6c75021a2228";
 let mcpServers = [];
 let channelState = { channels: [] };
@@ -15,6 +15,8 @@ const traceOpenByThread = new Map();
 const showSupersededRuns = new Set();
 let discovery = {};
 let skillReleases = [];
+let sandboxConfig = { enabled: false, profiles: [] };
+const sandboxSelection = new Map();
 
 const root = document.querySelector("#app");
 const notice = document.querySelector("#notice");
@@ -403,6 +405,7 @@ function clearComposerSession() {
   rerunRequests.clear();
   mentions.clear();
   selectedTaskAgents.clear();
+  sandboxSelection.clear();
   clearStagedComposerAttachments();
 }
 let panelFilter = "all";
@@ -862,7 +865,7 @@ function routerBody(a) {
     t("routerPrompt") +
     '">' +
     esc(drafts.get(path()) || "") +
-    '</textarea>' + composerAttachmentsHtml(path()) + '<div class="toolbar"><button type="button" id="mention" aria-label="' +
+    '</textarea>' + sandboxPicker() + composerAttachmentsHtml(path()) + '<div class="toolbar"><button type="button" id="mention" aria-label="' +
     t("mentionAgent") +
     '">@ <span>' +
     t("agent") +
@@ -1325,6 +1328,8 @@ function sendButton() {
 function syncReasoningPicker() {
   const toolbar = $("#compose .toolbar");
   if (!toolbar) return;
+  $("#sb-picker")?.remove();
+  toolbar.insertAdjacentHTML("beforebegin", sandboxPicker());
   toolbar.querySelector(".reasoning-control")?.remove();
   const html = reasoningPicker(activeComposerAgent());
   if (html) toolbar.querySelector("#send")?.insertAdjacentHTML("beforebegin", html);
@@ -2206,7 +2211,7 @@ function body() {
     return (
       '<div class="agent-list-head"><div>' + title(t("agents"), t("agentIntro")) +
       '</div>' + (user.admin ? '<a class="btn" id="new-agent" href="#new">' + icon("plus") + t("newAgent") + '</a>' : "") +
-      '</div><div class="agent-grid">' + agents.map(agent => {
+      '</div>' + sandboxProfiles() + '<div class="agent-grid">' + agents.map(agent => {
         const live = tasks.find(task => task.agent_id === agent.id && !task.routing && inFlight(task.status));
         return '<a class="agent-card" data-agent-card="' + esc(agent.id) + '" href="#agent/' + esc(agent.id) +
           '">' + agentAvatar(agent.id, agent.name) + '<div class="agent-card-info"><strong>' + esc(agent.name) +
@@ -2255,7 +2260,7 @@ function body() {
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools || [], a || null) +
-      "</fieldset>" + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
+      "</fieldset>" + sandboxGrant(a) + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
       '<button id="save-agent">' +
       icon("check") + t("save") +
       "</button></form>"
@@ -2298,7 +2303,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
+      runProgress(d) + "</section>" + sandboxSidebar(d) + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2779,6 +2784,9 @@ async function load() {
       p === "observability" ? traceExplorer.refresh() : null,
     ]);
     if (n !== revision || p !== path() || !user) return;
+    const currentSandbox = await api("sandbox/profiles");
+    if (n !== revision || p !== path() || !user) return;
+    sandboxConfig = currentSandbox;
     skillReleases = skills;
     mcpServers = connections;
     if (pluginData) releases = pluginData.releases;
@@ -3878,7 +3886,13 @@ root.addEventListener("submit", async (e) => {
         tools: v.tools, skill_ids: v.skill_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const configChanged = skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
+      const sandboxChanged = f.elements.sandbox_profile &&
+        (f.elements.sandbox_profile.value || null) !== (boundAgent?.sandbox_profile || null);
+      if (sandboxChanged) {
+        definition.sandbox_profile = f.elements.sandbox_profile.value || null;
+        if (id) definition.expected_version = boundAgent.version;
+      }
+      const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=api_compatibility], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -3948,11 +3962,15 @@ root.addEventListener("submit", async (e) => {
       const prevAttKey = (submission?.body?.attachment_ids || []).join(",");
       const prevTokKey = JSON.stringify(submission?.body?.mention_tokens || []);
       const prevPickedKey = JSON.stringify(submission?.body?.agent_ids || []);
+      const explicit = pickedAgentIds.length ? pickedAgentIds : validTokens.map(token => token.agent_id);
+      const choices = Object.fromEntries([...f.querySelectorAll("[data-sb-agent]")]
+        .filter(el => explicit.includes(el.dataset.sbAgent)).map(el => [el.dataset.sbAgent, el.value]));
       if (
         !submission ||
         submission.body.text !== text ||
         submission.body.agent_id !== singleMentionId ||
         prevPickedKey !== JSON.stringify(pickedAgentIds) ||
+        JSON.stringify(choices) !== JSON.stringify(submission.body.sandbox_choices || {}) ||
         prevTokKey !== JSON.stringify(validTokens) ||
         submission.body.reasoning_effort !== (turnEffort || undefined) ||
         prevAttKey !== readyAttachmentIds.join(",") ||
@@ -3962,6 +3980,13 @@ root.addEventListener("submit", async (e) => {
         if (replyQid) body.question_id = replyQid;
         if (pickedAgentIds.length) body.agent_ids = pickedAgentIds;
         else if (singleMentionId) body.agent_id = singleMentionId;
+        if (Object.keys(choices).length) {
+          if (Object.values(choices).includes("shared")) {
+            if (!confirm(t("sbShare"))) return;
+            body.confirm_shared = true;
+          }
+          body.sandbox_choices = choices;
+        }
         if (validTokens.length) body.mention_tokens = validTokens;
         if (turnEffort) body.reasoning_effort = turnEffort;
         if (readyAttachmentIds.length) body.attachment_ids = readyAttachmentIds;
@@ -4228,3 +4253,117 @@ try {
   if (err.message !== "login_required") report(err);
 }
 await load().catch(report);
+
+function sandboxProfiles() {
+  if (!user.admin || !sandboxConfig.enabled) return "";
+  const rows = sandboxConfig.profiles.filter(p => !p.revoked).map(p =>
+    '<div class="sb-row"><strong>' + t("sbGeneral") + ' v' + p.revision + '</strong><span>' +
+    t(p.network === "packages" ? "sbPackages" : "sbHttps") + '</span>' +
+    sandboxButton(p.enabled ? "pause" : "resume", p.id) + sandboxButton("revoke", p.id) + '</div>'
+  ).join("");
+  return '<details class="sb-card"><summary>' + t("sbGrant") + '</summary><p>' + t("sbHelp") +
+    '</p>' + rows + '<div class="sb-row"><select id="sb-network"><option value="packages">' +
+    t("sbPackages") + '</option><option value="approved_https">' + t("sbHttps") + '</option></select>' +
+    sandboxButton("create", "") + '</div></details>';
+}
+function sandboxButton(action, id) {
+  return '<button type="button" data-sb-action="' + action + '" data-sb-id="' + esc(id) + '">' +
+    t("sb" + action[0].toUpperCase() + action.slice(1)) + '</button>';
+}
+function sandboxGrant(agent) {
+  const grant = agent?.sandbox_profile;
+  if (!sandboxConfig.enabled && !grant) return "";
+  const opts = sandboxConfig.profiles.filter(p => (p.enabled && !p.revoked) || p.id === grant);
+  return '<label>' + t("sbGrant") + '<select name="sandbox_profile"><option value="">' + t("sbNone") +
+    '</option>' + opts.map(p => '<option value="' + esc(p.id) + '"' + (p.id === grant ? " selected" : "") +
+    '>' + t("sbGeneral") + ' v' + p.revision + (p.enabled ? "" : " · " + t("sbDisabled")) +
+    '</option>').join("") + '</select></label><small>' + t("sbHelp") + '</small>';
+}
+function sandboxOptions(value) {
+  return ["dedicated", "shared", "none"].map(mode => '<option value="' + mode + '"' +
+    (mode === value ? " selected" : "") + '>' + t("sb" + mode[0].toUpperCase() + mode.slice(1)) + '</option>').join("");
+}
+function sandboxPicker() {
+  if (!sandboxConfig.enabled || path().startsWith("thread/")) return "";
+  const picked = [...(selectedTaskAgents.get(path()) || [])];
+  const ids = picked.length ? picked : getRouteMentions(path()).map(m => m.agent_id);
+  const choices = agents.filter(a => ids.includes(a.id) && sandboxConfig.profiles.some(p => p.enabled && p.id === a.sandbox_profile));
+  if (!choices.length) return "";
+  return '<div class="sb-row" id="sb-picker">' + choices.map(a => '<label>' + esc(a.name) +
+    ' <select data-sb-agent="' + esc(a.id) + '">' + sandboxOptions(sandboxSelection.get(path() + "/" + a.id) || "dedicated") +
+    '</select></label>').join("") + '</div>';
+}
+function sandboxSelections(s) {
+  if (!sandboxConfig.enabled || !["idle", "live"].includes(s.state)) return "";
+  if (!s.generation) return s.baseline == null ? sandboxButton("baseline", s.id) + sandboxButton("seed", s.id) : "";
+  const saved = (s.captures || []).map(key => "<code>" + esc(key) + "</code>").join(" ");
+  return sandboxButton("capture", s.id) + (saved ? "<span>" + t("sbSaved") + " " + saved + "</span>" : "");
+}
+function sandboxSidebar(d) {
+  const owner = d.owner === user.id;
+  const projects = d.sandboxes || [];
+  const eligible = activeThreadAgents(d).filter(a => a.sandbox_profile);
+  if (!projects.length && !(sandboxConfig.enabled && eligible.length && owner)) return "";
+  const controls = owner && sandboxConfig.enabled ? eligible.map(a => {
+    const mode = projects.find(s => s.agents.includes(a.agent_id))?.mode || "none";
+    return '<div class="sb-row"><label>' + esc(a.name) + ' <select>' + sandboxOptions(mode) + '</select></label>' +
+      sandboxButton("apply", a.agent_id) + '</div>';
+  }).join("") : "";
+  return '<aside class="sb-card"><strong>' + t("sbTitle") + '</strong>' + projects.map(s =>
+    '<div class="sb-row"><span>' + (s.agents.map(id => esc(agents.find(a => a.id === id)?.name || id)).join(", ") || t("sbRetained")) +
+    ' · ' + t(s.mode === "shared" ? "sbShared" : "sbDedicated") + ' · ' + t("sb" + s.state[0].toUpperCase() + s.state.slice(1)) +
+    ' · ' + t("sbGeneral") + ' v' + esc(String(s.profile_revision)) +
+    (s.baseline ? ' · ' + t("sbBaselinePath") : "") +
+    (s.failure ? ' · ' + esc(t(s.failure)) : "") + (s.reset_at ? ' · ' + t("sbReset") : "") +
+    (s.expires ? ' · ' + t("sbExpiry") + " " + new Date(s.expires * 1000).toLocaleString(locale) : "") + '</span>' +
+    (!owner || s.state === "deleting" ? "" : s.incident ? sandboxButton("inspect", s.id) + sandboxButton("delete", s.id) :
+      sandboxSelections(s) + sandboxButton("recycle", s.id) + sandboxButton("delete", s.id)) + '</div>'
+  ).join("") + controls + '</aside>';
+}
+root.addEventListener("change", event => {
+  const aid = event.target.dataset.sbAgent;
+  if (aid) sandboxSelection.set(path() + "/" + aid, event.target.value);
+});
+root.addEventListener("click", async event => {
+  const button = event.target.closest("[data-sb-action]");
+  if (!button) return;
+  const action = button.dataset.sbAction, id = button.dataset.sbId;
+  button.disabled = true;
+  try {
+    if (["create", "pause", "resume", "revoke"].includes(action)) {
+      const profile = sandboxConfig.profiles.find(p => p.id === id);
+      if (action === "revoke" && !confirm(t("sbRevoke") + "?")) return;
+      await api("sandbox/profiles", "POST", {action, profile: id || null,
+        expected_revision: profile?.revision ?? sandboxConfig.profiles[0]?.revision ?? 0,
+        network: $("#sb-network").value});
+    } else {
+      const endpoint = "tasks/" + detail.id + "/sandboxes";
+      const submit = payload => api(endpoint, "POST", {request_id: crypto.randomUUID(), ...payload});
+      if (action === "apply") {
+        const mode = button.closest(".sb-row").querySelector("select").value;
+        if (mode === "shared" && !confirm(t("sbShare"))) return;
+        await submit({action:"assign", agent:id, mode, expected_revision:detail.sandbox_revision, confirmed:mode === "shared"});
+      } else {
+        const project = detail.sandboxes.find(s => s.id === id);
+        const opts = {project:id, expected_revision:project.revision};
+        if (action === "capture") {
+          const paths = prompt(t("sbSelection"))?.split(/[,\n]/).map(p => p.trim()).filter(Boolean);
+          if (!paths?.length) return;
+          await submit({...opts, action, paths});
+        } else if (action === "baseline" || action === "seed") {
+          const source = prompt(t("sbSource"))?.trim();
+          if (!source) return;
+          await submit({...opts, action:"seed", baseline:action === "baseline", source_revision:source});
+        } else if (action === "inspect") {
+          const result = await submit({...opts, action, incident:project.incident});
+          if (!confirm(t("sbWarning") + "\n" + JSON.stringify(result.evidence) + "\n" + t("sbAck"))) return;
+          await submit({...opts, action:"acknowledge", incident:project.incident, inspection:result.inspection, confirmed:true});
+        } else {
+          if (!confirm(t(action === "delete" ? "sbDeleteWarn" : "sbRecycleWarn"))) return;
+          await submit({...opts, action, confirmed:true});
+        }
+      }
+    }
+    await load();
+  } catch (error) { report(error); } finally { button.disabled = false; }
+});

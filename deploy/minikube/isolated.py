@@ -47,7 +47,9 @@ def incompatible(conn, schema):
     for marker in [
         (1, "initializing", "import"),
         (1, "initializing", "bootstrap"),
-        (2, "ready", "bootstrap"),
+        (1, "ready", "bootstrap"),
+        (2, "initializing", "bootstrap"),
+        (3, "ready", "bootstrap"),
     ]:
         conn.execute("DELETE FROM agentos_schema_version")
         conn.execute("INSERT INTO agentos_schema_version VALUES(%s,%s,%s)", marker)

@@ -2,6 +2,39 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "inventory": {
+          "type": "string"
+        },
+        "existingSecret": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "image": {
+          "type": "string"
+        },
+        "cacheIP": {
+          "type": "string"
+        },
+        "certificate": {
+          "type": "string"
+        },
+        "httpsProxy": {
+          "type": "string"
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,

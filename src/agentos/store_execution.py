@@ -47,6 +47,14 @@ from .telemetry import (
 
 
 class _StoreExecutionMixin(_StoreSubmissionMixin):
+    def renew(self, run: Row) -> bool:
+        if run.get("sandbox_target") and not self.can_access_task(
+            run["ws"], run.get("initiating_user") or run["author"], run["task"]
+        ):
+            self.finish(run, "failed", "channel_access_revoked", suppress_message=True)
+            return False
+        return super().renew(run)
+
     def claim(self, worker: tuple[str, str] | None = None) -> Row | None:
         from .channels import reconcile_revoked_channel_waits
         from .rollouts import can_claim
@@ -54,6 +62,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
         def _claim_step() -> tuple[str, Row | None]:
             with self.connection(True) as db:
                 now = time.time()
+                from . import deployment
+                from .sandbox_projects import capable_worker
+
+                if deployment.deployed():
+                    marker = db.execute("SELECT generation,state FROM agentos_schema_version").fetchall()
+                    if len(marker) != 1 or marker[0] != {"generation": deployment.GENERATION, "state": "ready"}:
+                        raise RuntimeError("Unsupported schema generation")
                 if not can_claim(db, worker, now):
                     return ("empty", None)
                 reconcile_revoked_channel_waits(self, db=db)
@@ -68,7 +83,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                               t.rubric AS task_rubric, t.question_id AS task_question_id,
                               COALESCE(r.agent_id, t.agent_id) AS eff_agent_id,
                               COALESCE(r.version, t.version) AS eff_version,
-                              v.instructions, v.system_tools, v.tools,
+                              v.instructions, v.system_tools, v.tools, v.sandbox_profile,
                               COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
                               COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(p.reasoning_effort, 'medium') AS default_reasoning_effort,
@@ -85,7 +100,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                           AND v.version = COALESCE(r.version, t.version)
                        LEFT JOIN version_reasoning_policy p
                            ON p.agent = v.agent AND p.version = v.version
-                       WHERE (
+                       WHERE (r.sandbox_target IS NULL OR %s) AND (
                            -- Class A: stage_plan anchor Run (queued or expired takeover)
                            (
                                r.mode = 'stage_plan'
@@ -325,7 +340,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                        ORDER BY (r.state = 'running') DESC, r.seq ASC
                        FOR UPDATE OF t, r SKIP LOCKED
                        LIMIT 1""",
-                    (now, now, now),
+                    (capable_worker(), now, now, now),
                 ).fetchone()
                 if row is None:
                     return ("empty", None)
@@ -1075,6 +1090,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
     def bind_route(self, run: Row, agent: Row) -> bool:
         from .media_policy import eligible_pending, pending_media, require_destination
         from .model_connections import bind, binding, resolve
+        from .sandbox_projects import capable_worker
 
         with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
             accepted, lease_until = self._lock_and_check_lease(db, run)
@@ -1091,7 +1107,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 def _load_active_entry(target_agent_id: str) -> Row | None:
                     return db.execute(
                         """SELECT ta.agent_id AS id, ta.version, ta.handle,
-                                  a.display_name AS name, v.instructions, v.system_tools, v.tools
+                                  a.display_name AS name, v.instructions, v.system_tools, v.tools, v.sandbox_profile
                            FROM task_agents ta
                            JOIN agents a ON a.id = ta.agent_id
                            JOIN versions v ON v.agent = ta.agent_id AND v.version = ta.version
@@ -1134,9 +1150,32 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     agent_name=str(active_entry["name"]),
                     handle=str(active_entry["handle"]),
                 )
-                db.execute(
-                    "UPDATE runs SET agent_id = %s, version = %s WHERE id = %s",
-                    (chosen_id, chosen_ver, run["id"]),
+                # The turn was inserted before its participant was known.
+                # Apply the same admission conditions as sandbox_admission now.
+                assigned = one(
+                    db,
+                    """UPDATE runs r SET agent_id=%s, version=%s,
+                    sandbox_target=(SELECT s.id FROM sandbox_assignments a
+                        JOIN sandbox_workspaces s ON s.id=a.project
+                        JOIN sandbox_profiles p ON p.id=s.profile
+                        WHERE a.ws=r.ws AND a.task=r.task AND a.agent=%s AND a.version=%s
+                            AND p.id=%s AND p.enabled AND NOT p.revoked
+                            AND s.state NOT IN ('deleting','deleted')
+                            AND current_setting('agentos.sandbox_enabled',true)='on'
+                            AND r.mode<>'stage_plan')
+                    WHERE r.id=%s RETURNING sandbox_target""",
+                    (
+                        chosen_id,
+                        chosen_ver,
+                        chosen_id,
+                        chosen_ver,
+                        active_entry["sandbox_profile"],
+                        run["id"],
+                    ),
+                )
+                run.update(
+                    sandbox_target=assigned["sandbox_target"],
+                    sandbox_profile=active_entry["sandbox_profile"],
                 )
                 bind(db, run["id"], "agent", setting, agent=chosen_id, version=chosen_ver)
                 legacy_digest = self._resolve_legacy_search_digest(db)
@@ -1246,7 +1285,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     ).fetchone()
                     is not None
                 )
-                if peer_busy or peer_waiting or earlier_queued or earlier_pending_route:
+                if (
+                    peer_busy
+                    or peer_waiting
+                    or earlier_queued
+                    or earlier_pending_route
+                    or (assigned["sandbox_target"] and not capable_worker())
+                ):
                     db.execute(
                         """UPDATE runs
                            SET state = 'queued',
@@ -1938,10 +1983,27 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
             clean_wd = scrubbed_wd
 
         def _finish_step() -> tuple[str | None, dict[str, Any] | None]:
+            nonlocal state, text, suppress_message, partial_text, peer_calls, staged_handoffs
+            nonlocal checkpoint_ref, failed_checkpoint_ref, pending_questions, rubric_summary
             with suppress(_ExpiredRunLeaseError), self.connection(True) as db:
                 accepted, orig_lease_until = self._lock_and_check_lease(db, run)
                 if not accepted or orig_lease_until is None:
                     return None, None
+                if run.get("sandbox_target") or run.get("sandbox_profile"):
+                    from .sandbox_journal import fence_revoked
+
+                    member = run.get("initiating_user") or run["author"]
+                    if (
+                        state == "failed" and text == "channel_access_revoked"
+                    ) or not self.can_access_task(run["ws"], member, run["task"], db=db):
+                        # A revoked turn cannot install a checkpoint, deliver a
+                        # draft, park a new wait, or dispatch a staged handoff.
+                        fence_revoked(db, run["task"], member)
+                        state, text, suppress_message = "failed", "channel_access_revoked", True
+                        partial_text = peer_calls = staged_handoffs = None
+                        checkpoint_ref = failed_checkpoint_ref = pending_questions = (
+                            rubric_summary
+                        ) = None
                 locked_task = one(
                     db,
                     "SELECT id, thread_id, agent_id, human_turn_epoch FROM tasks WHERE id = %s",

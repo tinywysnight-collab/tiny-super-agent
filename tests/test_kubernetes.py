@@ -197,8 +197,8 @@ def test_deployment_init_modes(deployment, monkeypatch):
     store.login("owner", "test-only", None)
     with store.connection(True) as db:
         m = db.execute("SELECT * FROM agentos_schema_version").fetchone()
-        assert (m["generation"], m["state"], m["origin"]) == (1, "ready", "bootstrap")
-        db.execute("UPDATE agentos_schema_version SET generation=2")
+        assert (m["generation"], m["state"], m["origin"]) == (2, "ready", "bootstrap")
+        db.execute("UPDATE agentos_schema_version SET generation=1")
     for flags in [("--check-only",), ("--require-ready",)]:
         with pytest.raises(SystemExit):
             invoke(monkeypatch, "init", *flags)
@@ -274,7 +274,7 @@ def test_historical_import_generation_admitted(deployment):
                )"""
         )
         db.execute("DELETE FROM agentos_schema_version")
-        db.execute("INSERT INTO agentos_schema_version VALUES (true, 1, 'initializing', 'import')")
+        db.execute("INSERT INTO agentos_schema_version VALUES (true, 2, 'initializing', 'import')")
     with pytest.raises(RuntimeError):
         deployment.initialize(bootstrap=True)
     with deployment.connection(True) as db:
@@ -797,7 +797,7 @@ def test_unmarked_and_interrupted_target(deployment):
     with deployment.connection(True) as db:
         db.execute("DROP TABLE unmarked")
         db.execute("CREATE TABLE agentos_schema_version (generation int, state text, origin text)")
-        db.execute("INSERT INTO agentos_schema_version VALUES (1, 'initializing', 'bootstrap')")
+        db.execute("INSERT INTO agentos_schema_version VALUES (2, 'initializing', 'bootstrap')")
     with pytest.raises(RuntimeError, match="Incomplete"):
         deployment.initialize()
     with deployment.db.schema_init_lock() as lock_conn, pytest.raises(
@@ -1039,3 +1039,24 @@ async def test_blocked_worker_write_and_failed_retry(later):
     for expected in (True, False, True):
         await heartbeat._publish()
         assert heartbeat.fresh is expected
+
+
+def test_sandbox_helm_modes():
+    render("--set","sandbox.enabled=true",invalid=True)
+    flags="sandbox.enabled=true,sandbox.endpoint=http://server,sandbox.inventory=http://inventory,sandbox.namespace=trial-boxes,sandbox.cacheIP=10.106.1.2,sandbox.existingSecret=control,sandbox.image=repo@sha256:"+"a"*64+",sandbox.certificate="+"b"*64
+    docs=render("--set",flags)
+    for item in docs:
+        if item["kind"] not in {"Job","Deployment"}:
+            continue
+        c=container(item)
+        env={v["name"]:v for v in c["env"]}
+        assert not item["spec"]["template"]["spec"]["automountServiceAccountToken"]
+        if item["kind"]=="Job":
+            assert "--migrate-generation-2" not in c["args"] and "AGENTOS_SANDBOX_ENABLED" not in env
+        else:
+            assert env["AGENTOS_SANDBOX_ENABLED"]["value"]=="1"
+            if c["name"]=="worker":
+                assert env["AGENTOS_SANDBOX_API_KEY"]["valueFrom"]["secretKeyRef"]["name"]=="control"
+            else:
+                assert "AGENTOS_SANDBOX_API_KEY" not in env
+    render("--set",flags.replace("repo@sha256:"+"a"*64,"mutable:latest"),invalid=True)

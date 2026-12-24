@@ -388,8 +388,14 @@ class ToolLifecycleMiddleware(AgentMiddleware[Any, Any, Any]):
         run: Row | None,
         batch_events: dict[tuple[str, str], asyncio.Event] | None = None,
         deferred_mcp: Sequence[BaseTool] = (),
+        sandbox_allowed: frozenset[str] = frozenset(),
+        child: bool = False,
+        checkpoint: Callable[[], Awaitable[Row | None]] | None = None,
     ) -> None:
         super().__init__()
+        self._checkpoint = checkpoint
+        self._sandbox_allowed = sandbox_allowed
+        self._child = child
         self._deferred_meta = {t.name: t.metadata or {} for t in deferred_mcp}
         self._store = store
         self._run = run
@@ -432,7 +438,52 @@ class ToolLifecycleMiddleware(AgentMiddleware[Any, Any, Any]):
         release_batch = False
         try:
             with bind_tool_lifecycle(st):
-                result = await handler(request)
+                project_message = None
+                if self._store and self._run and self._run.get("sandbox_context", {}).get("root"):
+                    from .sandbox_tools import route_file
+
+                    project_message = await route_file(
+                        self._store,
+                        self._run,
+                        raw_name,
+                        args_dict,
+                        call_id,
+                        self._child,
+                        dict(request.runtime.config),
+                        set(self._sandbox_allowed),
+                        self._checkpoint,
+                    )
+                result = project_message if project_message is not None else await handler(request)
+                if (
+                    raw_name == "read_file"
+                    and project_message is None
+                    and self._store
+                    and self._run
+                    and self._run.get("sandbox_target")
+                    and isinstance(result, ToolMessage)
+                    and result.status != "error"
+                    and "read_file" in self._sandbox_allowed
+                ):
+                    from .sandbox_files import remember
+
+                    path = str(args_dict.get("file_path", ""))
+                    roots = self._run.get("sandbox_roots")
+                    checkpoint = None
+                    if (
+                        not self._child
+                        and self._checkpoint
+                        and roots
+                        and path.startswith(roots[2] + "/")
+                    ):
+                        checkpoint = await self._checkpoint()
+                    await asyncio.to_thread(
+                        remember,
+                        self._store,
+                        self._run,
+                        "helper" if self._child else "main",
+                        path,
+                        checkpoint,
+                    )
 
             if (
                 self._store is not None
@@ -594,7 +645,17 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
                    LIMIT 1""",
                 (self.telemetry.run["task"],),
             ).fetchone()
-            return str(row["state"]) if row is not None else None
+            if row is not None:
+                return str(row["state"])
+            run = self.telemetry.run
+            if run.get("sandbox_target"):
+                effect = db.execute("""SELECT state FROM sandbox_operations
+                    WHERE origin=%s AND task=%s AND ws=%s AND state IN ('unknown','dispatched')
+                    ORDER BY (state='unknown') DESC LIMIT 1""",
+                    (run.get("origin_run_id") or run["id"],run["task"],run["ws"])).fetchone()
+                if effect:
+                    return "uncertain" if effect["state"]=="unknown" else "pending"
+            return None
 
     async def _enforce_precedence(self, *, raise_on_failure: bool) -> str:
         if not await asyncio.to_thread(self.telemetry.store.renew, self.telemetry.run):
@@ -1631,6 +1692,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
         self.telemetry: RunTelemetry | None = None
         self.stage: str = "agent"
         self.authorized_mounts: set[str] = set()
+        self.sandbox_run: Row | None = None
         self.denied_globs: tuple[str, ...] = ()
         self.enabled_tools: tuple[str, ...] = ()
         self.read_only_tools: set[str] | None = None
@@ -1835,13 +1897,23 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
             and self.telemetry is not None
             and self.telemetry.watchdog is not None
         ):
+            mounts = self.authorized_mounts.copy()
+            project = (self.sandbox_run or {}).get("sandbox_context", {})
+            if self.allowed_system_tools & {"read_file", "ls", "glob", "grep"}:
+                for key in ("root", "read_only_baseline"):
+                    if project.get(key):
+                        mounts.add(project[key] + "/")
             avail = check_virtual_path_availability(
                 tool_name=name,
                 args=args if isinstance(args, Mapping) else {},
                 state_files=state_files,
-                authorized_mounts=self.authorized_mounts,
+                authorized_mounts=mounts,
                 denied_globs=self.denied_globs,
-                enabled_tools=self.enabled_tools,
+                enabled_tools=[
+                    tool
+                    for tool in self.enabled_tools
+                    if tool != "execute" or project.get("shell_root")
+                ],
                 read_only_tools=self.read_only_tools,
             )
             if not avail.available:
@@ -2006,8 +2078,10 @@ def _make_metered_fs_middleware(
     generated_root: str = "/generated",
     file_coordinator: ScopeFileCoordinator | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+    sandbox_run: Row | None = None,
 ) -> FilesystemMiddleware[Any, Any]:
     mw = MeteredFilesystemMiddleware(backend, receipt, saved)
+    mw.sandbox_run = sandbox_run
     configure = getattr(mw, "configure_watchdog", None)
     if callable(configure):
         configure(
@@ -2044,11 +2118,17 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         self,
         *,
         allowed_eager_wires: frozenset[str],
+        sandbox_tool: BaseTool | None = None,
+        sandbox_store: Store | None = None,
+        sandbox_run: Row | None = None,
         replay_only: frozenset[str] = frozenset(),
         deferred_mcp_paths: Mapping[str, str] | None = None,
         legacy_bare_wires: frozenset[str] = frozenset(),
         legacy_checkpoint_ai_ids: set[str] | None = None,
     ) -> None:
+        self._sandbox_tool = sandbox_tool
+        self._sandbox_store = sandbox_store
+        self._sandbox_run = sandbox_run
         self._allowed_eager = allowed_eager_wires
         self._replay_only = replay_only
         self._deferred_paths = dict(deferred_mcp_paths or {})
@@ -2078,7 +2158,25 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
-        return await handler(self._filter_request(request))
+        filtered = self._filter_request(request)
+        # Deep Agents filters its own execute by filesystem backend capability.
+        # Only add our separate, version-authorized tool after that filter.
+        if self._sandbox_tool and self._sandbox_store and self._sandbox_run:
+            from .sandbox_tools import discovery
+
+            ctx = await discovery(self._sandbox_store, self._sandbox_run)
+            offered = [t for t in filtered.tools if _extract_offered_tool_name(t) != "execute"]
+            if ctx.get("shell_root"):
+                offered.append(self._sandbox_tool)
+            filtered = filtered.override(tools=offered)
+            from .deep_model import sandbox_dispatch
+
+            token = sandbox_dispatch.set(True)
+            try:
+                return await handler(filtered)
+            finally:
+                sandbox_dispatch.reset(token)
+        return await handler(filtered)
 
     def _check_dispatch(self, request: ToolCallRequest) -> ToolMessage | None:
         name = request.tool_call["name"]
@@ -2592,6 +2690,9 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
                 run=cfg.run,
                 batch_events=cfg.batch_events,
                 deferred_mcp=cfg.deferred_mcp,
+                sandbox_allowed=cfg.allowed_system_tools if cfg.stage != "grader" else frozenset(),
+                child=cfg.is_child,
+                checkpoint=cfg.get_active_checkpoint_ref,
             ),
             _build_tool_error_middleware(),
             _make_metered_fs_middleware(
@@ -2601,6 +2702,7 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
                 telemetry=cfg.telemetry,
                 stage=cfg.stage,
                 authorized_mounts=cfg.authorized_mounts,
+                sandbox_run=cfg.run,
                 denied_globs=cfg.denied_globs,
                 enabled_tools=cfg.disp_enabled_tools,
                 read_only_tools=cfg.read_only_tools,
@@ -2608,7 +2710,9 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
                 attachments_root=cfg.attachments_root,
                 generated_root=cfg.generated_root,
                 file_coordinator=cfg.file_coordinator,
-                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref if not cfg.is_child else None,
+                get_active_checkpoint_ref=cfg.get_active_checkpoint_ref
+                if not cfg.is_child
+                else None,
             ),
         ]
     )
@@ -2751,6 +2855,9 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
     mw.append(
         _ScopeToolFilterMiddleware(
             allowed_eager_wires=allowed_eager_wires,
+            sandbox_tool=next((t for t in cfg.tools if t.name == "execute"), None),
+            sandbox_store=cfg.store,
+            sandbox_run=cfg.run,
             replay_only=cfg.replay_only,
             deferred_mcp_paths=deferred_paths,
             legacy_bare_wires=cfg.legacy_bare_wires,
@@ -2931,6 +3038,7 @@ def build_graph(
     )
     main_disp_enabled = [
         *sorted(main_sys),
+        *(t.name for t in extra_system_tools if t.name == "execute"),
         *(wire_to_logical.get(t, (t, None))[0] for t in enabled),
     ]
     grader_cfg = (
@@ -3008,6 +3116,7 @@ def build_graph(
         )
         gp_disp_enabled = [
             *sorted(gp_sys),
+            *(t.name for t in (gp_extra_system_tools or ()) if t.name == "execute"),
             *(wire_to_logical.get(t, (t, None))[0] for t in enabled),
         ]
         gp_overrides = {t.name: t for t in (gp_extra_system_tools or ())}
@@ -3045,6 +3154,7 @@ def build_graph(
                 attachments_root=att_clean,
                 generated_root=gen_clean,
                 file_coordinator=gp_file_coordinator,
+                get_active_checkpoint_ref=get_active_checkpoint_ref,
                 sources=sources,
                 deferred_mcp=deferred_mcp,
                 legacy_bare_wires=main_legacy_bare,

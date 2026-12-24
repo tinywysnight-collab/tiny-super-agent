@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -57,7 +58,7 @@ from .deep_graph import (
     ConversationMiddleware,
     build_graph,
 )
-from .deep_model import BusinessToolError, RunBudget, ScopeModel
+from .deep_model import BusinessToolError, FatalRunError, RunBudget, ScopeModel
 from .general_tools import (
     SYSTEM_TOOL_NAMES,
     can_mention_peers_for_system_tools,
@@ -241,7 +242,11 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
         self._run_id = str(run.get("id") or "")
         self._expected_lease = str(run.get("lease") or "")
         self._own_checkpoints: set[tuple[str, str]] = set()
-        self._pending_journal_slots: list[tuple[str, str, str, str, int]] | None = None
+        # The upstream saver awaits serialization before opening its write cursor.
+        # Parent and child tasks share this saver, but each needs its own rollback keys.
+        self._pending_journal_slots: ContextVar[list[tuple[str, str, str, str, int]] | None] = (
+            ContextVar("checkpoint_journal_slots", default=None)
+        )
 
     async def _verify_active_lease(self, cur: AsyncCursor[DictRow]) -> float:
         if not self._run_id or not self._expected_lease:
@@ -307,8 +312,7 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
                 yield cur
             return
         lock = nullcontext() if isinstance(self.conn, AsyncConnectionPool) else self.lock
-        slots = self._pending_journal_slots
-        self._pending_journal_slots = None
+        slots = self._pending_journal_slots.get()
         async with (
             lock,
             _ainternal.get_connection(self.conn) as conn,
@@ -353,15 +357,17 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
         t_id = str(cfg["thread_id"])
         c_ns = str(cfg.get("checkpoint_ns", ""))
         c_id = str(cfg["checkpoint_id"])
+        slots = None
         if (c_ns, c_id) not in self._own_checkpoints:
-            self._pending_journal_slots = [
+            slots = [
                 (t_id, c_ns, c_id, task_id, WRITES_IDX_MAP.get(ch, idx))
                 for idx, (ch, _) in enumerate(writes)
             ]
+        token = self._pending_journal_slots.set(slots)
         try:
             await super().aput_writes(config, writes, task_id, task_path)
         finally:
-            self._pending_journal_slots = None
+            self._pending_journal_slots.reset(token)
 
 
 def _peer_update_message(
@@ -953,6 +959,17 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
         main_gen_scope=cfg.main_gen_scope,
     )
     built: list[BaseTool] = []
+    sandbox = cfg.run.get("sandbox_context", {})
+    if (
+        sandbox.get("root") or cfg.run.get("sandbox_profile") or cfg.run.get("sandbox_target")
+    ) and {"read_file", "write_file"} <= chosen:
+        from .sandbox_tools import build_execute
+
+        built.append(
+            build_execute(
+                cfg.store, cfg.run, cfg.budget, cfg.is_child, cfg.get_active_checkpoint_ref
+            )
+        )
     if "web_search" in chosen:
         built.append(_build_builtin_web_search_tool(cfg.store, cfg.run))
     if "web_fetch" in chosen:
@@ -1622,7 +1639,20 @@ async def execute_graph(
                 str(run["task"]),
                 existing_state_paths=existing_state_paths,
             )
-            shared_backend = SharedThreadBackend(
+            if run.get("agent_id") and run.get("version"):
+                from .sandbox_journal import Project
+
+                try:
+                    run["sandbox_context"] = await asyncio.to_thread(
+                        Project(store, run).context, existing_state_paths
+                    )
+                except Problem as exc:
+                    if exc.code == "channel_access_revoked":
+                        raise FatalRunError(exc.code) from exc
+                    raise
+                run["sandbox_roots"] = [attachments_root, generated_root, shared_root]
+            shared_backend = await asyncio.to_thread(
+                SharedThreadBackend,
                 store=store,
                 run=run,
                 mount_prefix=shared_root,
@@ -1854,7 +1884,7 @@ async def execute_graph(
                 conversation=conversation,
                 grader_model=grader_model,
                 async_tool_receipts_loader=lambda: asyncio.to_thread(
-                    store.task_business_receipts, run["task"]
+                    store.task_business_receipts, run["task"], run["id"]
                 ),
                 async_on_rubric_evaluation=(
                     async_on_rubric_eval if grader_model is not None else None
@@ -1925,7 +1955,17 @@ async def execute_graph(
                 )
             )
             prior_count = len(prior_state.values.get("messages", ()))
-            if inputs is None and not prior_state.next:
+            # A crash can also land after the final graph checkpoint but before
+            # Store.finish. Publish that answer without submitting the prompt again.
+            terminal_takeover = bool(
+                run.get("takeover_active_checkpoint")
+                and run.get("sandbox_target")
+                and not prior_state.next
+                and prior_count
+                and isinstance(prior_state.values["messages"][-1], AIMessage)
+                and not prior_state.values["messages"][-1].tool_calls
+            )
+            if inputs is None and not prior_state.next and not terminal_takeover:
                 inputs = graph_input(
                     run,
                     attachments_root=attachments_root,
@@ -1937,7 +1977,10 @@ async def execute_graph(
 
             try:
                 with bind_span_context(telemetry.root_context()):
-                    result = await graph.ainvoke(inputs, config, durability="sync")
+                    result = (
+                        dict(prior_state.values) if terminal_takeover
+                        else await graph.ainvoke(inputs, config, durability="sync")
+                    )
             except Exception as inner_exc:
                 if not (isinstance(inner_exc, BusinessToolError) and str(inner_exc) == "superseded"):
                     snap = await saver.aget_tuple(config)
@@ -2120,6 +2163,12 @@ async def execute_graph(
                         **({"unverified": True} if unverified else {}),
                     }
 
+        if run.get("sandbox_target") and (peer_calls or (state == "completed" and staged_handoffs)):
+            from .sandbox_tools import engine
+
+            # Retention is optional. Access is checked again at dispatch.
+            with suppress(Exception):
+                await engine(store, run).handoff()
         suppress_msg = bool(run.get("mode") == "rename_confirm" and state == "waiting")
         await asyncio.to_thread(
             store.finish,

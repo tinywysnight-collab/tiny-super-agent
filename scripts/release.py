@@ -175,7 +175,9 @@ def build(args, src):
     if f"{info['Os']}/{info['Architecture']}" != args.platform:
         raise ValueError("Builder returned wrong platform")
     for command in ("init", "serve", "worker"):
-        run("podman", "run", "--rm", "--network=none", args.image, command, "--help")
+        help_text = run("podman", "run", "--rm", "--network=none", args.image, command, "--help")
+        if command == "init" and "--migrate-generation-2" not in help_text:
+            raise ValueError("Missing offline migration command")
     contract = json.loads(
         run(
             "podman",
@@ -191,7 +193,7 @@ from pathlib import Path
 from agentos import deployment as d
 assert os.getuid()==10001
 p=Path(d.__file__).parent
-assert all((p/f).is_file() for f in ('static/index.html','schema.sql','plugin_host.py'))
+assert all((p/f).is_file() for f in ('static/index.html','schema.sql','sandbox.sql','sandbox_io.py','plugin_host.py'))
 subprocess.run([sys.executable,'-I','-m','venv','/tmp/example'],check=True)
 subprocess.run(['/tmp/example/bin/python','-m','pip','--version'],check=True,stdout=subprocess.DEVNULL)
 print(json.dumps([d.GENERATION,d.SUPPORTED_GENERATIONS]))""",

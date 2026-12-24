@@ -190,6 +190,8 @@ class HarnessLimits(Payload):
 
 
 class Definition(AgentName):
+    sandbox_profile: Id | None = None
+    expected_version: int | None = None
     model_connection: Id | None = None
     fallback_model_connection: Id | None = None
     api_compatibility: ApiCompatibility = "openai"
@@ -221,6 +223,8 @@ class Message(Payload):
 
 
 class TaskInput(Message):
+    sandbox_choices: dict[Id, str] = Field(default_factory=dict, max_length=20)
+    confirm_shared: bool = False
     agent_id: Id | None = None
     agent_ids: list[Id] = Field(default_factory=list, max_length=20)
 
@@ -322,7 +326,10 @@ def create_app(store: Store) -> FastAPI:
     mount_plugin_routes(app, rollouts, auth)
     mount_channel_routes(app, store, auth)
     mount_mcp_routes(app, store, auth)
+    from .sandbox_projects import mount_projects
+
     mount_skills(app, store, auth)
+    mount_projects(app, store, auth)
     model_connections.mount(app, store, auth)
     mount_observability_routes(app, store, auth, permissions)
     mount_trace_explorer(app, store, auth)
@@ -448,6 +455,7 @@ def create_app(store: Store) -> FastAPI:
             "tools",
             "delegate_ids",
             "skill_ids",
+            "sandbox_profile",
             "model",
             "model_connection",
             "fallback_model_connection",
@@ -477,6 +485,8 @@ def create_app(store: Store) -> FastAPI:
             body.request_id,
             agent=body.agent_id,
             agent_ids=body.agent_ids,
+            sandbox_choices=body.sandbox_choices,
+            confirm_shared=body.confirm_shared,
             mention_tokens=[t.model_dump() for t in body.mention_tokens],
             reasoning_effort=body.reasoning_effort,
             attachment_ids=body.attachment_ids,

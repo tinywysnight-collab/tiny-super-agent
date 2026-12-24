@@ -278,7 +278,11 @@ def _assert_non_public_current_schema(cur_schema: object) -> None:
 
 
 def _configure_sync_conn(conn: psycopg.Connection[DictRow]) -> None:
+    from .deployment import sandbox_enabled
+
     conn.execute(SESSION_GUARDRAILS_SQL, prepare=False)
+    if sandbox_enabled():
+        conn.execute("SET agentos.sandbox_enabled = 'on'")
     row = conn.execute("SELECT current_schema() AS s").fetchone()
     if row is not None:
         _assert_non_public_current_schema(row["s"])

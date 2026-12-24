@@ -1,0 +1,124 @@
+{{- $v := .Values }}
+{{- if not (and $v.boxes $v.system $v.workers (ne $v.boxes .Release.Namespace) (ne $v.system $v.boxes) (ne $v.workers $v.boxes)) }}{{ fail "Set distinct sandbox, control and Worker namespaces" }}{{ end }}
+apiVersion: v1
+kind: Service
+metadata: {name: osb-packages}
+spec:
+  selector: {app: osb-packages}
+  ports:
+    - {port: 3141, name: mirror}
+    - {port: 3143, name: npm}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: osb-packages-cache}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: standard
+  resources:
+    requests: {storage: 5Gi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: agentos-boxes, namespace: {{ $v.boxes }}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ $v.system }}}}
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: agentos-package-clients, namespace: {{ $v.boxes }}}
+spec:
+  podSelector: {matchLabels: {osb-packages: squid}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}}
+          podSelector: {matchLabels: {app: osb-packages}}
+      ports: [{port: 3141}, {port: 3143}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: package-ingress}
+spec:
+  podSelector: {matchLabels: {app: osb-packages}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ $v.boxes }}}}
+          podSelector: {matchLabels: {osb-packages: squid}}
+        - podSelector: {matchLabels: {app: sandbox-inventory}}
+      ports: [{port: 3141}, {port: 3143}]
+{{- if $v.httpsProxy }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: agentos-approved-https, namespace: {{ $v.boxes }}}
+spec:
+  podSelector: {matchLabels: {agentos-network: approved_https}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: osb-squid}}
+      ports: [{port: 3128}]
+{{- end }}
+{{- if $v.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: osb-packages}
+data:
+  squid.conf: |
+{{ .Files.Get "squid.conf" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: osb-packages}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: osb-packages}}
+  template:
+    metadata:
+      labels: {app: osb-packages}
+      annotations: {config-checksum: {{ .Files.Get "squid.conf" | sha256sum | quote }}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 31, runAsGroup: 31, fsGroup: 31, seccompProfile: {type: RuntimeDefault}}
+      initContainers:
+        - name: initialize-cache
+          image: {{ $v.proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -ec
+            - |
+              umask 027
+              mkdir -p /var/spool/cache-pvc/objects
+              /usr/sbin/squid -N -z -f /etc/agentos/squid.conf
+              test -d /var/spool/cache-pvc/objects/0F/FF
+          securityContext: &sc {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+          volumeMounts: &vol
+            - {name: config, mountPath: /etc/agentos, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: scratch, mountPath: /tmp}
+            - {name: cache, mountPath: /var/spool/cache-pvc}
+      containers:
+        - name: squid
+          image: {{ $v.proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext: *sc
+          volumeMounts: *vol
+          readinessProbe: {tcpSocket: {port: 3141}}
+          resources: {requests: {memory: 64Mi}, limits: {memory: 1Gi}}
+      volumes:
+        - {name: config, configMap: {name: osb-packages}}
+        - {name: tls, secret: {secretName: {{ $v.packageSecret }}}}
+        - {name: scratch, emptyDir: {}}
+        - {name: cache, persistentVolumeClaim: {claimName: osb-packages-cache}}
+{{- end }}

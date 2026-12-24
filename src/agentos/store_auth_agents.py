@@ -678,7 +678,12 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 )
             if any(tool not in available for tool in chosen_ext_tools):
                 raise Problem(422, "invalid_tool")
+            from .sandbox_projects import validate_grant
+
             cap_groups = capability_groups_for_system_tools(norm_sys)
+            grant = validate_grant(db, user, data, current, cap_groups)
+            data.pop("expected_version", None)
+            data["sandbox_profile"] = grant
             data = data | {
                 "model_connection": connection,
                 "fallback_model_connection": fallback,
@@ -699,7 +704,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                         (data["name"], agent_id),
                     )
                 if (
-                    current["instructions"] == data["instructions"]
+                    current["sandbox_profile"] == grant
+                    and current["instructions"] == data["instructions"]
                     and current["model"] == data["model"]
                     and current["model_connection"] == connection
                     and current["fallback_model_connection"] == fallback
@@ -732,8 +738,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             assert agent_id is not None
             agent_catalog_changed(db, user["ws"])
             db.execute(
-                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model, sandbox_profile)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
@@ -742,6 +748,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     jsonb(norm_sys),
                     jsonb(chosen_ext_tools),
                     data["model"],
+                    grant,
                 ),
             )
             if connection:

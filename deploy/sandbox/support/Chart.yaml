@@ -1,0 +1,4 @@
+apiVersion: v2
+name: sandbox-support
+version: 0.1.0
+description: Dedicated local package cache and volume inventory for an isolated gVisor deployment

@@ -13,8 +13,12 @@ from psycopg.rows import DictRow
 
 from .db import TxConn, validate_non_public_schema, validate_postgres_dsn
 
-GENERATION = 1
+GENERATION = 2
 SUPPORTED_GENERATIONS = (GENERATION,)
+
+
+def sandbox_enabled() -> bool:
+    return os.getenv("AGENTOS_SANDBOX_ENABLED", "").lower() in ("1", "true")
 
 
 def deployed() -> bool:
@@ -30,7 +34,7 @@ def required(key: str) -> str:
 
 def validate(command: str, mode: str | None) -> None:
     if command == "init" and not mode:
-        raise ValueError("Choose --bootstrap, --require-ready or --check-only")
+        raise ValueError("Choose --bootstrap, --require-ready, --check-only or --migrate-generation-2")
     if mode == "bootstrap":
         required("AGENTOS_USER")
         required("AGENTOS_PASSWORD")
@@ -56,6 +60,24 @@ def validate(command: str, mode: str | None) -> None:
             raise ValueError
         field = "AGENTOS_CREDENTIAL_KEY"
         Fernet(required(field))
+        if sandbox_enabled() and command in {"serve", "worker"}:
+            field = "AGENTOS_SANDBOX_IMAGE"
+            if not re.fullmatch(r"[\w./:-]+@sha256:[a-f0-9]{64}", required(field)):
+                raise ValueError
+            field = "AGENTOS_SANDBOX_CERT_SHA256"
+            if not re.fullmatch("[a-f0-9]{64}", required(field)):
+                raise ValueError
+            field = "AGENTOS_SANDBOX_CACHE_IP"
+            ipaddress.IPv4Address(required(field))
+            if command == "worker":
+                for suffix in ("API_KEY", "INVENTORY_KEY", "NAMESPACE", "ENDPOINT", "INVENTORY"):
+                    field = "AGENTOS_SANDBOX_" + suffix
+                    value = required(field)
+                    if suffix in ("ENDPOINT", "INVENTORY"):
+                        url = urlsplit(value)
+                        if (url.scheme not in {"http", "https"} or not url.hostname or
+                            url.username is not None or url.path not in ("", "/") or url.query or url.fragment):
+                            raise ValueError
         if command == "serve":
             field = "FORWARDED_ALLOW_IPS"
             for source in os.getenv(field, "127.0.0.1,::1").split(","):

@@ -76,12 +76,12 @@ The platform MUST list the five system capability groups (`files_read`, `files_w
 
 - **WHEN** the author keeps the five system capability groups checked and selects only one published external tool, saves the definition, and inspects the tools this version actually offers to the model
 - **THEN** the configuration shows separate system capability groups and external provider groups. The main model receives the selected external operation and eligible granted system tools, including clarification, file operations, planning, and `general-purpose` subagent delegation. Unselected tools cannot be invoked.
-- **AND** execution can access only the current thread's virtual files (including `/shared/`) and its own isolated read-only mounts under `/skills/main/` and `/mcp-tools/main/`. Files belonging to other tasks and directories on the host are outside its scope.
+- **AND** without a sandbox grant, execution can access only the current thread's virtual files (including `/shared/`) and its own isolated read-only mounts under `/skills/main/` and `/mcp-tools/main/`. Files belonging to other tasks and directories on the host are outside its scope.
 
 #### Scenario: Run a short task with the pilot engine configuration
 
 - **WHEN** the user assigns a task that uses a configured tool and opens the task and Agent configuration pages
-- **THEN** the task can plan steps (`write_todos`), use thread virtual files, execute authorized tools, or ask for clarification through `ask_user`. Shell execution and cross-task long-term memory remain disabled, and automatic core runtime operations (`write_todos`, `tool_search`, `context_info`, `compact_conversation`) are active whenever at least one system capability group is enabled without separate editor checkboxes.
+- **THEN** the task can plan steps (`write_todos`), use thread virtual files, execute authorized tools, or ask for clarification through `ask_user`. Shell execution stays disabled without the separate sandbox authorization and assignment. Cross-task long-term memory remains disabled, and automatic core runtime operations (`write_todos`, `tool_search`, `context_info`, `compact_conversation`) are active whenever at least one system capability group is enabled without separate editor checkboxes.
 
 #### Scenario: Grant built-in web search to a new version
 
@@ -206,22 +206,24 @@ The platform SHALL document each general tool's capability group, implementation
 #### Scenario: Identify the tools available to a new Agent
 
 - **WHEN** a member compares the documented tool inventory with a new General Agent and no external grants
-- **THEN** its main model has the 22 system grants below across five capability groups plus four automatic core runtime operations (with `read_todos` retired), and no MCP resource operations. Role restrictions still apply during `general-purpose` delegation.
+- **THEN** its main model has 22 system operations in total, including four automatic core operations alongside the selections from five groups (with `read_todos` retired and `execute` separately gated), and no MCP resource operations. Role restrictions still apply during `general-purpose` delegation.
 
 | Model tool | Capability group | Implementation source | AgentOS scope and activation |
 | --- | --- | --- | --- |
-| `ls` | `files_read` | Deep Agents | System, list visible virtual entries |
-| `read_file` | `files_read` | Deep Agents | System, scoped thread reads and authorized read-only mounts, with AgentOS local PDF text extraction and native media delivery subject to connection settings |
-| `glob` | `files_read` | Deep Agents | System, find paths within the visible scope |
-| `grep` | `files_read` | Deep Agents | System, literal text search with empty-result evidence |
-| `write_file` | `files_write` | Deep Agents | System, writable virtual files only |
-| `edit_file` | `files_write` | Deep Agents | System, edit permitted virtual text |
-| `delete` | `files_write` | Deep Agents | System, delete permitted virtual files |
-| `apply_patch` | `files_write` | AgentOS | System, atomic edits in the virtual filesystem |
-| `export_file` | `files_write` | AgentOS | System, main Agent only, publish a snapshot to the current thread |
+| `ls` | `files_read` | Deep Agents | System, list visible virtual and assigned project entries |
+| `read_file` | `files_read` | Deep Agents | System, scoped thread and project reads and authorized read-only mounts, with AgentOS local PDF text extraction and native media delivery subject to connection settings |
+| `glob` | `files_read` | Deep Agents | System, find visible virtual and assigned project paths |
+| `grep` | `files_read` | Deep Agents | System, bounded virtual and assigned project text search with empty-result evidence |
+| `write_file` | `files_write` | Deep Agents | System, permitted virtual and assigned project files |
+| `edit_file` | `files_write` | Deep Agents | System, edit permitted virtual and assigned project text |
+| `delete` | `files_write` | Deep Agents | System, delete permitted virtual and assigned project files |
+| `apply_patch` | `files_write` | AgentOS | System, atomic virtual edits or project-only edits, never mixed across those stores |
+| `export_file` | `files_write` | AgentOS | System, main Agent only, publish a validated virtual or project snapshot to the current thread |
+| `execute` | Separate sandbox grant | AgentOS with OpenSandbox | Conditional on active authority and assignment, outside the 22 operations. Run commands or stage named inputs inside the authorized project |
 | `web_search` | `web` | AgentOS with MCP client | System, public Exa search excerpts and Open-Meteo weather |
 | `web_fetch` | `web` | AgentOS | System, public page text and provenance |
 | `task` | `collaboration` | Deep Agents | System, main Agent only, delegate to built-in `general-purpose` helper (`collaboration` also authorizes `mention_agent` in multi-Agent threads) |
+| `mention_agent` | `collaboration` | AgentOS | Main Agent with eligible thread peers, conditional on the roster |
 | `ask_user` | `conversation` | AgentOS using LangGraph | System, persist questions and resume in the same thread |
 | `current_time` | `conversation` | AgentOS | System, local clock and IANA time zones without network access |
 | `search_history` | `conversation` | AgentOS | System, main Agent only, published messages in this thread |
@@ -323,3 +325,15 @@ Agent creation, editing, and read-only detail screens SHALL present the five mem
 - **WHEN** an administrator opens a new Agent or any member inspects a saved definition
 - **THEN** the screens display the five capability groups with their checked/enabled states and covered operations, while `tool_search`, `context_info`, `write_todos`, and `compact_conversation` have no standalone toggles (`read_todos` is absent everywhere).
 - **AND** when at least one capability group is enabled, the four automatic core operations remain callable, discoverable within their scope and attributable in execution records; clearing all five groups informs the administrator that core planning and discovery tools will also turn off.
+
+### Requirement: Opt in to the general sandbox on an Agent version
+
+Only a workspace administrator SHALL grant the general profile revision to an immutable Agent version. This separate control MUST default off for existing and new Agents and require both file capability groups. The five groups alone SHALL never imply `execute`. An effective grant permits shell access as sandbox root only within a valid assignment.
+
+#### Scenario: Save a version without widening existing access
+- **WHEN** the administrator enables the general profile and later edits unrelated settings
+- **THEN** the selected revision is preserved on omission, the editor explains root access, network policy and shared visibility, and earlier threads keep their pinned grants. A new version with explicit removal has no grant.
+
+#### Scenario: Reject invalid sandbox settings
+- **WHEN** a member directly changes execution settings, or an administrator requests an unavailable revision or omits a required file capability while retaining the grant
+- **THEN** the member receives 403 or the invalid configuration receives 422 without partial mutation. Disabling the grant and file capabilities together succeeds. No tool, Skill or plugin can impersonate the reserved command name.

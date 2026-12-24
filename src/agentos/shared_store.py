@@ -12,12 +12,13 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
 
-from deepagents.backends.protocol import DeleteResult, EditResult, WriteResult
+from deepagents.backends.protocol import DeleteResult, EditResult, ReadResult, WriteResult
 from deepagents.backends.store import StoreBackend
 from deepagents.backends.utils import (
     create_file_data,
     file_data_to_string,
     perform_string_replacement,
+    slice_read_response,
     update_file_data,
 )
 from langgraph.store.base import (
@@ -352,17 +353,35 @@ class SharedThreadBackend(StoreBackend):
                 for rk, rv in raw_revs.items():
                     if isinstance(rk, str) and isinstance(rv, int):
                         initial_revs[rk] = rv
+        if run.get("sandbox_target"):
+            prefix = mount_prefix.rstrip("/")
+            with store.connection() as db:
+                reads = db.execute(
+                    """SELECT path,revision FROM sandbox_reads
+                    WHERE origin=%s AND agent=%s AND scope='main' AND revision IS NOT NULL""",
+                    (run.get("origin_run_id") or run["id"], run["agent_id"]),
+                ).fetchall()
+            for read in reads:
+                if read["path"].startswith(prefix + "/"):
+                    key = read["path"][len(prefix) :]
+                    initial_revs[key] = max(initial_revs.get(key, 0), read["revision"])
         self.last_seen_revisions: dict[str, int] = initial_revs
         super().__init__(store=self._pg_base_store, namespace=lambda _rt: self._ns)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
         norm = normalize_shared_key(file_path)
         item = self._pg_base_store.get(self._ns, norm)
-        if item is not None and isinstance(item.value, Mapping):
-            rev = item.value.get("revision")
-            if isinstance(rev, int):
-                self.last_seen_revisions[norm] = rev
-        return super().read(norm, offset=offset, limit=limit)
+        if item is None or not isinstance(item.value, Mapping) or _is_tombstone(item.value):
+            return ReadResult(error=f"File '{norm}' not found")
+        data = self._convert_store_item_to_file_data(item)
+        rev = int(item.value.get("revision") or 1)
+        self.last_seen_revisions[norm] = rev
+        if self._run.get("sandbox_target"):
+            import hashlib
+
+            digest = hashlib.sha256(file_data_to_string(data).encode()).hexdigest()
+            self._run.setdefault("_sandbox_shared_reads", {})[norm] = (rev, digest)
+        return slice_read_response(data, offset, limit)
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
         return await asyncio.to_thread(self.read, file_path, offset, limit)

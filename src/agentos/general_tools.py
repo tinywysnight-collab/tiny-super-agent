@@ -622,6 +622,8 @@ def sanitize_tool_diagnostic_args(
     framework: bool = True,
 ) -> dict[str, Any]:
     """Allowlist tool call arguments for receipts, traces, input deltas, NOTIFY frames and OTLP logs."""
+    if tool_name == "execute":
+        return {}
     if not isinstance(raw_args, Mapping):
         return {}
     if not framework and tool_name not in MCP_RESOURCE_TOOL_NAMES:
@@ -822,6 +824,17 @@ def sanitize_tool_diagnostic_result(
                 parsed = json.loads(stripped)
             except ValueError:
                 parsed = raw_result
+    if tool_name == "execute" or (
+        tool_name == "export_file" and isinstance(parsed, Mapping) and parsed.get("sandbox")
+    ):
+        if not isinstance(parsed, Mapping):
+            return {}
+        return {
+            k: parsed[k] for k in ("sandbox", "generation", "exit_code", "elapsed_ms", "background",
+                                   "truncated", "scope", "size", "sha256", "mime", "error")
+            if k in parsed and type(parsed[k]) in (int, bool, str, type(None))
+            and len(str(parsed[k])) <= 128
+        }
     if isinstance(parsed, Mapping):
         err = parsed.get("error")
         if isinstance(err, str):

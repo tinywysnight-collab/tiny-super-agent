@@ -1,0 +1,12 @@
+boxes: ""
+system: ""
+workers: ""
+inventoryImage: ""
+proxyImage: localhost/osb-squid-proxy:20261221-2018
+packageSecret: osb-packages
+operatorSecret: sandbox-inventory
+image: ""
+certificate: ""
+cacheIP: ""
+enabled: false
+httpsProxy: false

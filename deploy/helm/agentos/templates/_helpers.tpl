@@ -1,5 +1,11 @@
 {{- define "agentos.validate" -}}
 {{- $v := .Values -}}
+{{- if $v.sandbox.enabled }}
+{{- $s := $v.sandbox }}
+{{- if not (and $s.endpoint $s.inventory $s.existingSecret $s.namespace $s.cacheIP (regexMatch "@sha256:[0-9a-f]{64}$" $s.image) (regexMatch "^[a-f0-9]{64}$" $s.certificate)) }}
+{{- fail "Sandbox requires two endpoints, a control Secret, a namespace, a pinned image and the cache address and certificate" }}
+{{- end }}
+{{- end }}
 {{- if or (eq $v.db.schema "public") (eq (int $v.api.replicas) 0) }}{{ fail "Invalid schema or API replicas" }}{{ end }}
 {{- if and (ne $v.image.pullPolicy "Never") (not (regexMatch "@sha256:[0-9a-f]{64}$" $v.image.ref)) }}{{ fail "Registry image must use an immutable digest" }}{{ end }}
 {{- if and .Release.IsInstall $v.bootstrap.enabled (not $v.bootstrap.existingSecret) }}{{ fail "Bootstrap Secret required" }}{{ end }}
@@ -68,6 +74,23 @@
 {{- end }}
 {{- end }}
 {{- if or $api $worker }}
+{{- if $v.sandbox.enabled }}
+{{- $s := $v.sandbox }}
+- {name: AGENTOS_SANDBOX_ENABLED, value: "1"}
+- {name: AGENTOS_SANDBOX_IMAGE, value: {{ $s.image | quote }}}
+- {name: AGENTOS_SANDBOX_CACHE_IP, value: {{ $s.cacheIP | quote }}}
+- {name: AGENTOS_SANDBOX_CERT_SHA256, value: {{ $s.certificate | quote }}}
+{{- if $s.httpsProxy }}
+- {name: AGENTOS_SANDBOX_HTTPS_PROXY, value: {{ $s.httpsProxy | quote }}}
+{{- end }}
+{{- if $worker }}
+- {name: AGENTOS_SANDBOX_NAMESPACE, value: {{ $s.namespace | quote }}}
+- {name: AGENTOS_SANDBOX_ENDPOINT, value: {{ $s.endpoint | quote }}}
+- {name: AGENTOS_SANDBOX_INVENTORY, value: {{ $s.inventory | quote }}}
+{{- $_ := set $secrets "AGENTOS_SANDBOX_API_KEY" $s.existingSecret }}
+{{- $_ := set $secrets "AGENTOS_SANDBOX_INVENTORY_KEY" $s.existingSecret }}
+{{- end }}
+{{- end }}
 {{- if $v.channelMap }}
 - {name: AGENTOS_CHANNEL_MAP, value: /channels/map.yaml}
 {{- end }}

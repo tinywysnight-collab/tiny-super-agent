@@ -40,3 +40,13 @@ watchdogMode: ""
 hopLimit: 0
 trial: ""
 logDir: ""
+sandbox:
+  enabled: false
+  endpoint: ""
+  inventory: ""
+  existingSecret: ""
+  namespace: ""
+  image: ""
+  cacheIP: ""
+  certificate: ""
+  httpsProxy: ""

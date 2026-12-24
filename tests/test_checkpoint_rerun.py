@@ -846,3 +846,77 @@ async def test_fenced_saver_rolls_back_aborted_resume_writes_and_resumes_legacy_
     done_leg = store.thread(owner, tid_leg)
     assert done_leg["status"] == "completed"
     assert done_leg["messages"][-1]["text"] == "Legacy resumed!"
+
+
+async def test_interleaved_parent_and_child_writes_rollback_independently(pg_dsn, monkeypatch):
+    """A child resume may still be serializing when its parent stores an error."""
+    import asyncio
+
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    from agentos.deep_execution import FencedAsyncPostgresSaver, prepare_checkpoint_stream
+
+    store = Store(Settings(pg_dsn, password="test"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    thread = store.enqueue(owner, "Start", "start", agent="general")["thread_id"]
+    first = store.claim()
+    stream = prepare_checkpoint_stream(store, first)
+    async with store.db.async_checkpointer_pool() as pool:
+        initial = FencedAsyncPostgresSaver(pool, run=first)
+        root = await initial.aput(
+            {"configurable": {"thread_id": stream, "checkpoint_ns": ""}},
+            empty_checkpoint(),
+            {"source": "loop", "step": 1, "parents": {}},
+            {},
+        )
+        root_id = root["configurable"]["checkpoint_id"]
+        child = await initial.aput(
+            {"configurable": {"thread_id": stream, "checkpoint_ns": "tools:child"}},
+            empty_checkpoint(),
+            {"source": "loop", "step": 1, "parents": {"": root_id}},
+            {},
+        )
+        await initial.aput_writes(child, [("__interrupt__", "city")], "ask")
+        store.finish(
+            first,
+            "completed",
+            "Saved",
+            checkpoint_ref={
+                "lease": first["lease"],
+                "checkpoint_id": root_id,
+                "branch_thread_id": stream,
+            },
+        )
+        store.enqueue(owner, "Resume", "resume", thread=thread)
+        attempt = store.claim()
+        saver = FencedAsyncPostgresSaver(pool, run=attempt)
+        serializing = asyncio.Event()
+        release = asyncio.Event()
+        save = AsyncPostgresSaver.aput_writes
+
+        async def interleave(self, config, writes, task_id, task_path=""):
+            if task_id == "ask":
+                serializing.set()
+                await release.wait()
+            await save(self, config, writes, task_id, task_path)
+
+        monkeypatch.setattr(AsyncPostgresSaver, "aput_writes", interleave)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                saver.aput_writes(child, [("__resume__", "old answer"), ("messages", "old")], "ask")
+            )
+            await serializing.wait()
+            await saver.aput_writes(root, [("__error__", "failed")], "parent")
+            release.set()
+
+        # A replacement Worker must see exactly the pre-attempt interrupt.
+        with store.connection(True) as db:
+            db.execute("UPDATE runs SET lease_until=1 WHERE id=%s", (attempt["id"],))
+        replacement = store.claim()
+        assert replacement["lease"] != attempt["lease"]
+        prepare_checkpoint_stream(store, replacement)
+        restored = FencedAsyncPostgresSaver(pool, run=replacement)
+        assert (await restored.aget_tuple(root)).pending_writes == []
+        assert (await restored.aget_tuple(child)).pending_writes == [("ask", "__interrupt__", "city")]

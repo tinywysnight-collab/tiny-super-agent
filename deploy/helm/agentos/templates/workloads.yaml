@@ -26,7 +26,12 @@ spec:
     matchLabels: {app: {{ $name }}}
   template:
     metadata:
-      labels: {app: {{ $name }}, agentos.io/trial: {{ $v.trial | quote }}}
+      labels:
+        app: {{ $name }}
+        agentos.io/trial: {{ $v.trial | quote }}
+        {{- if and $v.sandbox.enabled (eq $app.role "worker") }}
+        agentos.io/sandbox-client: "true"
+        {{- end }}
     spec:
       {{- include "agentos.pod" (merge $app (dict "root" $)) | nindent 6 }}
 {{- end }}

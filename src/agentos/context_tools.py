@@ -222,6 +222,27 @@ def build_tool_search_tool(
         )
         entries: list[tuple[int, str, dict[str, Any]]] = []
 
+        from .sandbox_tools import discovery
+
+        sandbox = await discovery(store, run)
+        if sandbox.get("shell_root") and {"read_file", "write_file"} <= sys_set:
+            entries.append(
+                (
+                    1,
+                    "execute",
+                    {
+                        "id": "execute",
+                        "name": "execute",
+                        "wire_name": "execute",
+                        "kind": "system",
+                        "source": "AgentOS",
+                        "read_only": False,
+                        "description": "Execute commands or stage inputs in the assigned sandbox.",
+                        "callable_now": True,
+                        "discovery_path": None,
+                    },
+                )
+            )
         # 1. System tools
         for sname in SYSTEM_TOOL_NAMES:
             if sname not in sys_set:
@@ -544,6 +565,15 @@ def build_context_info_tool(
                 "is_estimate": True,
             },
         }
+        from .sandbox_tools import discovery
+
+        sandbox = await discovery(store, run)
+        if sandbox:
+            payload["sandbox"] = sandbox
+            if sandbox.get("root"):
+                payload["virtual_roots"].append(sandbox["root"] + "/")
+            if sandbox.get("read_only_baseline"):
+                payload["virtual_roots"].append(sandbox["read_only_baseline"] + "/")
         set_tool_receipt_meta(
             args={},
             result={

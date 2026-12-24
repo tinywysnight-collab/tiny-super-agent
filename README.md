@@ -115,7 +115,7 @@ Run `uv run python tests/acceptance_mcp_skills.py` for a self-contained browser 
 
 ### Workspace skills
 
-In **Skills**, a workspace administrator can drop a ZIP, choose **Preview skill**, inspect the instructions and references, then select **Publish skill**. A ZIP supports one `SKILL.md` with YAML `name` and `description` fields, plus UTF-8 Markdown or plain-text references. Package the files at the root or in a single enclosing folder. Select the desired skill and release on the Agent creation or editing form. Publishing a new release leaves existing selections intact. At runtime, when `files_read` is enabled, each Agent mounts its bound skills read-only under `/skills/main/` (shared read-only with the built-in `general-purpose` helper), enforced by `FilesystemPermission` rules, and reads files progressively on demand with `read_file`. Agents selecting 8 or more MCP tools similarly disclose MCP schemas on demand from `/mcp-tools/main/`.
+In **Skills**, a workspace administrator can drop a ZIP, choose **Preview skill**, inspect the instructions and references, then select **Publish skill**. A ZIP supports one `SKILL.md` with YAML `name` and `description` fields, plus UTF-8 Markdown or plain-text references. Non-executable UTF-8 `.py`, `.js`, `.mjs` and `.cjs` sources belong under `scripts/`, including nested directories. Use `requirements.txt` or root `package.json` and `package-lock.json` objects for dependencies. Keep the archive to 64 entries and both uploaded and expanded data to 2 MiB each. Scripts are reviewable source. Preview and publication never install packages or run code. See [the PPTX example](examples/pptx/SKILL.md). Package the files at the root or in a single enclosing folder. Select the desired skill and release on the Agent creation or editing form. Publishing a new release leaves existing selections intact. At runtime, when `files_read` is enabled, each Agent mounts its bound skills read-only under `/skills/main/` (shared read-only with the built-in `general-purpose` helper), enforced by `FilesystemPermission` rules, and reads files progressively on demand with `read_file`. Agents selecting 8 or more MCP tools similarly disclose MCP schemas on demand from `/mcp-tools/main/`.
 
 ### Worker checkpoints, verification, rerun, and upgrades
 
@@ -263,3 +263,29 @@ The browser check logs in, inspects the initial Agent and tool catalog, and chec
 ### Workspace branding
 
 Login, navigation and the favicon use the original Super Agent mark from `src/agentos/static/images/super-agent.svg`. The workspace serves its own assets and uses the system sans-serif stack. The [workspace branding specification](openspec/specs/workspace-branding/spec.md) defines the colour roles, gradients and responsive type sizes implemented in `src/agentos/static/workspace.css`.
+
+### Optional sandbox projects
+
+An administrator opens **Agents → Sandbox permission** and enables a General revision configured by the operator. The Agent editor pins that revision separately from the five capability groups. File read and write are both required. Editing an Agent leaves earlier threads on their bound versions. Select Agents explicitly in a new conversation to see their sandbox choices. Eligible Agents default to dedicated projects. Choose **Shared** only for trusted collaborators with identical profiles, Skill releases and input access. They can modify each other's files and running services. Automatic routing and Channel conversations start without projects.
+
+The thread's **Sandbox projects** panel shows assignments, generation state and idle expiry. Only the current thread owner can assign, recycle, inspect uncertain operations or confirm deletion. Recycling keeps project files and stops services. The next generation uses a clean Ubuntu root with LibreOffice, Chinese fonts and language runtimes. Reinstall disposable dependencies after a reset. A missing original volume blocks use. Ask the operator to restore that identity. An uncertain command blocks every writer on the project until termination, inspection and owner acknowledgment. Acknowledgment permits fresh work without retrying that command. Deletion removes the project after storage cleanup and retains independent published downloads. Deployment, isolation, credentials and migration are described in [Kubernetes operations](docs/KUBERNETES.md).
+
+`context_info` reports the project's virtual root and its shell path. The usual root is `/workspace`. A collision with existing private files yields another virtual root. Always use the advertised root with file tools. Inside the sandbox the project remains at `/workspace`. Authorized main Agents and their general-purpose helpers can discover `execute` with `tool_search`. No project is mounted in the grader.
+
+`execute` accepts only `command` (nonempty string), `cwd` (project directory or pinned Skill root), `timeout_seconds` (integer 1–600, default 120, capped by remaining budget), `background` (boolean, default false) and `inputs` (one to 64 source and destination pairs). Omit command options for staging alone. Commands run as root in the sandbox, with a 32 KiB limit per output stream. Check the exit status even if the tool itself succeeded. These are separate example calls.
+
+```json
+{"command":"python -m pip install -r requirements.txt","cwd":"/skills/main/pptx","timeout_seconds":180}
+```
+
+```json
+{"inputs":[{"source":"/shared/report.csv","destination":"a/report.csv"}]}
+```
+
+```json
+{"command":"wc -l inputs/b/report.csv","inputs":[{"source":"/shared/report.csv","destination":"b/report.csv"}]}
+```
+
+First read each source with `read_file`. Use the exact authorized path under the resolved shared, attachment or generated root. Staging accepts relative destinations under the project inputs directory, refuses collisions and returns ordered logical and shell paths and digests. It never writes back to the source. Resolve shared conflicts by rereading and explicitly merging changes. Use `read_file` for text and supported PNG, JPEG or PDF previews according to the current model connection. A binary PPTX requires rendering for inspection. Only the main Agent publishes a download with `export_file({"path":"/workspace/report.pptx"})`. The 5 MiB output limit applies to text, PNG, JPEG, PDF and validated PPTX presentations. This does not add PPTX as a model input or attachment type.
+
+To share a frozen selection, the thread owner chooses **Save selection** in the project panel. Use relative paths under `/workspace`. Capture stops the running instance and keeps only the listed regular files. Copy the resulting selection ID into **Review read-only** on an unused reviewer project for an immutable `/baseline` mount, or **Copy files** on a fresh project in another thread for an independent writable copy. The caller must still have access to the source. Each file can be up to 5 MiB, up to 20 MiB in total. A selection contains neither a process snapshot nor the installed environment.

@@ -325,7 +325,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
             return None, None
         return str(row["server_name"]), str(row["remote_name"])
 
-    def task_business_receipts(self, task_id: str) -> list[Row]:
+    def task_business_receipts(self, task_id: str, evaluated_run: str | None = None) -> list[Row]:
         with self.connection() as db:
             rows = db.execute(
                 """SELECT c.seq, c.run, COALESCE(c.remote_name, mt.name, c.name) AS tool,
@@ -333,9 +333,11 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                    FROM tool_calls c
                    JOIN runs r ON r.id = c.run
                    LEFT JOIN mcp_tools mt ON mt.id = c.name
-                   WHERE r.task = %s AND NOT c.framework AND c.status != 'superseded'
+                   WHERE r.task = %s AND c.status != 'superseded'
+                     AND (NOT c.framework OR (r.id=%s AND c.name IN ('execute','export_file')
+                          AND c.result->>'sandbox'='true' AND c.result->>'scope'='main'))
                    ORDER BY c.seq""",
-                (task_id,),
+                (task_id, evaluated_run),
             ).fetchall()
             return [
                 {

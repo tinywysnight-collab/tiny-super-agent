@@ -94,6 +94,12 @@ async def work(store: Store) -> None:
         async with asyncio.TaskGroup() as tasks:
             if deployment.deployed():
                 tasks.create_task(health.record_status(stop, available))
+            from .sandbox_projects import capable_worker
+
+            if capable_worker():
+                from .sandbox_engine import serve as sandbox_reaper
+
+                tasks.create_task(sandbox_reaper(store, stop))
             tasks.create_task(hb_daemon.serve(stop))
             tasks.create_task(ChannelPoller(store, http).serve(draining))
             if service:
@@ -119,7 +125,7 @@ def main() -> None:
     commands.add_parser("serve").add_argument("--port", type=int, default=argparse.SUPPRESS)
     commands.add_parser("worker")
     group = commands.add_parser("init").add_mutually_exclusive_group()
-    for flag in ("bootstrap", "require-ready", "check-only"):
+    for flag in ("bootstrap", "require-ready", "check-only", "migrate-generation-2"):
         group.add_argument("--" + flag, action="store_const", const=flag, dest="mode")
     commands.add_parser("add-member").add_argument("username")
     args = parser.parse_args()
@@ -135,6 +141,9 @@ def main() -> None:
         parser.error("Initialization flags require deployment mode")
     store = Store(Settings.environment())
     try:
+        if mode == "migrate-generation-2":
+            store.migrate_generation_2()
+            return
         if mode:
             store.initialize(bootstrap=mode == "bootstrap", check_only=mode == "check-only")
         else:

@@ -38,6 +38,8 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
         thread: str | None = None,
         question: str | None = None,
         *,
+        sandbox_choices: dict[str, str] | None = None,
+        confirm_shared: bool = False,
         agent_ids: Sequence[str] | None = None,
         mention_tokens: Sequence[Mapping[str, Any]] | None = None,
         transaction: TxConn | None = None,
@@ -67,6 +69,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
         if thread and req_agent_ids:
             raise Problem(422, "invalid_input")
 
+        choices = {"choices": sandbox_choices or {}, "confirmed": confirm_shared}
         explicit_new_task = not thread
         rubric: str | None = None
         if explicit_new_task:
@@ -174,6 +177,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     or old["run_reasoning_effort"] != reasoning_effort
                     or old["run_question_id"] != question
                     or (thread and thread != old["thread_id"])
+                    or (explicit_new_task and (old.get("sandbox_choices") or {"choices": {}, "confirmed": False}) != choices)
                     or target_mismatch
                 ):
                     raise Problem(409, "request_conflict")
@@ -661,6 +665,12 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     task = one(db, "SELECT * FROM tasks WHERE id = %s", (task_id,))
                     run_rubric = rubric
                     has_run_rubric = True
+
+            if explicit_new_task:
+                from .sandbox_projects import initial_assignments
+
+                initial_assignments(db, task, targets, sandbox_choices or {}, confirm_shared)
+                db.execute("UPDATE tasks SET sandbox_choices=%s WHERE id=%s", (jsonb(choices), task_id))
 
             db.execute(
                 """INSERT INTO runs (

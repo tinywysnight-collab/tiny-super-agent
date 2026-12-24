@@ -238,7 +238,7 @@ async def test_question_answer_and_queued_context_survive_retry(
         # The Worker may be upgraded while a graph from the previous release is paused.
         with monkeypatch.context() as prior_version:
             prior_version.setattr(
-                "agentos.deep_graph.ConversationMiddleware", lambda _: PatchToolCallsMiddleware()
+                "agentos.deep_execution.ConversationMiddleware", lambda _: PatchToolCallsMiddleware()
             )
             prior_version.setattr(
                 "agentos.deep_graph.MeteredFilesystemMiddleware",

@@ -127,7 +127,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             f"""SELECT ta.task, ta.agent_id AS id, ta.agent_id, ta.version, ta.handle,
                        ta.role_in_task, ta.active, ta.added_by, ta.created,
                        a.display_name AS name, a.display_name,
-                       v.instructions, v.system_tools, v.tools, v.model,
+                       v.instructions, v.system_tools, v.tools, v.model, v.sandbox_profile,
                        EXISTS(
                            SELECT 1 FROM thread_checkpoints tc
                            WHERE tc.task = ta.task AND tc.agent_id = ta.agent_id
@@ -278,6 +278,9 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 "UPDATE task_agents SET active = FALSE WHERE task = %s AND agent_id = %s",
                 (task["id"], agent_id),
             )
+            from .sandbox_projects import detach
+
+            detach(db, task["id"], agent_id)
             peer_waits.invalidate(self, db, task["id"], "agent_not_in_thread", agent=agent_id)
             self._recompute_task_status(db, task["id"])
             latest_run = db.execute(
@@ -1275,6 +1278,18 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
     ) -> bool:
         from .pending_writes import has_uncertain_writes
 
+        sandbox = db.execute(
+            """SELECT bool_or(o.state IN ('dispatched','unknown','acknowledged')) AS unresolved,
+                      bool_or(COALESCE((o.outcome->>'_effect')::boolean,
+                        o.state='completed' AND o.outcome ?| ARRAY['generation','file_id','changed'])) AS wrote
+               FROM runs r JOIN sandbox_operations o
+                 ON o.task=r.task AND o.origin=coalesce(r.origin_run_id,r.id)
+               WHERE r.task=%s AND r.id=%s""",
+            (task_id, latest_run_id),
+        ).fetchone()
+        if sandbox and sandbox["unresolved"]:
+            return True
+
         if (
             failed_err in {"tool_outcome_unknown", "write_replay_ambiguous"}
             or has_uncertain_writes(db, task_id, agent_id=agent_id)
@@ -1284,7 +1299,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             "SELECT 1 FROM pending_tool_writes WHERE task = %s AND run IN (SELECT id FROM runs WHERE origin_run_id = (SELECT origin_run_id FROM runs WHERE id = %s)) AND state = 'completed' LIMIT 1",
             (task_id, latest_run_id),
         ).fetchone()
-        if completed_write is None:
+        if completed_write is None and not (sandbox and sandbox["wrote"]):
             return False
         if failed_checkpoint_ref is not None:
             return False
@@ -1789,6 +1804,9 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                                 "skip_only": True,
                             }
                         )
+            from .sandbox_projects import inventory
+
+            t["sandboxes"] = inventory(db, str(t["id"]))
             q_opts = t.pop("question_options", None)
             return route_state(t) | {
                 "assignment_closed": bool(t["assignment_closed"]),

@@ -102,6 +102,11 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
             if uw_row is not None:
                 uncertain_writes = int(uw_row["c"])
 
+        if _table_exists_in_current_schema(db, "sandbox_operations"):
+            uncertain_writes += int((db.execute(
+                "SELECT count(*) AS c FROM sandbox_operations WHERE ws=%s AND state='unknown'",(ws,)
+            ).fetchone() or {"c":0})["c"])
+
         # Universal worker_heartbeats with strict OBS-R2 active_run privacy
         worker_items: list[Row] = []
         worker_summary = {"total": 0, "live": 0, "idle": 0, "busy": 0, "draining": 0, "stale": 0}
@@ -378,6 +383,11 @@ def render_metrics_exposition(
             ).fetchone()
             if uw_row is not None:
                 uncertain_writes = int(uw_row["c"])
+
+        if _table_exists_in_current_schema(db, "sandbox_operations"):
+            uncertain_writes += int((db.execute(
+                "SELECT count(*) AS c FROM sandbox_operations WHERE state='unknown'"
+            ).fetchone() or {"c":0})["c"])
 
         worker_buckets: dict[tuple[str, str], int] = {
             (st, mg): 0

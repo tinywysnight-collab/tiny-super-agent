@@ -70,7 +70,7 @@ WEB_SEARCH = "web_search"
 # A colon cannot occur in a wheel entry point ID. Use this namespace only if
 # a pre-existing PostgreSQL plugin owns the original ID.
 BUILTIN_SEARCH_ALIAS = "builtin:web_search"
-RESERVED_TOOL_NAMES = (*RETIRED_TOOL_NAMES, "ask_user", WEB_SEARCH, BUILTIN_SEARCH_ALIAS)
+RESERVED_TOOL_NAMES = (*RETIRED_TOOL_NAMES, "ask_user", "execute", WEB_SEARCH, BUILTIN_SEARCH_ALIAS)
 DEFAULT_MAX_INPUT_TOKENS = 2_000_000
 DEFAULT_MAX_MODEL_CALLS = 80
 DEFAULT_MAX_RUN_SECONDS = 1800
@@ -113,7 +113,7 @@ def parse_verify_directive(text: str) -> tuple[str, str | None]:
 
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
-                           v.version, v.instructions, v.system_tools, v.tools, v.model,
+                           v.version, v.instructions, v.sandbox_profile, v.system_tools, v.tools, v.model,
                            (SELECT connection FROM version_model_connections m
                             WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
                            COALESCE(p.api_compatibility, 'openai') AS api_compatibility,

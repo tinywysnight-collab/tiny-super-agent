@@ -383,9 +383,9 @@ class Trial:
         for item in manifests:
             require(
                 item["revision"] == manifests[0]["revision"]
-                and item["supportedSchemaGenerations"] == [1]
-                and item["schemaGeneration"] == 1
-                and marker == "1|ready",
+                and item["supportedSchemaGenerations"] == [2]
+                and item["schemaGeneration"] == 2
+                and marker == "2|ready",
                 "Incompatible release",
             )
         values = json.loads(self.helm("get", "values", "agentos", "-o", "json"))

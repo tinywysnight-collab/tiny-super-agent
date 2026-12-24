@@ -4,5 +4,5 @@ description: AgentOS workspace API and independent Workers
 version: 0.1.0
 appVersion: "0.1.0"
 annotations:
-  agentos.io/schema-generation: "1"
-  agentos.io/supported-generations: "[1]"
+  agentos.io/schema-generation: "2"
+  agentos.io/supported-generations: "[2]"

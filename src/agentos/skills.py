@@ -1,4 +1,4 @@
-"""Review text-only skill releases and bind them to immutable execution versions."""
+"""Review UTF-8 skill bundles and bind them to immutable execution versions."""
 
 import asyncio
 import hashlib
@@ -19,6 +19,10 @@ from .store import Row, Store
 
 MAX_BYTES = 2 * 1024 * 1024
 COLUMNS = "id,name,version,description,digest"
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(value)
 
 
 def preview(data: bytes) -> Row:
@@ -44,13 +48,13 @@ def preview(data: bytes) -> Row:
                     raise ValueError
                 if item.is_dir():
                     continue
-                if path.as_posix() != item.filename:
+                if path.as_posix() != item.filename or item.orig_filename != item.filename:
                     raise ValueError
                 if path.name == ".DS_Store" or (
                     path.parts[0] == "__MACOSX" and path.name.startswith("._")
                 ):
                     continue
-                if path.suffix.lower() not in {".md", ".txt"} or mode & 0o111:
+                if mode & 0o111 or stat.S_IFMT(mode) not in (0, stat.S_IFREG):
                     raise Problem(422, "skill_unsupported_file")
                 if item.filename in documents or item.compress_type not in {
                     ZIP_STORED,
@@ -68,6 +72,21 @@ def preview(data: bytes) -> Row:
             raise Problem(422, "skill_layout_invalid")
         manifest = manifests[0]
         prefix = manifest.removesuffix("SKILL.md")
+        scripts = []
+        for filename, text in documents.items():
+            relative = filename.removeprefix(prefix)
+            part = PurePosixPath(relative)
+            if any(str(parent) in documents for parent in PurePosixPath(filename).parents):
+                raise Problem(422, "skill_layout_invalid")
+            if part.suffix.lower() in {".md", ".txt"}:
+                continue
+            if relative in {"package.json", "package-lock.json"}:
+                if not isinstance(json.loads(text, parse_constant=_reject_constant), dict):
+                    raise Problem(422, "invalid_skill")
+            elif relative.startswith("scripts/") and part.suffix in {".py", ".js", ".cjs", ".mjs"}:
+                scripts.append(relative)
+            else:
+                raise Problem(422, "skill_unsupported_file")
         if prefix.count("/") > 1 or any(not path.startswith(prefix) for path in documents):
             raise Problem(422, "skill_layout_invalid")
         files = {path.removeprefix(prefix): text for path, text in documents.items()}
@@ -89,7 +108,7 @@ def preview(data: bytes) -> Row:
         ):
             raise ValueError
         digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
-        return {"name": name, "description": description.strip(), "digest": digest, "files": files}
+        return {"name": name, "description": description.strip(), "digest": digest, "files": files, "scripts": sorted(scripts)}
     except (BadZipFile, TypeError, ValueError, KeyError, yaml.YAMLError, RecursionError) as exc:
         raise Problem(422, "invalid_skill") from exc
 

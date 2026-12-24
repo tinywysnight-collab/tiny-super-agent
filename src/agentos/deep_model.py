@@ -302,6 +302,13 @@ class RunBudget:
             return remaining_calls, remaining_tokens, remaining_seconds
 
 
+# Only the scope with a registered internal handler can return a recoverable
+# error for stale execute calls. This never adds a schema to the model request.
+sandbox_dispatch: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sandbox_dispatch", default=False
+)
+
+
 def parse_calls(
     raw_calls: list[Row],
     functions: dict[str, Row],
@@ -367,7 +374,7 @@ def _extract_trailing_media_refs(messages: Sequence[BaseMessage]) -> list[dict[s
                 msg.name == "read_file"
                 and msg.status != "error"
                 and isinstance(raw_ref, Mapping)
-                and raw_ref.get("thread_file_id")
+                and (raw_ref.get("thread_file_id") or raw_ref.get("operation"))
                 and raw_ref.get("call_id", msg.tool_call_id) == msg.tool_call_id
             ):
                 refs.append({**raw_ref, "call_id": msg.tool_call_id})
@@ -444,7 +451,7 @@ async def _read_pdf_window(store: Store, run: Row, raw: bytes, ref: Row, deadlin
 
 
 async def _media_blocks(
-    store: Store, run: Row, refs: list[Row], flags: set[str], rejected: bool, deadline: float
+    store: Store, run: Row, refs: list[Row], flags: set[str], rejected: bool, deadline: float, scope: str = "main"
 ) -> tuple[list[Row], list[Row], int]:
     """Only blocks enter the request. Evidence contains no bytes or document text."""
     blocks: list[Row] = []
@@ -466,7 +473,12 @@ async def _media_blocks(
         evidence.append(item)
         raw = None
         if native or local:
-            raw = await asyncio.to_thread(_load_thread_file_bytes, store, str(run["task"]), ref)
+            if ref.get("operation"):
+                from .sandbox_files import hydrate
+
+                raw = await hydrate(store, run, ref, scope)
+            else:
+                raw = await asyncio.to_thread(_load_thread_file_bytes, store, str(run["task"]), ref)
         if native and raw is not None:
             blocks.append(
                 {
@@ -1592,6 +1604,7 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                 flags,
                 turn_state.force_turn_text_only,
                 budget.deadline,
+                "main" if self._stage == "agent" else "helper",
             )
             extra_blocks = blocks
             _, turn_state.in_delta, turn_state.delta_trunc = compute_input_delta(
@@ -2183,9 +2196,10 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     for itc in ai_out.invalid_tool_calls
                 ]
 
-            calls, events = parse_calls(
-                raw_calls, functions, business_names, deferred_wires
-            )
+            dispatchable = functions
+            if sandbox_dispatch.get() and self._stage != "grader" and "execute" not in functions:
+                dispatchable = functions | {"execute": {}}
+            calls, events = parse_calls(raw_calls, dispatchable, business_names, deferred_wires)
             invalid = any(
                 "issue" in event and event["issue"] != "tool_not_disclosed"
                 for event in events

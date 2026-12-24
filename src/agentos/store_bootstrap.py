@@ -106,6 +106,31 @@ class _StoreBootstrapMixin:
         with self.db.connection(write=write) as conn:
             yield conn
 
+    def migrate_generation_2(self) -> None:
+        """Operator-only transition. All other writers must already be drained."""
+        if not deployment.deployed():
+            raise RuntimeError("Offline migration requires deployment mode")
+        with self.db.schema_init_lock(create=False) as conn, conn.transaction():
+            markers = conn.execute(
+                "SELECT generation,state,origin FROM agentos_schema_version FOR UPDATE"
+            ).fetchall()
+            if len(markers) != 1 or markers[0]["state"] != "ready" or markers[0]["origin"] not in (
+                "bootstrap", "import"
+            ):
+                raise RuntimeError("Invalid migration source")
+            generation = markers[0]["generation"]
+            if generation == 1:
+                conn.execute(Path(__file__).with_name("sandbox.sql").read_text(), prepare=False)
+            elif generation != deployment.GENERATION:
+                raise RuntimeError("Unsupported schema generation")
+            conn.execute(
+                "SELECT v.sandbox_profile,r.sandbox_target,s.id FROM versions v, runs r,"
+                " sandbox_workspaces s, sandbox_operations o, sandbox_volumes p, sandbox_assignments a, "
+                "sandbox_revisions rev, sandbox_profiles pr, sandbox_instances i WHERE false"
+            )
+            if generation == 1:
+                conn.execute("UPDATE agentos_schema_version SET generation=2 WHERE generation=1")
+
     def _initialize_schema_locked(self, lock_conn: Any) -> None:
         ddl = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         required_tables = (
@@ -237,6 +262,8 @@ class _StoreBootstrapMixin:
                        WHERE queued_at IS NULL"""
                 )
                 self._backfill_multi_agent_upgrade(db)
+            if not _table_exists_in_current_schema(db, "sandbox_workspaces"):
+                db.execute(Path(__file__).with_name("sandbox.sql").read_text())
             hb_def = db.execute(
                 """SELECT column_default
                    FROM information_schema.columns

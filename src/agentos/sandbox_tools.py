@@ -1,0 +1,193 @@
+"""Version-authorized supplemental tools for the main agent and its helper."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from langchain.tools import ToolRuntime
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .deep_model import FatalRunError, RunBudget
+from .sandbox_engine import Engine
+from .sandbox_journal import Project, Slot
+from .store import Problem, Row, Store
+from .tool_lifecycle import (
+    ToolProblem,
+    current_tool_lifecycle,
+    set_tool_receipt_meta,
+    wrap_standalone_lifecycle,
+)
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: str
+    destination: str
+
+
+class Execution(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    command: str | None = None
+    cwd: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1, le=600)
+    background: bool | None = None
+    inputs: list[Input] | None = Field(default=None, min_length=1, max_length=64)
+
+
+CheckpointReader = Callable[[], Awaitable[Row | None]]
+
+
+def engine(store: Store, run: Row, checkpoint: Row | None = None) -> Engine:
+    from .sandbox_provider import OpenSandbox
+
+    return Engine(Project(store, run, checkpoint=checkpoint), OpenSandbox())
+
+
+async def for_tool(store: Store, run: Row, reader: CheckpointReader | None) -> Engine:
+    # Both graph scopes must retain the parent turn that owns the invocation.
+    checkpoint = await reader() if reader else None
+    if (
+        not checkpoint
+        or not checkpoint.get("checkpoint_id")
+        or checkpoint.get("lease") != run["lease"]
+    ):
+        raise ToolProblem("sandbox_missing_identity")
+    return engine(store, run, checkpoint)
+
+
+def slot_for(child: bool, config: Row) -> Slot:
+    lifecycle = current_tool_lifecycle()
+    if not lifecycle or not lifecycle.owning_ai_id:
+        raise ToolProblem("sandbox_missing_identity")
+    path = str(config.get("configurable", {}).get("checkpoint_ns") or "").split("|")
+    if child and (not path or not path[0]):
+        raise ToolProblem("sandbox_missing_identity")
+    return Slot(
+        "helper" if child else "main",
+        lifecycle.owning_ai_id,
+        lifecycle.call_id,
+        path[0] if child else "-",
+    )
+
+
+async def discovery(store: Store, run: Row) -> Row:
+    if not run.get("sandbox_context"):
+        return {}
+    try:
+        context = await asyncio.to_thread(Project(store, run).context)
+    except Problem as exc:
+        if exc.code == "channel_access_revoked":
+            raise FatalRunError(exc.code) from exc
+        raise
+    run["sandbox_context"] = context
+    return context
+
+
+def build_execute(
+    store: Store, run: Row, budget: RunBudget, child: bool, checkpoint: CheckpointReader | None
+) -> BaseTool:
+    async def invoke(runtime: ToolRuntime[None, Any], **kwargs: Any) -> str:
+        slot = slot_for(child, dict(runtime.config))
+        set_tool_receipt_meta(args={"scope": slot.scope})
+        try:
+            args = Execution.model_validate(kwargs)
+            if any(v is None for v in kwargs.values()):
+                raise ToolProblem("sandbox_invalid_command")
+            eng = await for_tool(store, run, checkpoint)
+            result = await eng.execute(
+                slot,
+                **args.model_dump(exclude_none=True),
+                budget=lambda: budget.deadline - time.monotonic(),
+            )
+        except ValidationError:
+            raise ToolProblem("sandbox_invalid_command") from None
+        except Problem as e:
+            if e.code in {"superseded", "channel_access_revoked"}:
+                raise FatalRunError(e.code) from e
+            raise ToolProblem(e.code) from None
+        safe = {
+            k: result[k]
+            for k in ("generation", "truncated", "elapsed_ms", "exit_code", "background")
+            if k in result
+        }
+        set_tool_receipt_meta(result=safe | {"sandbox": True, "scope": slot.scope})
+        return json.dumps(result, ensure_ascii=False)
+
+    return StructuredTool.from_function(
+        coroutine=wrap_standalone_lifecycle(store=store, run=run, tool_name="execute", fn=invoke),
+        name="execute",
+        description="Run shell commands in the assigned isolated sandbox or stage inputs only. "
+        "Use /workspace or the bound /skills/main/<skill> directory as cwd. Install dependencies in disposable storage. "
+        "Only /workspace survives recycling. Use context_info for its file tool alias.",
+        args_schema=Execution.model_json_schema(),
+        infer_schema=False,
+        metadata={"framework": True, "read_only": False},
+    )
+
+
+async def route_file(
+    store: Store,
+    run: Row,
+    name: str,
+    args: Row,
+    call_id: str,
+    child: bool,
+    config: Row,
+    allowed: set[str],
+    checkpoint: CheckpointReader | None,
+) -> ToolMessage | None:
+    from .sandbox_files import file_call, routed
+
+    kwargs: Row = {}
+    try:
+        ctx = run["sandbox_context"]
+        if not routed(ctx["root"], name, args, baseline=bool(ctx.get("read_only_baseline"))):
+            return None
+        if not await discovery(store, run):
+            return None
+        slot = slot_for(child, config)
+        if child and name == "export_file":
+            raise Problem(403, "access_denied")
+        eng = await for_tool(store, run, checkpoint)
+        result = await file_call(eng, slot, name, args, allowed)
+        if result.get("media"):
+            kwargs["_agentos_media_ref"] = result["media"]
+            content = "Loaded validated project media reference."
+        else:
+            content = json.dumps(result, ensure_ascii=False)
+        receipt: Row = {"sandbox": True, "scope": slot.scope}
+        if name == "export_file":
+            receipt.update(
+                {
+                    "sha256": result["digest"],
+                    "size": result["size_bytes"],
+                    "mime": result["mime_type"],
+                }
+            )
+        status = "completed"
+    except (Problem, ToolProblem, KeyError, ValueError, TypeError, AttributeError) as exc:
+        code = exc.code if isinstance(exc, (Problem, ToolProblem)) else "sandbox_invalid_path"
+        if code in {"superseded", "channel_access_revoked"}:
+            raise FatalRunError(code) from exc
+        receipt = {"error": code}
+        content = json.dumps(receipt)
+        status = "failed"
+    st = current_tool_lifecycle()
+    if not st or not await asyncio.to_thread(
+        store.tool_call, run, name, {}, receipt, status, st.owning_ai_id, call_id, framework=True
+    ):
+        raise FatalRunError("superseded")
+    set_tool_receipt_meta(already_receipted=True)
+    return ToolMessage(
+        content=content,
+        tool_call_id=call_id,
+        name=name,
+        status="error" if status == "failed" else "success",
+        additional_kwargs=kwargs,
+    )

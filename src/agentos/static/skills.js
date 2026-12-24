@@ -10,7 +10,7 @@ export function skillPage(releases, admin, t, esc, icon) {
 export function previewContents(bundle, t, esc, icon) {
   return `<h2>${esc(bundle.name)}</h2><p>${esc(bundle.description)}</p>` +
     Object.entries(bundle.files).map(([path, text]) =>
-      `<details ${path === "SKILL.md" ? "open" : ""}><summary>${esc(path)}</summary><pre>${esc(text)}</pre></details>`
+      `<details ${path === "SKILL.md" ? "open" : ""}><summary>${esc(path)}${bundle.scripts?.includes(path) ? ` · ${esc(t("skillSource"))}` : ""}</summary><pre>${esc(text)}</pre></details>`
     ).join("") + `<button name="publish" class="primary-action" value="${esc(bundle.digest)}">${icon("upload")}${t("publishSkill")}</button>`;
 }
 
