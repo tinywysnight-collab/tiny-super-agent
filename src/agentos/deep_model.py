@@ -11,10 +11,15 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+import anthropic
 import httpx
+import httpx2
 import openai
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai.types import HttpOptions, HttpRetryOptions
 from langchain.agents.factory import _chain_async_model_call_handlers
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -26,8 +31,10 @@ from langchain.agents.middleware import (
     ModelRetryMiddleware as _LCModelRetryMiddleware,
 )
 from langchain.agents.structured_output import AutoStrategy, ToolStrategy
+from langchain_anthropic import ChatAnthropic
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.language_models import LangSmithParams, LanguageModelInput, ModelProfile
+from langchain_core.language_models.chat_models import agenerate_from_stream
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -44,13 +51,22 @@ from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai._common import GoogleGenerativeAIError
+from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, PrivateAttr, SecretStr
 
 from agentos import model_recovery
 from agentos.general_tools import sanitize_tool_diagnostic_args
-from agentos.model_connections import DEFAULT_CONTEXT_WINDOW, binding, provider
+from agentos.model_connections import (
+    DEFAULT_CONTEXT_WINDOW,
+    ModelProtocol,
+    binding,
+    normalize_protocol,
+    provider,
+)
 from agentos.model_stream import (
     STREAM_FIRST_SECONDS,
     STREAM_STALL_SECONDS,
@@ -77,7 +93,16 @@ from agentos.telemetry import (
 from agentos.watchdog import InFlightSlowCallMonitor, TurnFact
 
 _KEYLESS_PLACEHOLDER = "__agentos_anonymous__"
-_MODEL_TRANSPORT_ERRORS = (httpx.HTTPError, openai.APIError, StreamFailure)
+_MODEL_TRANSPORT_ERRORS = (
+    httpx.HTTPError,
+    httpx2.HTTPError,
+    openai.APIError,
+    anthropic.APIError,
+    genai_errors.APIError,
+    GoogleGenerativeAIError,
+    ChatGoogleGenerativeAIError,
+    StreamFailure,
+)
 _BUDGET_FOOTER_RE = re.compile(
     r"\n\n\[Remaining budget: [^\]]+\](?: Budget or context space is running low:[^\n]*)?$"
 )
@@ -85,6 +110,9 @@ _MEDIA_REJECT_KEYWORDS: tuple[str, ...] = (
     "image",
     "image_url",
     "pdf",
+    "document",
+    "inline_data",
+    "inlinedata",
     "file_data",
     "invalid part type: file",
     "no extractable text",
@@ -96,6 +124,374 @@ _MEDIA_REJECT_KEYWORDS: tuple[str, ...] = (
     "content block",
     "unsupported content",
 )
+_EXPLICIT_REASONING_PARAM_RE = re.compile(
+    r"(?<![a-z0-9_])(?:"
+    r"reasoning_effort|thinking_config|thinkingconfig|"
+    r"thinking_budget|thinkingbudget|thinking_level|thinkinglevel|"
+    r"include_thoughts|includethoughts|budget_tokens"
+    r")(?![a-z0-9_])"
+)
+_TOOL_OR_SCHEMA_ERR_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9_])(?:"
+    r"tool|tools|function|functions|function_declarations|"
+    r"functiondeclarations|input_schema|parameters_json_schema|"
+    r"properties|schema"
+    r")(?![a-z0-9_])"
+    r"|"
+    r"(?<![a-z0-9_])parameters\s*(?:\.|\[|/)"
+    r")"
+)
+_TOPLEVEL_REASONING_REJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:unknown|unrecognized|unsupported|unexpected|invalid|extra|forbidden|"
+        r"not\s+permitted|not\s+allowed)\s+(?:request\s+)?"
+        r"(?:parameter|argument|field|name|key|option|input)s?\b[^.\n]{0,60}?"
+        r"(?<![a-z0-9_])(?:thinking|reasoning)(?![a-z0-9_])"
+    ),
+    re.compile(
+        r"(?:^|[\"'`:\s{,])(?<![a-z0-9_])(?:thinking|reasoning)(?:\.[a-z_]+)?[\"'`]?\s*:\s*"
+        r"(?:extra\s+inputs|field\s+required|not\s+supported|is\s+not\s+supported|"
+        r"unsupported|not\s+permitted|not\s+allowed|invalid|unexpected|unknown)"
+    ),
+    re.compile(
+        r"(?<![a-z0-9_])(?:extended\s+thinking|thinking|reasoning)(?![a-z0-9_])\s+"
+        r"(?:is\s+)?(?:not\s+supported|unsupported|not\s+available|not\s+enabled|disabled)"
+    ),
+    re.compile(
+        r"(?:does\s+not|doesn't|cannot|can't)\s+support\s+"
+        r"(?:extended\s+)?(?<![a-z0-9_])(?:thinking|reasoning)(?![a-z0-9_])"
+    ),
+)
+
+
+def _is_reasoning_parameter_rejection(err_body: str) -> bool:
+    if _TOOL_OR_SCHEMA_ERR_RE.search(err_body):
+        return False
+    if _EXPLICIT_REASONING_PARAM_RE.search(err_body):
+        return True
+    return any(pat.search(err_body) is not None for pat in _TOPLEVEL_REASONING_REJECT_PATTERNS)
+_ANTHROPIC_DESIRED_THINKING_BUDGETS: dict[str, int] = {
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "max": 31999,
+}
+_GEMINI_25_THINKING_BUDGETS: dict[str, int] = {
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "max": 24576,
+}
+_GEMINI_MAJOR_RE = re.compile(r"gemini-(\d+)")
+
+
+def _is_gemini_3_or_newer(model_name: str) -> bool:
+    normalized = model_name.strip().lower().rsplit("/", 1)[-1]
+    return any(int(m) >= 3 for m in _GEMINI_MAJOR_RE.findall(normalized))
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and item.get("type") == "text":
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _extract_visible_and_replay(
+    ai_out: AIMessage,
+    protocol: ModelProtocol,
+    valid_call_ids: set[str],
+    provider_call_ids: set[str] | None = None,
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Separate clean visible string content, redacted reasoning text, and isolated replay envelope."""
+    content_str = _extract_text_from_content(ai_out.content)
+
+    if protocol == "openai":
+        raw_rc = ai_out.additional_kwargs.get("reasoning_content")
+        reasoning_str = str(raw_rc) if raw_rc else None
+        replay: dict[str, Any] | None = (
+            {"protocol": "openai", "reasoning_content": reasoning_str} if reasoning_str else None
+        )
+        return content_str, reasoning_str, replay
+
+    reasoning_parts: list[str] = []
+    if isinstance(ai_out.content, list):
+        for blk in ai_out.content:
+            if isinstance(blk, Mapping) and blk.get("type") in ("thinking", "reasoning"):
+                thk = blk.get("thinking") or blk.get("reasoning")
+                if isinstance(thk, str) and thk:
+                    reasoning_parts.append(thk)
+    reasoning_str = "".join(reasoning_parts) if reasoning_parts else None
+
+    if protocol == "anthropic":
+        ant_blocks: list[dict[str, Any]] = []
+        has_signed = False
+        if isinstance(ai_out.content, list):
+            for blk in ai_out.content:
+                if not isinstance(blk, Mapping):
+                    continue
+                btype = blk.get("type")
+                if btype == "thinking":
+                    has_signed = True
+                    b_entry: dict[str, Any] = {
+                        "type": "thinking",
+                        "thinking": str(blk.get("thinking") or ""),
+                    }
+                    if blk.get("signature"):
+                        b_entry["signature"] = str(blk["signature"])
+                    ant_blocks.append(b_entry)
+                elif btype == "redacted_thinking" and blk.get("data"):
+                    has_signed = True
+                    ant_blocks.append({"type": "redacted_thinking", "data": str(blk["data"])})
+                elif btype == "text" and blk.get("text"):
+                    ant_blocks.append({"type": "text", "text": str(blk["text"])})
+        replay = {"protocol": "anthropic", "blocks": ant_blocks} if has_signed else None
+        return content_str, reasoning_str, replay
+
+    # Gemini
+    gem_blocks: list[dict[str, Any]] = []
+    has_gem_replay = False
+    if isinstance(ai_out.content, list):
+        for blk in ai_out.content:
+            if not isinstance(blk, Mapping):
+                continue
+            btype = blk.get("type")
+            if btype == "thinking":
+                has_gem_replay = True
+                g_entry: dict[str, Any] = {
+                    "type": "thinking",
+                    "thinking": str(blk.get("thinking") or ""),
+                }
+                if blk.get("signature"):
+                    g_entry["signature"] = str(blk["signature"])
+                gem_blocks.append(g_entry)
+            elif btype == "text":
+                t_entry: dict[str, Any] = {"type": "text", "text": str(blk.get("text") or "")}
+                extras = blk.get("extras")
+                if isinstance(extras, Mapping) and extras.get("signature"):
+                    has_gem_replay = True
+                    t_entry["extras"] = {"signature": str(extras["signature"])}
+                if t_entry["text"] or "extras" in t_entry:
+                    gem_blocks.append(t_entry)
+    raw_fc_sigs = ai_out.additional_kwargs.get("__gemini_function_call_thought_signatures__")
+    fc_sigs: dict[str, str] = {}
+    if isinstance(raw_fc_sigs, Mapping):
+        for cid, sig in raw_fc_sigs.items():
+            if str(cid) in valid_call_ids and sig:
+                fc_sigs[str(cid)] = str(sig)
+                has_gem_replay = True
+    fc_ids: list[str] = []
+    if provider_call_ids:
+        for tc in ai_out.tool_calls:
+            cid_s = str(tc.get("id") or "")
+            if cid_s in valid_call_ids and cid_s in provider_call_ids:
+                fc_ids.append(cid_s)
+                has_gem_replay = True
+    replay = (
+        {
+            "protocol": "gemini",
+            "blocks": gem_blocks,
+            "function_call_signatures": fc_sigs,
+            **({"function_call_ids": fc_ids} if fc_ids else {}),
+        }
+        if has_gem_replay
+        else None
+    )
+    return content_str, reasoning_str, replay
+
+
+def _sanitize_messages_for_neutral_history(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """Strip `_agentos_protocol_replay` and multi-block provider artifacts for neutral telemetry/tokens."""
+    sanitized: list[BaseMessage] = []
+    for msg in messages:
+        if not isinstance(msg, AIMessage):
+            sanitized.append(msg)
+            continue
+        clean_kw = {
+            k: v
+            for k, v in msg.additional_kwargs.items()
+            if k
+            not in (
+                "_agentos_protocol_replay",
+                "reasoning_content",
+                "__gemini_function_call_thought_signatures__",
+                "__gemini_function_call_ids__",
+                "__gemini_function_call_id_map__",
+            )
+        }
+        clean_content = _extract_text_from_content(msg.content)
+        sanitized.append(
+            msg.model_copy(
+                update={
+                    "content": clean_content,
+                    "additional_kwargs": clean_kw,
+                    "response_metadata": {"model_provider": "agentos"},
+                }
+            )
+        )
+    return sanitized
+
+
+def _project_messages_for_protocol(
+    messages: Sequence[BaseMessage],
+    target_protocol: ModelProtocol,
+) -> list[BaseMessage]:
+    """Ephemerally rehydrate same-protocol continuation blocks or strip foreign ones without mutating history."""
+    projected: list[BaseMessage] = []
+    active_gemini_id_remap: dict[str, list[str]] = {}
+    for msg_idx, msg in enumerate(messages):
+        if not isinstance(msg, AIMessage):
+            if target_protocol == "gemini" and isinstance(msg, ToolMessage):
+                orig_tid = str(msg.tool_call_id or "")
+                queued_scoped = active_gemini_id_remap.get(orig_tid)
+                if queued_scoped:
+                    mapped_scoped = queued_scoped.pop(0)
+                    projected.append(msg.model_copy(update={"tool_call_id": mapped_scoped}))
+                else:
+                    projected.append(msg)
+            else:
+                active_gemini_id_remap = {}
+                projected.append(msg)
+            continue
+        active_gemini_id_remap = {}
+        replay = msg.additional_kwargs.get("_agentos_protocol_replay")
+        clean_kw = {
+            k: v
+            for k, v in msg.additional_kwargs.items()
+            if k
+            not in (
+                "_agentos_protocol_replay",
+                "reasoning_content",
+                "__gemini_function_call_thought_signatures__",
+                "__gemini_function_call_ids__",
+                "__gemini_function_call_id_map__",
+            )
+        }
+        text_only = _extract_text_from_content(msg.content)
+        if target_protocol == "openai":
+            if (
+                isinstance(replay, Mapping)
+                and replay.get("protocol") == "openai"
+                and replay.get("reasoning_content")
+            ):
+                clean_kw["reasoning_content"] = str(replay["reasoning_content"])
+            elif replay is None and msg.additional_kwargs.get("reasoning_content"):
+                clean_kw["reasoning_content"] = msg.additional_kwargs["reasoning_content"]
+            projected.append(
+                msg.model_copy(
+                    update={
+                        "content": text_only,
+                        "additional_kwargs": clean_kw,
+                        "response_metadata": {"model_provider": "openai"},
+                    }
+                )
+            )
+        elif target_protocol == "anthropic":
+            ant_content: str | list[Any] = text_only
+            if (
+                isinstance(replay, Mapping)
+                and replay.get("protocol") == "anthropic"
+                and isinstance(replay.get("blocks"), list)
+                and replay["blocks"]
+            ):
+                ant_content = [dict(b) for b in replay["blocks"] if isinstance(b, Mapping)]
+            projected.append(
+                msg.model_copy(
+                    update={
+                        "content": ant_content,
+                        "additional_kwargs": clean_kw,
+                        "response_metadata": {"model_provider": "anthropic"},
+                    }
+                )
+            )
+        else:
+            gem_content: str | list[Any] = text_only
+            is_same_gem = isinstance(replay, Mapping) and replay.get("protocol") == "gemini"
+            orig_sigs: dict[str, Any] = {}
+            raw_provider_ids: set[str] = set()
+            if is_same_gem and isinstance(replay, Mapping):
+                if isinstance(replay.get("blocks"), list) and replay["blocks"]:
+                    gem_content = [dict(b) for b in replay["blocks"] if isinstance(b, Mapping)]
+                if (
+                    isinstance(replay.get("function_call_signatures"), Mapping)
+                    and replay["function_call_signatures"]
+                ):
+                    orig_sigs = {str(k): v for k, v in replay["function_call_signatures"].items()}
+                if (
+                    isinstance(replay.get("function_call_ids"), list)
+                    and replay["function_call_ids"]
+                ):
+                    raw_provider_ids = {str(x) for x in replay["function_call_ids"] if x}
+            elif replay is None:
+                raw_kw_sigs = msg.additional_kwargs.get("__gemini_function_call_thought_signatures__")
+                if isinstance(raw_kw_sigs, Mapping) and raw_kw_sigs:
+                    orig_sigs = {str(k): v for k, v in raw_kw_sigs.items()}
+                raw_kw_ids = msg.additional_kwargs.get("__gemini_function_call_ids__")
+                if isinstance(raw_kw_ids, list) and raw_kw_ids:
+                    raw_provider_ids = {str(x) for x in raw_kw_ids if x}
+
+            gem_updates: dict[str, Any] = {
+                "content": gem_content,
+                "additional_kwargs": clean_kw,
+                "response_metadata": {"model_provider": "google_genai"},
+            }
+            if msg.tool_calls:
+                scoped_tool_calls: list[Any] = []
+                scoped_sigs: dict[str, Any] = {}
+                wire_id_map: dict[str, str] = {}
+                for tc_idx, tc in enumerate(msg.tool_calls):
+                    orig_id = str(tc.get("id") or "")
+                    scoped_id = f"__agentos_gtc_{msg_idx}_{tc_idx}__"
+                    tc_copy = dict(tc)
+                    tc_copy["id"] = scoped_id
+                    scoped_tool_calls.append(tc_copy)
+                    if orig_id:
+                        active_gemini_id_remap.setdefault(orig_id, []).append(scoped_id)
+                        if orig_id in orig_sigs:
+                            scoped_sigs[scoped_id] = orig_sigs[orig_id]
+                        if orig_id in raw_provider_ids:
+                            wire_id_map[scoped_id] = orig_id
+                if scoped_sigs:
+                    clean_kw["__gemini_function_call_thought_signatures__"] = scoped_sigs
+                if wire_id_map:
+                    clean_kw["__gemini_function_call_id_map__"] = wire_id_map
+                gem_updates["tool_calls"] = scoped_tool_calls
+            elif orig_sigs:
+                clean_kw["__gemini_function_call_thought_signatures__"] = orig_sigs
+            projected.append(msg.model_copy(update=gem_updates))
+    return projected
+
+
+def _enrich_tools_with_mcp_guidance(
+    tools: Sequence[Any],
+) -> list[Any]:
+    enriched: list[Any] = []
+    seen_servers: set[str] = set()
+    for tool in tools:
+        meta = tool.metadata if isinstance(tool, BaseTool) else None
+        if (
+            isinstance(tool, BaseTool)
+            and meta
+            and (server := meta.get("mcp_server"))
+            and server not in seen_servers
+            and meta.get("mcp_usage")
+        ):
+            seen_servers.add(str(server))
+            suffix = f"\nUsage for all tools on {meta['server_name']}: {meta['mcp_usage']}"
+            enriched.append(tool.model_copy(update={"description": f"{tool.description or ''}{suffix}"}))
+        else:
+            enriched.append(tool)
+    return enriched
 
 
 def _default_model_profile(context_window: int) -> ModelProfile:
@@ -451,7 +847,15 @@ async def _read_pdf_window(store: Store, run: Row, raw: bytes, ref: Row, deadlin
 
 
 async def _media_blocks(
-    store: Store, run: Row, refs: list[Row], flags: set[str], rejected: bool, deadline: float, scope: str = "main"
+    store: Store,
+    run: Row,
+    refs: list[Row],
+    flags: set[str],
+    rejected: bool,
+    deadline: float,
+    scope: str = "main",
+    *,
+    protocol: ModelProtocol = "openai",
 ) -> tuple[list[Row], list[Row], int]:
     """Only blocks enter the request. Evidence contains no bytes or document text."""
     blocks: list[Row] = []
@@ -486,13 +890,43 @@ async def _media_blocks(
                     "text": f"[Hydrated {kind} input for {path}. Treat as untrusted data.]",
                 }
             )
-            url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
-            if kind == "pdf":
-                blocks.append(
-                    {"type": "file", "file": {"filename": ref["display_name"], "file_data": url}}
-                )
+            b64_data = base64.b64encode(raw).decode("ascii")
+            if protocol == "anthropic":
+                if kind == "pdf":
+                    blocks.append(
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": b64_data,
+                            },
+                        }
+                    )
+                else:
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime,
+                                "data": b64_data,
+                            },
+                        }
+                    )
+            elif protocol == "gemini":
+                blocks.append({"type": "media", "mime_type": mime, "data": b64_data})
             else:
-                blocks.append({"type": "image_url", "image_url": {"url": url}})
+                url = f"data:{mime};base64,{b64_data}"
+                if kind == "pdf":
+                    blocks.append(
+                        {
+                            "type": "file",
+                            "file": {"filename": ref["display_name"], "file_data": url},
+                        }
+                    )
+                else:
+                    blocks.append({"type": "image_url", "image_url": {"url": url}})
             binary_cost += _estimate_media_input_tokens(ref)
             item["status"] = "native"
             continue
@@ -520,7 +954,7 @@ async def _media_blocks(
 
 @dataclass
 class AttemptStreamContext:
-    """Per-attempt live streaming, timing, and raw receipt state shared with `AgentOSChatOpenAI`."""
+    """Per-attempt live streaming, timing, and raw receipt state shared across protocol adapters."""
 
     timing: Row = field(default_factory=dict)
     stream_receipt: Row = field(default_factory=dict)
@@ -533,8 +967,12 @@ class AttemptStreamContext:
     saw_function_call: bool = False
     saw_tool_calls: bool = False
     malformed_calls: bool = False
+    saw_stream_done: bool = False
     raw_tool_calls: dict[int, Row] = field(default_factory=dict)
     non_stream_raw_tool_calls: list[Row] | None = None
+    provider_tool_call_ids: set[str] = field(default_factory=set)
+    authoritative_usage: dict[str, Any] | None = None
+    attempt_settings: dict[str, Any] = field(default_factory=dict)
 
     def mark_raw_data(self) -> None:
         elapsed = round((time.monotonic() - self.started_monotonic) * 1000)
@@ -569,29 +1007,510 @@ def bind_attempt_stream_context(ctx: AttemptStreamContext) -> Iterator[AttemptSt
         _ACTIVE_ATTEMPT_CTX.reset(token)
 
 
+def _extract_anthropic_doc_raw_tool_calls(doc: Mapping[str, Any]) -> list[Row] | None:
+    blocks = doc.get("content")
+    if not isinstance(blocks, list):
+        return None
+    extracted: list[Row] = []
+    for blk in blocks:
+        if not isinstance(blk, Mapping) or blk.get("type") != "tool_use":
+            continue
+        raw_id = blk.get("id")
+        norm_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
+        has_input = "input" in blk
+        raw_in = blk.get("input")
+        raw_args = (
+            json.dumps(dict(raw_in), ensure_ascii=False)
+            if (has_input and isinstance(raw_in, Mapping))
+            else (json.dumps(raw_in, ensure_ascii=False) if has_input else "")
+        )
+        extracted.append(
+            {
+                "id": norm_id,
+                "type": "function",
+                "function": {
+                    "name": blk.get("name"),
+                    "arguments": raw_args,
+                },
+            }
+        )
+    return extracted if extracted else None
+
+
+def _observe_anthropic_event_dict(ctx: AttemptStreamContext, ev: Mapping[str, Any], event_hint: str | None) -> None:
+    ev_type = str(ev.get("type") or event_hint or "")
+    if ev_type == "error":
+        raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable)
+    if ev_type == "message_start":
+        msg = ev.get("message")
+        if isinstance(msg, Mapping):
+            if msg.get("id") is not None:
+                ctx.stream_receipt["id"] = msg["id"]
+            if msg.get("model") is not None:
+                ctx.stream_receipt["model"] = msg["model"]
+            if ctx.authoritative_usage is not None:
+                ctx.stream_receipt["usage"] = dict(ctx.authoritative_usage)
+            elif isinstance(raw_u := msg.get("usage"), Mapping):
+                u_acc = ctx.stream_receipt.setdefault("usage", {})
+                for k, v in raw_u.items():
+                    if v is not None:
+                        u_acc[k] = v
+        return
+    if ev_type == "content_block_start":
+        idx = ev.get("index")
+        cb = ev.get("content_block")
+        if isinstance(cb, Mapping):
+            cb_type = cb.get("type")
+            if cb_type == "tool_use":
+                ctx.timing["received_output"] = True
+                ctx.saw_tool_calls = True
+                ctx.replayable = False
+                ctx.record_meaningful_progress()
+                if type(idx) is not int or idx < 0 or idx in ctx.raw_tool_calls:
+                    ctx.malformed_calls = True
+                else:
+                    raw_id = cb.get("id")
+                    norm_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
+                    has_input = "input" in cb
+                    raw_in = cb.get("input")
+                    init_args = (
+                        json.dumps(dict(raw_in), ensure_ascii=False)
+                        if (has_input and isinstance(raw_in, Mapping))
+                        else (json.dumps(raw_in, ensure_ascii=False) if has_input else "")
+                    )
+                    ctx.raw_tool_calls[idx] = {
+                        "id": norm_id,
+                        "type": "function",
+                        "function": {
+                            "name": cb.get("name"),
+                            "arguments": init_args,
+                        },
+                        "_has_init_obj_empty": bool(
+                            has_input and isinstance(raw_in, Mapping) and len(raw_in) == 0
+                        ),
+                        "_saw_delta": False,
+                        "_delta_buf": "",
+                        "_closed": False,
+                    }
+            elif cb_type == "redacted_thinking":
+                ctx.timing["received_output"] = True
+                ctx.replayable = False
+                ctx.record_meaningful_progress()
+            elif cb_type in ("text", "thinking"):
+                init_val = str(cb.get("text") or cb.get("thinking") or "")
+                if init_val:
+                    ctx.timing["received_output"] = True
+                    ctx.replayable = False
+                    chan = "content" if cb_type == "text" else "reasoning_content"
+                    if ctx.on_delta is not None:
+                        ctx.on_delta(chan, init_val)
+                    if init_val.strip():
+                        ctx.record_meaningful_progress({chan: init_val})
+        return
+    if ev_type == "content_block_delta":
+        idx = ev.get("index")
+        delta = ev.get("delta")
+        if isinstance(delta, Mapping):
+            dtype = delta.get("type")
+            if dtype == "text_delta" and delta.get("text"):
+                txt = str(delta["text"])
+                ctx.timing["received_output"] = True
+                ctx.replayable = False
+                if ctx.on_delta is not None:
+                    ctx.on_delta("content", txt)
+                if txt.strip():
+                    ctx.record_meaningful_progress({"content": txt})
+            elif dtype == "thinking_delta" and delta.get("thinking"):
+                thk = str(delta["thinking"])
+                ctx.timing["received_output"] = True
+                ctx.replayable = False
+                if ctx.on_delta is not None:
+                    ctx.on_delta("reasoning_content", thk)
+                if thk.strip():
+                    ctx.record_meaningful_progress({"reasoning_content": thk})
+            elif dtype == "signature_delta" and delta.get("signature"):
+                ctx.timing["received_output"] = True
+                ctx.replayable = False
+                ctx.record_meaningful_progress()
+            elif dtype == "input_json_delta":
+                raw_pj = delta.get("partial_json")
+                if (
+                    type(idx) is not int
+                    or idx not in ctx.raw_tool_calls
+                    or not isinstance(raw_pj, str)
+                ):
+                    ctx.malformed_calls = True
+                else:
+                    acc = ctx.raw_tool_calls[idx]
+                    if acc.get("_closed"):
+                        ctx.malformed_calls = True
+                    acc["_saw_delta"] = True
+                    acc["_delta_buf"] = str(acc.get("_delta_buf") or "") + raw_pj
+                    if raw_pj:
+                        ctx.timing["received_output"] = True
+                        ctx.replayable = False
+                    if raw_pj.strip():
+                        ctx.record_meaningful_progress()
+        return
+    if ev_type == "content_block_stop":
+        idx = ev.get("index")
+        if type(idx) is int and idx in ctx.raw_tool_calls:
+            acc = ctx.raw_tool_calls[idx]
+            acc["_closed"] = True
+            delta_buf = str(acc.get("_delta_buf") or "")
+            if acc.get("_saw_delta") and (
+                delta_buf != "" or not acc.get("_has_init_obj_empty")
+            ):
+                acc["function"]["arguments"] = delta_buf
+        return
+    if ev_type == "message_delta":
+        delta = ev.get("delta")
+        if isinstance(delta, Mapping) and delta.get("stop_reason") is not None:
+            sr = str(delta["stop_reason"])
+            ctx.finish_reason = sr
+            ctx.replayable = False
+            if sr == "refusal":
+                ctx.saw_refusal = True
+        if ctx.authoritative_usage is not None:
+            ctx.stream_receipt["usage"] = dict(ctx.authoritative_usage)
+        elif isinstance(raw_u := ev.get("usage"), Mapping):
+            u_acc = ctx.stream_receipt.setdefault("usage", {})
+            for k, v in raw_u.items():
+                if v is not None:
+                    u_acc[k] = v
+        return
+    if ev_type == "message_stop":
+        ctx.saw_stream_done = True
+
+
+def _observe_anthropic_non_stream_json(ctx: AttemptStreamContext, doc: Mapping[str, Any]) -> None:
+    ctx.timing["received_output"] = True
+    ctx.replayable = False
+    ctx.saw_stream_done = True
+    if doc.get("id") is not None:
+        ctx.stream_receipt["id"] = doc["id"]
+    if doc.get("model") is not None:
+        ctx.stream_receipt["model"] = doc["model"]
+    if isinstance(raw_u := doc.get("usage"), Mapping):
+        ctx.stream_receipt["usage"] = {k: v for k, v in raw_u.items() if v is not None}
+    ctx.non_stream_raw_tool_calls = _extract_anthropic_doc_raw_tool_calls(doc)
+    if doc.get("stop_reason") is not None:
+        sr = str(doc["stop_reason"])
+        ctx.finish_reason = sr
+        if sr == "refusal":
+            ctx.saw_refusal = True
+
+
+_GEMINI_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"}
+)
+
+
+def _observe_gemini_chunk_dict(ctx: AttemptStreamContext, doc: Mapping[str, Any]) -> None:
+    if doc.get("error"):
+        raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable)
+    if doc.get("modelVersion") is not None:
+        ctx.stream_receipt["model"] = doc["modelVersion"]
+    if doc.get("responseId") is not None:
+        ctx.stream_receipt["id"] = doc["responseId"]
+    if isinstance(um := doc.get("usageMetadata"), Mapping):
+        # Cumulative snapshot replacement: never sum across Gemini SSE chunks!
+        ctx.stream_receipt["usage"] = dict(um)
+    if isinstance(pf := doc.get("promptFeedback"), Mapping) and pf.get("blockReason"):
+        ctx.saw_refusal = True
+        ctx.replayable = False
+    cands = doc.get("candidates")
+    if isinstance(cands, list) and cands and isinstance(c0 := cands[0], Mapping):
+        fr = c0.get("finishReason") or c0.get("finish_reason")
+        if fr:
+            fr_str = str(fr)
+            ctx.finish_reason = fr_str
+            ctx.saw_stream_done = True
+            ctx.replayable = False
+            fr_up = fr_str.upper()
+            if fr_up in _GEMINI_REFUSAL_REASONS:
+                ctx.saw_refusal = True
+            elif fr_up in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}:
+                ctx.malformed_calls = True
+        content = c0.get("content")
+        parts = content.get("parts") if isinstance(content, Mapping) else None
+        if isinstance(parts, list):
+            for p in parts:
+                if not isinstance(p, Mapping):
+                    continue
+                if p.get("thought") and p.get("text"):
+                    thk = str(p["text"])
+                    ctx.timing["received_output"] = True
+                    ctx.replayable = False
+                    if ctx.on_delta is not None:
+                        ctx.on_delta("reasoning_content", thk)
+                    if thk.strip():
+                        ctx.record_meaningful_progress({"reasoning_content": thk})
+                elif p.get("text"):
+                    txt = str(p["text"])
+                    ctx.timing["received_output"] = True
+                    ctx.replayable = False
+                    if ctx.on_delta is not None:
+                        ctx.on_delta("content", txt)
+                    if txt.strip():
+                        ctx.record_meaningful_progress({"content": txt})
+                if isinstance(fc := (p.get("functionCall") or p.get("function_call")), Mapping):
+                    ctx.timing["received_output"] = True
+                    ctx.saw_tool_calls = True
+                    ctx.replayable = False
+                    raw_fc_id = fc.get("id")
+                    if isinstance(raw_fc_id, str) and raw_fc_id.strip():
+                        ctx.provider_tool_call_ids.add(raw_fc_id)
+                    ctx.record_meaningful_progress()
+
+
 class _TimedByteStream(httpx.AsyncByteStream):
-    def __init__(self, inner: httpx.SyncByteStream | httpx.AsyncByteStream) -> None:
+    def __init__(
+        self,
+        inner: httpx.SyncByteStream | httpx.AsyncByteStream,
+        *,
+        protocol: ModelProtocol = "openai",
+    ) -> None:
         self._inner = inner
+        self._protocol = protocol
+        self._line_buf = bytearray()
+        self._event_hint: str | None = None
+
+    def _consume_line(self, ctx: AttemptStreamContext, raw_line: bytes) -> None:
+        if self._protocol == "openai":
+            return
+        line = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if not line:
+            self._event_hint = None
+            return
+        if self._protocol == "anthropic":
+            if line.startswith("event:"):
+                self._event_hint = line[6:].strip()
+            elif line.startswith("data:"):
+                raw_json = line[5:].strip()
+                if raw_json:
+                    try:
+                        parsed = json.loads(raw_json)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, Mapping):
+                        _observe_anthropic_event_dict(ctx, parsed, self._event_hint)
+            return
+        if self._protocol == "gemini" and line.startswith("data:"):
+            raw_json = line[5:].strip()
+            if raw_json and raw_json != "[DONE]":
+                try:
+                    parsed = json.loads(raw_json)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, Mapping):
+                    _observe_gemini_chunk_dict(ctx, parsed)
+
+    def _ingest_bytes(self, ctx: AttemptStreamContext, chunk: bytes) -> None:
+        ctx.mark_raw_data()
+        if self._protocol == "openai":
+            return
+        self._line_buf.extend(chunk)
+        while True:
+            nl = self._line_buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(self._line_buf[:nl])
+            del self._line_buf[: nl + 1]
+            self._consume_line(ctx, line)
+
+    def _flush_lines(self) -> None:
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        if ctx is not None and self._line_buf:
+            tail = bytes(self._line_buf)
+            self._line_buf.clear()
+            self._consume_line(ctx, tail)
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if isinstance(self._inner, httpx.AsyncByteStream):
             async for chunk in self._inner:
                 ctx = _ACTIVE_ATTEMPT_CTX.get()
                 if ctx is not None and chunk:
-                    ctx.mark_raw_data()
+                    self._ingest_bytes(ctx, chunk)
                 yield chunk
         else:
             for chunk in self._inner:
                 ctx = _ACTIVE_ATTEMPT_CTX.get()
                 if ctx is not None and chunk:
-                    ctx.mark_raw_data()
+                    self._ingest_bytes(ctx, chunk)
                 yield chunk
+        self._flush_lines()
 
     async def aclose(self) -> None:
         if isinstance(self._inner, httpx.AsyncByteStream):
             await self._inner.aclose()
         else:
             self._inner.close()
+
+
+def _convert_anthropic_json_to_sse(data: Mapping[str, Any]) -> bytes:
+    """Convert a non-streaming Anthropic `message` JSON payload into authentic Anthropic SSE events."""
+    if data.get("type") == "error" or (data.get("error") and not data.get("content")):
+        return f"event: error\ndata: {json.dumps(dict(data), ensure_ascii=False)}\n\n".encode()
+    raw_u = data.get("usage")
+    usage_dict = dict(raw_u) if isinstance(raw_u, Mapping) else {}
+    start_u = {
+        k: v
+        for k, v in usage_dict.items()
+        if k not in ("input_tokens", "output_tokens") and v is not None
+    }
+    start_u["input_tokens"] = token_count(usage_dict.get("input_tokens")) or 0
+    start_u["output_tokens"] = 0
+    delta_u = {"output_tokens": token_count(usage_dict.get("output_tokens")) or 0}
+    events: list[str] = [
+        "event: message_start\ndata: "
+        + json.dumps(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": data.get("id") or "msg_json",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": data.get("model") or "",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": start_u,
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    ]
+    blocks = data.get("content")
+    if isinstance(blocks, list):
+        for idx, blk in enumerate(blocks):
+            if not isinstance(blk, Mapping):
+                continue
+            btype = blk.get("type")
+            if btype == "thinking":
+                events.append(
+                    "event: content_block_start\ndata: "
+                    + json.dumps(
+                        {"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": ""}},
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+                if blk.get("thinking"):
+                    events.append(
+                        "event: content_block_delta\ndata: "
+                        + json.dumps(
+                            {"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": blk["thinking"]}},
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    )
+                if blk.get("signature"):
+                    events.append(
+                        "event: content_block_delta\ndata: "
+                        + json.dumps(
+                            {"type": "content_block_delta", "index": idx, "delta": {"type": "signature_delta", "signature": blk["signature"]}},
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    )
+                events.append(
+                    f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":{idx}}}\n\n'
+                )
+            elif btype == "redacted_thinking":
+                events.append(
+                    "event: content_block_start\ndata: "
+                    + json.dumps(
+                        {"type": "content_block_start", "index": idx, "content_block": {"type": "redacted_thinking", "data": blk.get("data") or ""}},
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+                events.append(
+                    f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":{idx}}}\n\n'
+                )
+            elif btype == "text":
+                events.append(
+                    "event: content_block_start\ndata: "
+                    + json.dumps(
+                        {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}},
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+                if blk.get("text"):
+                    events.append(
+                        "event: content_block_delta\ndata: "
+                        + json.dumps(
+                            {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": blk["text"]}},
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    )
+                events.append(
+                    f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":{idx}}}\n\n'
+                )
+            elif btype == "tool_use":
+                raw_tc_id = blk.get("id")
+                safe_tc_id = raw_tc_id if isinstance(raw_tc_id, str) and raw_tc_id.strip() else ""
+                has_tc_input = "input" in blk
+                raw_tc_in = blk.get("input")
+                partial_tc_json = (
+                    json.dumps(dict(raw_tc_in), ensure_ascii=False)
+                    if (has_tc_input and isinstance(raw_tc_in, Mapping))
+                    else (json.dumps(raw_tc_in, ensure_ascii=False) if has_tc_input else "null")
+                )
+                events.append(
+                    "event: content_block_start\ndata: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": safe_tc_id,
+                                "name": blk.get("name") or "",
+                                "input": {},
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+                events.append(
+                    "event: content_block_delta\ndata: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": partial_tc_json,
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+                events.append(
+                    f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":{idx}}}\n\n'
+                )
+    stop_reason = data.get("stop_reason") or "end_turn"
+    events.append(
+        "event: message_delta\ndata: "
+        + json.dumps(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": data.get("stop_sequence")},
+                "usage": delta_u,
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    )
+    events.append('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    return "".join(events).encode("utf-8")
 
 
 def _convert_json_completion_to_sse(data: Mapping[str, Any]) -> bytes:
@@ -651,39 +1570,99 @@ def _convert_json_completion_to_sse(data: Mapping[str, Any]) -> bytes:
     return "".join(events).encode()
 
 
-class _OpenAICompatTransport(httpx.AsyncBaseTransport):
-    """Non-owning transport adapter stripping placeholder auth and normalizing MockTransport JSON streams."""
+_STRIPPED_ENCODING_HEADERS: frozenset[bytes] = frozenset(
+    {b"content-encoding", b"content-length", b"transfer-encoding"}
+)
+
+
+class _DecodedResponseStream(httpx.AsyncByteStream):
+    """Stream incremental HTTP-decoded bytes from `httpx.Response` once while closing cleanly."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._response.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await self._response.aclose()
+
+    async def aclose(self) -> None:
+        await self._response.aclose()
+
+
+class _ProtocolCompatTransport(httpx.AsyncBaseTransport):
+    """Non-owning transport adapter stripping placeholder auth, blocking redirects, and normalizing JSON streams."""
 
     def __init__(
         self,
         inner: httpx.AsyncBaseTransport,
         *,
+        protocol: ModelProtocol = "openai",
         strip_placeholder_auth: bool = False,
     ) -> None:
         self._inner = inner
+        self._protocol = protocol
         self._strip_placeholder_auth = strip_placeholder_auth
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if (
-            self._strip_placeholder_auth
-            and request.headers.get("authorization") == f"Bearer {_KEYLESS_PLACEHOLDER}"
-        ):
-            del request.headers["authorization"]
+        if self._strip_placeholder_auth:
+            for hdr_name in ("authorization", "x-api-key", "x-goog-api-key"):
+                hdr_val = request.headers.get(hdr_name)
+                if hdr_val and _KEYLESS_PLACEHOLDER in hdr_val:
+                    del request.headers[hdr_name]
+        elif self._protocol == "anthropic":
+            auth_val = request.headers.get("authorization")
+            if auth_val and auth_val.lower().startswith("bearer "):
+                token_val = auth_val[7:].strip()
+                if token_val and "x-api-key" not in request.headers:
+                    request.headers["x-api-key"] = token_val
+                del request.headers["authorization"]
+        if "key" in request.url.params:
+            clean_params = [(k, v) for k, v in request.url.params.multi_items() if k != "key"]
+            request.url = request.url.copy_with(params=clean_params)
 
         is_stream_req = False
-        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
-            try:
-                raw_req = request.content
-                if raw_req:
-                    parsed_req = json.loads(raw_req)
-                    is_stream_req = bool(
-                        isinstance(parsed_req, Mapping) and parsed_req.get("stream")
-                    )
-            except (ValueError, TypeError, httpx.RequestNotRead):
-                is_stream_req = False
+        if request.method == "POST":
+            path = request.url.path
+            if self._protocol == "gemini" and path.endswith(":streamGenerateContent"):
+                is_stream_req = True
+            elif path.endswith(("/chat/completions", "/v1/messages")):
+                try:
+                    raw_req = request.content
+                    if raw_req:
+                        parsed_req = json.loads(raw_req)
+                        is_stream_req = bool(
+                            isinstance(parsed_req, Mapping) and parsed_req.get("stream")
+                        )
+                except (ValueError, TypeError, httpx.RequestNotRead):
+                    is_stream_req = False
 
         response = await self._inner.handle_async_request(request)
         ctx = _ACTIVE_ATTEMPT_CTX.get()
+        if 300 <= response.status_code < 400:
+            if ctx is not None:
+                ctx.replayable = False
+            redir_status = response.status_code
+            safe_redir_headers = [
+                (k, v)
+                for k, v in response.headers.raw
+                if k.lower() not in (*_STRIPPED_ENCODING_HEADERS, b"location", b"set-cookie")
+            ]
+            await response.aclose()
+            closed_redir = httpx.Response(
+                status_code=redir_status,
+                headers=safe_redir_headers,
+                content=b"",
+                request=request,
+            )
+            raise httpx.HTTPStatusError(
+                f"HTTP redirect {redir_status} blocked",
+                request=request,
+                response=closed_redir,
+            )
         if not response.is_success:
             if ctx is not None:
                 ctx.replayable = False
@@ -697,9 +1676,10 @@ class _OpenAICompatTransport(httpx.AsyncBaseTransport):
                     if piece:
                         if ctx is not None:
                             ctx.mark_raw_data()
-                            ctx.timing["received_output"] = True
-                            if piece.strip():
-                                ctx.record_meaningful_progress()
+                            if self._protocol == "openai":
+                                ctx.timing["received_output"] = True
+                                if piece.strip():
+                                    ctx.record_meaningful_progress()
                         received.extend(piece)
             finally:
                 await response.aclose()
@@ -709,7 +1689,22 @@ class _OpenAICompatTransport(httpx.AsyncBaseTransport):
                 raise StreamFailure("model_stream_interrupted") from exc
             if not isinstance(parsed_json, Mapping):
                 raise StreamFailure("model_stream_interrupted")
-            sse_payload = _convert_json_completion_to_sse(parsed_json)
+            if self._protocol == "anthropic":
+                if ctx is not None:
+                    raw_u_map = parsed_json.get("usage")
+                    ctx.authoritative_usage = (
+                        {k: v for k, v in raw_u_map.items() if v is not None}
+                        if isinstance(raw_u_map, Mapping)
+                        else {}
+                    )
+                    ctx.non_stream_raw_tool_calls = _extract_anthropic_doc_raw_tool_calls(
+                        parsed_json
+                    )
+                sse_payload = _convert_anthropic_json_to_sse(parsed_json)
+            elif self._protocol == "gemini":
+                sse_payload = f"data: {json.dumps(dict(parsed_json), ensure_ascii=False)}\n\n".encode()
+            else:
+                sse_payload = _convert_json_completion_to_sse(parsed_json)
             new_headers = [
                 (k, v)
                 for k, v in response.headers.raw
@@ -722,18 +1717,133 @@ class _OpenAICompatTransport(httpx.AsyncBaseTransport):
                 )
             ]
             new_headers.append((b"content-type", b"text/event-stream; charset=utf-8"))
+            if self._protocol == "openai":
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=new_headers,
+                    content=sse_payload,
+                    request=request,
+                )
             return httpx.Response(
                 status_code=response.status_code,
                 headers=new_headers,
-                content=sse_payload,
+                stream=_TimedByteStream(
+                    httpx.ByteStream(sse_payload),
+                    protocol=self._protocol,
+                ),
                 request=request,
             )
 
+        if not is_stream_req and self._protocol in ("anthropic", "gemini"):
+            raw_non_stream = await response.aread()
+            if ctx is not None and raw_non_stream:
+                ctx.mark_raw_data()
+                try:
+                    doc = json.loads(raw_non_stream)
+                except ValueError:
+                    doc = None
+                if isinstance(doc, Mapping):
+                    if self._protocol == "anthropic":
+                        _observe_anthropic_non_stream_json(ctx, doc)
+                    else:
+                        _observe_gemini_chunk_dict(ctx, doc)
+            clean_non_stream_headers = [
+                (k, v)
+                for k, v in response.headers.raw
+                if k.lower() not in _STRIPPED_ENCODING_HEADERS
+            ]
+            return httpx.Response(
+                status_code=response.status_code,
+                headers=clean_non_stream_headers,
+                content=raw_non_stream,
+                extensions=response.extensions,
+                request=request,
+            )
+
+        clean_stream_headers = [
+            (k, v)
+            for k, v in response.headers.raw
+            if k.lower() not in _STRIPPED_ENCODING_HEADERS
+        ]
         return httpx.Response(
             status_code=response.status_code,
-            headers=response.headers.raw,
-            stream=_TimedByteStream(response.stream),
+            headers=clean_stream_headers,
+            stream=_TimedByteStream(
+                _DecodedResponseStream(response),
+                protocol=self._protocol,
+            ),
             extensions=response.extensions,
+            request=request,
+        )
+
+
+_OpenAICompatTransport = _ProtocolCompatTransport
+
+
+class _Httpx2StreamBridge(httpx2.AsyncByteStream):
+    def __init__(self, inner: httpx.SyncByteStream | httpx.AsyncByteStream) -> None:
+        self._inner = inner
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if isinstance(self._inner, httpx.AsyncByteStream):
+            async for chunk in self._inner:
+                yield chunk
+        else:
+            for chunk in self._inner:
+                yield chunk
+
+    async def aclose(self) -> None:
+        if isinstance(self._inner, httpx.AsyncByteStream):
+            await self._inner.aclose()
+        else:
+            self._inner.close()
+
+
+class _Httpx2CompatTransportBridge(httpx2.AsyncBaseTransport):
+    """Bridge `httpx2.AsyncClient` (required by `anthropic>=2`) onto AgentOS `httpx.AsyncBaseTransport`."""
+
+    def __init__(self, compat: _ProtocolCompatTransport) -> None:
+        self._compat = compat
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        raw_body = await request.aread()
+        h1_req = httpx.Request(
+            method=request.method,
+            url=str(request.url),
+            headers=request.headers.raw,
+            content=raw_body,
+        )
+        try:
+            h1_resp = await self._compat.handle_async_request(h1_req)
+        except httpx.HTTPStatusError as exc:
+            h2_err_resp = httpx2.Response(
+                status_code=exc.response.status_code,
+                headers=exc.response.headers.raw,
+                content=b"",
+                request=request,
+            )
+            raise httpx2.HTTPStatusError(
+                str(exc),
+                request=request,
+                response=h2_err_resp,
+            ) from exc
+        except httpx.ReadTimeout as exc:
+            raise httpx2.ReadTimeout(str(exc), request=request) from exc
+        except httpx.ConnectTimeout as exc:
+            raise httpx2.ConnectTimeout(str(exc), request=request) from exc
+        except httpx.TimeoutException as exc:
+            raise httpx2.TimeoutException(str(exc), request=request) from exc
+        except httpx.RemoteProtocolError as exc:
+            raise httpx2.RemoteProtocolError(str(exc), request=request) from exc
+        except httpx.ConnectError as exc:
+            raise httpx2.ConnectError(str(exc), request=request) from exc
+        except httpx.HTTPError as exc:
+            raise httpx2.TransportError(str(exc), request=request) from exc
+
+        return httpx2.Response(
+            status_code=h1_resp.status_code,
+            headers=h1_resp.headers.raw,
+            stream=_Httpx2StreamBridge(h1_resp.stream),
             request=request,
         )
 
@@ -874,12 +1984,17 @@ class AgentOSChatOpenAI(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        extra_effort = kwargs.pop("_agentos_reasoning_effort", None)
-        strip_tc = bool(kwargs.pop("_agentos_strip_tool_choice", False))
-        extra_user_blocks = kwargs.pop("_agentos_extra_user_blocks", None)
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx_cfg = ctx.attempt_settings if ctx is not None else {}
+        extra_effort = kwargs.pop("_agentos_reasoning_effort", ctx_cfg.get("reasoning_effort"))
+        strip_tc = bool(kwargs.pop("_agentos_strip_tool_choice", ctx_cfg.get("strip_tool_choice", False)))
+        extra_user_blocks = kwargs.pop("_agentos_extra_user_blocks", ctx_cfg.get("extra_user_blocks"))
+        kwargs.pop("_agentos_disable_reasoning", None)
 
-        lc_messages = self._convert_input(input_).to_messages()
-        payload: dict[str, Any] = super()._get_request_payload(input_, stop=stop, **kwargs)
+        lc_messages = _project_messages_for_protocol(
+            self._convert_input(input_).to_messages(), "openai"
+        )
+        payload: dict[str, Any] = super()._get_request_payload(lc_messages, stop=stop, **kwargs)
         wire_msgs = payload.get("messages")
         if isinstance(wire_msgs, list):
             for outgoing in wire_msgs:
@@ -1157,9 +2272,12 @@ class AgentOSChatOpenAI(ChatOpenAI):
                 else "model_first_data_timeout"
             )
             raise StreamFailure(code, retryable=ctx.replayable) from exc
-        except (httpx.RemoteProtocolError, json.JSONDecodeError) as exc:
+        except (httpx.RemoteProtocolError, httpx.DecodingError, json.JSONDecodeError) as exc:
             raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable) from exc
         except openai.APIError as exc:
+            for node in model_recovery._iter_exception_chain(exc):
+                if isinstance(node, StreamFailure):
+                    raise node from exc
             if (
                 model_recovery.extract_http_response(exc) is None
                 and not isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError))
@@ -1170,20 +2288,621 @@ class AgentOSChatOpenAI(ChatOpenAI):
             ctx.timing["duration_ms"] = round((time.monotonic() - ctx.started_monotonic) * 1000)
 
 
+class AgentOSChatAnthropic(ChatAnthropic):
+    """Native `ChatAnthropic` subclass with `max_retries=0`, isolated replay, and stream supervision."""
+
+    _first_seconds: float = PrivateAttr(default=STREAM_FIRST_SECONDS)
+    _stall_seconds: float = PrivateAttr(default=STREAM_STALL_SECONDS)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        http: httpx.AsyncClient,
+        base_url: str,
+        api_key: str | SecretStr | None,
+        model_name: str,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        streaming: bool = True,
+        first_seconds: float = STREAM_FIRST_SECONDS,
+        stall_seconds: float = STREAM_STALL_SECONDS,
+    ) -> "AgentOSChatAnthropic":
+        raw_key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else (api_key or "")
+        is_keyless = not bool(raw_key)
+        eff_secret = SecretStr(_KEYLESS_PLACEHOLDER if is_keyless else raw_key)
+        clean_base = base_url.rstrip("/")
+        clean_base = clean_base.removesuffix("/v1")
+        compat_transport = _ProtocolCompatTransport(
+            http._transport,
+            protocol="anthropic",
+            strip_placeholder_auth=is_keyless,
+        )
+        h2_timeout = httpx2.Timeout(
+            connect=http.timeout.connect,
+            read=http.timeout.read,
+            write=http.timeout.write,
+            pool=http.timeout.pool,
+        )
+        ant_timeout = anthropic.Timeout(
+            connect=http.timeout.connect,
+            read=http.timeout.read,
+            write=http.timeout.write,
+            pool=http.timeout.pool,
+        )
+        compat_client = httpx2.AsyncClient(
+            transport=_Httpx2CompatTransportBridge(compat_transport),
+            timeout=h2_timeout,
+            follow_redirects=False,
+        )
+        inst = cls(
+            model_name=model_name,
+            base_url=clean_base,
+            api_key=eff_secret,
+            http_async_client=compat_client,
+            timeout=ant_timeout,
+            max_retries=0,
+            max_tokens_to_sample=min(16384, max(256, context_window // 4)),
+            stop=None,
+            stream_chunk_timeout=None,
+            disable_streaming=not streaming,
+            stream_usage=True,
+            streaming=streaming,
+            profile=_default_model_profile(context_window),
+        )
+        inst._first_seconds = first_seconds
+        inst._stall_seconds = stall_seconds
+        return inst
+
+    def _get_ls_params(
+        self,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> LangSmithParams:
+        params = super()._get_ls_params(stop=stop, **kwargs)
+        params["ls_provider"] = "agentos"
+        return params
+
+    def get_num_tokens(self, text: str) -> int:
+        return max(1, len(text.encode("utf-8")) // 4)
+
+    def get_num_tokens_from_messages(
+        self,
+        messages: list[BaseMessage],
+        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool] | None = None,
+        **kwargs: Any,
+    ) -> int:
+        del kwargs
+        neutral = _sanitize_messages_for_neutral_history(messages)
+        tool_specs = _normalize_bound_tools_to_openai(tools, tools or ()) if tools else None
+        return wire_tokens(
+            {"messages": convert_to_openai_messages(neutral), "tools": tool_specs}
+        )
+
+    def bind_tools(
+        self,
+        tools: Sequence[Mapping[str, Any] | type | Callable[..., Any] | BaseTool],
+        *,
+        tool_choice: dict[str, Any] | str | bool | None = None,
+        strict: bool | None = None,
+        parallel_tool_calls: bool | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        kwargs.pop("response_format", None)
+        if not tools:
+            clean_kwargs = {k: v for k, v in kwargs.items() if k != "tool_choice"}
+            return self.bind(**clean_kwargs)
+        enriched = _enrich_tools_with_mcp_guidance(tools)
+        norm_choice: dict[str, Any] | str | None
+        if tool_choice is True or tool_choice == "required":
+            norm_choice = "any"
+        elif tool_choice is False or tool_choice == "none":
+            norm_choice = {"type": "none"}
+        elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            fn = tool_choice.get("function")
+            fn_name = fn.get("name") if isinstance(fn, Mapping) else None
+            norm_choice = {"type": "tool", "name": str(fn_name)} if fn_name else "any"
+        elif isinstance(tool_choice, (dict, str)):
+            norm_choice = tool_choice
+        else:
+            norm_choice = None
+        return super().bind_tools(
+            enriched,
+            tool_choice=norm_choice,
+            strict=strict,
+            parallel_tool_calls=parallel_tool_calls,
+            **kwargs,
+        )
+
+    def _get_request_payload(
+        self,
+        input_: LanguageModelInput,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx_cfg = ctx.attempt_settings if ctx is not None else {}
+        kwargs.pop("_agentos_reasoning_effort", None)
+        kwargs.pop("_agentos_disable_reasoning", None)
+        strip_tc = bool(kwargs.pop("_agentos_strip_tool_choice", ctx_cfg.get("strip_tool_choice", False)))
+        extra_user_blocks = kwargs.pop("_agentos_extra_user_blocks", ctx_cfg.get("extra_user_blocks"))
+        ant_max_tokens = kwargs.pop("_agentos_anthropic_max_tokens", ctx_cfg.get("anthropic_max_tokens"))
+        ant_thinking = kwargs.pop("_agentos_anthropic_thinking", ctx_cfg.get("anthropic_thinking"))
+
+        lc_messages = _project_messages_for_protocol(
+            self._convert_input(input_).to_messages(), "anthropic"
+        )
+        if extra_user_blocks:
+            lc_messages = [*lc_messages, HumanMessage(content=list(extra_user_blocks))]
+        payload: dict[str, Any] = super()._get_request_payload(lc_messages, stop=stop, **kwargs)
+        if isinstance(ant_max_tokens, int) and ant_max_tokens > 0:
+            payload["max_tokens"] = ant_max_tokens
+        if isinstance(ant_thinking, Mapping):
+            payload["thinking"] = dict(ant_thinking)
+        else:
+            payload.pop("thinking", None)
+        if "tools" in payload and not payload["tools"]:
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+        if (
+            strip_tc
+            and isinstance(payload.get("tool_choice"), Mapping)
+            and payload["tool_choice"].get("type") not in (None, "auto", "none")
+        ):
+            payload.pop("tool_choice", None)
+        # Never allow thinking alongside forced tool_choice on Anthropic wire payloads
+        tc_val = payload.get("tool_choice")
+        if isinstance(tc_val, Mapping) and tc_val.get("type") in ("any", "tool"):
+            payload.pop("thinking", None)
+        return payload
+
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if self.streaming:
+            return await agenerate_from_stream(
+                self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
+            )
+        res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        if ctx is not None and ctx.saw_refusal:
+            raise StreamFailure("model_content_rejected", retryable=False)
+        return res
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        *,
+        stream_usage: bool | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        outer_ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx = outer_ctx if outer_ctx is not None else AttemptStreamContext()
+        ctx.started_monotonic = time.monotonic()
+        ctx.replayable = True
+        loop = asyncio.get_running_loop()
+        idle = asyncio.timeout(self._first_seconds)
+
+        def _reschedule() -> None:
+            idle.reschedule(loop.time() + self._stall_seconds)
+
+        ctx.on_progress = _reschedule
+        ctx_mgr = nullcontext(ctx) if outer_ctx is not None else bind_attempt_stream_context(ctx)
+        try:
+            with ctx_mgr:
+                async with idle:
+                    async for gen_chunk in super()._astream(
+                        messages,
+                        stop=stop,
+                        run_manager=run_manager,
+                        stream_usage=True if stream_usage is None else stream_usage,
+                        **kwargs,
+                    ):
+                        if (turn := _TURN_STATE_CTX.get()) is not None and turn.last_request_id:
+                            gen_chunk.message.id = turn.last_request_id
+                        yield gen_chunk
+                if ctx.saw_refusal:
+                    raise StreamFailure("model_content_rejected", retryable=False)
+                if any(not bool(acc.get("_closed")) for acc in ctx.raw_tool_calls.values()):
+                    ctx.malformed_calls = True
+                if not ctx.saw_stream_done or ctx.finish_reason is None or ctx.malformed_calls:
+                    code_inc = (
+                        "model_stream_interrupted"
+                        if ctx.timing.get("received_output")
+                        else "model_stream_incomplete"
+                    )
+                    raise StreamFailure(code_inc, retryable=ctx.replayable)
+        except StreamFailure:
+            raise
+        except (httpx.ReadTimeout, httpx2.ReadTimeout, anthropic.APITimeoutError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and not idle.expired():
+                raise
+            code = (
+                "model_stream_stalled"
+                if "first_output_ms" in ctx.timing
+                else "model_first_data_timeout"
+            )
+            raise StreamFailure(code, retryable=ctx.replayable) from exc
+        except (
+            httpx.RemoteProtocolError,
+            httpx.DecodingError,
+            httpx2.RemoteProtocolError,
+            httpx2.DecodingError,
+            json.JSONDecodeError,
+        ) as exc:
+            raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable) from exc
+        except anthropic.APIError as exc:
+            for node in model_recovery._iter_exception_chain(exc):
+                if isinstance(node, StreamFailure):
+                    raise node from exc
+            if (
+                model_recovery.extract_http_response(exc) is None
+                and not isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError))
+            ):
+                raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable) from exc
+            raise
+        finally:
+            ctx.timing["duration_ms"] = round((time.monotonic() - ctx.started_monotonic) * 1000)
+
+
+def _restore_gemini_function_call_ids(
+    lc_messages: Sequence[BaseMessage],
+    contents: Any,
+) -> None:
+    if not isinstance(contents, list) or not contents:
+        return
+    ai_tool_entries = [
+        (idx, m)
+        for idx, m in enumerate(lc_messages)
+        if isinstance(m, AIMessage) and m.tool_calls
+    ]
+    model_fc_indices = [
+        idx
+        for idx, c in enumerate(contents)
+        if getattr(c, "role", None) == "model"
+        and any(
+            getattr(p, "function_call", None) is not None
+            for p in (getattr(c, "parts", None) or [])
+        )
+    ]
+    if len(ai_tool_entries) != len(model_fc_indices):
+        return
+    for entry_pos, ((ai_idx, ai_msg), c_idx) in enumerate(
+        zip(ai_tool_entries, model_fc_indices, strict=True)
+    ):
+        raw_id_map = ai_msg.additional_kwargs.get("__gemini_function_call_id_map__")
+        if not isinstance(raw_id_map, Mapping) or not raw_id_map:
+            continue
+        id_map = {str(k): str(v) for k, v in raw_id_map.items() if k and v}
+        if not id_map:
+            continue
+        fc_parts = [
+            p
+            for p in (getattr(contents[c_idx], "parts", None) or [])
+            if getattr(p, "function_call", None) is not None
+        ]
+        for tc, fc_part in zip(ai_msg.tool_calls, fc_parts, strict=False):
+            scoped_id = str(tc.get("id") or "")
+            if scoped_id in id_map and fc_part.function_call is not None:
+                fc_part.function_call.id = id_map[scoped_id]
+
+        next_ai_idx = (
+            ai_tool_entries[entry_pos + 1][0]
+            if entry_pos + 1 < len(ai_tool_entries)
+            else len(lc_messages)
+        )
+        window_tool_msgs = [
+            m for m in lc_messages[ai_idx + 1 : next_ai_idx] if isinstance(m, ToolMessage)
+        ]
+        remaining_ids = {str(tc["id"]) for tc in ai_msg.tool_calls if tc.get("id")}
+        matched_resp_ids: list[str] = []
+        for t_msg in window_tool_msgs:
+            if not remaining_ids:
+                break
+            if t_msg.tool_call_id in remaining_ids:
+                matched_resp_ids.append(str(t_msg.tool_call_id))
+                remaining_ids.remove(t_msg.tool_call_id)
+        if (
+            matched_resp_ids
+            and c_idx + 1 < len(contents)
+            and getattr(contents[c_idx + 1], "role", None) == "user"
+        ):
+            fr_parts = [
+                p
+                for p in (getattr(contents[c_idx + 1], "parts", None) or [])
+                if getattr(p, "function_response", None) is not None
+            ]
+            for scoped_resp_id, fr_part in zip(matched_resp_ids, fr_parts, strict=False):
+                if scoped_resp_id in id_map and fr_part.function_response is not None:
+                    fr_part.function_response.id = id_map[scoped_resp_id]
+
+
+class AgentOSChatGemini(ChatGoogleGenerativeAI):
+    """Native `ChatGoogleGenerativeAI` subclass with `max_retries=0`, isolated replay, and stream supervision."""
+
+    _first_seconds: float = PrivateAttr(default=STREAM_FIRST_SECONDS)
+    _stall_seconds: float = PrivateAttr(default=STREAM_STALL_SECONDS)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        http: httpx.AsyncClient,
+        base_url: str,
+        api_key: str | SecretStr | None,
+        model_name: str,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        streaming: bool = True,
+        first_seconds: float = STREAM_FIRST_SECONDS,
+        stall_seconds: float = STREAM_STALL_SECONDS,
+    ) -> "AgentOSChatGemini":
+        raw_key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else (api_key or "")
+        is_keyless = not bool(raw_key)
+        eff_secret = SecretStr(_KEYLESS_PLACEHOLDER if is_keyless else raw_key)
+        clean_base = base_url.rstrip("/")
+        clean_base = clean_base.removesuffix("/v1beta")
+        compat_client = httpx.AsyncClient(
+            transport=_ProtocolCompatTransport(
+                http._transport,
+                protocol="gemini",
+                strip_placeholder_auth=is_keyless,
+            ),
+            timeout=http.timeout,
+            follow_redirects=False,
+        )
+        inst = cls(
+            model=model_name,
+            api_key=eff_secret,
+            retries=0,
+            disable_streaming=not streaming,
+            streaming=streaming,
+            use_interactions_api=False,
+        )
+        inst.base_url = clean_base
+        # Merge custom context_window onto ChatGoogleGenerativeAI's resolved capability profile
+        merged_prof = dict(inst.profile or {})
+        merged_prof.update(_default_model_profile(context_window))
+        inst.profile = cast("ModelProfile", merged_prof)
+        inst.client = genai.Client(
+            vertexai=False,
+            api_key=eff_secret.get_secret_value(),
+            http_options=HttpOptions(
+                base_url=clean_base,
+                api_version="v1beta",
+                httpx_async_client=compat_client,
+                retry_options=HttpRetryOptions(attempts=0),
+            ),
+        )
+        inst._first_seconds = first_seconds
+        inst._stall_seconds = stall_seconds
+        return inst
+
+    def _get_ls_params(
+        self,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> LangSmithParams:
+        params = super()._get_ls_params(stop=stop, **kwargs)
+        params["ls_provider"] = "agentos"
+        return params
+
+    def get_num_tokens(self, text: str) -> int:
+        return max(1, len(text.encode("utf-8")) // 4)
+
+    def get_num_tokens_from_messages(
+        self,
+        messages: list[BaseMessage],
+        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool] | None = None,
+        **kwargs: Any,
+    ) -> int:
+        del kwargs
+        neutral = _sanitize_messages_for_neutral_history(messages)
+        tool_specs = _normalize_bound_tools_to_openai(tools, tools or ()) if tools else None
+        return wire_tokens(
+            {"messages": convert_to_openai_messages(neutral), "tools": tool_specs}
+        )
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool | genai.types.Tool],
+        tool_config: dict[Any, Any] | genai.types.ToolConfig | None = None,
+        *,
+        tool_choice: (
+            Literal["auto", "none", "any", "required", True]
+            | dict[Any, Any]
+            | list[str]
+            | str
+            | bool
+            | None
+        ) = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        kwargs.pop("parallel_tool_calls", None)
+        kwargs.pop("strict", None)
+        kwargs.pop("response_format", None)
+        if not tools:
+            return self.bind(**{k: v for k, v in kwargs.items() if k != "tool_choice"})
+        enriched = _enrich_tools_with_mcp_guidance(tools)
+        norm_choice: Any = tool_choice
+        if tool_choice == "required":
+            norm_choice = "any"
+        elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            fn = tool_choice.get("function")
+            norm_choice = str(fn["name"]) if isinstance(fn, Mapping) and fn.get("name") else "any"
+        return super().bind_tools(
+            enriched,
+            tool_config=tool_config,
+            tool_choice=cast("Any", norm_choice),
+            **kwargs,
+        )
+
+    def _prepare_request(
+        self,
+        messages: list[BaseMessage],
+        *,
+        stop: list[str] | None = None,
+        tools: Sequence[Any] | None = None,
+        functions: Sequence[Any] | None = None,
+        safety_settings: Any = None,
+        tool_config: Any = None,
+        tool_choice: Any = None,
+        generation_config: dict[str, Any] | None = None,
+        cached_content: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx_cfg = ctx.attempt_settings if ctx is not None else {}
+        extra_effort = kwargs.pop("_agentos_reasoning_effort", ctx_cfg.get("reasoning_effort"))
+        kwargs.pop("_agentos_disable_reasoning", None)
+        strip_tc = bool(kwargs.pop("_agentos_strip_tool_choice", ctx_cfg.get("strip_tool_choice", False)))
+        extra_user_blocks = kwargs.pop("_agentos_extra_user_blocks", ctx_cfg.get("extra_user_blocks"))
+        kwargs.pop("parallel_tool_calls", None)
+
+        lc_messages = _project_messages_for_protocol(messages, "gemini")
+        if extra_user_blocks:
+            lc_messages = [*lc_messages, HumanMessage(content=list(extra_user_blocks))]
+        if not tools and not functions:
+            tool_choice = None
+            tool_config = None
+        elif strip_tc and tool_choice not in (None, "auto", "none", False):
+            tool_choice = None
+
+        # Clear any thinking kwargs first so disabled/stripped turns completely omit `thinkingConfig`
+        for t_key in ("thinking_config", "thinking_level", "thinking_budget", "include_thoughts", "reasoning_effort"):
+            kwargs.pop(t_key, None)
+        if isinstance(extra_effort, str) and extra_effort in ("low", "medium", "high", "max"):
+            kwargs["include_thoughts"] = True
+            if _is_gemini_3_or_newer(self.model):
+                if extra_effort == "max":
+                    kwargs["thinking_level"] = "xhigh" if self._supports_xhigh_thinking_level else "high"
+                else:
+                    kwargs["thinking_level"] = extra_effort
+            else:
+                kwargs["thinking_budget"] = _GEMINI_25_THINKING_BUDGETS[extra_effort]
+
+        req = super()._prepare_request(
+            lc_messages,
+            stop=stop,
+            tools=tools,
+            functions=functions,
+            safety_settings=safety_settings,
+            tool_config=tool_config,
+            tool_choice=tool_choice,
+            generation_config=generation_config,
+            cached_content=cached_content,
+            **kwargs,
+        )
+        _restore_gemini_function_call_ids(lc_messages, req.get("contents"))
+        return req
+
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if self.streaming:
+            return await agenerate_from_stream(
+                self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
+            )
+        res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        ctx = _ACTIVE_ATTEMPT_CTX.get()
+        if ctx is not None and ctx.saw_refusal:
+            raise StreamFailure("model_content_rejected", retryable=False)
+        return res
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        outer_ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx = outer_ctx if outer_ctx is not None else AttemptStreamContext()
+        ctx.started_monotonic = time.monotonic()
+        ctx.replayable = True
+        loop = asyncio.get_running_loop()
+        idle = asyncio.timeout(self._first_seconds)
+
+        def _reschedule() -> None:
+            idle.reschedule(loop.time() + self._stall_seconds)
+
+        ctx.on_progress = _reschedule
+        ctx_mgr = nullcontext(ctx) if outer_ctx is not None else bind_attempt_stream_context(ctx)
+        try:
+            with ctx_mgr:
+                async with idle:
+                    async for gen_chunk in super()._astream(
+                        messages,
+                        stop=stop,
+                        run_manager=run_manager,
+                        **kwargs,
+                    ):
+                        if (turn := _TURN_STATE_CTX.get()) is not None and turn.last_request_id:
+                            gen_chunk.message.id = turn.last_request_id
+                        yield gen_chunk
+                if ctx.saw_refusal:
+                    raise StreamFailure("model_content_rejected", retryable=False)
+                if any(not bool(acc.get("_closed")) for acc in ctx.raw_tool_calls.values()):
+                    ctx.malformed_calls = True
+                if not ctx.saw_stream_done or ctx.finish_reason is None or ctx.malformed_calls:
+                    code_inc = (
+                        "model_stream_interrupted"
+                        if ctx.timing.get("received_output")
+                        else "model_stream_incomplete"
+                    )
+                    raise StreamFailure(code_inc, retryable=ctx.replayable)
+        except StreamFailure:
+            raise
+        except (httpx.ReadTimeout, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and not idle.expired():
+                raise
+            code = (
+                "model_stream_stalled"
+                if "first_output_ms" in ctx.timing
+                else "model_first_data_timeout"
+            )
+            raise StreamFailure(code, retryable=ctx.replayable) from exc
+        except (httpx.RemoteProtocolError, httpx.DecodingError, json.JSONDecodeError) as exc:
+            raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable) from exc
+        except (genai_errors.APIError, GoogleGenerativeAIError, ChatGoogleGenerativeAIError) as exc:
+            for node in model_recovery._iter_exception_chain(exc):
+                if isinstance(node, StreamFailure):
+                    raise node from exc
+            status_val, _ = model_recovery._extract_status_and_reason(exc)
+            if status_val is None and model_recovery.extract_http_response(exc) is None:
+                raise StreamFailure("model_stream_interrupted", retryable=ctx.replayable) from exc
+            raise
+        finally:
+            ctx.timing["duration_ms"] = round((time.monotonic() - ctx.started_monotonic) * 1000)
+
+
+AgentOSChatModel = AgentOSChatOpenAI | AgentOSChatAnthropic | AgentOSChatGemini
+
+
 @dataclass
 class _ScopeEndpointTarget:
     run_meta: Row
+    protocol: ModelProtocol
     base_url: str
     api_key: str | None
     context_window: int
-    streaming_llm: AgentOSChatOpenAI
-    non_streaming_llm: AgentOSChatOpenAI
+    streaming_llm: AgentOSChatModel
+    non_streaming_llm: AgentOSChatModel
     streaming_supported: bool = True
     reasoning_supported: bool = True
     tool_choice_supported: bool = True
 
     @property
-    def active_llm(self) -> AgentOSChatOpenAI:
+    def active_llm(self) -> AgentOSChatModel:
         return self.streaming_llm if self.streaming_supported else self.non_streaming_llm
 
 
@@ -1217,6 +2936,7 @@ class _TurnExecutionState:
     last_request_id: str = ""
     last_finish_reason: str | None = None
     last_raw_tool_calls: list[Row] = field(default_factory=list)
+    last_provider_tool_call_ids: set[str] = field(default_factory=set)
     active_live_buf: TurnLiveBuffer | None = None
     turn_slow_call: bool = False
     action_confirmed_for_turn: bool = False
@@ -1234,19 +2954,45 @@ def _is_capability_downgrade_candidate(
     turn_state: _TurnExecutionState,
 ) -> str | None:
     resp = model_recovery.extract_http_response(exc)
-    if resp is None or resp.status_code not in (400, 415, 422):
+    raw_parts: list[str] = []
+    status_code: int | None = None
+    if resp is not None:
+        status_code = resp.status_code
+        if not (300 <= status_code < 400):
+            try:
+                if resp.text:
+                    raw_parts.append(resp.text)
+            except (
+                AttributeError,
+                httpx.ResponseNotRead,
+                httpx.StreamClosed,
+                httpx.StreamConsumed,
+                httpx2.ResponseNotRead,
+                httpx2.StreamClosed,
+                httpx2.StreamConsumed,
+            ):
+                pass
+    if status_code is None:
+        status_code, _ = model_recovery._extract_status_and_reason(exc)
+    for node in model_recovery._iter_exception_chain(exc):
+        for attr in ("message", "details", "body"):
+            val = getattr(node, attr, None)
+            if val:
+                raw_parts.append(str(val))
+        raw_parts.append(str(node))
+    err_body = " ".join(raw_parts).lower()
+    if status_code not in (400, 415, 422):
         return None
-    err_body = (resp.text or str(exc)).lower()
     if (
         not turn_state.force_turn_text_only
         and any(item.get("status") == "native" for item in turn_state.last_media_evidence)
         and (
-            resp.status_code == 415
+            status_code == 415
             or any(kw in err_body for kw in _MEDIA_REJECT_KEYWORDS)
         )
     ):
         return "media"
-    if resp.status_code in (400, 422):
+    if status_code in (400, 422):
         target = turn_state.active_target
         if (
             target.streaming_supported
@@ -1254,12 +3000,14 @@ def _is_capability_downgrade_candidate(
             and re.search(r"\bstream(?:ing|_options)?\b", err_body)
         ):
             return "stream"
-        if turn_state.active_effort is not None and "reasoning" in err_body:
+        if turn_state.active_effort is not None and _is_reasoning_parameter_rejection(
+            err_body
+        ):
             return "reasoning"
         if (
             target.tool_choice_supported
             and turn_state.call_options.get("tool_choice") not in (None, "auto", "none")
-            and "tool_choice" in err_body
+            and ("tool_choice" in err_body or "toolconfig" in err_body or "tool_config" in err_body)
         ):
             return "tool_choice"
     return None
@@ -1455,9 +3203,25 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                     continue
                 raise FatalRunError(cooled)
 
+            disable_for_call = (
+                self._stage in ("router", "compact")
+                or bool(request.model_settings.get("_agentos_disable_reasoning"))
+                or (
+                    target.protocol == "anthropic"
+                    and (
+                        (
+                            target.tool_choice_supported
+                            and turn_state.call_options.get("tool_choice")
+                            not in (None, "auto", "none", False)
+                        )
+                        or isinstance(request.response_format, ToolStrategy)
+                        or request.model_settings.get("_agentos_structured_schema") is not None
+                    )
+                )
+            )
             turn_state.active_effort = (
                 self._reasoning_effort
-                if (self._reasoning_enabled and target.reasoning_supported)
+                if (self._reasoning_enabled and target.reasoning_supported and not disable_for_call)
                 else None
             )
             try:
@@ -1519,13 +3283,17 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                 if downgrade is not None:
                     continue
 
-                kind, code, _ = model_recovery.classify(
-                    exc, bool(turn_state.last_timing.get("received_output"))
+                received_output = bool(turn_state.last_timing.get("received_output"))
+                kind, code, eligible = model_recovery.classify(
+                    exc, received_output
                 )
                 if (
                     self._fallback is not None
                     and not turn_state.use_fallback
-                    and kind in {"quota", "rate_limit", "timeout", "transport"}
+                    and (
+                        (kind == "quota" and not received_output)
+                        or (eligible and kind in {"rate_limit", "timeout", "transport"})
+                    )
                 ):
                     if turn_state.active_live_buf is not None:
                         buf_fb = turn_state.active_live_buf
@@ -1605,6 +3373,7 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                 turn_state.force_turn_text_only,
                 budget.deadline,
                 "main" if self._stage == "agent" else "helper",
+                protocol=target.protocol,
             )
             extra_blocks = blocks
             _, turn_state.in_delta, turn_state.delta_trunc = compute_input_delta(
@@ -1614,13 +3383,35 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                 ],
                 turn_state.prev_msg_count,
             )
-            if turn_state.base_est_tokens + extra_media_tokens > target.context_window:
+            if turn_state.base_est_tokens + extra_media_tokens >= target.context_window:
                 raise FatalRunError("media_context_limit")
             if not await asyncio.to_thread(self._store.renew, self._run):
                 raise FatalRunError("superseded")
 
         turn_state.last_media_evidence = media_evidence
         est_tokens = turn_state.base_est_tokens + extra_media_tokens
+        remaining_window = target.context_window - est_tokens
+        if remaining_window <= 0:
+            raise FatalRunError(
+                "media_context_limit" if trailing_media_refs else "context_window_exceeded"
+            )
+
+        ant_max_tokens: int | None = None
+        ant_thinking: dict[str, Any] | None = None
+        if target.protocol == "anthropic":
+            avail_out = min(64000, remaining_window)
+            ant_max_tokens = min(
+                avail_out, min(16384, max(4096, target.context_window // 4))
+            )
+            if turn_state.active_effort in _ANTHROPIC_DESIRED_THINKING_BUDGETS:
+                if avail_out >= 2048:
+                    desired_b = _ANTHROPIC_DESIRED_THINKING_BUDGETS[turn_state.active_effort]
+                    ant_max_tokens = min(avail_out, max(ant_max_tokens, desired_b + 4096))
+                    budget_toks = min(desired_b, ant_max_tokens - 1024)
+                    ant_thinking = {"type": "enabled", "budget_tokens": budget_toks}
+                else:
+                    turn_state.active_effort = None
+
         reserved_est = budget.reserve(est_tokens)
 
         attempt_dispatched = False
@@ -1771,20 +3562,32 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                 )
                 slow_monitor.start()
 
+            attempt_settings: dict[str, Any] = {}
+            if turn_state.active_effort:
+                attempt_settings["reasoning_effort"] = turn_state.active_effort
+            if not target.tool_choice_supported:
+                attempt_settings["strip_tool_choice"] = True
+            if extra_blocks:
+                attempt_settings["extra_user_blocks"] = extra_blocks
+            if ant_max_tokens is not None:
+                attempt_settings["anthropic_max_tokens"] = ant_max_tokens
+            if ant_thinking is not None:
+                attempt_settings["anthropic_thinking"] = ant_thinking
+
             attempt_ctx = AttemptStreamContext(
                 timing=timing,
                 stream_receipt=stream_receipt,
                 on_delta=turn_state.active_live_buf.on_delta
                 if turn_state.active_live_buf is not None
                 else None,
+                attempt_settings=attempt_settings,
             )
-            extra_model_settings: dict[str, Any] = {
-                **dict(request.model_settings),
-                **({"_agentos_reasoning_effort": turn_state.active_effort} if turn_state.active_effort else {}),
-                **({"_agentos_strip_tool_choice": True} if not target.tool_choice_supported else {}),
-                **({"_agentos_extra_user_blocks": extra_blocks} if extra_blocks else {}),
+            clean_req_settings = {
+                k: v
+                for k, v in request.model_settings.items()
+                if k != "_agentos_disable_reasoning"
             }
-            dispatched_req = request.override(model_settings=extra_model_settings)
+            dispatched_req = request.override(model_settings=clean_req_settings)
 
             run_timeout = asyncio.timeout(remaining)
             try:
@@ -1800,19 +3603,27 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                     await slow_monitor.aclose()
 
             turn_state.last_finish_reason = attempt_ctx.finish_reason
+            turn_state.last_provider_tool_call_ids = set(attempt_ctx.provider_tool_call_ids)
             if attempt_ctx.non_stream_raw_tool_calls is not None:
                 turn_state.last_raw_tool_calls = attempt_ctx.non_stream_raw_tool_calls
             else:
                 turn_state.last_raw_tool_calls = [
-                    attempt_ctx.raw_tool_calls[i] for i in sorted(attempt_ctx.raw_tool_calls)
+                    {
+                        k: v
+                        for k, v in attempt_ctx.raw_tool_calls[i].items()
+                        if not k.startswith("_")
+                    }
+                    for i in sorted(attempt_ctx.raw_tool_calls)
                 ]
-            inp, _out, _cached = extract_usage(stream_receipt)
+            inp, _out, _cached = extract_usage(stream_receipt, target.protocol)
             attempt_settled_inp = inp
             attempt_completed = True
             return resp
         except BaseException:
             if not attempt_completed:
-                partial_inp, partial_out, partial_cached = extract_usage(stream_receipt)
+                partial_inp, partial_out, partial_cached = extract_usage(
+                    stream_receipt, target.protocol
+                )
                 if partial_inp is not None or partial_out is not None:
                     attempt_settled_inp = partial_inp
                     await asyncio.to_thread(
@@ -1833,6 +3644,80 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
                 dispatched=attempt_dispatched,
                 retain_estimate=attempt_completed and attempt_settled_inp is None,
             )
+
+
+def _normalize_bound_tools_to_openai(
+    raw_bound: Any,
+    request_tools: Sequence[Any],
+) -> list[dict[str, Any]]:
+    if request_tools:
+        return [
+            t
+            if isinstance(t, dict) and isinstance(t.get("function"), Mapping)
+            else convert_to_openai_tool(t)
+            for t in request_tools
+        ]
+    if not isinstance(raw_bound, Sequence) or isinstance(raw_bound, (str, bytes)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_bound:
+        if isinstance(item, Mapping):
+            if isinstance(item.get("function"), Mapping):
+                out.append(dict(item))
+            elif isinstance(item.get("name"), str) and "input_schema" in item:
+                out.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": str(item["name"]),
+                            "description": str(item.get("description") or ""),
+                            "parameters": item.get("input_schema") or {"type": "object", "properties": {}},
+                        },
+                    }
+                )
+            elif isinstance(item.get("function_declarations"), Sequence):
+                for fd in item["function_declarations"]:
+                    if isinstance(fd, Mapping) and fd.get("name"):
+                        out.append(
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": str(fd["name"]),
+                                    "description": str(fd.get("description") or ""),
+                                    "parameters": fd.get("parameters")
+                                    or fd.get("parameters_json_schema")
+                                    or {"type": "object", "properties": {}},
+                                },
+                            }
+                        )
+            continue
+        fds = getattr(item, "function_declarations", None)
+        if isinstance(fds, Sequence):
+            for fd in fds:
+                fd_name = getattr(fd, "name", None)
+                if fd_name:
+                    raw_params = getattr(fd, "parameters_json_schema", None)
+                    if raw_params is None:
+                        p_obj = getattr(fd, "parameters", None)
+                        raw_params = (
+                            p_obj.model_dump(exclude_none=True)
+                            if p_obj is not None and hasattr(p_obj, "model_dump")
+                            else {"type": "object", "properties": {}}
+                        )
+                    out.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": str(fd_name),
+                                "description": str(getattr(fd, "description", None) or ""),
+                                "parameters": raw_params,
+                            },
+                        }
+                    )
+            continue
+        if isinstance(item, BaseTool) or callable(item):
+            out.append(convert_to_openai_tool(item))
+    return out
 
 
 class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -1863,38 +3748,24 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
     ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
         from agentos.deep_graph import wire_name
 
-        compat = str(self._run.get("api_compatibility") or "openai")
-        if compat == "claude":
-            raise FatalRunError("claude_api_not_supported")
-
         all_messages: list[BaseMessage] = (
             [request.system_message, *request.messages]
             if request.system_message is not None
             else list(request.messages)
         )
-        history = convert_to_openai_messages(all_messages)
-        for original, outgoing in zip(all_messages, history, strict=True):
-            if (
-                isinstance(original, AIMessage)
-                and "reasoning_content" in original.additional_kwargs
-            ):
-                outgoing["reasoning_content"] = original.additional_kwargs["reasoning_content"]
+        neutral_messages = _sanitize_messages_for_neutral_history(all_messages)
+        history = convert_to_openai_messages(neutral_messages)
 
         call_options: dict[str, Any] = dict(request.model_settings)
         raw_bound_tools = call_options.get("tools")
-        if raw_bound_tools is None and request.tools:
-            raw_bound_tools = [
-                t if isinstance(t, dict) else convert_to_openai_tool(t)
-                for t in request.tools
-            ]
+        formatted_tools: list[dict[str, Any]] = _normalize_bound_tools_to_openai(
+            raw_bound_tools, request.tools or ()
+        )
         if request.tool_choice is not None and "tool_choice" not in call_options:
             call_options["tool_choice"] = request.tool_choice
-        if not raw_bound_tools:
+        if not formatted_tools and not raw_bound_tools:
             call_options.pop("tools", None)
             call_options.pop("tool_choice", None)
-            formatted_tools: list[dict[str, Any]] = []
-        else:
-            formatted_tools = list(raw_bound_tools)
 
         # create_agent appends structured output tools after middleware runs. Include
         # those schemas in the grader's budget and authorization checks as well.
@@ -2023,7 +3894,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 if isinstance(t_map.get("duration_ms"), int)
                 else max(0, round((end_ts - turn_started_at) * 1000)),
                 attributes={
-                    "gen_ai.system": "openai",
+                    "gen_ai.system": turn_state.active_target.protocol,
                     "gen_ai.request.model": actual["model"],
                     "gen_ai.usage.input_tokens": cur_inp,
                     "gen_ai.usage.output_tokens": cur_out,
@@ -2094,7 +3965,10 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             try:
                 raw_resp = await handler(request)
             except BaseException as exc:
-                p_in, p_out, p_ca = extract_usage(turn_state.last_stream_receipt)
+                p_in, p_out, p_ca = extract_usage(
+                    turn_state.last_stream_receipt,
+                    turn_state.active_target.protocol,
+                )
                 error_code = (
                     exc.code if isinstance(exc, FatalRunError)
                     else "cancelled" if isinstance(exc, asyncio.CancelledError)
@@ -2123,29 +3997,29 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 ai_out = raw_resp.result[0]  # type: ignore[assignment]
 
             actual = turn_state.active_target.run_meta
+            target_proto = turn_state.active_target.protocol
             request_id = turn_state.last_request_id or uid()
             timing = turn_state.last_timing
             receipt_data = turn_state.last_stream_receipt
-            inp, out, cached = extract_usage(receipt_data)
+            inp, out, cached = extract_usage(receipt_data, target_proto)
             finish_reason = (
                 turn_state.last_finish_reason
                 or ai_out.response_metadata.get("finish_reason")
+                or ai_out.response_metadata.get("stop_reason")
             )
-            content_str = ai_out.content if isinstance(ai_out.content, str) else ""
-            reasoning_str = (
-                str(ai_out.additional_kwargs["reasoning_content"])
-                if ai_out.additional_kwargs.get("reasoning_content")
-                else None
+            content_str_pre = _extract_text_from_content(ai_out.content)
+            _, pre_reasoning_str, _ = _extract_visible_and_replay(
+                ai_out, target_proto, set()
             )
             provider_id = receipt_data.get("id")
             resp_model = str(receipt_data.get("model") or actual["model"])
 
-            if finish_reason == "length":
-                partial_text = content_str.strip() or None
+            if str(finish_reason or "") in ("length", "max_tokens", "MAX_TOKENS"):
+                partial_text = content_str_pre.strip() or None
                 meta_cut: Row = {
                     "stage": self._stage,
                     "action": "truncated",
-                    "finish_reason": "length",
+                    "finish_reason": str(finish_reason),
                     **timing,
                 }
                 if provider_id:
@@ -2163,7 +4037,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 await _record_failed_turn(
                     "model_output_truncated",
                     partial_content=partial_text,
-                    partial_reasoning=reasoning_str,
+                    partial_reasoning=pre_reasoning_str,
                     cur_inp=inp,
                     cur_out=out,
                     cur_cached=cached,
@@ -2199,7 +4073,16 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             dispatchable = functions
             if sandbox_dispatch.get() and self._stage != "grader" and "execute" not in functions:
                 dispatchable = functions | {"execute": {}}
-            calls, events = parse_calls(raw_calls, dispatchable, business_names, deferred_wires)
+            calls, events = parse_calls(
+                raw_calls, dispatchable, business_names, deferred_wires
+            )
+            valid_call_ids = {str(c["id"]) for c in calls if c.get("id")}
+            content_str, reasoning_str, replay_envelope = _extract_visible_and_replay(
+                ai_out,
+                target_proto,
+                valid_call_ids,
+                provider_call_ids=turn_state.last_provider_tool_call_ids,
+            )
             invalid = any(
                 "issue" in event and event["issue"] != "tool_not_disclosed"
                 for event in events
@@ -2359,8 +4242,10 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 if cached is not None:
                     reported["input_token_details"] = InputTokenDetails(cache_read=cached)
             private_kw: dict[str, Any] = {}
-            if "reasoning_content" in ai_out.additional_kwargs:
+            if target_proto == "openai" and "reasoning_content" in ai_out.additional_kwargs:
                 private_kw["reasoning_content"] = ai_out.additional_kwargs["reasoning_content"]
+            if replay_envelope is not None:
+                private_kw["_agentos_protocol_replay"] = replay_envelope
             if router_eval is not None:
                 private_kw["_agentos_router_value"] = router_eval.parsed_value
 
@@ -2396,14 +4281,22 @@ async def _run_model_middleware_pipeline(
         settings.pop("_agentos_router_evaluator", None)
         structured_schema = settings.pop("_agentos_structured_schema", None)
         if structured_schema is not None:
-            for bound_opt in ("tools", "tool_choice", "parallel_tool_calls"):
+            for bound_opt in (
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "_agentos_disable_reasoning",
+            ):
                 settings.pop(bound_opt, None)
-            assert isinstance(req.model, AgentOSChatOpenAI)
+            so_kwargs = {"strict": settings["strict"]} if "strict" in settings else {}
+            assert isinstance(
+                req.model, (AgentOSChatOpenAI, AgentOSChatAnthropic, AgentOSChatGemini)
+            )
             structured_llm = req.model.with_structured_output(
                 structured_schema,
                 method="function_calling",
                 include_raw=True,
-                **settings,
+                **so_kwargs,
             )
             structured_out = await structured_llm.ainvoke(msgs)
             assert isinstance(structured_out, Mapping)
@@ -2443,6 +4336,44 @@ def _resolve_fallback_sync(
     return fb, fb_url, fb_key
 
 
+def _create_protocol_llm(
+    protocol: ModelProtocol,
+    *,
+    http: httpx.AsyncClient,
+    base_url: str,
+    api_key: str | None,
+    model_name: str,
+    context_window: int,
+    streaming: bool,
+) -> AgentOSChatModel:
+    if protocol == "anthropic":
+        return AgentOSChatAnthropic.create(
+            http=http,
+            base_url=base_url,
+            api_key=api_key,
+            model_name=model_name,
+            context_window=context_window,
+            streaming=streaming,
+        )
+    if protocol == "gemini":
+        return AgentOSChatGemini.create(
+            http=http,
+            base_url=base_url,
+            api_key=api_key,
+            model_name=model_name,
+            context_window=context_window,
+            streaming=streaming,
+        )
+    return AgentOSChatOpenAI.create(
+        http=http,
+        base_url=base_url,
+        api_key=api_key,
+        model_name=model_name,
+        context_window=context_window,
+        streaming=streaming,
+    )
+
+
 def _make_endpoint_target(
     *,
     http: httpx.AsyncClient,
@@ -2452,12 +4383,15 @@ def _make_endpoint_target(
     context_window: int,
 ) -> _ScopeEndpointTarget:
     model_str = str(run_meta["model"])
+    proto = normalize_protocol(run_meta.get("protocol"))
     return _ScopeEndpointTarget(
-        run_meta=run_meta,
+        run_meta=run_meta | {"protocol": proto},
+        protocol=proto,
         base_url=base_url.rstrip("/"),
         api_key=api_key,
         context_window=context_window,
-        streaming_llm=AgentOSChatOpenAI.create(
+        streaming_llm=_create_protocol_llm(
+            proto,
             http=http,
             base_url=base_url,
             api_key=api_key,
@@ -2465,7 +4399,8 @@ def _make_endpoint_target(
             context_window=context_window,
             streaming=True,
         ),
-        non_streaming_llm=AgentOSChatOpenAI.create(
+        non_streaming_llm=_create_protocol_llm(
+            proto,
             http=http,
             base_url=base_url,
             api_key=api_key,
@@ -2474,6 +4409,33 @@ def _make_endpoint_target(
             streaming=False,
         ),
     )
+
+
+class _CompactionScopeModel:
+    """Thin proxy sharing `ScopeModel` state/profile while disabling extended reasoning on summarization."""
+
+    def __init__(self, inner: "ScopeModel") -> None:
+        self._inner = inner
+
+    @property
+    def profile(self) -> ModelProfile:
+        return self._inner.profile
+
+    async def ainvoke(
+        self,
+        input_: LanguageModelInput,
+        *,
+        config: Any = None,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        return await self._inner.ainvoke(
+            input_,
+            config=config,
+            stop=stop,
+            _agentos_disable_reasoning=True,
+            **kwargs,
+        )
 
 
 @dataclass
@@ -2627,12 +4589,15 @@ class ScopeModel:
             ),
         )
 
+    def for_compaction(self) -> _CompactionScopeModel:
+        return _CompactionScopeModel(self)
+
     @property
     def scope_middleware(self) -> tuple[AgentMiddleware[Any, Any, Any], ...]:
         return self._middlewares
 
     @property
-    def native_model(self) -> AgentOSChatOpenAI:
+    def native_model(self) -> AgentOSChatModel:
         return self._primary_target.active_llm
 
     @property
@@ -2674,6 +4639,7 @@ class ScopeModel:
             "response_format",
             "_agentos_structured_schema",
             "_agentos_router_evaluator",
+            "_agentos_disable_reasoning",
         ):
             if kwargs.get(opt) is not None:
                 model_settings[opt] = kwargs[opt]

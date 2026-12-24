@@ -8,7 +8,7 @@ Workspace model connections let several OpenAI-compatible services coexist and g
 
 ### Requirement: Manage workspace model connections
 
-The platform SHALL let workspace administrators configure named connections (base URL, model identifier, `context_window`, optional rates, optional server-side credential) and select one workspace default. All workspace members SHALL be able to view the Models page read-only, while creation and modification SHALL be restricted to administrators. Stored credentials MUST remain outside browser responses, logs and usage receipts.
+Administrators SHALL configure named connections (`protocol` in `openai`, `anthropic`, or `gemini` defaulting to `openai`, base URL, model identifier, `context_window`, optional rates, optional server-side credential) and select one workspace default. All members SHALL view the Models page read-only, while mutations require administrator access. Stored credentials MUST remain outside browser responses, logs and usage receipts.
 
 #### Scenario: Configure two services concurrently
 
@@ -18,21 +18,26 @@ The platform SHALL let workspace administrators configure named connections (bas
 #### Scenario: A member opens the configuration
 
 - **WHEN** an ordinary non-administrator member opens the Models page in the web interface or attempts to create or modify a workspace connection through the API
-- **THEN** the Models page displays the configured connections read-only without edit forms, add controls, or stored credentials, and direct `POST` or `PUT` mutation requests are rejected with HTTP 403 (`access_denied`).
+- **THEN** the Models page displays the configured connections read-only (including each connection's `protocol`) without edit forms, add controls, or stored credentials, and direct `POST` or `PUT` mutation requests are rejected with HTTP 403 (`access_denied`).
 
 #### Scenario: Upgrade an environment-configured workspace
 
 - **WHEN** an existing deployment first starts the updated service with its configured endpoint, credential source and model
-- **THEN** its inherited default and existing explicit model names remain usable at the original endpoint, and previously recorded calls retain their identities and usage.
+- **THEN** its inherited default and existing explicit model names remain usable at the original endpoint with `protocol="openai"`, and previously recorded calls retain their identities and usage.
+
+#### Scenario: Configure native OpenAI, Anthropic, and Gemini connections
+
+- **WHEN** an administrator creates `openai`, `anthropic`, and `gemini` connections, renames one omitting `protocol` and `api_key`, edits another connection's `protocol` or `base_url` without a new `api_key` while an existing Run is already bound to its prior revision, and submits an unknown `protocol="bedrock"`
+- **THEN** `GET /api/models` reports each connection's `protocol`, omitting `protocol` on rename preserves the prior `protocol` and encrypted key, changing `protocol` or `base_url` without a replacement `api_key` publishes a new revision with `configured=false` (`secret IS NULL`) while the in-flight Run finishes on its pinned prior revision and only subsequent independent turns or reruns bind the new revision, and `"bedrock"` fails with HTTP 422 without publishing a revision.
 
 ### Requirement: Encrypt stored model API keys using Fernet
 
-The server MUST encrypt every API key entered or replaced in the model connection editor with Fernet (AES-128-CBC and HMAC-SHA256) before persistence. PostgreSQL MUST store only the Fernet token (`BYTEA`) for that credential. The deployment MUST supply the same master key to the API and Workers outside PostgreSQL. The editor SHALL show a configured status when reopened. Responses, logs, conversation history and usage receipts MUST exclude both secret values.
+The server MUST encrypt every connection API key with Fernet (AES-128-CBC and HMAC-SHA256) before storing only the Fernet token (`BYTEA`) in PostgreSQL, using a deployment master key shared outside PostgreSQL. Workers MUST decrypt keys only in server-side `provider()` (never in `binding()`), ignore SDK environment keys, disable HTTP redirects, and send keys only in protocol headers (`Authorization: Bearer`, `x-api-key`, or `x-goog-api-key`).
 
 #### Scenario: Use an encrypted credential from a replacement Worker
 
-- **WHEN** an administrator saves a provider key and a replacement Worker uses that connection with the same deployment master key
-- **THEN** the Worker can authenticate to the provider, and inspection of the credential record verifies a Fernet token that decrypts to the submitted key. The database contains neither the plaintext provider key nor the master key.
+- **WHEN** an administrator saves provider keys on `openai`, `anthropic`, and `gemini` connections plus a keyless loopback connection while synthetic `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY` variables exist in the replacement Worker's process environment (and an upstream endpoint returns a `302` redirect)
+- **THEN** `binding()` exposes only non-sensitive metadata (`protocol` without `base_url` or key), the replacement Worker sends only the stored decrypted key in the protocol-specific HTTP header (`Authorization: Bearer`, `x-api-key`, or `x-goog-api-key` with zero URL query secrets), the keyless connection sends zero authentication headers and inherits zero environment keys, HTTP redirects are not followed, and PostgreSQL, logs, and traces exclude plaintext keys and the master key.
 
 #### Scenario: Encryption is unavailable during a save
 
@@ -59,21 +64,26 @@ Administrators SHALL be able to configure an optional positive integer `context_
 
 ### Requirement: Share quota-exhaustion cooldowns across Workers and switch to fallback
 
-The Worker SHALL distinguish account or quota exhaustion (`402` or quota-exhausted `429`) from transient rate-limit, timeout, and `5xx` errors. Confirmed quota exhaustion SHALL record a shared connection cooldown in PostgreSQL so all Workers skip futile calls to that revision during the cooldown, and runs with a configured healthy `fallback_model_connection` SHALL automatically fail over after primary cooldown or exhausted transient retries.
+The Worker SHALL issue exactly one HTTP request per adapter attempt (`max_retries=0`), distinguish account or quota exhaustion (`402` or quota-exhausted `429` across OpenAI, Anthropic, and Gemini) from transient rate-limit, timeout, `5xx`, and Anthropic `529` errors under existing `MAX_ATTEMPTS`, `RETRY_SECONDS`, and `RunBudget` bounds, record shared PostgreSQL quota cooldowns, and fail over to a healthy `fallback_model_connection` across protocols.
 
 #### Scenario: Sibling Workers skip a quota-exhausted connection and use fallback
 
-- **WHEN** Worker 1 receives an account credit or quota exhaustion response on primary connection A and records a cooldown, and Worker 2 subsequently executes a turn for an Agent configured with primary A and fallback B
-- **THEN** Worker 2 skips calling primary A immediately (logging `model_cooldown`), fails over to fallback B (`model_fallback`), completes the turn, and prices usage under fallback B's rates.
+- **WHEN** Worker 1 receives a confirmed account credit or billing quota exhaustion response (`402`, Anthropic credit-balance `429`, or Gemini billing/daily `RESOURCE_EXHAUSTED` `429`) on primary connection A and records a cooldown, and Worker 2 subsequently executes a turn for an Agent configured with primary A and cross-protocol fallback B
+- **THEN** Worker 2 skips calling cooled-down primary A immediately with zero upstream requests to A (logging `model_cooldown`), fails over to fallback B (`model_fallback`) using fallback B's native wire protocol, completes the turn, and prices usage under fallback B's rates.
 
 #### Scenario: Fail fast when quota is exhausted without a fallback connection
 
 - **WHEN** a connection revision is in an active quota cooldown and the executing Agent has no `fallback_model_connection` (or the fallback is also cooled down)
 - **THEN** any Worker handling that run fails immediately with the quota reason code without issuing redundant provider retries.
 
+#### Scenario: Retry transient overloads and stream timeouts before cross-protocol fallback
+
+- **WHEN** primary connection A (with SDK internal retries disabled and cross-protocol fallback B configured) encounters fast `503` / Anthropic `529` / short-delay `429` errors, consecutive full 60-second `model_first_data_timeout` timeouts under the 30-second retry window, a short-window `429` carrying `Retry-After: 45`, or post-output stream failures (`model_stream_stalled`, `model_stream_interrupted`), truncations (`length`/`max_tokens`/`MAX_TOKENS`), and safety refusals
+- **THEN** fast pre-output errors retry `3` single-request attempts on A, consecutive full 60-second TTFT timeouts stop after `2` attempts on A once the 30-second retry window expires, and `Retry-After: 45` stops after `1` attempt on A—all writing zero `model_cooldowns` rows and failing over cleanly to fallback B—whereas post-output stream failures, `model_output_truncated`, and `model_content_rejected` execute `1` attempt on A and `0` attempts on B.
+
 ### Requirement: Declare supported media inputs per model connection revision
 
-Only administrators SHALL set optional `input_media` per connection. Image and PDF uploads default to disabled. PNG and JPEG share one switch. PDF has three exclusive choices, Disabled, Extract text only and Send original PDF. Edits publish revisions and preserve omitted settings. Each accepted run pins its revisions. The Worker MUST check the actual target on every attempt, including fallback, summarization and resumed runs.
+Only administrators SHALL set optional `input_media` per connection (`image` for PNG/JPEG, plus exclusive PDF choices Disabled, Extract text only or Send original PDF; both default to disabled). Edits publish revisions, preserve omitted fields, and pin per accepted run. The Worker MUST check the actual target on every attempt—including cross-protocol fallback, summarization and resumed runs—and encode permitted native media blocks in that target's `protocol`.
 
 #### Scenario: Enable image input without enabling PDF
 
@@ -90,22 +100,22 @@ Only administrators SHALL set optional `input_media` per connection. Image and P
 
 #### Scenario: Try the original PDF before local extraction
 
-- **WHEN** an administrator selects Send original PDF and the assigned Agent performs an authorized read
-- **THEN** the first eligible request includes the complete original, even if it has no embedded text, with no extracted duplicate. An accepted request triggers no automatic second request. Transport acceptance alone does not establish that the contents were understood.
+- **WHEN** an administrator selects Send original PDF and the assigned Agent performs an authorized read on a PDF (including a zero-text scanned PDF)
+- **THEN** the first eligible request includes the complete original in the bound revision's native wire format (`file` for `openai`, base64 `document` for `anthropic`, or `inline_data` media for `gemini`), even if it has no embedded text, with no extracted duplicate. An accepted request triggers no automatic second request. Transport acceptance alone does not establish that the contents were understood.
 - **WHEN** the administrator instead selects Extract text only
-- **THEN** only bounded local text or an extraction limitation reaches the model. The original never reaches the provider in this mode. If PDF is Disabled, neither representation may be supplied.
+- **THEN** only bounded local text or an explicit no-text extraction limitation reaches the model. The original never reaches the provider in this mode. If PDF is Disabled, neither representation may be supplied.
 
 #### Scenario: Avoid incompatible media dispatch
 
 - **WHEN** a text-only connection encounters a media read, a provider rejects its declared format or fallback selects a connection without the required capability
 - **THEN** each attempt excludes unsupported binary inputs. Disabled media produce an explicit, file-specific error visible to the member. The platform never infers permission to extract PDF text from a missing flag or silently presents a partial result as complete.
-- **AND** an explicit native format rejection shows a delivery error and permits one disclosed text-only recovery for that turn. A PDF permitted for original delivery can supply a local text window or a limitation. A rejected image gets a separate limitation. The rejected binary is never automatically resent on that turn. Ordinary provider errors retain their existing retry and fallback policy.
+- **AND** an explicit native format rejection shows a delivery error and permits one disclosed text-only recovery for that turn. A PDF permitted for original delivery can supply a local text window or a no-text limitation (for a zero-text scan). A rejected image gets a separate limitation. The rejected binary is never automatically resent on that turn. Ordinary provider errors retain their existing retry and fallback policy.
 
 #### Scenario: Choose the representation for the actual target
 
-- **WHEN** a model reads a PNG and a PDF together and a provider switch changes the target
-- **THEN** a compatible fallback receives one permitted representation per requested file, preserving call order and one receipt per read. A switch can reduce original PDF delivery to text only. It cannot escalate a text-only PDF read to sending the original.
-- **AND** a fallback that cannot handle the complete requested set receives no partial request. The run reports an actionable delivery error if no eligible target remains. A fallback cannot make an unsupported primary eligible for a new upload.
+- **WHEN** a model reads a PNG and a PDF together and a provider switch changes the target across different protocols (for example, from an `anthropic` primary with `["image", "pdf"]` to a `gemini` fallback with `["image", "pdf_text"]` or an `openai` fallback with `["image", "pdf"]`)
+- **THEN** a compatible fallback re-verifies its own `context_window` and `RunBudget` and receives one permitted representation per requested file encoded in the fallback connection's native `protocol`, preserving call order and one receipt per read. A switch can reduce original PDF delivery to text only. It cannot escalate a text-only PDF read to sending the original.
+- **AND** a fallback that cannot handle the complete requested set (or whose `context_window` cannot fit the hydrated payload) receives no partial request. The run reports an actionable delivery error if no eligible target remains. A fallback cannot make an unsupported primary eligible for a new upload.
 
 ### Requirement: Account for transient PDF text without retaining a copy
 

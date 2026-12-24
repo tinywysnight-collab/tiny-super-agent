@@ -194,7 +194,7 @@ class Definition(AgentName):
     expected_version: int | None = None
     model_connection: Id | None = None
     fallback_model_connection: Id | None = None
-    api_compatibility: ApiCompatibility = "openai"
+    api_compatibility: ApiCompatibility | None = None
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
     harness_limits: HarnessLimits | None = None
@@ -437,7 +437,9 @@ def create_app(store: Store) -> FastAPI:
     def create(body: Definition, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
         if {"capability_groups", "system_tools"} <= body.model_fields_set:
             raise Problem(422, "invalid_input")
-        omitted = {"capability_groups", "system_tools", "tools"} - body.model_fields_set
+        omitted = ({"capability_groups", "system_tools", "tools"} - body.model_fields_set) | {
+            "api_compatibility"
+        }
         payload = body.model_dump(exclude=omitted)
         return store.save_agent(user, payload)
 
@@ -459,12 +461,11 @@ def create_app(store: Store) -> FastAPI:
             "model",
             "model_connection",
             "fallback_model_connection",
-            "api_compatibility",
             "reasoning_enabled",
             "reasoning_effort",
             "harness_limits",
         } - body.model_fields_set
-        payload = body.model_dump(exclude=omitted)
+        payload = body.model_dump(exclude=omitted | {"api_compatibility"})
         if body.harness_limits is not None and "harness_limits" in body.model_fields_set:
             payload["harness_limits"] = body.harness_limits.model_dump(exclude_unset=True)
         return store.save_agent(user, payload, agent)

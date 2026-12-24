@@ -20,6 +20,7 @@ from .general_tools import (
     can_mention_peers_for_system_tools,
     normalize_version_tools,
 )
+from .metering import Usage
 from .redaction import redact_text, redact_value
 from .store_submission import _StoreSubmissionMixin
 from .store_types import (
@@ -46,6 +47,49 @@ from .telemetry import (
 )
 
 
+def _normalize_usage_obj(usage: Usage) -> Usage:
+    norm_models = [
+        m.model_copy(
+            update={
+                "cache_partial": bool(
+                    m.cache_partial or (m.calls > 0 and m.cached_input is None)
+                )
+            }
+        )
+        for m in usage.models
+    ]
+    return usage.model_copy(
+        update={
+            "models": norm_models,
+            "cache_partial": bool(
+                usage.cache_partial or any(m.cache_partial for m in norm_models)
+            ),
+        }
+    )
+
+
+def _normalize_usage_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(raw)
+    raw_models = out.get("models")
+    norm_models: list[dict[str, Any]] = []
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if isinstance(item, Mapping):
+                md = dict(item)
+                calls_cnt = int(md.get("calls") or 0)
+                md["cache_partial"] = bool(
+                    md.get("cache_partial")
+                    or (calls_cnt > 0 and md.get("cached_input") is None)
+                )
+                norm_models.append(md)
+        out["models"] = norm_models
+    out["cache_partial"] = bool(
+        out.get("cache_partial")
+        or any(bool(m.get("cache_partial")) for m in norm_models)
+    )
+    return out
+
+
 class _StoreExecutionMixin(_StoreSubmissionMixin):
     def renew(self, run: Row) -> bool:
         if run.get("sandbox_target") and not self.can_access_task(
@@ -54,6 +98,38 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
             self.finish(run, "failed", "channel_access_revoked", suppress_message=True)
             return False
         return super().renew(run)
+
+    def workspace_usage(self, user: Row) -> Usage:
+        return _normalize_usage_obj(super().workspace_usage(user))
+
+    def tasks(self, user: Row) -> list[Row]:
+        rows = super().tasks(user)
+        return [
+            (
+                dict(row) | {"usage": _normalize_usage_dict(row["usage"])}
+                if isinstance(row.get("usage"), Mapping)
+                else row
+            )
+            for row in rows
+        ]
+
+    def thread(self, user: Row, thread_id: str) -> Row:
+        detail = dict(super().thread(user, thread_id))
+        if isinstance(detail.get("own_usage"), Mapping):
+            detail["own_usage"] = _normalize_usage_dict(detail["own_usage"])
+        if isinstance(detail.get("usage"), Mapping):
+            detail["usage"] = _normalize_usage_dict(detail["usage"])
+        raw_children = detail.get("children")
+        if isinstance(raw_children, list):
+            detail["children"] = [
+                (
+                    dict(ch) | {"usage": _normalize_usage_dict(ch["usage"])}
+                    if isinstance(ch, Mapping) and isinstance(ch.get("usage"), Mapping)
+                    else ch
+                )
+                for ch in raw_children
+            ]
+        return detail
 
     def claim(self, worker: tuple[str, str] | None = None) -> Row | None:
         from .channels import reconcile_revoked_channel_waits
@@ -84,7 +160,6 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                               COALESCE(r.agent_id, t.agent_id) AS eff_agent_id,
                               COALESCE(r.version, t.version) AS eff_version,
                               v.instructions, v.system_tools, v.tools, v.sandbox_profile,
-                              COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
                               COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(p.reasoning_effort, 'medium') AS default_reasoning_effort,
                               p.fallback_connection AS fallback_model_connection,
@@ -1028,7 +1103,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
         base_row.pop("eff_version", None)
         bind_stage = "router" if (pending_route or row.get("mode") == "stage_plan") else "agent"
         return (
-            {"revision": None}
+            {"revision": None, "protocol": "openai"}
             | base_row
             | binding(db, str(row["id"]), bind_stage)
             | {
@@ -1320,8 +1395,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     return False
 
                 policy = db.execute(
-                    """SELECT COALESCE(api_compatibility, 'openai') AS api_compatibility,
-                              COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
+                    """SELECT COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(reasoning_effort, 'medium') AS default_reasoning_effort,
                               fallback_connection AS fallback_model_connection,
                               COALESCE(max_input_tokens, 2000000) AS max_input_tokens,
@@ -1435,8 +1509,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     version=agent["version"],
                 )
             policy = db.execute(
-                """SELECT COALESCE(api_compatibility, 'openai') AS api_compatibility,
-                          COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
+                """SELECT COALESCE(reasoning_enabled, FALSE) AS reasoning_enabled,
                           COALESCE(reasoning_effort, 'medium') AS default_reasoning_effort,
                           fallback_connection AS fallback_model_connection,
                           COALESCE(max_input_tokens, 2000000) AS max_input_tokens,

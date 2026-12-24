@@ -116,7 +116,6 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.sandbox_profile, v.system_tools, v.tools, v.model,
                            (SELECT connection FROM version_model_connections m
                             WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
-                           COALESCE(p.api_compatibility, 'openai') AS api_compatibility,
                            COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                            COALESCE(p.reasoning_effort, 'medium') AS reasoning_effort,
                            p.fallback_connection AS fallback_model_connection,

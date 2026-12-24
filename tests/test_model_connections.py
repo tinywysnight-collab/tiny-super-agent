@@ -334,3 +334,366 @@ def test_context_window_persistence_and_lean_schema_migration(workspace):
             (task["id"], specialist["id"]),
         ).fetchone()
         assert pinned is not None and pinned["version"] == 1
+
+
+def test_protocol_revisions_secret_clearing_binding_boundary_and_schema_upgrade(
+    workspace, pg_dsn_factory
+):
+    import psycopg
+
+    from agentos.model_connections import binding, provider
+
+    store, api, _master = workspace
+    owner = {"id": "owner", "ws": "workspace"}
+
+    # 1. Create openai, anthropic, and gemini connections; reject unknown protocol with 422.
+    bad_create = api.post(
+        "/api/model-connections",
+        json={
+            "name": "Bad Bedrock",
+            "protocol": "bedrock",
+            "base_url": "https://bedrock.example",
+            "model": "claude",
+        },
+    )
+    assert bad_create.status_code == 422
+
+    c_openai = (
+        api.post(
+            "/api/model-connections",
+            json={
+                "name": "OpenAI Main",
+                "protocol": "openai",
+                "base_url": "https://api.openai.example/v1",
+                "model": "gpt-5.4",
+                "api_key": "sk-conn-openai",
+                "default": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    c_claude = (
+        api.post(
+            "/api/model-connections",
+            json={
+                "name": "Claude Primary",
+                "protocol": "anthropic",
+                "base_url": "https://api.anthropic.example",
+                "model": "claude-sonnet-4-6",
+                "api_key": "sk-ant-conn-claude",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    c_gemini = (
+        api.post(
+            "/api/model-connections",
+            json={
+                "name": "Gemini Pro",
+                "protocol": "gemini",
+                "base_url": "https://gemini.example",
+                "model": "gemini-2.5-pro",
+                "api_key": "AIzaSyConnGeminiKey0123456789",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert c_openai["protocol"] == "openai" and c_openai["configured"] is True
+    assert c_claude["protocol"] == "anthropic" and c_claude["configured"] is True
+    assert c_gemini["protocol"] == "gemini" and c_gemini["configured"] is True
+
+    # 2. Rename omitting `protocol` and `api_key` preserves both `"anthropic"` and secret.
+    renamed = (
+        api.put(
+            f"/api/model-connections/{c_claude['id']}",
+            json={
+                "name": "Claude Primary Renamed",
+                "base_url": "https://api.anthropic.example",
+                "model": "claude-sonnet-4-6",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert renamed["protocol"] == "anthropic" and renamed["configured"] is True
+
+    # Pin an in-flight Run R1 to this Anthropic revision.
+    agent = store.save_agent(
+        owner,
+        {
+            "name": "Claude Worker",
+            "instructions": "Work",
+            "tools": [],
+            "model_connection": c_claude["id"],
+        },
+    )
+    task = store.enqueue(owner, "Pinned turn", "pin-proto-1", agent=agent["id"])
+    r1 = store.claim()
+    assert r1 is not None
+    assert r1["protocol"] == "anthropic"
+    pinned_rev = int(r1["revision"])
+
+    # Verify binding() strictly omits base_url and secrets while exposing non-sensitive protocol.
+    with store.connection() as db:
+        b_meta = binding(db, r1["id"], "agent")
+    assert b_meta["protocol"] == "anthropic"
+    assert "base_url" not in b_meta
+    assert "secret" not in b_meta
+    assert "api_key" not in b_meta
+    assert provider(store, pinned_rev) == ("https://api.anthropic.example", "sk-ant-conn-claude")
+
+    # 3. Changing `protocol` ONLY (even with identical `base_url`) without `api_key` clears secret!
+    switched_proto_only = (
+        api.put(
+            f"/api/model-connections/{c_claude['id']}",
+            json={
+                "name": "Claude Switched Protocol",
+                "protocol": "gemini",
+                "base_url": "https://api.anthropic.example",
+                "model": "gemini-2.5-pro",
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert switched_proto_only["protocol"] == "gemini"
+    assert switched_proto_only["configured"] is False
+
+    # Invalid protocol on PUT returns 422 without publishing a revision.
+    with store.connection() as db:
+        rev_before_bad = db.execute(
+            "SELECT current_revision FROM model_connections WHERE id = %s",
+            (c_claude["id"],),
+        ).fetchone()["current_revision"]
+    bad_edit = api.put(
+        f"/api/model-connections/{c_claude['id']}",
+        json={
+            "name": "Claude Bad",
+            "protocol": "bedrock",
+            "base_url": "https://api.anthropic.example",
+            "model": "claude-sonnet-4-6",
+        },
+    )
+    assert bad_edit.status_code == 422
+    with store.connection() as db:
+        rev_after_bad = db.execute(
+            "SELECT current_revision FROM model_connections WHERE id = %s",
+            (c_claude["id"],),
+        ).fetchone()["current_revision"]
+    assert rev_after_bad == rev_before_bad
+
+    # Pinned Run R1 STILL resolves its immutable Anthropic revision and secret!
+    with store.connection() as db:
+        assert binding(db, r1["id"], "agent")["protocol"] == "anthropic"
+    assert provider(store, pinned_rev) == ("https://api.anthropic.example", "sk-ant-conn-claude")
+    store.finish(r1, "completed", "Done turn 1")
+
+    # Subsequent follow-up Run R2 in the same thread binds the new keyless Gemini revision.
+    store.enqueue(owner, "Follow-up turn", "pin-proto-2", thread=task["thread_id"])
+    r2 = store.claim()
+    assert r2 is not None
+    assert r2["protocol"] == "gemini"
+    assert r2["revision"] != pinned_rev
+    assert provider(store, int(r2["revision"])) == ("https://api.anthropic.example", None)
+
+    # 4. Pre-upgrade schema migration test: seed a legacy connection + pinned run R0, drop the
+    # `protocol` column & constraint to simulate a pre-upgrade DB, and run `initialize_schema()` twice.
+    upg_dsn = pg_dsn_factory()
+    upg_store = Store(Settings(upg_dsn, password="testing-secret"))
+    upg_store.initialize()
+    t0 = upg_store.enqueue(owner, "Pre-upgrade waiting", "r0-req", agent="general")
+    with upg_store.connection(True) as db:
+        db.execute(
+            "ALTER TABLE model_connection_revisions DROP CONSTRAINT IF EXISTS model_connection_revisions_protocol_check"
+        )
+        db.execute("ALTER TABLE model_connection_revisions DROP COLUMN IF EXISTS protocol")
+        db.execute(
+            "INSERT INTO model_connections (id, ws, current_revision) VALUES ('leg_c', 'workspace', 0)"
+        )
+        rev0 = db.execute(
+            """INSERT INTO model_connection_revisions (connection, name, base_url, model)
+               VALUES ('leg_c', 'Legacy OpenAI', 'https://legacy.example/v1', 'gpt-4o')
+               RETURNING revision"""
+        ).fetchone()["revision"]
+        db.execute("UPDATE model_connections SET current_revision = %s WHERE id = 'leg_c'", (rev0,))
+        r0_id = db.execute("SELECT id FROM runs WHERE task = %s", (t0["id"],)).fetchone()["id"]
+        db.execute(
+            """INSERT INTO run_model_bindings (run, stage, revision, model)
+               VALUES (%s, 'agent', %s, 'gpt-4o')
+               ON CONFLICT (run, stage) DO UPDATE SET revision = EXCLUDED.revision, model = EXCLUDED.model""",
+            (r0_id, rev0),
+        )
+    # Run initialize_schema() twice to prove idempotency and non-mutation of R0's pinned revision.
+    upg_store.initialize_schema()
+    upg_store.initialize_schema()
+    with upg_store.connection(True) as db:
+        col_row = db.execute(
+            "SELECT protocol FROM model_connection_revisions WHERE revision = %s", (rev0,)
+        ).fetchone()
+        assert col_row is not None and col_row["protocol"] == "openai"
+        assert binding(db, r0_id, "agent")["protocol"] == "openai"
+        with pytest.raises(psycopg.errors.CheckViolation):
+            db.execute(
+                """INSERT INTO model_connection_revisions (connection, name, protocol, base_url, model)
+                   VALUES ('leg_c', 'Bad', 'bedrock', 'https://bad.example', 'm')"""
+            )
+
+
+def test_ui_protocol_controls_localization_symmetry_and_asset_hashes() -> None:
+    import hashlib
+    import re
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    static_dir = Path(__file__).resolve().parents[1] / "src/agentos/static"
+    models_js = (static_dir / "models.js").read_text(encoding="utf-8")
+    workspace_js = (static_dir / "workspace.js").read_text(encoding="utf-8")
+    strings_js = (static_dir / "strings.js").read_text(encoding="utf-8")
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    readme_md = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+
+    # 1. Agent `api_compatibility` UI control and submission logic must be retired completely.
+    assert 'name="api_compatibility"' not in models_js
+    assert "api_compatibility" not in models_js
+    assert "api_compatibility" not in workspace_js
+    assert "claude_api_not_supported" not in strings_js
+
+    # 2. Model Connections must expose localized `protocol` selector, canonical defaults, and read-only display.
+    assert 'name="protocol"' in models_js
+    for proto_val, default_url in (
+        ("openai", "https://api.openai.com/v1"),
+        ("anthropic", "https://api.anthropic.com"),
+        ("gemini", "https://generativelanguage.googleapis.com"),
+    ):
+        assert f'["{proto_val}",' in models_js
+        assert default_url in models_js
+
+    # 3. `strings.js` must define localized English and Simplified Chinese protocol copy symmetrically.
+    en_part, zh_part = strings_js.split('"zh-CN":', 1)
+    for key in (
+        "modelProtocol",
+        "protocolOpenai",
+        "protocolAnthropic",
+        "protocolGemini",
+        "protocolUrlHintOpenai",
+        "protocolUrlHintAnthropic",
+        "protocolUrlHintGemini",
+        "replaceKeyOnEndpointChange",
+    ):
+        assert f"{key}:" in en_part, f"Missing {key} in copy.en"
+        assert f"{key}:" in zh_part, f"Missing {key} in copy['zh-CN']"
+    assert '"OpenAI-compatible"' in en_part
+    assert '"OpenAI 兼容"' in zh_part
+
+    # 4. Static cache-bust query hashes (`?v=<sha256[:12]>`) must match actual asset bytes.
+    urls = [u for u in re.findall(r'(?:href|src)="(/assets/[^"]+)"', index_html) if "?" in u]
+    urls.extend(re.findall(r'from "(\./[^"]+)"', workspace_js))
+    for url in urls:
+        parsed = urlsplit(url)
+        asset_name = Path(parsed.path).name
+        digest = hashlib.sha256((static_dir / asset_name).read_bytes()).hexdigest()[:12]
+        assert parsed.query == f"v={digest}", f"Stale cache-bust hash on {url} (expected v={digest})"
+
+    # 5. README.md documents native `openai`, `anthropic`, and `gemini` connections without active `api_compatibility`.
+    assert "`anthropic`" in readme_md and "`gemini`" in readme_md
+    assert "(`api_compatibility`," not in readme_md
+
+
+def test_put_empty_string_null_omitted_and_replacement_api_key_matrix(workspace):
+    from agentos.model_connections import provider
+
+    store, api, _key = workspace
+
+    def _cur_rev(cid: str) -> int:
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT current_revision FROM model_connections WHERE id = %s",
+                (cid,),
+            ).fetchone()
+            assert row is not None
+            return int(row["current_revision"])
+
+    for proto, base_url, model_name, init_key, next_key in (
+        ("anthropic", "https://api.anthropic.com", "claude-sonnet-4-6", "sk-ant-init-1", "sk-ant-next-2"),
+        ("gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro", "AIzaSyInit1234567890", "AIzaSyNext0987654321"),
+    ):
+        created = (
+            api.post(
+                "/api/model-connections",
+                json={
+                    "name": f"Conn-{proto}",
+                    "protocol": proto,
+                    "base_url": base_url,
+                    "model": model_name,
+                    "api_key": init_key,
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert created["configured"] is True
+        rev_initial = _cur_rev(created["id"])
+
+        # 1. Omitted api_key, null api_key, and explicit empty-string api_key="" on same endpoint+protocol MUST keep configured=True
+        for extra_payload in ({}, {"api_key": None}, {"api_key": ""}):
+            res_same = (
+                api.put(
+                    f"/api/model-connections/{created['id']}",
+                    json={
+                        "name": f"Conn-{proto}",
+                        "protocol": proto,
+                        "base_url": base_url,
+                        "model": model_name,
+                        **extra_payload,
+                    },
+                )
+                .raise_for_status()
+                .json()
+            )
+            assert res_same["configured"] is True, (proto, extra_payload)
+            rev_same = _cur_rev(created["id"])
+            assert provider(store, rev_same)[1] == init_key
+
+        # 2. Non-empty replacement api_key updates current revision while keeping pinned initial revision intact
+        res_replaced = (
+            api.put(
+                f"/api/model-connections/{created['id']}",
+                json={
+                    "name": f"Conn-{proto}",
+                    "protocol": proto,
+                    "base_url": base_url,
+                    "model": model_name,
+                    "api_key": next_key,
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert res_replaced["configured"] is True
+        rev_replaced = _cur_rev(created["id"])
+        assert provider(store, rev_initial)[1] == init_key
+        assert provider(store, rev_replaced)[1] == next_key
+
+        # 3. Changing base_url with api_key="" clears the secret on the new revision while earlier revisions stay intact
+        res_url_changed = (
+            api.put(
+                f"/api/model-connections/{created['id']}",
+                json={
+                    "name": f"Conn-{proto}",
+                    "protocol": proto,
+                    "base_url": f"{base_url}/proxy",
+                    "model": model_name,
+                    "api_key": "",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert res_url_changed["configured"] is False
+        rev_changed = _cur_rev(created["id"])
+        assert provider(store, rev_changed) == (f"{base_url}/proxy", None)
+        assert provider(store, rev_initial)[1] == init_key
+        assert provider(store, rev_replaced)[1] == next_key

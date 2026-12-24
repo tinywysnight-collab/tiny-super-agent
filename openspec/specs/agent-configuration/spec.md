@@ -176,20 +176,6 @@ The platform MUST accept any selection of available tools through the full grant
 - **WHEN** an administrator edits that Agent and saves 17 of the 46 external tools
 - **THEN** the new version contains exactly the 17 selected external tools and the unchanged system grants.
 
-### Requirement: Configure Agent API compatibility and default reasoning settings
-
-An Agent definition SHALL allow workspace administrators (`admin`) to configure `api_compatibility` (`openai` or `claude`, defaulting to `openai`), `reasoning_enabled` (boolean, defaulting to `false`), and `reasoning_effort` (`low`, `medium`, `high`, or `max`, defaulting to `medium`). Updating any of these fields SHALL create a new immutable Agent version while preserving omitted fields on partial updates.
-
-#### Scenario: Save and retrieve Agent reasoning and API compatibility settings
-
-- **WHEN** a workspace administrator creates or updates an Agent with `api_compatibility="openai"`, `reasoning_enabled=true`, and `reasoning_effort="low"`, and an ordinary non-administrator member inspects `GET /api/agents` or submits a direct `POST /api/agents` or `PUT /api/agents/{id}` mutation
-- **THEN** the administrator save persists a new Agent version, `GET /api/agents` returns those exact fields to both administrators and ordinary members, and the non-administrator mutation request is rejected with HTTP 403 (`access_denied`) without creating or modifying a version.
-
-#### Scenario: Preserve existing reasoning settings when omitted from an Agent update
-
-- **WHEN** an Agent has `reasoning_enabled=true` and `reasoning_effort="high"` and a subsequent administrator `PUT /api/agents/{id}` omits those fields
-- **THEN** the saved Agent retains `reasoning_enabled=true`, `reasoning_effort="high"`, and its prior `api_compatibility`.
-
 ### Requirement: Configure optional run resource limits and fallback connection on an Agent
 
 An Agent definition MAY allow workspace administrators (`admin`) to configure positive integer `harness_limits` fields `max_input_tokens` (default `2000000`), `max_model_calls` (default `80`), and `max_run_seconds` (default `1800`), plus an optional workspace `fallback_model_connection`. Updating any of these fields SHALL publish a new immutable Agent version while preserving omitted fields on partial updates.
@@ -337,3 +323,17 @@ Only a workspace administrator SHALL grant the general profile revision to an im
 #### Scenario: Reject invalid sandbox settings
 - **WHEN** a member directly changes execution settings, or an administrator requests an unavailable revision or omits a required file capability while retaining the grant
 - **THEN** the member receives 403 or the invalid configuration receives 422 without partial mutation. Disabling the grant and file capabilities together succeeds. No tool, Skill or plugin can impersonate the reserved command name.
+
+### Requirement: Configure Agent default reasoning settings
+
+Administrators (`admin`) SHALL configure `reasoning_enabled` (default `false`) and `reasoning_effort` (`low`, `medium`, `high`, or `max`, default `medium`) on immutable Agent versions, preserving omitted fields on partial updates. Wire protocol selection lives on Model Connections (`protocol`). The Agent UI and API responses SHALL omit `api_compatibility`, while `POST /api/agents` and `PUT /api/agents/{id}` ignore legacy `api_compatibility` without spurious version bumps.
+
+#### Scenario: Save and retrieve Agent default reasoning settings and ignore legacy api_compatibility
+
+- **WHEN** a workspace administrator creates or updates an Agent with `reasoning_enabled=true` and `reasoning_effort="low"` (with or without a legacy `api_compatibility="claude"` field), renames or resaves an unchanged historical `'claude'` Agent version, and an ordinary non-administrator member inspects `GET /api/agents` or submits a direct `POST /api/agents` or `PUT /api/agents/{id}` mutation
+- **THEN** changing reasoning fields creates a new Agent version, `GET /api/agents` and mutation responses omit `api_compatibility`, renaming or resaving an unchanged historical `'claude'` Agent preserves its existing execution `version` number without incrementing it, and the non-administrator mutation request is rejected with HTTP 403 (`access_denied`).
+
+#### Scenario: Preserve existing reasoning settings when omitted from an Agent update
+
+- **WHEN** an Agent has `reasoning_enabled=true` and `reasoning_effort="high"` and a subsequent administrator `PUT /api/agents/{id}` updates instructions while omitting `reasoning_enabled` and `reasoning_effort`
+- **THEN** the new Agent version retains `reasoning_enabled=true` and `reasoning_effort="high"` and omits `api_compatibility` from its response.

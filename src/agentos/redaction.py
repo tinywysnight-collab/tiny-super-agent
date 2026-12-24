@@ -17,6 +17,7 @@ _SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
         "cookie",
         "set-cookie",
         "x-api-key",
+        "x-goog-api-key",
         "api-key",
         "api_key",
         "apikey",
@@ -48,15 +49,38 @@ _ENV_SECRET_VARS: tuple[str, ...] = (
     "ZAI_API_KEY",
 )
 
-_HEADER_NAMES: tuple[str, ...] = ("authorization", "cookie", "set-cookie", "x-api-key")
+_SINGLE_VALUE_HEADERS: tuple[str, ...] = ("x-goog-api-key", "x-api-key")
+_COOKIE_HEADERS: tuple[str, ...] = ("set-cookie", "cookie")
+_HEADER_NAMES: tuple[str, ...] = (
+    "authorization",
+    *_COOKIE_HEADERS,
+    *_SINGLE_VALUE_HEADERS,
+)
 _SENSITIVE_KEY_TUPLE: tuple[str, ...] = tuple(
     sorted(_SENSITIVE_DICT_KEYS, key=len, reverse=True)
 )
 _SENSITIVE_KEYS_ALT: str = "|".join(re.escape(k) for k in _SENSITIVE_KEY_TUPLE)
 _HEADER_NAMES_ALT: str = "|".join(re.escape(h) for h in _HEADER_NAMES)
+_SINGLE_HDR_ALT: str = "|".join(re.escape(h) for h in _SINGLE_VALUE_HEADERS)
+_COOKIE_HDR_ALT: str = "|".join(re.escape(h) for h in _COOKIE_HEADERS)
+
+# Printable ASCII (0x21..0x7E) character classes that stop cleanly before CJK (> 0x7E) and quotes/braces:
+# 1) Single-token API-key header value: printable ASCII excluding " ' , ; } and whitespace
+_SINGLE_TOKEN_CH = r"""[!#$%&()*+\-./0-9:<=>?@A-Z\[\\\]^_`a-z|~]"""
+# 2) Authorization scheme + space-separated ASCII credential token(s)
+_AUTH_VAL_CH = r"""[A-Za-z0-9._~+/=-]"""
+# 3) Cookie / Set-Cookie printable ASCII segments (includes ; , =) excluding " ' }
+_COOKIE_SEG_CH = r"""[!#$%&()*+\-./0-9:<=>?@A-Z\[\\\]^_`a-z|~;,]"""
+_CLOSED_QUOTED_SEG = r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')"""
+_OPEN_QUOTED_SEG = r"""(?:"(?:\\.|[^"\\\r\n])*\\?|'(?:\\.|[^'\\\r\n])*\\?)"""
+_COOKIE_UNIT = rf"(?:{_COOKIE_SEG_CH}|{_CLOSED_QUOTED_SEG})"
+_OPEN_COOKIE_SEG = rf"(?:{_COOKIE_UNIT}+|{_COOKIE_UNIT}*{_OPEN_QUOTED_SEG})"
+_NEXT_HDR_LOOKAHEAD = rf"(?!(?i:{_HEADER_NAMES_ALT})[ \t]*[:=]|{re.escape(REDACTED)})"
 
 # Closed-delimiter quoted sensitive key/header patterns: once the closing unescaped quote
 # arrives, the match is 100% complete even if it ends right at the end of the current chunk.
+# Cookie / Set-Cookie are excluded here because a quoted first cookie value may be followed
+# by `; second=value` on the same header.
 _CLOSED_QUOTED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         rf'(?i)"(?:{_SENSITIVE_KEYS_ALT})"\s*:\s*"(?:\\.|[^"\\\r\n])*"'
@@ -68,15 +92,22 @@ _CLOSED_QUOTED_PATTERNS: tuple[re.Pattern[str], ...] = (
         rf"(?i)'(?:{_SENSITIVE_KEYS_ALT})'\s*:\s*'(?:\\.|[^'\\\r\n])*'"
     ),
     re.compile(
-        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_HEADER_NAMES_ALT})[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')"""
+        rf"""(?i)(?<![A-Za-z0-9_-])(?:authorization|{_SINGLE_HDR_ALT})[ \t]*[:=][ \t]*{_CLOSED_QUOTED_SEG}"""
     ),
 )
 
-# Explicit ASCII credential-character negative lookarounds (never Unicode \b, which treats CJK as \w).
+# Explicit ASCII credential-character boundaries (never Unicode \b, which treats CJK as \w,
+# and never [^\r\n], which would consume trailing adjacent CJK characters > \x7e).
 _STATIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     *_CLOSED_QUOTED_PATTERNS,
     re.compile(
-        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_HEADER_NAMES_ALT})[ \t]*[:=][ \t]*[^\r\n"'}}\t ][^\r\n"'}}]*"""
+        rf"""(?i)(?<![A-Za-z0-9_-])authorization[ \t]*[:=][ \t]*{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+(?:[ \t]+{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+)*"""
+    ),
+    re.compile(
+        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_COOKIE_HDR_ALT})[ \t]*[:=][ \t]*{_NEXT_HDR_LOOKAHEAD}{_COOKIE_UNIT}+(?:[ \t]+{_NEXT_HDR_LOOKAHEAD}{_COOKIE_UNIT}+)*"""
+    ),
+    re.compile(
+        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_SINGLE_HDR_ALT})[ \t]*[:=][ \t]*{_SINGLE_TOKEN_CH}+"""
     ),
     re.compile(
         r"""(?i)(?<![A-Za-z0-9_])Bearer[ \t]+(?!(?:tokens?|auth(?:entication)?|connections?|credentials?|schemes?|modes?)(?![A-Za-z0-9_-]))[A-Za-z0-9._~+/=-]+(?![A-Za-z0-9._~+/=-])"""
@@ -84,6 +115,7 @@ _STATIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}(?![A-Za-z0-9])"""),
     re.compile(r"""(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{12,}(?![A-Za-z0-9_])"""),
     re.compile(r"""(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"""),
+    re.compile(r"""(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"""),
     re.compile(r"""(?<![A-Za-z0-9_-])gAAAAAB[A-Za-z0-9_-]{20,}=*(?![A-Za-z0-9_=-])"""),
 )
 
@@ -92,6 +124,7 @@ _GH_PREFIXES: tuple[str, ...] = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
 _OPEN_GH_CLASSIC_RE = re.compile(r"^(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]*$")
 _OPEN_GH_PAT_RE = re.compile(r"^github_pat_[A-Za-z0-9_]*$")
 _OPEN_SK_RE = re.compile(r"^sk-[A-Za-z0-9_-]*$")
+_OPEN_AIZA_RE = re.compile(r"^AIza[A-Za-z0-9_-]*$")
 _OPEN_FERNET_RE = re.compile(r"^gAAAAAB[A-Za-z0-9_=-]*$")
 _OPEN_BEARER_RE = re.compile(r"^(?i:bearer)(?:[ \t]*|[ \t]+[A-Za-z0-9._~+/=-]*)$")
 _OPEN_DQUOTED_KEY_RE = re.compile(
@@ -103,9 +136,20 @@ _OPEN_ESCAPED_DQUOTED_KEY_RE = re.compile(
 _OPEN_SQUOTED_KEY_RE = re.compile(
     rf"^'(?i:{_SENSITIVE_KEYS_ALT})'(?:\s*|\s*:(?:\s*|\s*'(?:\\.|[^'\\\r\n])*\\?))?$"
 )
-_OPEN_UNQUOTED_HDR_RE = re.compile(
-    rf"^(?i:{_HEADER_NAMES_ALT})"
-    r"""(?:[ \t]*|[ \t]*[:=](?:[ \t]*|[ \t]*"(?:\\.|[^"\\\r\n])*\\?|[ \t]*'(?:\\.|[^'\\\r\n])*\\?|[ \t]*[^\r\n"'}\t ][^\r\n"'}]*))$"""
+_OPEN_QUOTED_VALUE_TAIL = r"""[ \t]*"(?:\\.|[^"\\\r\n])*\\?|[ \t]*'(?:\\.|[^'\\\r\n])*\\?"""
+_OPEN_HDR_DQUOTE_TAIL_RE = re.compile(r'[:=][ \t]*"(?:\\.|[^"\\\r\n])*\\?$')
+_OPEN_HDR_SQUOTE_TAIL_RE = re.compile(r"[:=][ \t]*'(?:\\.|[^'\\\r\n])*\\?$")
+_OPEN_AUTH_HDR_RE = re.compile(
+    r"^(?i:authorization)"
+    rf"""(?:[ \t]*|[ \t]*[:=](?:[ \t]*|{_OPEN_QUOTED_VALUE_TAIL}|[ \t]*{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+(?:[ \t]+(?:{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+)?)*))$"""
+)
+_OPEN_COOKIE_HDR_RE = re.compile(
+    rf"^(?i:{_COOKIE_HDR_ALT})"
+    rf"""(?:[ \t]*|[ \t]*[:=](?:[ \t]*|[ \t]*{_NEXT_HDR_LOOKAHEAD}{_OPEN_COOKIE_SEG}(?:[ \t]+(?:{_NEXT_HDR_LOOKAHEAD}{_OPEN_COOKIE_SEG})?)*))$"""
+)
+_OPEN_SINGLE_HDR_RE = re.compile(
+    rf"^(?i:{_SINGLE_HDR_ALT})"
+    rf"""(?:[ \t]*|[ \t]*[:=](?:[ \t]*|{_OPEN_QUOTED_VALUE_TAIL}|[ \t]*{_SINGLE_TOKEN_CH}+))$"""
 )
 
 
@@ -129,8 +173,97 @@ def _is_bearer_val_char(ch: str) -> bool:
     return _is_ascii_alnum(ch) or ch in "._~+/=-"
 
 
-def _is_unquoted_hdr_char(ch: str) -> bool:
-    return ch not in "\r\n\"'}"
+def _is_single_hdr_val_char(ch: str) -> bool:
+    return "\x21" <= ch <= "\x7e" and ch not in "\"',;}"
+
+
+def _is_cookie_seg_char(ch: str) -> bool:
+    return "\x21" <= ch <= "\x7e" and ch not in "\"'{}"
+
+
+_NEXT_HEADER_PREFIX_RE = re.compile(rf"^(?i:{_HEADER_NAMES_ALT})[ \t]*[:=]")
+_NEXT_HEADER_NAME_WS_RE = re.compile(rf"^(?i:{_HEADER_NAMES_ALT})[ \t]+$")
+_TRAILING_HEADER_PROBE_RE = re.compile(
+    rf"([ \t]+(?:(?i:{_HEADER_NAMES_ALT})[ \t]+|[^ \t]*))$"
+)
+
+
+def _could_prefix_next_header(body: str) -> bool:
+    if not body or len(body) > 64:
+        return False
+    body_low = body.lower()
+    if any(h.startswith(body_low) for h in _HEADER_NAMES):
+        return True
+    return _NEXT_HEADER_NAME_WS_RE.fullmatch(body) is not None
+
+
+def _extract_trailing_probe(unquoted_val: str) -> str:
+    if not unquoted_val:
+        return ""
+    m = _TRAILING_HEADER_PROBE_RE.search(unquoted_val)
+    if m is None:
+        return ""
+    cand = m.group(1)
+    cand_body = cand.lstrip(" \t")
+    if not cand_body or _could_prefix_next_header(cand_body):
+        return cand
+    return ""
+
+
+def _scan_auth_initial_probe(tail: str) -> tuple[bool, bool, str]:
+    sep_idx = -1
+    for i, ch in enumerate(tail):
+        if ch in (":", "="):
+            sep_idx = i
+            break
+    if sep_idx < 0:
+        return True, True, ""
+    after_sep = tail[sep_idx + 1 :]
+    if not after_sep.strip(" \t"):
+        return False, True, ""
+    return False, False, _extract_trailing_probe(after_sep)
+
+
+def _scan_cookie_quote_state(tail: str) -> tuple[bool, str | None, bool, str]:
+    sep_idx = -1
+    for i, ch in enumerate(tail):
+        if ch in (":", "="):
+            sep_idx = i
+            break
+    if sep_idx < 0:
+        return True, None, False, ""
+    after_sep = tail[sep_idx + 1 :]
+    q: str | None = None
+    esc = False
+    unquoted_since_quote = ""
+    for ch in after_sep:
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+                unquoted_since_quote = ""
+        elif ch in ('"', "'"):
+            q = ch
+            esc = False
+            unquoted_since_quote = ""
+        else:
+            unquoted_since_quote += ch
+    if q is not None:
+        return False, q, esc, ""
+    return False, None, False, _extract_trailing_probe(unquoted_since_quote)
+
+
+def _header_quote_override(
+    tail: str, default_pred: Callable[[str], bool]
+) -> tuple[bool, Callable[[str], bool], str | None]:
+    if _OPEN_HDR_DQUOTE_TAIL_RE.search(tail):
+        return True, (lambda ch: ch not in ('"', "\r", "\n")), '"'
+    if _OPEN_HDR_SQUOTE_TAIL_RE.search(tail):
+        return True, (lambda ch: ch not in ("'", "\r", "\n")), "'"
+    return True, default_pred, None
 
 
 def runtime_env_secrets() -> tuple[str, ...]:
@@ -289,21 +422,34 @@ def _candidate_at(
                 return True, _is_sk_char, None
             if _OPEN_SK_RE.fullmatch(tail):
                 return True, _is_sk_char, None
+        if first == "A":
+            if tail_len < 4 and "AIza".startswith(tail):
+                return True, _is_sk_char, None
+            if _OPEN_AIZA_RE.fullmatch(tail):
+                return True, _is_sk_char, None
         if first == "g":
             if tail_len < 7 and "gAAAAAB".startswith(tail):
                 return True, _is_fernet_char, None
             if _OPEN_FERNET_RE.fullmatch(tail):
                 return True, _is_fernet_char, None
-        if first_low in ("a", "c", "s", "x"):
-            for h in _HEADER_NAMES:
+        if first_low == "a":
+            if tail_len < len("authorization") and "authorization".startswith(tail_low):
+                return True, _is_bearer_val_char, "auth"
+            if _OPEN_AUTH_HDR_RE.fullmatch(tail):
+                is_cand, pred, auth_q = _header_quote_override(tail, _is_bearer_val_char)
+                return is_cand, pred, (auth_q if auth_q is not None else "auth")
+        if first_low in ("c", "s"):
+            for h in _COOKIE_HEADERS:
                 if tail_len < len(h) and h.startswith(tail_low):
-                    return True, _is_unquoted_hdr_char, None
-            if _OPEN_UNQUOTED_HDR_RE.fullmatch(tail):
-                if '="' in tail or ': "' in tail or ':"' in tail:
-                    return True, (lambda ch: ch not in ('"', "\r", "\n")), '"'
-                if "='" in tail or ": '" in tail or ":'" in tail:
-                    return True, (lambda ch: ch not in ("'", "\r", "\n")), "'"
-                return True, _is_unquoted_hdr_char, None
+                    return True, _is_cookie_seg_char, "cookie"
+            if _OPEN_COOKIE_HDR_RE.fullmatch(tail):
+                return True, _is_cookie_seg_char, "cookie"
+        if first_low == "x":
+            for h in _SINGLE_VALUE_HEADERS:
+                if tail_len < len(h) and h.startswith(tail_low):
+                    return True, _is_single_hdr_val_char, None
+            if _OPEN_SINGLE_HDR_RE.fullmatch(tail):
+                return _header_quote_override(tail, _is_single_hdr_val_char)
 
     return False, None, None
 
@@ -314,24 +460,245 @@ class StreamRedactor:
     def __init__(self, *, max_holdback_chars: int = MAX_HOLDBACK_CHARS) -> None:
         self._max_holdback = max(64, max_holdback_chars)
         self._pending = ""
-        self._discard_pred: Callable[[str], bool] | None = None
-        self._discard_closing_quote: str | None = None
+        self._ov_mode: str | None = None
+        self._ov_pred: Callable[[str], bool] | None = None
+        self._ov_quote: str | None = None
+        self._ov_escaped_json: bool = False
+        self._ov_backslash_run: int = 0
+        self._ov_cookie_quote: str | None = None
+        self._ov_cookie_escaped: bool = False
+        self._ov_probe: str = ""
+        self._ov_awaiting_sep: bool = False
+        self._ov_awaiting_val: bool = False
+        self._ov_allow_val_quote: bool = False
         self._secrets: tuple[str, ...] = runtime_env_secrets()
 
+    def _reset_overflow(self) -> None:
+        self._ov_mode = None
+        self._ov_pred = None
+        self._ov_quote = None
+        self._ov_escaped_json = False
+        self._ov_backslash_run = 0
+        self._ov_cookie_quote = None
+        self._ov_cookie_escaped = False
+        self._ov_probe = ""
+        self._ov_awaiting_sep = False
+        self._ov_awaiting_val = False
+        self._ov_allow_val_quote = False
+
+    def _enter_overflow(
+        self,
+        tail: str,
+        hold_pred: Callable[[str], bool] | None,
+        hold_mode_or_quote: str | None,
+    ) -> None:
+        self._reset_overflow()
+        if hold_mode_or_quote in ('"', "'") and hold_pred is not None:
+            self._ov_mode = "quoted"
+            self._ov_quote = hold_mode_or_quote
+            self._ov_escaped_json = tail.startswith('\\"')
+            self._ov_backslash_run = len(tail) - len(tail.rstrip("\\"))
+            return
+        if hold_mode_or_quote == "auth":
+            self._ov_mode = "auth"
+            aw_sep, aw_val, init_probe = _scan_auth_initial_probe(tail)
+            self._ov_awaiting_sep = aw_sep
+            self._ov_awaiting_val = aw_val
+            self._ov_allow_val_quote = True
+            self._ov_probe = init_probe
+            return
+        if hold_mode_or_quote == "cookie":
+            self._ov_mode = "cookie"
+            aw_sep, q, esc, init_probe = _scan_cookie_quote_state(tail)
+            self._ov_awaiting_sep = aw_sep
+            self._ov_cookie_quote = q
+            self._ov_cookie_escaped = esc
+            self._ov_probe = init_probe
+            return
+        self._ov_mode = "token"
+        self._ov_pred = hold_pred or _is_bearer_val_char
+        low = tail.lower()
+        if low.startswith(_SINGLE_VALUE_HEADERS):
+            aw_sep, aw_val, _ = _scan_auth_initial_probe(tail)
+            self._ov_awaiting_sep = aw_sep
+            self._ov_awaiting_val = aw_val
+            self._ov_allow_val_quote = True
+        elif low.startswith("bearer") and not tail[6:].strip(" \t"):
+            self._ov_awaiting_val = True
+
     def _consume_overflow_tail(self, piece: str) -> str:
-        if self._discard_pred is None:
+        if self._ov_mode is None:
             return piece
         idx = 0
         n = len(piece)
-        while idx < n and self._discard_pred(piece[idx]):
-            idx += 1
-        if idx == n:
+
+        if self._ov_awaiting_sep:
+            while idx < n and piece[idx] in (" ", "\t"):
+                idx += 1
+            if idx == n:
+                return ""
+            if piece[idx] in (":", "="):
+                self._ov_awaiting_sep = False
+                idx += 1
+            else:
+                self._reset_overflow()
+                return piece[idx:]
+
+        if self._ov_awaiting_val:
+            while idx < n and piece[idx] in (" ", "\t"):
+                idx += 1
+            if idx == n:
+                return ""
+            self._ov_awaiting_val = False
+            if self._ov_allow_val_quote and piece[idx] in ('"', "'"):
+                q_open = piece[idx]
+                self._reset_overflow()
+                self._ov_mode = "quoted"
+                self._ov_quote = q_open
+                idx += 1
+
+        if self._ov_mode == "token":
+            pred = self._ov_pred or _is_bearer_val_char
+            while idx < n and pred(piece[idx]):
+                idx += 1
+            if idx == n:
+                return ""
+            self._reset_overflow()
+            return piece[idx:]
+
+        if self._ov_mode == "quoted":
+            q_char = self._ov_quote or '"'
+            while idx < n:
+                ch = piece[idx]
+                if ch in ("\r", "\n"):
+                    self._reset_overflow()
+                    return piece[idx:]
+                if ch == "\\":
+                    self._ov_backslash_run += 1
+                    idx += 1
+                    continue
+                is_closing = (
+                    (ch == '"' and self._ov_backslash_run == 1)
+                    if self._ov_escaped_json
+                    else (ch == q_char and (self._ov_backslash_run % 2 == 0))
+                )
+                self._ov_backslash_run = 0
+                idx += 1
+                if is_closing:
+                    self._reset_overflow()
+                    return piece[idx:]
             return ""
-        if self._discard_closing_quote is not None and piece[idx] == self._discard_closing_quote:
-            idx += 1
-        self._discard_pred = None
-        self._discard_closing_quote = None
-        return piece[idx:]
+
+        if self._ov_mode == "auth":
+            while idx < n:
+                ch = piece[idx]
+                if not self._ov_probe:
+                    if _is_bearer_val_char(ch):
+                        idx += 1
+                        continue
+                    if ch in (" ", "\t"):
+                        self._ov_probe = ch
+                        idx += 1
+                        continue
+                    self._reset_overflow()
+                    return piece[idx:]
+                self._ov_probe += ch
+                body = self._ov_probe.lstrip(" \t")
+                if not body:
+                    idx += 1
+                    continue
+                if _NEXT_HEADER_PREFIX_RE.match(body):
+                    saved = self._ov_probe
+                    self._reset_overflow()
+                    return saved + piece[idx + 1 :]
+                if _could_prefix_next_header(body):
+                    idx += 1
+                    continue
+                if all(_is_bearer_val_char(c) for c in body):
+                    self._ov_probe = ""
+                    idx += 1
+                    continue
+                prev = body[:-1]
+                stripped_prev = prev.rstrip(" \t")
+                if stripped_prev and all(_is_bearer_val_char(c) for c in stripped_prev):
+                    # `stripped_prev` was a valid continuation token of Authorization; re-evaluate `ch`
+                    self._ov_probe = prev[len(stripped_prev) :]
+                    continue
+                saved = self._ov_probe
+                self._reset_overflow()
+                return saved + piece[idx + 1 :]
+            return ""
+
+        # `self._ov_mode == "cookie"`
+        while idx < n:
+            ch = piece[idx]
+            if self._ov_cookie_quote is not None:
+                if ch in ("\r", "\n"):
+                    self._reset_overflow()
+                    return piece[idx:]
+                if self._ov_cookie_escaped:
+                    self._ov_cookie_escaped = False
+                    idx += 1
+                    continue
+                if ch == "\\":
+                    self._ov_cookie_escaped = True
+                    idx += 1
+                    continue
+                if ch == self._ov_cookie_quote:
+                    self._ov_cookie_quote = None
+                    idx += 1
+                    continue
+                idx += 1
+                continue
+
+            if not self._ov_probe:
+                if ch in ('"', "'"):
+                    self._ov_cookie_quote = ch
+                    self._ov_cookie_escaped = False
+                    idx += 1
+                    continue
+                if _is_cookie_seg_char(ch):
+                    idx += 1
+                    continue
+                if ch in (" ", "\t"):
+                    self._ov_probe = ch
+                    idx += 1
+                    continue
+                self._reset_overflow()
+                return piece[idx:]
+
+            self._ov_probe += ch
+            body = self._ov_probe.lstrip(" \t")
+            if not body:
+                idx += 1
+                continue
+            if _NEXT_HEADER_PREFIX_RE.match(body):
+                saved = self._ov_probe
+                self._reset_overflow()
+                return saved + piece[idx + 1 :]
+            if _could_prefix_next_header(body):
+                idx += 1
+                continue
+            if len(body) == 1:
+                if ch in ('"', "'"):
+                    self._ov_probe = ""
+                    self._ov_cookie_quote = ch
+                    self._ov_cookie_escaped = False
+                    idx += 1
+                    continue
+                if _is_cookie_seg_char(ch):
+                    self._ov_probe = ""
+                    idx += 1
+                    continue
+                saved = self._ov_probe
+                self._reset_overflow()
+                return saved + piece[idx + 1 :]
+            prev = body[:-1]
+            stripped_prev = prev.rstrip(" \t")
+            ws_tail = prev[len(stripped_prev) :]
+            self._ov_probe = ws_tail
+            # Do not advance `idx`; re-process `piece[idx]` (`ch`) with `stripped_prev` consumed as cookie text
+        return ""
 
     def push(self, delta_piece: str) -> str:
         """Ingest a streaming delta chunk and return only the confirmed-safe redacted prefix."""
@@ -375,8 +742,7 @@ class StreamRedactor:
             self._pending = buf[hold_idx:]
 
         if len(self._pending) > self._max_holdback:
-            self._discard_pred = hold_pred or _is_bearer_val_char
-            self._discard_closing_quote = hold_quote
+            self._enter_overflow(self._pending, hold_pred, hold_quote)
             self._pending = ""
             return emitted + REDACTED
 
@@ -384,8 +750,9 @@ class StreamRedactor:
 
     def finish(self) -> str:
         """Flush and redact any remaining buffered text on clean end-of-stream."""
-        self._discard_pred = None
-        self._discard_closing_quote = None
+        if self._ov_probe and not self._ov_probe.strip():
+            self._pending = self._ov_probe + self._pending
+        self._reset_overflow()
         if not self._pending:
             return ""
         tail = redact_text(self._pending, extra_secrets=self._secrets)
@@ -394,8 +761,9 @@ class StreamRedactor:
 
     def abort(self) -> str:
         """Flush confirmed-safe prefix and replace any unfinished secret candidate with [REDACTED]."""
-        self._discard_pred = None
-        self._discard_closing_quote = None
+        if self._ov_probe and not self._ov_probe.strip():
+            self._pending = self._ov_probe + self._pending
+        self._reset_overflow()
         if not self._pending:
             return ""
         buf = self._pending
