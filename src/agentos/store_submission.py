@@ -669,7 +669,9 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
             if explicit_new_task:
                 from .sandbox_projects import initial_assignments
 
-                initial_assignments(db, task, targets, sandbox_choices or {}, confirm_shared)
+                initial_assignments(
+                    db, task, targets, sandbox_choices or {}, confirm_shared, store=self
+                )
                 db.execute("UPDATE tasks SET sandbox_choices=%s WHERE id=%s", (jsonb(choices), task_id))
 
             db.execute(

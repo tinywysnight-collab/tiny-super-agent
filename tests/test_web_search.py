@@ -758,3 +758,62 @@ async def test_worker_recovers_from_web_search_time(pg_dsn, monkeypatch):
     assert detail["calls"][0]["status"] == "failed"
     assert detail["calls"][1]["status"] == "completed"
     assert detail["calls"][1]["result"]["timezone"] == "Asia/Singapore"
+
+
+@pytest.mark.parametrize(
+    ("kind", "query", "answers"),
+    [
+        ("web", "Beijing weather", ["198.18.0.12"]),
+        ("weather", "Beijing", ["::ffff:198.18.0.12"]),
+        ("weather", "Beijing", ["93.184.216.34", "198.18.0.12"]),
+    ],
+)
+async def test_search_synthetic_and_mixed_dns_carry_dns_non_public_reason(
+    monkeypatch, kind, query, answers
+):
+    from agentos.web_fetch import PinnedAsyncTransport, PinnedPublicNetworkBackend
+
+    monkeypatch.delenv("AGENTOS_WEB_SEARCH_PROXY", raising=False)
+    monkeypatch.setattr(
+        web_search,
+        "_client",
+        lambda **kw: httpx.AsyncClient(
+            proxy=None,
+            transport=web_search._BoundedSearchTransport(
+                PinnedAsyncTransport(
+                    network_backend=PinnedPublicNetworkBackend(
+                        resolver=lambda _host, _port: answers,
+                        direct_web=True,
+                    )
+                )
+            ),
+            trust_env=False,
+            timeout=5,
+            follow_redirects=False,
+        ),
+    )
+    with pytest.raises(Problem) as caught:
+        await web_search.search({"kind": kind, "query": query})
+    assert caught.value.code == "search_unavailable"
+    assert getattr(caught.value, "reason", None) == "dns_non_public"
+
+
+async def test_search_dns_timeout_and_nested_exception_group_precedence(monkeypatch):
+    p_non_pub = Problem(403, "fetch_destination_denied", reason="dns_non_public")
+    p_timeout = Problem(504, "fetch_timeout", reason="dns_lookup_failed")
+    p_lookup = Problem(502, "fetch_network_error", reason="dns_lookup_failed")
+
+    g1 = ExceptionGroup("exa", [ExceptionGroup("inner", [p_lookup, p_timeout, p_non_pub])])
+    r1 = web_search._translate_search_error(g1)
+    assert r1 is not None and r1.code == "search_unavailable" and r1.reason == "dns_non_public"
+
+    g2 = ExceptionGroup("exa", [p_lookup, p_timeout])
+    r2 = web_search._translate_search_error(g2)
+    assert r2 is not None and r2.code == "search_timeout" and r2.reason == "dns_lookup_failed"
+
+    g3 = ExceptionGroup("exa", [p_lookup])
+    r3 = web_search._translate_search_error(g3)
+    assert r3 is not None and r3.code == "search_unavailable" and r3.reason == "dns_lookup_failed"
+
+    g4 = BaseExceptionGroup("cancel", [asyncio.CancelledError(), p_non_pub])
+    assert web_search._translate_search_error(g4) is None

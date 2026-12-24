@@ -572,3 +572,398 @@ async def test_offline_current_time_and_independent_fetch_search_selection(
         _assert_parallel_fetch_and_time_receipts([detail["calls"][0], detail["calls"][0]])
     with pytest.raises(AssertionError):
         _assert_parallel_fetch_and_time_receipts([*detail["calls"], detail["calls"][0]])
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        ["198.18.0.5"],
+        ["::ffff:198.18.0.5"],
+        ["93.184.216.34", "198.18.0.5"],
+        ["93.184.216.34", "::ffff:198.18.0.5"],
+    ],
+)
+async def test_fetch_synthetic_and_mixed_dns_carry_dns_non_public_reason(
+    answers: list[str],
+) -> None:
+    dialed: list[tuple[str, int]] = []
+
+    async def _never_dial(host: str, port: int) -> httpcore.AsyncNetworkStream:
+        dialed.append((host, port))
+        raise AssertionError("must not dial prohibited DNS answers")
+
+    backend = PinnedPublicNetworkBackend(
+        resolver=lambda _host, _port: answers,
+        inner=_SyntheticTransportBackend(_never_dial),
+        direct_web=True,
+    )
+    with pytest.raises(Problem) as caught:
+        await fetch_public_page("https://example.com/", network_backend=backend)
+    assert caught.value.code == "fetch_destination_denied"
+    assert getattr(caught.value, "reason", None) == "dns_non_public"
+    assert dialed == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://agentos-api.test-1.svc/",
+        "https://AGENTOS-API.TEST-1.SVC./",
+        "https://agentos-api.test-1.svc.cluster.local/",
+        "http://127.0.0.1/",
+        "http://singlelabel/",
+        "https://example.com:8443/",
+    ],
+)
+async def test_fetch_preflight_denies_cluster_names_and_omits_dns_reason(url: str) -> None:
+    resolved: list[str] = []
+    backend = PinnedPublicNetworkBackend(
+        resolver=lambda host, _port: resolved.append(host) or ["93.184.216.34"],
+        direct_web=True,
+    )
+    with pytest.raises(Problem) as caught:
+        await fetch_public_page(url, network_backend=backend)
+    assert caught.value.code == "fetch_destination_denied"
+    assert getattr(caught.value, "reason", None) is None
+    assert resolved == []
+
+
+def test_sanitize_tool_diagnostic_result_web_dns_reason_allowlist() -> None:
+    from agentos.general_tools import sanitize_tool_diagnostic_result
+
+    assert sanitize_tool_diagnostic_result(
+        "web_fetch", {"error": "fetch_destination_denied", "reason": "dns_non_public"}
+    ) == {"error": "fetch_destination_denied", "reason": "dns_non_public"}
+    assert sanitize_tool_diagnostic_result(
+        "web_fetch", {"error": "fetch_timeout", "reason": "dns_lookup_failed"}
+    ) == {"error": "fetch_timeout", "reason": "dns_lookup_failed"}
+    assert sanitize_tool_diagnostic_result(
+        "web_fetch", {"error": "fetch_network_error", "reason": "dns_lookup_failed"}
+    ) == {"error": "fetch_network_error", "reason": "dns_lookup_failed"}
+    assert sanitize_tool_diagnostic_result(
+        "web_search", {"error": "search_unavailable", "reason": "dns_non_public"}
+    ) == {"error": "search_unavailable", "reason": "dns_non_public"}
+    assert sanitize_tool_diagnostic_result(
+        "web_search", {"error": "search_unavailable", "reason": "dns_lookup_failed"}
+    ) == {"error": "search_unavailable", "reason": "dns_lookup_failed"}
+    assert sanitize_tool_diagnostic_result(
+        "web_search", {"error": "search_timeout", "reason": "dns_lookup_failed"}
+    ) == {"error": "search_timeout", "reason": "dns_lookup_failed"}
+    # Unknown reason, mismatched error, wrong type, and third-party tools lose reason.
+    assert sanitize_tool_diagnostic_result(
+        "web_search", {"error": "search_unavailable", "reason": "invented_reason"}
+    ) == {"error": "search_unavailable"}
+    assert sanitize_tool_diagnostic_result(
+        "web_fetch", {"error": "fetch_http_error", "reason": "dns_non_public"}
+    ) == {"error": "fetch_http_error"}
+    assert sanitize_tool_diagnostic_result(
+        "web_fetch", {"error": "fetch_destination_denied", "reason": 123}
+    ) == {"error": "fetch_destination_denied"}
+    ext_res = sanitize_tool_diagnostic_result(
+        "custom_tool",
+        {"error": "search_unavailable", "reason": "dns_non_public"},
+        framework=False,
+    )
+    assert isinstance(ext_res, dict) and "reason" not in ext_res
+
+
+def test_parse_worker_web_dns_mode_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentos.web_fetch import parse_worker_web_dns_mode
+
+    monkeypatch.delenv("AGENTOS_WEB_DNS_MODE", raising=False)
+    assert parse_worker_web_dns_mode() == "system"
+    monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", "system")
+    assert parse_worker_web_dns_mode() == "system"
+    monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", "google_doh")
+    assert parse_worker_web_dns_mode() == "google_doh"
+    for bad in ("", " ", " google_doh", "google_doh ", "SYSTEM", "https://dns.google/resolve", "invalid"):
+        monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", bad)
+        with pytest.raises(ValueError, match="AGENTOS_WEB_DNS_MODE"):
+            parse_worker_web_dns_mode()
+
+
+async def test_google_doh_resolver_variants_and_recovery() -> None:
+    from agentos.web_fetch import resolve_google_doh
+
+    seen_queries: list[tuple[str, dict[str, str]]] = []
+
+    def _make_transport(variant: str) -> httpx.MockTransport:
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.scheme == "https"
+            assert request.url.host == "dns.google"
+            assert request.url.path == "/resolve"
+            qparams = dict(request.url.params)
+            seen_queries.append((str(request.url), qparams))
+            assert qparams.get("edns_client_subnet") == "0.0.0.0/0"
+            qname = qparams["name"]
+            qtype = qparams["type"]
+            rrtype = 1 if qtype == "A" else 28
+            if variant == "public":
+                ans = (
+                    [{"name": qname + ".", "type": 1, "data": "93.184.216.34"}]
+                    if rrtype == 1
+                    else [{"name": qname + ".", "type": 28, "data": "2606:2800:220:1:248:1893:25c8:1946"}]
+                )
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "public-a-empty-aaaa":
+                ans = [{"name": qname + ".", "type": 1, "data": "93.184.216.34"}] if rrtype == 1 else []
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "public-aaaa-empty-a":
+                ans = [{"name": qname + ".", "type": 28, "data": "2606:2800:220:1:248:1893:25c8:1946"}] if rrtype == 28 else []
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "mixed":
+                ans = [{"name": qname + ".", "type": 1, "data": "93.184.216.34"}, {"name": qname + ".", "type": 1, "data": "10.0.0.1"}] if rrtype == 1 else []
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "mapped":
+                ans = [{"name": qname + ".", "type": 28, "data": "::ffff:198.18.0.9"}] if rrtype == 28 else []
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "alias-loop":
+                ans = [
+                    {"name": qname + ".", "type": 5, "data": "b.example.com."},
+                    {"name": "b.example.com.", "type": 5, "data": qname + "."},
+                ]
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "alias-svc":
+                ans = [
+                    {"name": qname + ".", "type": 5, "data": "agentos-api.test-1.svc."},
+                    {"name": "agentos-api.test-1.svc.", "type": 1, "data": "93.184.216.34"},
+                ]
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": ans})
+            if variant == "nxdomain":
+                return httpx.Response(200, json={"Status": 3, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}]})
+            if variant == "servfail":
+                return httpx.Response(200, json={"Status": 2, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}]})
+            if variant == "wrong-question":
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": "other.example.com.", "type": rrtype}], "Answer": []})
+            if variant == "truncated":
+                return httpx.Response(200, json={"Status": 0, "TC": True, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": []})
+            if variant == "oversized":
+                return httpx.Response(200, content=b"{" + b" " * 70_000 + b"}")
+            if variant == "malformed":
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": [{"name": qname + ".", "type": rrtype, "data": "not-an-ip"}]})
+            if variant == "both-empty":
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": []})
+            if variant == "resolver-redirect":
+                return httpx.Response(302, headers={"Location": "https://evil.example/resolve"})
+            if variant == "timeout-aaaa":
+                if rrtype == 28:
+                    await asyncio.sleep(5.0)
+                return httpx.Response(200, json={"Status": 0, "TC": False, "Question": [{"name": qname + ".", "type": rrtype}], "Answer": [{"name": qname + ".", "type": 1, "data": "93.184.216.34"}]})
+            raise AssertionError(variant)
+
+        return httpx.MockTransport(_handler)
+
+    ips = await resolve_google_doh("example.com", transport=_make_transport("public"))
+    assert "93.184.216.34" in ips and "2606:2800:220:1:248:1893:25c8:1946" in ips
+    assert await resolve_google_doh("example.com", transport=_make_transport("public-a-empty-aaaa")) == ["93.184.216.34"]
+    assert await resolve_google_doh("example.com", transport=_make_transport("public-aaaa-empty-a")) == ["2606:2800:220:1:248:1893:25c8:1946"]
+
+    for variant in ("mixed", "mapped"):
+        with pytest.raises(Problem) as caught:
+            await resolve_google_doh("example.com", transport=_make_transport(variant))
+        assert caught.value.code == "fetch_destination_denied"
+        assert caught.value.reason == "dns_non_public"
+
+    for variant in (
+        "alias-loop",
+        "alias-svc",
+        "nxdomain",
+        "servfail",
+        "wrong-question",
+        "truncated",
+        "oversized",
+        "malformed",
+        "both-empty",
+        "resolver-redirect",
+    ):
+        with pytest.raises(Problem) as caught:
+            await resolve_google_doh("example.com", transport=_make_transport(variant))
+        assert caught.value.code == "fetch_network_error", variant
+        assert caught.value.reason == "dns_lookup_failed", variant
+
+    with pytest.raises(Problem) as caught:
+        await resolve_google_doh(
+            "example.com",
+            transport=_make_transport("timeout-aaaa"),
+            timeout_seconds=0.05,
+        )
+    assert caught.value.code == "fetch_timeout"
+    assert caught.value.reason == "dns_lookup_failed"
+
+
+async def test_google_doh_bootstrap_restricts_host_port_and_dials_public_resolvers() -> None:
+    from agentos.web_fetch import DOH_BOOTSTRAP_IPS, _GoogleDohBootstrapBackend
+
+    dialed: list[tuple[str, int]] = []
+
+    async def _handler(host: str, port: int) -> httpcore.AsyncNetworkStream:
+        dialed.append((host, port))
+        if host == DOH_BOOTSTRAP_IPS[0]:
+            raise httpcore.ConnectError("first unreachable")
+        return _FakeStream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", peer_ip=host)
+
+    boot = _GoogleDohBootstrapBackend(inner=_SyntheticTransportBackend(_handler))
+    with pytest.raises(Problem) as wrong_host:
+        await boot.connect_tcp("evil.example", 443)
+    assert wrong_host.value.code == "fetch_network_error" and wrong_host.value.reason == "dns_lookup_failed"
+
+    with pytest.raises(Problem) as wrong_port:
+        await boot.connect_tcp("dns.google", 80)
+    assert wrong_port.value.code == "fetch_network_error" and wrong_port.value.reason == "dns_lookup_failed"
+
+    stream = await boot.connect_tcp("dns.google", 443)
+    assert dialed == [(DOH_BOOTSTRAP_IPS[0], 443), (DOH_BOOTSTRAP_IPS[1], 443)]
+    await stream.aclose()
+
+
+async def test_fetch_redirect_to_svc_stops_before_dns_and_preserves_host_tls() -> None:
+    resolved_hosts: list[str] = []
+    seen_tls_hosts: list[str | None] = []
+
+    async def _handler(host: str, port: int) -> httpcore.AsyncNetworkStream:
+        raw = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://agentos-api.test-1.svc/secret\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        stream = _FakeStream(raw, peer_ip=host)
+        seen_tls_hosts.append(host)
+        return stream
+
+    backend = PinnedPublicNetworkBackend(
+        resolver=lambda host, _port: resolved_hosts.append(host) or ["93.184.216.34"],
+        inner=_SyntheticTransportBackend(_handler),
+        direct_web=True,
+    )
+    with pytest.raises(Problem) as caught:
+        await fetch_public_page("https://public.example.com/start", network_backend=backend)
+    assert caught.value.code == "fetch_destination_denied"
+    assert caught.value.reason is None
+    assert resolved_hosts == ["public.example.com"]
+    assert seen_tls_hosts == ["93.184.216.34"]
+
+
+async def test_worker_persists_dns_non_public_reason_in_receipt_and_trace_and_web_group_toggle(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos import web_fetch as wf
+    from agentos import web_search as ws_mod
+
+    store = Store(Settings(pg_dsn, password="testing-secret"))
+    store.initialize()
+    owner = {"id": "owner", "ws": "workspace"}
+    agent = store.save_agent(
+        owner,
+        {
+            "name": "WebDiag",
+            "instructions": "Use clock and web tools.",
+            "capability_groups": ["files_read", "files_write", "web", "conversation"],
+            "tools": [],
+        },
+    )
+    # Single web group toggle & partial group rejection (SC-11 step 3)
+    with pytest.raises(Problem, match="invalid_tool"):
+        store.save_agent(
+            owner,
+            {
+                "name": "WebDiag",
+                "instructions": "Partial web.",
+                "system_tools": ["web_search"],
+                "tools": [],
+            },
+            agent["id"],
+        )
+    no_web = store.save_agent(
+        owner,
+        {
+            "name": "WebDiag",
+            "instructions": "No web.",
+            "capability_groups": ["files_read", "files_write", "conversation"],
+            "tools": [],
+        },
+        agent["id"],
+    )
+    assert "web_search" not in no_web["system_tools"] and "web_fetch" not in no_web["system_tools"]
+    assert "current_time" in no_web["system_tools"]
+
+    # Restore web on v3, run SC-09 synthetic DNS refusal with clock + search + fetch
+    store.save_agent(
+        owner,
+        {
+            "name": "WebDiag",
+            "instructions": "Use clock and web tools.",
+            "capability_groups": ["files_read", "files_write", "web", "conversation"],
+            "tools": [],
+        },
+        agent["id"],
+    )
+    monkeypatch.delenv("AGENTOS_WEB_SEARCH_PROXY", raising=False)
+    monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", "system")
+    monkeypatch.setattr(
+        wf,
+        "_resolve_system_dns",
+        lambda _host, _port: ["::ffff:198.18.0.5"],
+    )
+    monkeypatch.setattr(ws_mod, "_client", ws_mod._client)
+
+    task = store.enqueue(owner, "Check clock and weather", "req-dns-sc09", agent=agent["id"])
+    step = 0
+
+    def _model(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-dns-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "c-clock", "type": "function", "function": {"name": "current_time", "arguments": json.dumps({"zone": "Asia/Shanghai"})}},
+                                    {"id": "c-weather", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"kind": "weather", "query": "Beijing"})}},
+                                    {"id": "c-fetch", "type": "function", "function": {"name": "web_fetch", "arguments": json.dumps({"url": "https://example.com/"})}},
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-dns-2",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Clock worked; web tools hit synthetic DNS."}, "finish_reason": "stop"}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_model)) as http:
+        assert await Worker(store, ChatModel(http), Adapter(http).call).once()
+
+    detail = store.thread(owner, task["thread_id"])
+    assert detail["status"] == "completed"
+    by_name = {c["name"]: c for c in detail["calls"]}
+    assert by_name["current_time"]["status"] == "completed"
+    assert by_name["web_search"]["status"] == "failed"
+    assert by_name["web_search"]["result"] == {"error": "search_unavailable", "reason": "dns_non_public"}
+    assert by_name["web_fetch"]["status"] == "failed"
+    assert by_name["web_fetch"]["result"] == {"error": "fetch_destination_denied", "reason": "dns_non_public"}
+
+    # Verify sanitized trace_payloads.tool_result also retains dns_non_public after reload
+    with store.connection() as db:
+        payload_rows = db.execute(
+            """SELECT s.name, p.tool_result
+               FROM trace_spans s
+               JOIN trace_payloads p ON p.created = s.created AND p.span_id = s.span_id
+               WHERE s.operation = 'execute_tool' AND s.name IN ('web_search', 'web_fetch')"""
+        ).fetchall()
+    assert len(payload_rows) == 2
+    for row in payload_rows:
+        res = row["tool_result"] or {}
+        assert res.get("reason") == "dns_non_public"

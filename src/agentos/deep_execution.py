@@ -743,7 +743,9 @@ def _checkpoint_finished_calls(
     return settled
 
 
-def _build_builtin_web_search_tool(store: Store, run: Row) -> BaseTool:
+def _build_builtin_web_search_tool(store: Store, run: Row, budget: RunBudget | None = None) -> BaseTool:
+    from .general_tools import allowed_web_error_reason
+
     schema = dict(web_search.DEFINITION["parameters"])
 
     async def invoke_web_search(
@@ -756,15 +758,36 @@ def _build_builtin_web_search_tool(store: Store, run: Row) -> BaseTool:
         if missing:
             err = {"error": "missing_required_arguments", "missing": missing}
             raise ToolProblem("missing_required_arguments", payload=err, receipt=err)
+        remaining: float | None = None
+        if budget is not None:
+            remaining = budget.deadline - time.monotonic()
+            if remaining <= 0:
+                raise BusinessToolError("run_deadline")
         try:
-            result = await web_search.search(kwargs)
+            search_fn = web_search.search
+            search_sig = inspect.signature(search_fn)
+            if "remaining_budget_seconds" in search_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in search_sig.parameters.values()
+            ):
+                result = await search_fn(kwargs, remaining_budget_seconds=remaining)
+            else:
+                result = await search_fn(kwargs)
         except (httpx.HTTPError, ValueError, KeyError, Problem) as exc:
             code = (
                 f"tool_http_{exc.response.status_code}"
                 if isinstance(exc, httpx.HTTPStatusError)
                 else exc.code if isinstance(exc, Problem) else "search_unavailable"
             )
-            raise ToolProblem(code, str(exc), receipt={"error": code}) from exc
+            safe_reason = (
+                allowed_web_error_reason("web_search", code, exc.reason)
+                if isinstance(exc, Problem)
+                else None
+            )
+            receipt_err: dict[str, Any] = {"error": code}
+            if safe_reason is not None:
+                receipt_err["reason"] = safe_reason
+            msg = str(exc) if isinstance(exc, Problem) and code == "search_invalid" else None
+            raise ToolProblem(code, msg, payload=receipt_err, receipt=receipt_err) from exc
         set_tool_receipt_meta(result=result)
         return json.dumps(result, ensure_ascii=False)
 
@@ -830,6 +853,8 @@ def _build_current_time_tool(store: Store, run: Row) -> BaseTool:
 
 
 def _build_web_fetch_tool(store: Store, run: Row, budget: RunBudget) -> BaseTool:
+    from .general_tools import allowed_web_error_reason
+
     schema = dict(web_fetch.DEFINITION["parameters"])
 
     async def invoke_web_fetch(
@@ -847,10 +872,15 @@ def _build_web_fetch_tool(store: Store, run: Row, budget: RunBudget) -> BaseTool
                 remaining_budget_seconds=remaining,
             )
         except Problem as exc:
+            safe_reason = allowed_web_error_reason("web_fetch", exc.code, exc.reason)
+            receipt_err: dict[str, Any] = {"error": exc.code}
+            if safe_reason is not None:
+                receipt_err["reason"] = safe_reason
             raise ToolProblem(
                 exc.code,
                 f"Web fetch rejected ({exc.code}).",
-                receipt={"error": exc.code},
+                payload=receipt_err,
+                receipt=receipt_err,
             ) from exc
         set_tool_receipt_meta(result=page)
         return json.dumps(page, ensure_ascii=False)
@@ -971,7 +1001,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
             )
         )
     if "web_search" in chosen:
-        built.append(_build_builtin_web_search_tool(cfg.store, cfg.run))
+        built.append(_build_builtin_web_search_tool(cfg.store, cfg.run, cfg.budget))
     if "web_fetch" in chosen:
         built.append(_build_web_fetch_tool(cfg.store, cfg.run, cfg.budget))
     if "current_time" in chosen:

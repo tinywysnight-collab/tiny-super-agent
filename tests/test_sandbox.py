@@ -2737,3 +2737,938 @@ async def test_attestation_close_reset_preserves_peer_check(monkeypatch, valid):
     else:
         with pytest.raises(Problem, match="sandbox_profile_changed"):
             await inventory.attest(client, data)
+
+
+async def test_assign_idempotent_noop_and_preconditions(active, monkeypatch):
+    import time
+
+    from agentos.sandbox_engine import Engine
+    from agentos.sandbox_journal import Project, Slot
+
+    store, api, task, run = active
+    url = f"/api/tasks/{task['id']}/sandboxes"
+    (initial,) = api.get(url).json()
+    aid = run["agent_id"]
+
+    # Hold a live lease on the dedicated project so we verify no-op preserves holder, fence, generation, revisions.
+    proj = Project(store, run)
+    ticket = proj.acquire(Slot("main", "noop", "c1"), {"command": "true"})
+    with store.connection() as db:
+        before = db.execute(
+            "SELECT holder, fence, generation, revision, state FROM sandbox_workspaces WHERE id=%s",
+            (initial["id"],),
+        ).fetchone()
+        rev_before = db.execute(
+            "SELECT sandbox_revision FROM tasks WHERE id=%s", (task["id"],)
+        ).fetchone()["sandbox_revision"]
+    assert before["holder"] == ticket.id
+
+    # Equivalent dedicated assignment with project=None -> 200 no-op preserving live lease.
+    r1 = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": rev_before,
+            "request_id": "noop-ded-none",
+        },
+    )
+    assert r1.status_code == 200
+    assert len(r1.json()["projects"]) == 1 and r1.json()["projects"][0]["id"] == initial["id"]
+    with store.connection() as db:
+        after = db.execute(
+            "SELECT holder, fence, generation, revision, state FROM sandbox_workspaces WHERE id=%s",
+            (initial["id"],),
+        ).fetchone()
+        rev_after = db.execute(
+            "SELECT sandbox_revision FROM tasks WHERE id=%s", (task["id"],)
+        ).fetchone()["sandbox_revision"]
+    assert after == before and rev_after == rev_before
+
+    # Replay with same request_id returns cached result; changed digest returns 409 request_conflict.
+    assert (
+        api.post(
+            url,
+            json={
+                "action": "assign",
+                "agent": aid,
+                "mode": "dedicated",
+                "expected_revision": rev_before,
+                "request_id": "noop-ded-none",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        api.post(
+            url,
+            json={
+                "action": "assign",
+                "agent": aid,
+                "mode": "dedicated",
+                "project": initial["id"],
+                "expected_revision": rev_before,
+                "request_id": "noop-ded-none",
+            },
+        ).status_code
+        == 409
+    )
+
+    # Equivalent dedicated assignment with same explicit project ID -> 200 no-op.
+    assert (
+        api.post(
+            url,
+            json={
+                "action": "assign",
+                "agent": aid,
+                "mode": "dedicated",
+                "project": initial["id"],
+                "expected_revision": rev_before,
+                "request_id": "noop-ded-same",
+            },
+        ).status_code
+        == 200
+    )
+
+    # Foreign project ID -> 404 not_found.
+    assert (
+        api.post(
+            url,
+            json={
+                "action": "assign",
+                "agent": aid,
+                "mode": "dedicated",
+                "project": "foreign-does-not-exist",
+                "expected_revision": rev_before,
+                "request_id": "foreign-id",
+            },
+        ).status_code
+        == 404
+    )
+
+    # Stale expected_revision -> 409 sandbox_stale.
+    assert (
+        api.post(
+            url,
+            json={
+                "action": "assign",
+                "agent": aid,
+                "mode": "dedicated",
+                "expected_revision": rev_before + 99,
+                "request_id": "stale-rev",
+            },
+        ).status_code
+        == 409
+    )
+
+    # Release the lease cleanly and verify paused / revoked / disabled refusal BEFORE no-op.
+    proj.finish(ticket, {"ok": True})
+    with store.connection(True) as db:
+        db.execute("UPDATE sandbox_profiles SET enabled=false WHERE id=%s", (initial["profile"],))
+    res_paused = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": rev_before,
+            "request_id": "paused-refusal",
+        },
+    )
+    assert res_paused.status_code == 422 and res_paused.json()["error"] == "sandbox_unavailable"
+
+    with store.connection(True) as db:
+        db.execute(
+            "UPDATE sandbox_profiles SET enabled=false, revoked=true WHERE id=%s",
+            (initial["profile"],),
+        )
+    res_revoked = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": rev_before,
+            "request_id": "revoked-refusal",
+        },
+    )
+    assert res_revoked.status_code == 422 and res_revoked.json()["error"] == "sandbox_unavailable"
+
+    # mode="none" remains allowed even when profile is paused/revoked!
+    res_none = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "none",
+            "expected_revision": rev_before,
+            "request_id": "turn-off-while-revoked",
+        },
+    )
+    assert res_none.status_code == 200
+    rev_off = res_none.json()["projects"][0]["sandbox_revision"]
+    # Second mode="none" on already unassigned participant is a 200 no-op without bumping sandbox_revision.
+    res_none_again = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "none",
+            "expected_revision": rev_off,
+            "request_id": "turn-off-noop",
+        },
+    )
+    assert res_none_again.status_code == 200
+    assert res_none_again.json()["projects"][0]["sandbox_revision"] == rev_off
+
+    # Re-enable profile, test confirmed shared no-op, and deployment-disabled refusal.
+    with store.connection(True) as db:
+        db.execute(
+            "UPDATE sandbox_profiles SET enabled=true, revoked=false WHERE id=%s",
+            (initial["profile"],),
+        )
+    res_shared = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "shared",
+            "confirmed": True,
+            "expected_revision": rev_off,
+            "request_id": "go-shared",
+        },
+    )
+    assert res_shared.status_code == 200
+    shared_proj = next(p for p in res_shared.json()["projects"] if p["mode"] == "shared")
+    rev_shared = shared_proj["sandbox_revision"]
+    # Confirmed shared no-op preserves revision and project count.
+    res_shared_noop = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "shared",
+            "confirmed": True,
+            "expected_revision": rev_shared,
+            "request_id": "go-shared-noop",
+        },
+    )
+    assert res_shared_noop.status_code == 200
+    assert (
+        next(p for p in res_shared_noop.json()["projects"] if p["mode"] == "shared")[
+            "sandbox_revision"
+        ]
+        == rev_shared
+    )
+
+    # Deployment disabled -> 422 sandbox_unavailable.
+    monkeypatch.setenv("AGENTOS_SANDBOX_ENABLED", "0")
+    res_disabled = api.post(
+        url,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "shared",
+            "confirmed": True,
+            "expected_revision": rev_shared,
+            "request_id": "disabled-refusal",
+        },
+    )
+    assert res_disabled.status_code == 422 and res_disabled.json()["error"] == "sandbox_unavailable"
+    monkeypatch.setenv("AGENTOS_SANDBOX_ENABLED", "1")
+    assert Engine is not None and time.time() > 0
+
+
+async def test_dedicated_restoration_matrix_and_choice_required(enabled, monkeypatch):
+    import time
+
+    from agentos import sandbox_projects
+    from agentos.store import uid
+
+    store, api = enabled
+    monkeypatch.setattr(sandbox_projects, "capable_worker", lambda: True)
+    monkeypatch.setenv("AGENTOS_SANDBOX_HTTPS_PROXY", "http://proxy.invalid:3128")
+    p1 = allow(api)
+    p2 = (
+        api.post(
+            "/api/sandbox/profiles",
+            json={"expected_revision": 1, "network": "approved_https"},
+        )
+        .raise_for_status()
+        .json()["id"]
+    )
+    aid = agent(api, "Builder", p1)
+
+    def make_thread(req_id: str) -> tuple[str, str]:
+        t = (
+            api.post(
+                "/api/tasks",
+                json={
+                    "text": "work",
+                    "request_id": req_id,
+                    "agent_id": aid,
+                    "sandbox_choices": {aid: "none"},
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        return t["id"], f"/api/tasks/{t['id']}/sandboxes"
+
+    def insert_project(
+        task_id: str,
+        *,
+        profile: str = p1,
+        created: float = 100.0,
+        generation: int = 0,
+        state: str = "idle",
+        failure: str | None = None,
+        with_primary_volume: str | None = None,
+        with_operation: bool = False,
+    ) -> str:
+        pid = uid()
+        with store.connection(True) as db:
+            db.execute(
+                """INSERT INTO sandbox_workspaces
+                   (id, ws, task, profile, dedicated_agent, prefix, skills, state, generation, failure, created)
+                   VALUES (%s, 'workspace', %s, %s, %s, '/workspace', '[]'::jsonb, %s, %s, %s, %s)""",
+                (pid, task_id, profile, aid, state, generation, failure, created),
+            )
+            if with_primary_volume is not None:
+                db.execute(
+                    """INSERT INTO sandbox_volumes
+                       (name, namespace, project, generation, purpose, correlation, state, uid)
+                       VALUES (%s, 'opensandbox', %s, 0, 'primary', %s, %s, %s)""",
+                    ("agentos-" + uid(), pid, uid(), with_primary_volume, "uid-" + pid),
+                )
+            if with_operation:
+                run_id = db.execute(
+                    "SELECT id FROM runs WHERE task=%s ORDER BY seq DESC LIMIT 1", (task_id,)
+                ).fetchone()["id"]
+                db.execute(
+                    """INSERT INTO sandbox_operations
+                       (id, ws, task, project, run, origin, agent, scope, turn, call, child,
+                        digest, generation, fence, attempt, state, created)
+                       VALUES (%s, 'workspace', %s, %s, %s, %s, %s, 'main', 't1', 'c1', '',
+                               'd', 1, 1, 1, 'unknown', %s)""",
+                    (uid(), task_id, pid, run_id, run_id, aid, time.time()),
+                )
+        return pid
+
+    # 1. one-used (RM=1, BM=0, plus RE=1 and BE=1) -> restores the single RM project.
+    t1, url1 = make_thread("mat-one-used")
+    be1 = insert_project(t1, profile=p2, created=10.0)
+    re1 = insert_project(t1, profile=p1, created=20.0)
+    rm1 = insert_project(
+        t1, profile=p1, created=30.0, generation=1, with_primary_volume="detached"
+    )
+    res1 = api.post(
+        url1,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-one-used",
+        },
+    ).raise_for_status()
+    assigned1 = [p["id"] for p in res1.json()["projects"] if aid in p["agents"]]
+    assert assigned1 == [rm1] and len(res1.json()["projects"]) == 3
+    assert be1 != re1
+
+    # 2. empty-only (RM=0, BM=0, RE=2) -> reuses earliest RE by (created, id).
+    t2, url2 = make_thread("mat-empty-only")
+    re_late = insert_project(t2, profile=p1, created=50.0)
+    re_early = insert_project(t2, profile=p1, created=10.0)
+    res2 = api.post(
+        url2,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-empty-only",
+        },
+    ).raise_for_status()
+    assert [p["id"] for p in res2.json()["projects"] if aid in p["agents"]] == [re_early]
+    assert len(res2.json()["projects"]) == 2 and re_late != re_early
+
+    # 3. empty-mixed (older BE + newer RE) -> ignores BE, reuses RE; explicit BE selection fails 422.
+    t3, url3 = make_thread("mat-empty-mixed")
+    be_old = insert_project(t3, profile=p2, created=5.0)
+    re_new = insert_project(t3, profile=p1, created=25.0)
+    res3 = api.post(
+        url3,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-empty-mixed",
+        },
+    ).raise_for_status()
+    assert [p["id"] for p in res3.json()["projects"] if aid in p["agents"]] == [re_new]
+    rev3 = res3.json()["projects"][0]["sandbox_revision"]
+    bad_be = api.post(
+        url3,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "project": be_old,
+            "expected_revision": rev3,
+            "request_id": "explicit-be",
+        },
+    )
+    assert bad_be.status_code == 422 and bad_be.json()["error"] == "sandbox_incompatible"
+
+    # 4. empty-incompatible (RM=0, BM=0, RE=0, BE=1) -> creates 1 new project, preserves BE in History.
+    t4, url4 = make_thread("mat-empty-incompat")
+    be_only = insert_project(t4, profile=p2, created=10.0)
+    res4 = api.post(
+        url4,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-empty-incompat",
+        },
+    ).raise_for_status()
+    projs4 = res4.json()["projects"]
+    assert len(projs4) == 2
+    assert any(p["id"] == be_only and p["agents"] == [] and p["recovery"] == "incompatible" for p in projs4)
+    assert any(p["id"] != be_only and p["agents"] == [aid] for p in projs4)
+
+    # 5. two-used (RM=2, BM=0) -> 409 sandbox_choice_required with ZERO sandbox_controls rows written.
+    t5, url5 = make_thread("mat-two-used")
+    rm_a = insert_project(t5, profile=p1, created=10.0, generation=1, with_primary_volume="detached")
+    rm_b = insert_project(t5, profile=p1, created=20.0, generation=2, with_primary_volume="detached")
+    res5 = api.post(
+        url5,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-two-used",
+        },
+    )
+    assert res5.status_code == 409 and res5.json() == {"error": "sandbox_choice_required"}
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) n FROM sandbox_controls WHERE task=%s", (t5,)
+            ).fetchone()["n"]
+            == 0
+        )
+    # Owner reloads inventory, sees both reusable + meaningful, and explicitly chooses rm_b.
+    inv5 = api.get(url5).raise_for_status().json()
+    choices5 = [p["id"] for p in inv5 if p["recovery"] == "reusable" and p["meaningful"]]
+    assert set(choices5) == {rm_a, rm_b}
+    res5_pick = api.post(
+        url5,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "project": rm_b,
+            "expected_revision": 0,
+            "request_id": "restore-two-used-pick",
+        },
+    ).raise_for_status()
+    assert [p["id"] for p in res5_pick.json()["projects"] if aid in p["agents"]] == [rm_b]
+
+    # 6. mixed (RM=1, BM=1) -> 409 sandbox_choice_required with ZERO sandbox_controls rows written.
+    t6, url6 = make_thread("mat-mixed")
+    rm_ok = insert_project(t6, profile=p1, created=10.0, generation=1, with_primary_volume="detached")
+    bm_inc = insert_project(
+        t6,
+        profile=p1,
+        created=20.0,
+        generation=1,
+        state="quarantined",
+        with_primary_volume="detached",
+        with_operation=True,
+    )
+    res6 = api.post(
+        url6,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-mixed",
+        },
+    )
+    assert res6.status_code == 409 and res6.json() == {"error": "sandbox_choice_required"}
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) n FROM sandbox_controls WHERE task=%s", (t6,)
+            ).fetchone()["n"]
+            == 0
+        )
+    inv6 = {p["id"]: p for p in api.get(url6).raise_for_status().json()}
+    assert inv6[rm_ok]["recovery"] == "reusable" and inv6[rm_ok]["meaningful"] is True
+    assert inv6[bm_inc]["recovery"] == "inspection" and inv6[bm_inc]["meaningful"] is True
+
+    # 7. blocked (RM=0, BM=1, even with RE=1) -> 409 sandbox_history_unavailable, NO silent empty fallback.
+    t7, url7 = make_thread("mat-blocked")
+    insert_project(t7, profile=p1, created=5.0)  # RE=1
+    bm_missing = insert_project(
+        t7, profile=p1, created=15.0, generation=1, with_primary_volume="missing"
+    )
+    res7 = api.post(
+        url7,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "expected_revision": 0,
+            "request_id": "restore-blocked",
+        },
+    )
+    assert res7.status_code == 409 and res7.json() == {"error": "sandbox_history_unavailable"}
+    with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) n FROM sandbox_controls WHERE task=%s", (t7,)
+            ).fetchone()["n"]
+            == 0
+        )
+    inv7 = {p["id"]: p for p in api.get(url7).raise_for_status().json()}
+    assert inv7[bm_missing]["recovery"] == "missing" and inv7[bm_missing]["meaningful"] is True
+    # Explicit selection of missing-primary record fails with 422 sandbox_incompatible.
+    bad_miss = api.post(
+        url7,
+        json={
+            "action": "assign",
+            "agent": aid,
+            "mode": "dedicated",
+            "project": bm_missing,
+            "expected_revision": 0,
+            "request_id": "explicit-missing",
+        },
+    )
+    assert bad_miss.status_code == 422 and bad_miss.json()["error"] == "sandbox_incompatible"
+
+
+async def test_seed_revocation_installed_copy_inventory_and_exports_scope(active, tmp_path):
+    from agentos.sandbox_engine import Engine, reconcile
+    from agentos.sandbox_files import file_call
+    from agentos.sandbox_journal import Project, Slot
+
+    store, api, src_task, src_run = active
+    provider = Controlled()
+    provider.root = tmp_path / "src"
+    provider.root.mkdir()
+    src_proj = Project(store, src_run)
+    src_run["sandbox_context"] = src_proj.context()
+    # Write and publish a file from the sandbox so we can verify exports[] source_scope="sandbox".
+    await file_call(
+        Engine(src_proj, provider),
+        Slot("main", "w", "1"),
+        "write_file",
+        {"file_path": "/workspace/report.txt", "content": "sandbox-data"},
+        {"write_file"},
+    )
+    await file_call(
+        Engine(src_proj, provider),
+        Slot("main", "e", "2"),
+        "export_file",
+        {"file_path": "/workspace/report.txt", "title": "Report"},
+        {"read_file", "write_file", "export_file"},
+    )
+    # Also create a normal thread file directly to verify source_scope="thread".
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO thread_files
+               (id, ws, creator, task, run, role, scope, digest,
+                display_name, mime_type, suffix, width, height, page_count, size_bytes, created, content)
+               VALUES ('tf-thread-only', 'workspace', 'owner', %s, %s, 'export', 'main', 'd',
+                       'note.txt', 'text/plain', '.txt', NULL, NULL, NULL, 4, 100.0, %s)""",
+            (src_task["id"], src_run["id"], b"note"),
+        )
+    # Verify exports attribution in thread snapshot.
+    snap = api.get(f"/api/threads/{src_task['thread_id']}").raise_for_status().json()
+    exports_by_name = {e["display_name"]: e for e in snap["exports"]}
+    assert exports_by_name["report.txt"]["source_scope"] == "sandbox"
+    assert exports_by_name["report.txt"]["agent_id"] == src_run["agent_id"]
+    assert exports_by_name["report.txt"]["agent_name"]
+    assert exports_by_name["note.txt"]["source_scope"] == "thread"
+    assert exports_by_name["note.txt"]["agent_id"] == src_run["agent_id"]
+
+    # Verify owner sees `meaningful` and `active_operation`, whereas authorized member omits `meaningful`
+    # while still receiving `active_operation` and `recovery`.
+    store.add_member("viewer", "testing-secret")
+    with store.connection(True) as db:
+        member_id = db.execute("SELECT id FROM users WHERE username='viewer'").fetchone()["id"]
+        db.execute("INSERT INTO task_members (member, task) VALUES (%s, %s)", (member_id, src_task["id"]))
+    owner_inv = api.get(f"/api/tasks/{src_task['id']}/sandboxes").raise_for_status().json()
+    assert "meaningful" in owner_inv[0] and owner_inv[0]["meaningful"] is True
+    assert owner_inv[0]["active_operation"] is None
+    assert owner_inv[0]["seed_kind"] == "none"
+    assert owner_inv[0]["profile_state"] == "enabled"
+
+    # Acquire a live lease to verify active_operation is populated for both owner and member.
+    ticket = src_proj.acquire(Slot("main", "live", "op1"), {"command": "sleep 1"})
+    try:
+        owner_live = api.get(f"/api/tasks/{src_task['id']}/sandboxes").raise_for_status().json()
+        expected_op = {
+            "id": ticket.id,
+            "run": src_run["id"],
+            "attempt": src_run["attempts"],
+            "generation": ticket.generation,
+        }
+        assert owner_live[0]["active_operation"] == expected_op
+        from fastapi.testclient import TestClient
+
+        from agentos.api import create_app
+
+        member_api = TestClient(create_app(store), headers={"X-Workspace-Request": "1"})
+        try:
+            member_api.post(
+                "/api/login", json={"username": "viewer", "password": "testing-secret"}
+            ).raise_for_status()
+            mem_inv = (
+                member_api.get(f"/api/tasks/{src_task['id']}/sandboxes").raise_for_status().json()
+            )
+            assert "meaningful" not in mem_inv[0]
+            assert mem_inv[0]["active_operation"] == expected_op
+            assert mem_inv[0]["recovery"] == "current"
+        finally:
+            member_api.close()
+    finally:
+        src_proj.finish(ticket, {"ok": True})
+
+    # Capture from source project, then create two seeded destination threads:
+    # - baseline=False, installed=True (installed independent copy) -> survives source deletion
+    # - baseline=False, installed=False (uninstalled copy) -> blocked with 409 sandbox_invalid_seed
+    src_url = f"/api/tasks/{src_task['id']}/sandboxes"
+    (src_item,) = api.get(src_url).raise_for_status().json()
+    cap_id = (
+        api.post(
+            src_url,
+            json={
+                "action": "capture",
+                "paths": ["report.txt"],
+                "expected_revision": src_item["revision"],
+                "project": src_item["id"],
+                "request_id": "cap-seed-src",
+            },
+        )
+        .raise_for_status()
+        .json()["capture"]
+    )
+    await reconcile(store, provider)
+
+    def make_seeded(req_id: str, install: bool) -> tuple[str, str, str]:
+        dest = (
+            api.post(
+                "/api/tasks",
+                json={"agent_id": src_run["agent_id"], "request_id": req_id, "text": "seeded"},
+            )
+            .raise_for_status()
+            .json()
+        )
+        d_url = f"/api/tasks/{dest['id']}/sandboxes"
+        (d_item,) = api.get(d_url).raise_for_status().json()
+        api.post(
+            d_url,
+            json={
+                "action": "seed",
+                "source_revision": cap_id,
+                "expected_revision": d_item["revision"],
+                "project": d_item["id"],
+                "request_id": "seed-" + req_id,
+                "baseline": False,
+            },
+        ).raise_for_status()
+        if install:
+            with store.connection(True) as db:
+                db.execute("UPDATE sandbox_seeds SET installed=true WHERE project=%s", (d_item["id"],))
+        # Detach so we test restoration after source deletion.
+        cur_rev = api.get(d_url).raise_for_status().json()[0]["sandbox_revision"]
+        api.post(
+            d_url,
+            json={
+                "action": "assign",
+                "agent": src_run["agent_id"],
+                "mode": "none",
+                "expected_revision": cur_rev,
+                "request_id": "detach-" + req_id,
+            },
+        ).raise_for_status()
+        return dest["id"], d_url, d_item["id"]
+
+    _, url_installed, pid_installed = make_seeded("seed-installed", install=True)
+    _, url_uninstalled, pid_uninstalled = make_seeded("seed-uninstalled", install=False)
+
+    # Mark source project deleting to revoke seed source.
+    with store.connection(True) as db:
+        db.execute("UPDATE sandbox_workspaces SET state='deleting' WHERE id=%s", (src_item["id"],))
+
+    # Installed independent copy still restores cleanly!
+    inv_inst = api.get(url_installed).raise_for_status().json()[0]
+    assert inv_inst["seed_kind"] == "copy" and inv_inst["recovery"] == "reusable"
+    res_inst = api.post(
+        url_installed,
+        json={
+            "action": "assign",
+            "agent": src_run["agent_id"],
+            "mode": "dedicated",
+            "expected_revision": inv_inst["sandbox_revision"],
+            "request_id": "reopen-installed",
+        },
+    )
+    assert res_inst.status_code == 200 and res_inst.json()["projects"][0]["id"] == pid_installed
+
+    # Uninstalled copy is blocked on auto-restore (409 sandbox_history_unavailable) and
+    # explicit selection returns 409 sandbox_invalid_seed!
+    inv_uninst = api.get(url_uninstalled).raise_for_status().json()[0]
+    assert inv_uninst["seed_kind"] == "copy" and inv_uninst["recovery"] == "unavailable"
+    res_uninst_auto = api.post(
+        url_uninstalled,
+        json={
+            "action": "assign",
+            "agent": src_run["agent_id"],
+            "mode": "dedicated",
+            "expected_revision": inv_uninst["sandbox_revision"],
+            "request_id": "reopen-uninstalled-auto",
+        },
+    )
+    assert res_uninst_auto.status_code == 409
+    assert res_uninst_auto.json() == {"error": "sandbox_history_unavailable"}
+    res_uninst_explicit = api.post(
+        url_uninstalled,
+        json={
+            "action": "assign",
+            "agent": src_run["agent_id"],
+            "mode": "dedicated",
+            "project": pid_uninstalled,
+            "expected_revision": inv_uninst["sandbox_revision"],
+            "request_id": "reopen-uninstalled-explicit",
+        },
+    )
+    assert res_uninst_explicit.status_code == 409
+    assert res_uninst_explicit.json() == {"error": "sandbox_invalid_seed"}
+
+
+def test_opposite_direction_concurrent_switches_no_deadlock(enabled, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentos import sandbox_projects
+    from agentos.sandbox_projects import Control, control
+
+    store, api = enabled
+    monkeypatch.setattr(sandbox_projects, "capable_worker", lambda: True)
+    p = allow(api)
+    a1 = agent(api, "Alpha", p)
+    a2 = agent(api, "Beta", p)
+    t = (
+        api.post(
+            "/api/tasks",
+            json={
+                "text": "concurrent",
+                "request_id": "conc-t",
+                "agent_ids": [a1, a2],
+                "sandbox_choices": {a1: "dedicated", a2: "dedicated"},
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    rev = api.get(f"/api/tasks/{t['id']}/sandboxes").raise_for_status().json()[0]["sandbox_revision"]
+    owner = {"id": "owner", "ws": "workspace", "username": "owner"}
+
+    def run_switch(req_id: str, aid: str, mode: str) -> str:
+        try:
+            with store.connection(True) as db:
+                control(
+                    store,
+                    db,
+                    owner,
+                    t["id"],
+                    Control(
+                        action="assign",
+                        agent=aid,
+                        mode=mode,  # type: ignore[arg-type]
+                        confirmed=mode == "shared",
+                        expected_revision=rev,
+                        request_id=req_id,
+                    ),
+                )
+            return "ok"
+        except Problem as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_switch, "conc-1", a1, "shared")
+        f2 = pool.submit(run_switch, "conc-2", a2, "none")
+        outcomes = sorted([f1.result(timeout=10), f2.result(timeout=10)])
+    assert outcomes == ["ok", "sandbox_stale"]
+
+
+def test_classify_sandbox_command_phase_literal_allowlist():
+    from agentos.sandbox_engine import classify_sandbox_command_phase
+
+    for cmd in [
+        "npm install",
+        "npm install --save-dev @scope/pkg@1.2.3",
+        "npm ci",
+        "pip install requests==2.32.0",
+        "pip3 install ./local_pkg",
+        "uv pip install ruff,mypy",
+        "uv sync --locked",
+        "apt install -y curl",
+        "apt-get install -y jq+1",
+        "npm   install   lodash",
+    ]:
+        assert classify_sandbox_command_phase(cmd) == "installing", cmd
+
+    for cmd in [
+        "",
+        "python -m pip install requests",
+        "sudo apt install curl",
+        "env FOO=1 npm install",
+        "npm install && echo done",
+        "npm install; rm -rf /",
+        "npm install | cat",
+        "npm install > out.log",
+        "npm install $(id)",
+        "npm install $PKG",
+        'pip install "requests"',
+        "pip install 'requests'",
+        "pip install req\\uests",
+        "pip install pkg[extra]",
+        "npm\tinstall",
+        "npm install\necho hi",
+        "pytest -q",
+        "bash install.sh",
+    ]:
+        assert classify_sandbox_command_phase(cmd) == "running", cmd
+
+
+async def test_sandbox_phase_events_replay_staging_and_session_revisions(active, tmp_path):
+    from agentos.sandbox_engine import Engine, reconcile
+    from agentos.sandbox_journal import Project, Slot
+
+    store, api, task, run = active
+    provider = Controlled()
+    provider.root = tmp_path / "phase"
+    provider.root.mkdir()
+    proj = Project(store, run)
+    engine = Engine(proj, provider)
+
+    # First command creates compute and installs packages -> emits 'starting' then 'installing' with seq.
+    res1 = await engine.execute(Slot("main", "t1", "call-install"), command="npm install lodash")
+    assert res1["generation"] == 1
+    # Replay of same slot emits NO additional sandbox_phase events.
+    res1_replay = await engine.execute(Slot("main", "t1", "call-install"), command="npm install lodash")
+    assert res1_replay == res1
+
+    # Second command on warm compute runs generic command -> emits ONLY 'running' (no 'starting').
+    await engine.execute(Slot("main", "t2", "call-run"), command="pytest -q")
+
+    # Staging-only execute (command=None) -> emits NO 'running'/'installing' phase.
+    from agentos.sandbox_files import remember
+    from agentos.shared_store import SharedThreadBackend
+
+    run["sandbox_context"] = proj.context()
+    run["sandbox_roots"] = ["/attachments", "/generated", "/shared"]
+    backend = SharedThreadBackend(store=store, run=run)
+    assert not backend.write("/in.txt", "hi").error
+    assert not backend.read("/in.txt").error
+    remember(store, run, "main", "/shared/in.txt")
+    await engine.execute(
+        Slot("main", "t3", "call-stage-only"),
+        inputs=[{"source": "/shared/in.txt", "destination": "in.txt"}],
+    )
+    # Staging + command -> emits 'installing' after staging!
+    await engine.execute(
+        Slot("main", "t3b", "call-stage-cmd"),
+        inputs=[{"source": "/shared/in.txt", "destination": "in2.txt"}],
+        command="uv sync --locked",
+    )
+
+    snap = api.get(f"/api/threads/{task['thread_id']}").raise_for_status().json()
+    events = snap["execution_log"][0]["events"]
+    assert all(isinstance(e.get("seq"), int) for e in events)
+    phases = [e["data"] for e in events if e["kind"] == "sandbox_phase"]
+    assert [(p["call_id"], p["phase"], p["generation"]) for p in phases] == [
+        ("call-install", "starting", 1),
+        ("call-install", "installing", 1),
+        ("call-run", "running", 1),
+        ("call-stage-cmd", "installing", 1),
+    ]
+    assert all("command" not in p for p in phases)
+
+    # Session revisions: owner & member see sandbox changes; outsider does NOT; lease-only renewal does NOT change rev.
+    store.add_member("member_s", "testing-secret")
+    store.add_member("outsider_s", "testing-secret")
+    with store.connection(True) as db:
+        m_id = db.execute("SELECT id FROM users WHERE username='member_s'").fetchone()["id"]
+        db.execute("INSERT INTO task_members (member, task) VALUES (%s, %s)", (m_id, task["id"]))
+    tok_owner, _ = store.login("owner", "testing-secret", None)
+    tok_member, _ = store.login("member_s", "testing-secret", None)
+    tok_outsider, _ = store.login("outsider_s", "testing-secret", None)
+    toks = (store.digest(tok_owner), store.digest(tok_member), store.digest(tok_outsider))
+
+    r0 = store.session_revisions(toks)
+    assert all(0 < v < (1 << 53) for v in r0.values())
+
+    # Acquire lease -> owner & member revisions change, outsider stays identical!
+    ticket = proj.acquire(Slot("main", "t4", "call-lease"), {"command": "sleep 1"})
+    r1 = store.session_revisions(toks)
+    assert r1[toks[0]] != r0[toks[0]]
+    assert r1[toks[1]] != r0[toks[1]]
+    assert r1[toks[2]] == r0[toks[2]]
+
+    # Lease-only renewal (deadline update only) -> revisions DO NOT change!
+    proj.renew(ticket)
+    r2 = store.session_revisions(toks)
+    assert r2 == r1
+
+    # Same-ID attempt takeover -> active_operation.attempt changes -> owner & member change!
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET attempts = attempts + 1 WHERE id=%s", (run["id"],))
+        db.execute(
+            "UPDATE sandbox_operations SET attempt = attempt + 1 WHERE id=%s", (ticket.id,)
+        )
+    r3 = store.session_revisions(toks)
+    assert r3[toks[0]] != r2[toks[0]] and r3[toks[1]] != r2[toks[1]]
+    assert r3[toks[2]] == r2[toks[2]]
+
+    # Finish clears active_operation -> owner & member change, outsider unchanged.
+    with store.connection(True) as db:
+        db.execute("UPDATE runs SET attempts = attempts - 1 WHERE id=%s", (run["id"],))
+        db.execute(
+            "UPDATE sandbox_operations SET attempt = attempt - 1 WHERE id=%s", (ticket.id,)
+        )
+    proj.finish(ticket, {"ok": True})
+    r4 = store.session_revisions(toks)
+    assert r4[toks[0]] != r3[toks[0]] and r4[toks[1]] != r3[toks[1]]
+    assert r4[toks[2]] == r3[toks[2]]
+
+    # Idle reap changes state live->idle -> owner & member change, outsider unchanged.
+    with store.connection(True) as db:
+        db.execute("UPDATE sandbox_workspaces SET expires=0, reap_until=NULL WHERE id=%s", (ticket.project,))
+    await reconcile(store, provider)
+    r5 = store.session_revisions(toks)
+    assert r5[toks[0]] != r4[toks[0]] and r5[toks[1]] != r4[toks[1]]
+    assert r5[toks[2]] == r4[toks[2]]
+
+    # Profile pause affects workspace profiles -> ALL workspace members see change!
+    (item,) = api.get(f"/api/tasks/{task['id']}/sandboxes").raise_for_status().json()
+    api.post(
+        "/api/sandbox/profiles",
+        json={
+            "action": "pause",
+            "profile": item["profile"],
+            "expected_revision": item["profile_revision"],
+        },
+    ).raise_for_status()
+    r6 = store.session_revisions(toks)
+    assert r6[toks[0]] != r5[toks[0]] and r6[toks[1]] != r5[toks[1]] and r6[toks[2]] != r5[toks[2]]

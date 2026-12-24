@@ -1547,12 +1547,29 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             att_by_seq = _load_message_attachments_map(db, str(t["id"]))
             exports_list: list[Row] = []
             if _table_exists_in_current_schema(db, "thread_files"):
+                has_sb_ops = _table_exists_in_current_schema(db, "sandbox_operations")
+                sb_origin_sql = (
+                    """EXISTS(
+                        SELECT 1 FROM sandbox_operations o
+                        WHERE o.ws = tf.ws AND o.task = tf.task AND o.run = tf.run
+                          AND o.state = 'completed'
+                          AND o.outcome->>'file_id' = tf.id
+                    )"""
+                    if has_sb_ops
+                    else "FALSE"
+                )
                 exp_rows = db.execute(
-                    """SELECT id, run, display_name, mime_type, suffix, width, height,
-                              page_count, size_bytes, digest, created
-                       FROM thread_files
-                       WHERE task = %s AND role = 'export'
-                       ORDER BY created, id""",
+                    f"""SELECT tf.id, tf.run, tf.display_name, tf.mime_type, tf.suffix,
+                               tf.width, tf.height, tf.page_count, tf.size_bytes, tf.digest, tf.created,
+                               r.agent_id AS export_agent_id,
+                               COALESCE(a.display_name, v.name) AS export_agent_name,
+                               {sb_origin_sql} AS from_sandbox
+                        FROM thread_files tf
+                        LEFT JOIN runs r ON r.id = tf.run AND r.ws = tf.ws AND r.task = tf.task
+                        LEFT JOIN versions v ON v.agent = r.agent_id AND v.version = r.version
+                        LEFT JOIN agents a ON a.id = r.agent_id AND a.ws = tf.ws
+                        WHERE tf.task = %s AND tf.role = 'export'
+                        ORDER BY tf.created, tf.id""",
                     (t["id"],),
                 ).fetchall()
                 for er in exp_rows:
@@ -1571,6 +1588,9 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                             "size_bytes": int(er["size_bytes"]),
                             "digest": str(er["digest"]),
                             "created": float(er["created"]),
+                            "agent_id": str(er["export_agent_id"]) if er["export_agent_id"] else None,
+                            "agent_name": str(er["export_agent_name"]) if er["export_agent_name"] else None,
+                            "source_scope": "sandbox" if er["from_sandbox"] else "thread",
                             "download_path": f"/api/threads/{thread_id}/files/{er['id']}",
                         }
                     )
@@ -1806,7 +1826,9 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                         )
             from .sandbox_projects import inventory
 
-            t["sandboxes"] = inventory(db, str(t["id"]))
+            t["sandboxes"] = inventory(
+                db, str(t["id"]), store=self, is_owner=t["owner"] == user["id"]
+            )
             q_opts = t.pop("question_options", None)
             return route_state(t) | {
                 "assignment_closed": bool(t["assignment_closed"]),

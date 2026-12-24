@@ -16,6 +16,7 @@ from .channels import ChannelPoller
 from .runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
 from .store import Settings, Store
 from .watchdog import parse_worker_watchdog_mode
+from .web_fetch import parse_worker_web_dns_mode
 from .worker_plugins import WorkerPlugins, WorkerService, protect_worker_environment
 
 
@@ -24,6 +25,7 @@ async def work(store: Store) -> None:
 
     configure_trace_policy(TracePolicy(process_inputs=omit_payload))
     worker_watchdog_mode = parse_worker_watchdog_mode()
+    parse_worker_web_dns_mode()
     draining = asyncio.Event()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -131,6 +133,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "worker":
         parse_worker_watchdog_mode()
+        parse_worker_web_dns_mode()
     mode = getattr(args, "mode", None)
     if deployment.deployed():
         try:

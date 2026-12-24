@@ -104,9 +104,9 @@ def execution_log(db: TxConn, task: str) -> list[Data]:
         run_mode = str(run.get("mode") or "normal")
         is_router = eff_agent_id is None or run_mode == "stage_plan"
         events = [
-            {"created": e["created"], "kind": e["kind"], "data": e["data"]}
+            {"seq": int(e["seq"]), "created": e["created"], "kind": e["kind"], "data": e["data"]}
             for e in db.execute(
-                "SELECT created, kind, data FROM run_events WHERE run = %s ORDER BY seq",
+                "SELECT seq, created, kind, data FROM run_events WHERE run = %s ORDER BY seq",
                 key,
             )
         ]

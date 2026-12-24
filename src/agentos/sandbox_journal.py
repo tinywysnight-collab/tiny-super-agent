@@ -27,6 +27,7 @@ class Ticket:
     project: str
     generation: int
     replay: Row | None = None
+    call_id: str = ""
 
 
 def retained_access(db: TxConn, row: Row) -> bool:
@@ -160,7 +161,9 @@ class Project:
                 if old["state"] in ("completed", "failed"):
                     replay = dict(old["outcome"])
                     replay.pop("_effect", None)
-                    return Ticket(old["id"], old["fence"], s["id"], old["generation"], replay)
+                    return Ticket(
+                        old["id"], old["fence"], s["id"], old["generation"], replay, slot.call
+                    )
                 if old["state"] != "reserved":
                     raise Problem(409, "tool_outcome_unknown")
             now = time.time()
@@ -200,17 +203,38 @@ class Project:
                     now,
                 ),
             )
-            return Ticket(op, fence, s["id"], generation)
+            return Ticket(op, fence, s["id"], generation, None, slot.call)
 
-    def renew(self, ticket: Ticket) -> None:
+    def record_phase(self, db: TxConn, ticket: Ticket, phase: str) -> None:
+        from .execution_log import record
+
+        record(
+            db,
+            str(self.run["id"]),
+            "sandbox_phase",
+            {
+                "attempt": int(self.run["attempts"]),
+                "project": ticket.project,
+                "operation": ticket.id,
+                "call_id": ticket.call_id,
+                "generation": int(ticket.generation),
+                "phase": phase,
+            },
+        )
+
+    def renew(self, ticket: Ticket, *, phase: str | None = None) -> None:
         with self.store.connection(True) as db:
             self.checked(db, ticket)
             db.execute(
                 "UPDATE sandbox_workspaces SET deadline=%s WHERE id=%s",
                 (time.time() + 30, ticket.project),
             )
+            if phase is not None:
+                self.record_phase(db, ticket, phase)
 
-    def dispatched(self, ticket: Ticket, *, sources: list[Row] | None = None) -> None:
+    def dispatched(
+        self, ticket: Ticket, *, sources: list[Row] | None = None, phase: str | None = None
+    ) -> None:
         with self.store.connection(True) as db:
             s = self.checked(db, ticket)
             if sources:
@@ -227,6 +251,8 @@ class Project:
                 != 1
             ):
                 raise Problem(409, "tool_outcome_unknown")
+            if phase is not None:
+                self.record_phase(db, ticket, phase)
 
     def finish(
         self,

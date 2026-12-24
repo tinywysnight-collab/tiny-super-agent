@@ -3106,6 +3106,7 @@ class ModelRetryMiddleware(_LCModelRetryMiddleware):
                         "failure_class": kind,
                         "error": code,
                         "attempt": turn_state.attempt,
+                        "will_retry": can_retry,
                         "wait_seconds": round(delay, 3) if can_retry else 0,
                         **turn_state.last_timing,
                     },

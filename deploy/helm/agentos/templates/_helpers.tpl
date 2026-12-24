@@ -55,6 +55,7 @@
 {{- end }}
 {{- end }}
 {{- if $worker }}
+- {name: AGENTOS_WEB_DNS_MODE, value: {{ default "system" $v.worker.webDnsMode | quote }}}
 {{- if $v.model.url }}
 - {name: AGENTOS_MODEL_URL, value: {{ $v.model.url | quote }}}
 {{- end }}

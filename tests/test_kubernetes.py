@@ -37,7 +37,7 @@ def test_image_contract():
 
 def render(*flags, invalid=False):
     if not shutil.which("helm"):
-        pytest.skip("Install Helm 3 for chart tests")
+        pytest.fail("Install Helm 3 (`helm` binary not found in PATH) for chart tests")
     result = subprocess.run(
         [
             "helm",
@@ -1060,3 +1060,59 @@ def test_sandbox_helm_modes():
             else:
                 assert "AGENTOS_SANDBOX_API_KEY" not in env
     render("--set",flags.replace("repo@sha256:"+"a"*64,"mutable:latest"),invalid=True)
+
+
+def test_worker_web_dns_mode_helm_and_startup(monkeypatch):
+    from agentos import deployment
+
+    for extra_flags in ([], ["-f", "deploy/minikube/managed.yaml"]):
+        baseline = render(*extra_flags)
+        explicit_system = render(*extra_flags, "--set-string", "worker.webDnsMode=system")
+        assert baseline == explicit_system
+
+        doh = render(*extra_flags, "--set-string", "worker.webDnsMode=google_doh")
+        assert len(doh) == len(baseline)
+        worker_count = 0
+        for base_doc, doh_doc in zip(baseline, doh, strict=True):
+            if base_doc["kind"] != "Deployment":
+                assert doh_doc == base_doc
+                continue
+            c_base = container(base_doc)
+            c_doh = container(doh_doc)
+            if c_base["name"] == "worker":
+                worker_count += 1
+                env_base = {e["name"]: e.get("value") for e in c_base["env"]}
+                env_doh = {e["name"]: e.get("value") for e in c_doh["env"]}
+                assert env_base["AGENTOS_WEB_DNS_MODE"] == "system"
+                assert env_doh["AGENTOS_WEB_DNS_MODE"] == "google_doh"
+            else:
+                assert doh_doc == base_doc
+                assert "AGENTOS_WEB_DNS_MODE" not in {e["name"] for e in c_doh["env"]}
+        assert worker_count >= 1
+
+        for bad_flag in (
+            ("--set-string", "worker.webDnsMode="),
+            ("--set-string", "worker.webDnsMode= "),
+            ("--set-string", "worker.webDnsMode=invalid"),
+            ("--set-string", "worker.webDnsMode=https://example.com"),
+            ("--set", "worker.webDnsMode=true"),
+        ):
+            render(*extra_flags, *bad_flag, invalid=True)
+
+    # Non-Helm and Kubernetes startup validation reject invalid/blank AGENTOS_WEB_DNS_MODE.
+    monkeypatch.setenv("AGENTOS_DEPLOYMENT_MODE", "kubernetes")
+    monkeypatch.setenv("AGENTOS_DB_SCHEMA", "agentos")
+    monkeypatch.setenv("AGENTOS_DB", "postgresql://user:pass@localhost/agentos_test")
+    monkeypatch.setenv("AGENTOS_DATABASE_NAME", "agentos_test")
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", "google_doh")
+    deployment.validate("worker", None)
+    for bad in ("", " ", "invalid", "https://dns.google/resolve"):
+        monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", bad)
+        with pytest.raises(ValueError, match="AGENTOS_WEB_DNS_MODE"):
+            deployment.validate("worker", None)
+
+    # Missing Helm binary fails loudly instead of silently skipping.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(pytest.fail.Exception, match="Install Helm 3"):
+        render()

@@ -50,7 +50,128 @@ def advance(store, request):
             raise ValueError("Unknown fixture project")
 
 
-def seed(store, folder, foreign):
+def _seed_history_variant(store, folder, admin, people, profile, variant):
+    """Create a disposable unassigned Developer thread seeded for SC-05 --history variants."""
+    dev = people["Developer"]
+    rev_id = None
+    with store.connection(True) as db:
+        other_profile = profile_change(
+            db, admin, ProfileInput(expected_revision=1, network="approved_https")
+        )["id"]
+    t = store.enqueue(
+        admin,
+        f"History {variant}",
+        f"hist-{variant}",
+        agent=dev,
+        sandbox_choices={dev: "none"},
+    )
+    tid = t["id"]
+    base_ts = time.time() - 3600.0
+    created_ids = []
+
+    def add_proj(
+        *,
+        prof=profile,
+        offset=0.0,
+        gen=0,
+        state="idle",
+        vol_state=None,
+        incident=False,
+        pid=None,
+    ):
+        p = pid or uid()
+        with store.connection(True) as db:
+            db.execute(
+                """INSERT INTO sandbox_workspaces
+                   (id, ws, task, profile, dedicated_agent, prefix, skills, state, generation, created)
+                   VALUES (%s, 'workspace', %s, %s, %s, '/workspace', '[]'::jsonb, %s, %s, %s)""",
+                (p, tid, prof, dev, state, gen, base_ts + offset),
+            )
+            if vol_state is not None:
+                db.execute(
+                    """INSERT INTO sandbox_volumes
+                       (name, namespace, project, generation, purpose, correlation, state, uid)
+                       VALUES (%s, 'opensandbox', %s, 0, 'primary', %s, %s, %s)""",
+                    ("agentos-" + uid(), p, uid(), vol_state, "uid-" + p),
+                )
+            if incident:
+                run_id = db.execute(
+                    "SELECT id FROM runs WHERE task=%s ORDER BY seq DESC LIMIT 1", (tid,)
+                ).fetchone()["id"]
+                db.execute(
+                    """INSERT INTO sandbox_operations
+                       (id, ws, task, project, run, origin, agent, scope, turn, call, child,
+                        digest, generation, fence, attempt, state, created)
+                       VALUES (%s, 'workspace', %s, %s, %s, %s, %s, 'main', 't1', 'c1', '',
+                               'd', 1, 1, 1, 'unknown', %s)""",
+                    (uid(), tid, p, run_id, run_id, dev, base_ts + offset),
+                )
+        created_ids.append(p)
+        return p
+
+    if variant == "one-used":
+        p_used = add_proj(offset=10.0, gen=1, vol_state="detached")
+        (folder / p_used).mkdir(exist_ok=True)
+        (folder / p_used / "keep.txt").write_text("keep-marker")
+        add_proj(offset=20.0, gen=0)
+    elif variant == "empty-only":
+        add_proj(offset=10.0, gen=0, pid="a" + uid()[1:])
+        add_proj(offset=20.0, gen=0, pid="b" + uid()[1:])
+    elif variant == "empty-mixed":
+        add_proj(prof=other_profile, offset=5.0, gen=0)
+        add_proj(offset=15.0, gen=0, pid="2" + uid()[1:])
+        add_proj(offset=15.0, gen=0, pid="1" + uid()[1:])
+    elif variant == "empty-incompatible":
+        add_proj(prof=other_profile, offset=10.0, gen=0)
+    elif variant == "two-used":
+        p1 = add_proj(offset=10.0, gen=1, vol_state="detached")
+        p2 = add_proj(offset=20.0, gen=2, vol_state="detached")
+        for p in (p1, p2):
+            (folder / p).mkdir(exist_ok=True)
+            (folder / p / "keep.txt").write_text(p)
+    elif variant == "seeded":
+        src_t = store.enqueue(admin, "Seed source", "hist-seed-src", agent=dev)
+        with store.connection(True) as db:
+            src_p = db.execute(
+                "SELECT project FROM sandbox_assignments WHERE task=%s", (src_t["id"],)
+            ).fetchone()["project"]
+            rev_id = uid()
+            manifest = {"keep.txt": {"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "data": ""}}
+            db.execute(
+                "INSERT INTO sandbox_revisions VALUES(%s,%s,1,'owner',%s,%s)",
+                (rev_id, src_p, json.dumps(manifest), base_ts),
+            )
+            db.execute(
+                "INSERT INTO sandbox_captures VALUES(%s,%s,%s,'[]',0,'ready',%s)",
+                (rev_id, src_p, "owner", base_ts),
+            )
+        p_base = add_proj(offset=10.0, gen=0)
+        p_copy = add_proj(offset=20.0, gen=0)
+        with store.connection(True) as db:
+            db.execute(
+                "INSERT INTO sandbox_seeds VALUES(%s,%s,%s,true,false,'owner',%s)",
+                (p_base, rev_id, json.dumps(manifest), base_ts + 10.0),
+            )
+            db.execute(
+                "INSERT INTO sandbox_seeds VALUES(%s,%s,%s,false,false,'owner',%s)",
+                (p_copy, rev_id, json.dumps(manifest), base_ts + 20.0),
+            )
+    elif variant == "mixed":
+        add_proj(offset=10.0, gen=1, vol_state="detached")
+        add_proj(offset=20.0, gen=1, vol_state="missing")
+    elif variant == "blocked":
+        add_proj(offset=5.0, gen=0)
+        add_proj(offset=15.0, gen=1, vol_state="missing")
+    return {
+        "history_variant": variant,
+        "history_thread": t["thread_id"],
+        "history_task": tid,
+        "history_projects": created_ids,
+        **({"history_seed_revision": rev_id} if rev_id else {}),
+    }
+
+
+def seed(store, folder, foreign, history_variant=None):
     admin = {"ws": "workspace", "id": "owner"}
     for role in ("member", "tester", "outsider"):
         store.add_member(role, (folder / "password").read_text())
@@ -142,6 +263,8 @@ def seed(store, folder, foreign):
             ids.update(
                 foreign_thread=ft["thread_id"], foreign_project=project, foreign_revision=revision
             )
+    if history_variant:
+        ids.update(_seed_history_variant(store, folder, admin, people, profile, history_variant))
     return ids
 
 
@@ -235,19 +358,73 @@ def check_browser(base, password, ids):
             tid = ids["foreign_thread" if role == "foreign" else "thread"]
             page.goto(base + "/#thread/" + tid)
             expect(page.locator(".sb-card")).to_be_visible()
-            expect(page.locator("[data-sb-action=delete]")).to_have_count(
-                0 if role == "member" else 1
-            )
+            # View files opens published thread files panel for both owner and member without waking compute.
+            page.locator("[data-sb-view-files]").click()
+            expect(page.locator("#sb-files-panel")).to_be_visible()
+            page.locator("[data-sb-close-files]").click()
+            expect(page.locator("#sb-files-panel")).to_have_count(0)
+            # Member must not see owner-only delete or recycle controls.
+            if role == "member":
+                expect(page.locator("[data-sb-action=delete]")).to_have_count(0)
+                expect(page.locator("[data-sb-action=recycle]")).to_have_count(0)
+            else:
+                more = page.locator(".sb-more").first
+                if more.count():
+                    more.locator("summary").click()
+                    # When live, Delete is withheld until compute stops and Recycle is offered instead.
+                    expect(
+                        page.locator("[data-sb-action=recycle], [data-sb-action=delete]").first
+                    ).to_be_visible()
+            # Language switch preserves draft and any open inline confirmation!
             page.locator("#composer").fill("draft retained")
+            opened_confirm = False
+            if role == "owner":
+                trigger = page.locator("[data-sb-action=recycle], [data-sb-action=delete]").first
+                if trigger.count():
+                    trigger.click()
+                    expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
+                    opened_confirm = True
             page.locator("#locale").select_option("zh-CN", force=True)
             expect(page.locator(".sb-card")).to_contain_text("沙箱项目")
             expect(page.locator("#composer")).to_have_value("draft retained")
+            if opened_confirm:
+                expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
+                page.locator("[data-sb-confirm-no]").click()
+                expect(page.locator("[data-sb-confirm-box]")).to_have_count(0)
+            # Narrow viewport responsiveness check.
+            page.set_viewport_size({"width": 390, "height": 844})
+            expect(page.locator(".sb-card")).to_be_visible()
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.locator("#locale").select_option("en", force=True)
+            # Agents & profile administration + single-switch Agent editor checks (SC-01).
             page.goto(base + "/#agents")
             expect(page.locator("[data-agent-card]").first).to_be_attached()
             expect(page.locator("[data-sb-action=create]")).to_have_count(
                 1 if role == "owner" else 0
             )
             if role == "owner":
+                # Create second policy with approved_https using test-only placeholder (zero real network I/O).
+                page.locator("#sb-policies summary").click()
+                page.locator("#sb-network").select_option("approved_https")
+                with page.expect_response(
+                    lambda r: r.url.endswith("/api/sandbox/profiles") and r.request.method == "POST"
+                ) as created_prof:
+                    page.locator("[data-sb-action=create]").click()
+                assert created_prof.value.ok
+                expect(page.locator("#sb-policies")).to_contain_text("v2")
+                # Edit Coordinator: check single switch, file-permission gate, and revision chooser with 2 policies.
+                page.goto(base + "/#edit/" + ids["agents"]["Coordinator"])
+                expect(page.locator("#sb-grant-toggle")).to_be_visible()
+                expect(page.locator("#sb-grant-toggle")).not_to_be_checked()
+                # Uncheck files_write -> switch becomes disabled with hint.
+                files_write = page.locator('input[name="capability_groups"][value="files_write"]')
+                if files_write.is_checked():
+                    files_write.uncheck()
+                expect(page.locator("#sb-grant-toggle")).to_be_disabled()
+                expect(page.locator("#sb-files-needed-warn")).to_be_visible()
+                files_write.check()
+                expect(page.locator("#sb-grant-toggle")).to_be_enabled()
+                # Composer simplified preview + Settings + inline shared confirmation (SC-02 / SC-03).
                 page.goto(base + "/#router")
                 composer = page.locator("#composer")
                 expect(composer).to_have_value("")
@@ -258,29 +435,47 @@ def check_browser(base, password, ids):
                         f'#suggestions [data-mention="{ids["agents"][handle.title()]}"]'
                     ).click()
                 composer.press_sequentially(" Check files")
+                expect(page.locator("#sb-picker")).to_contain_text("Dedicated sandbox")
+                expect(page.locator("[data-sb-toggle-settings]")).to_be_visible()
+                page.locator("[data-sb-toggle-settings]").click()
                 boxes = page.locator("#sb-picker [data-sb-agent]")
                 expect(boxes).to_have_count(2)
                 boxes.first.select_option("shared")
                 boxes.last.select_option("none")
-                dialogs = []
-
-                def accept(dialog, events=dialogs):
-                    events.append(dialog.type)
-                    dialog.accept()
-
-                page.on("dialog", accept)
+                # Submit triggers inline confirmation naming affected agents (not window.confirm).
+                page.locator("#send").click()
+                expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
+                expect(page.locator("[data-sb-confirm-box]")).to_contain_text("Developer")
                 with page.expect_response(
                     lambda r: r.url.endswith("/api/tasks") and r.request.method == "POST"
                 ) as created:
-                    page.locator("#send").click()
+                    page.locator("[data-sb-confirm-yes]").click()
                 payload = created.value.request.post_data_json
-                assert dialogs == ["confirm"] and payload["confirm_shared"]
+                assert payload["confirm_shared"] is True
                 assert sorted(payload["sandbox_choices"].values()) == ["none", "shared"]
                 assert created.value.ok
                 projects = page.request.get(
                     "/api/tasks/" + created.value.json()["id"] + "/sandboxes"
                 ).json()
                 assert len(projects) == 1 and projects[0]["mode"] == "shared"
+                # Exercise 409 sandbox_choice_required chooser when --history two-used is seeded (SC-05).
+                if ids.get("history_variant") == "two-used" and ids.get("history_thread"):
+                    page.goto(base + "/#thread/" + ids["history_thread"])
+                    expect(page.locator(".sb-card")).to_be_visible()
+                    with page.expect_response(
+                        lambda r: r.url.endswith("/sandboxes") and r.request.method == "POST"
+                    ) as conflict:
+                        page.locator("[data-sb-action=enable]").first.click()
+                    assert conflict.value.status == 409
+                    assert conflict.value.json() == {"error": "sandbox_choice_required"}
+                    expect(page.locator("#sb-choice-panel")).to_be_visible()
+                    expect(page.locator("#sb-choice-panel [data-sb-action=restore]")).to_have_count(2)
+                    with page.expect_response(
+                        lambda r: r.url.endswith("/sandboxes") and r.request.method == "POST"
+                    ) as restored:
+                        page.locator("#sb-choice-panel [data-sb-action=restore]").first.click()
+                    assert restored.value.ok
+                    expect(page.locator("#sb-choice-panel")).to_have_count(0)
             if role == "foreign":
                 assert page.request.get("/api/tasks/" + ids["task"] + "/sandboxes").status == 404
             page.close()
@@ -291,13 +486,95 @@ def check_browser(base, password, ids):
 async def serve(store, folder, args, ids):
     fixture = Fixture(folder)
     counter = 0
+    model_attempts = 0
+    active_scenario = {}
+    scenario_contacts = {"dns": 0, "origin": 0, "proxy": 0}
+
+    def read_scenario():
+        nonlocal active_scenario
+        path = folder / "scenario.json"
+        if not path.exists():
+            return active_scenario
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict):
+                active_scenario = data
+        except (ValueError, OSError):
+            pass
+        return active_scenario
+
+    def apply_history_scenario(sc):
+        hist_cmd = sc.get("history")
+        htask = ids.get("history_task")
+        hprojs = ids.get("history_projects") or []
+        if not hist_cmd or not htask or not hprojs:
+            return
+        target = hprojs[-1]
+        with store.connection(True) as db:
+            if hist_cmd == "busy":
+                db.execute(
+                    "UPDATE sandbox_workspaces SET holder='held-op', deadline=%s WHERE id=%s",
+                    (time.time() + 600, target),
+                )
+            elif hist_cmd == "stopping":
+                db.execute("UPDATE sandbox_workspaces SET state='stopping' WHERE id=%s", (target,))
+            elif hist_cmd == "quarantined":
+                db.execute("UPDATE sandbox_workspaces SET state='quarantined' WHERE id=%s", (target,))
+            elif hist_cmd == "incompatible":
+                db.execute("UPDATE sandbox_workspaces SET skills='[\"other-skill\"]'::jsonb WHERE id=%s", (target,))
+            elif hist_cmd == "input-revoked":
+                db.execute(
+                    """UPDATE sandbox_workspaces
+                       SET sources='[{"kind":"generated","scope":"main-other"}]'::jsonb
+                       WHERE id=%s""",
+                    (target,),
+                )
+            elif hist_cmd == "seed-source-revoked":
+                db.execute(
+                    """UPDATE sandbox_workspaces SET state='deleting'
+                       WHERE id IN (
+                           SELECT r.project FROM sandbox_revisions r
+                           JOIN sandbox_seeds s ON s.source = r.id
+                           WHERE s.project = ANY(%s)
+                       )""",
+                    (hprojs,),
+                )
+            elif hist_cmd == "seed-manifest-changed":
+                db.execute(
+                    """UPDATE sandbox_revisions SET manifest='{"tampered":true}'::jsonb
+                       WHERE id IN (SELECT source FROM sandbox_seeds WHERE project = ANY(%s))""",
+                    (hprojs,),
+                )
+            elif hist_cmd == "installed-copy":
+                db.execute(
+                    "UPDATE sandbox_seeds SET installed=true WHERE project = ANY(%s) AND NOT baseline",
+                    (hprojs,),
+                )
 
     def model(request):
-        nonlocal counter
+        nonlocal counter, model_attempts
+        sc = read_scenario()
         body = json.loads(request.content)
         if b"data:image/" in request.content or b"data:application/pdf" in request.content:
             fixture.media_requests += 1
+        m_mode = sc.get("model")
+        if m_mode == "timeout-503-503":
+            model_attempts += 1
+            if model_attempts == 1:
+                raise httpx.ReadTimeout("Simulated model timeout")
+            return httpx.Response(503, json={"error": {"message": "Simulated 503"}})
+        if m_mode == "timeout-success":
+            model_attempts += 1
+            if model_attempts == 1:
+                raise httpx.ReadTimeout("Simulated model timeout")
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Recovered."}}]})
         tools = {t["function"]["name"] for t in body.get("tools", [])}
+        if m_mode == "parallel-execute" and "execute" in tools and body["messages"][-1]["role"] == "user":
+            counter += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": instruction("execute", {"command": "true"}, f"par-{counter}")}]},
+            )
         message = {"content": "Fixture complete."}
         script = folder / "next.json"
         if script.exists():
@@ -322,6 +599,9 @@ async def serve(store, folder, args, ids):
                     await asyncio.sleep(0.25)
 
     def inspect():
+        sc = read_scenario()
+        if sc.get("history"):
+            apply_history_scenario(sc)
         clock = folder / "advance.json"
         if clock.exists():
             try:
@@ -333,6 +613,12 @@ async def serve(store, folder, args, ids):
             rows = db.execute(
                 """SELECT id,project,state,attempt,generation FROM sandbox_operations ORDER BY created"""
             ).fetchall()
+            ctrl_counts = db.execute(
+                """SELECT task, actor, count(*)::int AS n FROM sandbox_controls GROUP BY task, actor"""
+            ).fetchall()
+            phases = db.execute(
+                """SELECT seq, run, data FROM run_events WHERE kind='sandbox_phase' ORDER BY seq"""
+            ).fetchall()
         (folder / "status.json").write_text(
             json.dumps(
                 {
@@ -341,6 +627,10 @@ async def serve(store, folder, args, ids):
                     "stops": len(fixture.stops),
                     "operations": rows,
                     "media_requests": fixture.media_requests,
+                    "scenario": sc,
+                    "contacts": scenario_contacts,
+                    "controls_count": ctrl_counts,
+                    "phases": phases,
                 }
             )
         )
@@ -386,6 +676,20 @@ def main():
     parser.add_argument("--seed-foreign", action="store_true")
     parser.add_argument("--check-browser", action="store_true")
     parser.add_argument("--workers", type=int, choices=[1, 2], default=2)
+    parser.add_argument(
+        "--history",
+        choices=[
+            "one-used",
+            "empty-only",
+            "empty-mixed",
+            "empty-incompatible",
+            "two-used",
+            "seeded",
+            "mixed",
+            "blocked",
+        ],
+        default=None,
+    )
     args = parser.parse_args()
     dsn = guard(os.getenv("AGENTOS_TEST_DB_URL", "postgresql:///agentos_test"))
     with (
@@ -407,12 +711,13 @@ def main():
             AGENTOS_SANDBOX_IMAGE="fixture@sha256:" + "a" * 64,
             AGENTOS_SANDBOX_CACHE_IP="10.96.1.2",
             AGENTOS_SANDBOX_CERT_SHA256="b" * 64,
+            AGENTOS_SANDBOX_HTTPS_PROXY="http://proxy.invalid:3128",
             AGENTOS_MODEL_KEY="controlled-only",
         )
         store = Store(Settings(scoped, password=password))
         try:
             store.initialize()
-            ids = seed(store, folder, args.seed_foreign)
+            ids = seed(store, folder, args.seed_foreign, history_variant=args.history)
             asyncio.run(serve(store, folder, args, ids | {"schema": schema}))
         finally:
             store.close()

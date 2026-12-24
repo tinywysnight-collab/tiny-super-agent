@@ -799,6 +799,23 @@ def _scrub_external_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
     return str(value)[:256]
 
 
+_ALLOWED_WEB_ERROR_REASONS: dict[tuple[str, str], frozenset[str]] = {
+    ("web_fetch", "fetch_destination_denied"): frozenset({"dns_non_public"}),
+    ("web_fetch", "fetch_timeout"): frozenset({"dns_lookup_failed"}),
+    ("web_fetch", "fetch_network_error"): frozenset({"dns_lookup_failed"}),
+    ("web_search", "search_unavailable"): frozenset({"dns_non_public", "dns_lookup_failed"}),
+    ("web_search", "search_timeout"): frozenset({"dns_lookup_failed"}),
+}
+
+
+def allowed_web_error_reason(tool_name: str, error_code: str, reason: object) -> str | None:
+    if not isinstance(reason, str):
+        return None
+    if reason in _ALLOWED_WEB_ERROR_REASONS.get((tool_name, error_code), ()):
+        return reason
+    return None
+
+
 def sanitize_tool_diagnostic_result(
     tool_name: str,
     raw_result: Any,
@@ -815,6 +832,8 @@ def sanitize_tool_diagnostic_result(
                     scrubbed_ext = _scrub_external_diagnostic_value(json.loads(stripped_ext))
                 except ValueError:
                     pass
+        if isinstance(scrubbed_ext, dict) and "error" in scrubbed_ext and "reason" in scrubbed_ext:
+            scrubbed_ext = {k: v for k, v in scrubbed_ext.items() if k != "reason"}
         return scrubbed_ext
     parsed: Any = raw_result
     if isinstance(raw_result, str):
@@ -839,6 +858,9 @@ def sanitize_tool_diagnostic_result(
         err = parsed.get("error")
         if isinstance(err, str):
             out_err: dict[str, Any] = {"error": err[:128]}
+            safe_reason = allowed_web_error_reason(tool_name, err, parsed.get("reason"))
+            if safe_reason is not None:
+                out_err["reason"] = safe_reason
             for safe_key in ("status_code", "path", "tool", "server", "limit_bytes", "max_seconds"):
                 if safe_key in parsed and isinstance(parsed[safe_key], (str, int, float, bool)):
                     out_err[safe_key] = parsed[safe_key]

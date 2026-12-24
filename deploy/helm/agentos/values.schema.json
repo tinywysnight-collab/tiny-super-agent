@@ -124,6 +124,13 @@
           "type": "integer",
           "minimum": 1
         },
+        "webDnsMode": {
+          "type": "string",
+          "enum": [
+            "system",
+            "google_doh"
+          ]
+        },
         "resources": {
           "type": "object"
         },

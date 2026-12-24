@@ -190,11 +190,15 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
 
     def session_revisions(self, token_hashes: tuple[str, ...]) -> dict[str, int]:
         from .channels import load_channel_map
+        from .deployment import sandbox_enabled
+        from .sandbox_projects import _active_operation_for
 
         if not token_hashes:
             return {}
         placeholders = ",".join("%s" for _ in token_hashes)
         snap = load_channel_map()
+        now = time.time()
+        sb_flag = sandbox_enabled()
         with self.connection() as db:
             sessions = db.execute(
                 f"""SELECT s.token, u.id AS user_id, u.ws, u.username,
@@ -203,11 +207,12 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     JOIN users u ON u.id = s."user"
                     LEFT JOIN agent_catalog_revisions c ON c.ws = u.ws
                     WHERE s.token IN ({placeholders}) AND s.expires > %s""",
-                (*token_hashes, time.time()),
+                (*token_hashes, now),
             ).fetchall()
             if not sessions:
                 return {}
             ws_channel_digests: dict[str, str | None] = {}
+            ws_profiles_cache: dict[str, list[list[object]]] = {}
             revisions: dict[str, int] = {}
             for row in sessions:
                 ws = str(row["ws"])
@@ -251,6 +256,21 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                         ).hexdigest()
                     else:
                         ws_channel_digests[ws] = None
+                if ws not in ws_profiles_cache:
+                    ws_profiles_cache[ws] = [
+                        [
+                            str(p["id"]),
+                            int(p["revision"]),
+                            str(p["network"]),
+                            bool(p["enabled"]),
+                            bool(p["revoked"]),
+                        ]
+                        for p in db.execute(
+                            """SELECT id, revision, network, enabled, revoked
+                               FROM sandbox_profiles WHERE ws = %s ORDER BY id""",
+                            (ws,),
+                        ).fetchall()
+                    ]
                 user_row: Row = {
                     "id": str(row["user_id"]),
                     "ws": ws,
@@ -271,6 +291,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 ).fetchone()
                 ordinary_seq = int(ord_row["max_seq"]) if ord_row is not None else 0
                 channel_seq = 0
+                ch_task_ids: list[str] = []
                 if ws_channel_digests[ws] is not None:
                     is_admin, allowed_repos = self._authorized_channel_scope(user_row)
                     if allowed_repos:
@@ -281,25 +302,18 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                         repo_pred = "FALSE"
                         repo_args = ()
                     admin_flag = bool(is_admin)
-                    ch_seq_row = db.execute(
-                        f"""SELECT COALESCE(MAX(e.seq), 0) AS max_seq
-                            FROM runs r
-                            JOIN run_events e ON e.run = r.id
-                            WHERE r.ws = %s AND (
-                                r.task IN (
-                                    SELECT t.id FROM tasks t
-                                    JOIN channel_threads ct ON ct.task = t.id
-                                    WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
-                                )
-                                OR r.task IN (
-                                    SELECT l.child_task FROM delegation_links l
-                                    JOIN tasks t ON t.id = l.parent_task
-                                    JOIN channel_threads ct ON ct.task = t.id
-                                    WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
-                                )
-                            )""",
+                    ch_task_rows = db.execute(
+                        f"""SELECT id FROM (
+                                SELECT t.id FROM tasks t
+                                JOIN channel_threads ct ON ct.task = t.id
+                                WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
+                                UNION
+                                SELECT l.child_task AS id FROM delegation_links l
+                                JOIN tasks t ON t.id = l.parent_task
+                                JOIN channel_threads ct ON ct.task = t.id
+                                WHERE t.ws = %s AND (%s OR t.owner = %s OR {repo_pred})
+                            ) authorized_ch ORDER BY id""",
                         (
-                            ws,
                             ws,
                             admin_flag,
                             user_row["id"],
@@ -309,11 +323,176 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                             user_row["id"],
                             *repo_args,
                         ),
-                    ).fetchone()
-                    channel_seq = int(ch_seq_row["max_seq"]) if ch_seq_row is not None else 0
+                    ).fetchall()
+                    ch_task_ids = [str(r["id"]) for r in ch_task_rows]
+                    if ch_task_ids:
+                        ch_seq_row = db.execute(
+                            """SELECT COALESCE(MAX(e.seq), 0) AS max_seq
+                               FROM runs r
+                               JOIN run_events e ON e.run = r.id
+                               WHERE r.ws = %s AND r.task = ANY(%s)""",
+                            (ws, ch_task_ids),
+                        ).fetchone()
+                        channel_seq = int(ch_seq_row["max_seq"]) if ch_seq_row is not None else 0
                 base_rev = max(ordinary_seq, channel_seq) + int(row["catalog_rev"])
                 ch_digest = ws_channel_digests[ws]
-                if ch_digest is not None:
+
+                # Compute authorized visible sandbox state fingerprint when sandbox is enabled
+                # or any sandbox profiles/projects exist for this workspace/user.
+                ws_profiles = ws_profiles_cache[ws]
+                sb_digest: str | None = None
+                if sb_flag or ws_profiles:
+                    ord_task_rows = db.execute(
+                        """SELECT t.id, t.sandbox_revision
+                           FROM effective_task_members m
+                           JOIN tasks t ON t.id = m.task
+                           WHERE m.member = %s AND t.ws = %s
+                             AND t.id NOT IN (SELECT task FROM channel_threads)
+                             AND t.id NOT IN (
+                                 SELECT l.child_task FROM delegation_links l
+                                 JOIN channel_threads ct ON ct.task = l.parent_task
+                             )
+                           ORDER BY t.id""",
+                        (user_row["id"], ws),
+                    ).fetchall()
+                    auth_task_revs: dict[str, int] = {
+                        str(r["id"]): int(r["sandbox_revision"] or 0) for r in ord_task_rows
+                    }
+                    if ch_task_ids:
+                        for r in db.execute(
+                            "SELECT id, sandbox_revision FROM tasks WHERE ws = %s AND id = ANY(%s)",
+                            (ws, ch_task_ids),
+                        ).fetchall():
+                            auth_task_revs[str(r["id"])] = int(r["sandbox_revision"] or 0)
+                    auth_ids = sorted(auth_task_revs)
+                    if auth_ids:
+                        assignments = [
+                            [str(a["task"]), str(a["agent"]), str(a["project"])]
+                            for a in db.execute(
+                                """SELECT task, agent, project FROM sandbox_assignments
+                                   WHERE ws = %s AND task = ANY(%s)
+                                   ORDER BY task, agent, project""",
+                                (ws, auth_ids),
+                            ).fetchall()
+                        ]
+                        proj_rows = db.execute(
+                            """SELECT id, ws, task, profile, dedicated_agent, revision, state,
+                                      generation, reset_at, expires, failure, holder, deadline, fence
+                               FROM sandbox_workspaces
+                               WHERE ws = %s AND task = ANY(%s) AND state != 'deleted'
+                               ORDER BY id""",
+                            (ws, auth_ids),
+                        ).fetchall()
+                        proj_ids = [str(p["id"]) for p in proj_rows]
+                        projects_fp: list[list[object]] = []
+                        for p in proj_rows:
+                            active_op = _active_operation_for(db, p, now)
+                            projects_fp.append(
+                                [
+                                    str(p["id"]),
+                                    str(p["task"]),
+                                    int(p["revision"]),
+                                    str(p["state"]),
+                                    str(p["dedicated_agent"]) if p["dedicated_agent"] else None,
+                                    int(p["generation"]),
+                                    p["reset_at"],
+                                    p["expires"],
+                                    p["failure"],
+                                    str(p["profile"]),
+                                    [
+                                        active_op["id"],
+                                        active_op["run"],
+                                        active_op["attempt"],
+                                        active_op["generation"],
+                                    ]
+                                    if active_op is not None
+                                    else None,
+                                ]
+                            )
+                        seeds_fp: list[list[object]] = []
+                        captures_fp: list[list[object]] = []
+                        incidents_fp: list[list[object]] = []
+                        volumes_fp: list[list[object]] = []
+                        if proj_ids:
+                            seeds_fp = [
+                                [
+                                    str(s["project"]),
+                                    str(s["source"]),
+                                    bool(s["baseline"]),
+                                    bool(s["installed"]),
+                                ]
+                                for s in db.execute(
+                                    """SELECT project, source, baseline, installed
+                                       FROM sandbox_seeds WHERE project = ANY(%s)
+                                       ORDER BY project""",
+                                    (proj_ids,),
+                                ).fetchall()
+                            ]
+                            captures_fp = [
+                                [str(c["project"]), str(c["id"]), str(c["status"])]
+                                for c in db.execute(
+                                    """SELECT project, id, status
+                                       FROM sandbox_captures WHERE project = ANY(%s)
+                                       ORDER BY project, id""",
+                                    (proj_ids,),
+                                ).fetchall()
+                            ]
+                            incidents_fp = [
+                                [str(o["project"]), str(o["id"])]
+                                for o in db.execute(
+                                    """SELECT project, id
+                                       FROM sandbox_operations
+                                       WHERE project = ANY(%s) AND state = 'unknown'
+                                       ORDER BY project, id""",
+                                    (proj_ids,),
+                                ).fetchall()
+                            ]
+                            volumes_fp = [
+                                [str(v["project"]), str(v["name"]), str(v["purpose"]), str(v["state"])]
+                                for v in db.execute(
+                                    """SELECT project, name, purpose, state
+                                       FROM sandbox_volumes
+                                       WHERE project = ANY(%s)
+                                         AND (purpose = 'primary' OR state IN ('missing', 'cleanup_pending'))
+                                       ORDER BY project, name""",
+                                    (proj_ids,),
+                                ).fetchall()
+                            ]
+                    else:
+                        assignments = []
+                        projects_fp = []
+                        seeds_fp = []
+                        captures_fp = []
+                        incidents_fp = []
+                        volumes_fp = []
+                    sb_tasks_fp = [
+                        [tid, auth_task_revs[tid]]
+                        for tid in auth_ids
+                        if auth_task_revs[tid] > 0
+                    ]
+                    sb_digest = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "base": base_rev,
+                                "ch": ch_digest,
+                                "enabled": sb_flag,
+                                "profiles": ws_profiles,
+                                "tasks": sb_tasks_fp,
+                                "assignments": assignments,
+                                "projects": projects_fp,
+                                "seeds": seeds_fp,
+                                "captures": captures_fp,
+                                "incidents": incidents_fp,
+                                "volumes": volumes_fp,
+                            },
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+
+                if sb_digest is not None:
+                    # 52-bit positive integer strictly within JS Number.MAX_SAFE_INTEGER (2^53 - 1).
+                    revisions[str(row["token"])] = int(sb_digest[:13], 16) + 1
+                elif ch_digest is not None:
                     revisions[str(row["token"])] = (
                         (int(ch_digest[:8], 16) + 1) * 1_000_000 + base_rev
                     )

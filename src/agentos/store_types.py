@@ -181,12 +181,14 @@ class Problem(Exception):
         definite: bool = True,
         message: str | None = None,
         headers: dict[str, str] | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(message if message is not None else code)
         self.status = status
         self.code = code
         self.definite = definite
         self.headers = headers
+        self.reason = reason
 
 
 class LoginRateLimiter:

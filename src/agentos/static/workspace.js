@@ -1,5 +1,5 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=c10c168e5e5d";
+import { copy } from "./strings.js?v=89768d96283f";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=485771f3a0c7";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
@@ -17,6 +17,13 @@ let discovery = {};
 let skillReleases = [];
 let sandboxConfig = { enabled: false, profiles: [] };
 const sandboxSelection = new Map();
+const sandboxAdvancedOpen = new Map();
+const sandboxChoicePrompt = new Map();
+const sandboxPendingConfirm = new Map();
+const sandboxFilesOpen = new Map();
+const sandboxHistoryOpen = new Map();
+const sandboxMoreOpen = new Set();
+let sandboxPoliciesOpen = false;
 
 const root = document.querySelector("#app");
 const notice = document.querySelector("#notice");
@@ -406,6 +413,12 @@ function clearComposerSession() {
   mentions.clear();
   selectedTaskAgents.clear();
   sandboxSelection.clear();
+  sandboxAdvancedOpen.clear();
+  sandboxChoicePrompt.clear();
+  sandboxPendingConfirm.clear();
+  sandboxFilesOpen.clear();
+  sandboxHistoryOpen.clear();
+  sandboxMoreOpen.clear();
   clearStagedComposerAttachments();
 }
 let panelFilter = "all";
@@ -553,12 +566,18 @@ function messageAttachmentsHtml(d, attachments) {
 function renderThreadExports(d) {
   if (!Array.isArray(d.exports) || !d.exports.length) return "";
   return '<section class="thread-exports" id="thread-exports"><h2>' + esc(t("exportedFilesHeading")) + '</h2><div class="export-cards">' +
-    d.exports.map((exp) =>
-      '<a class="export-card" data-export-download="' + esc(exp.id) + '" href="/api/threads/' +
-      encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(exp.id) + '" download="' + esc(exp.display_name) + '">' +
-      icon("file") + '<strong>' + esc(exp.display_name) + '</strong><small>' +
-      esc(exp.mime_type + " · " + formatBytes(exp.size_bytes)) + '</small></a>'
-    ).join("") + '</div></section>';
+    d.exports.map((exp) => {
+      const originLabel = exp.source_scope === "sandbox" ? t("sbOriginSandbox") : t("sbOriginThread");
+      const meta = [
+        exp.agent_name,
+        exp.mime_type + " · " + formatBytes(exp.size_bytes),
+      ].filter(Boolean).join(" · ");
+      return '<a class="export-card" data-export-download="' + esc(exp.id) + '" data-source-scope="' +
+        esc(exp.source_scope || "thread") + '" href="/api/threads/' +
+        encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(exp.id) + '" download="' + esc(exp.display_name) + '">' +
+        icon("file") + '<strong>' + esc(exp.display_name) + '<span class="export-origin-pill">' +
+        esc(originLabel) + '</span></strong><small>' + esc(meta) + '</small></a>';
+    }).join("") + '</div></section>';
 }
 function renderRenameProposals(d) {
   const proposals = (d.pending_questions || []).filter(q => q.kind === "rename_thread" && q.question_id);
@@ -1378,48 +1397,187 @@ function replyChoices(questionId, options, q = null) {
     options.map((val) => '<button type="submit" form="compose" formnovalidate data-option-value="' + esc(val) + '">' +
       icon("check") + esc(optionDisplayLabel(q, val)) + '</button>').join("") + '</div>';
 }
-function runProgress(d) {
-  if (!inFlight(d.status)) return "";
-  const run = d.execution_log?.at(-1);
-  const events = run?.events || [];
-  let label = t(d.status);
-  let since = events[0]?.created;
-  if (d.status === "awaiting_children") {
-    since = events.findLast(e => e.kind === "peer_wait" || e.kind === "delegated")?.created ?? since;
-  } else if (d.status === "running") {
-    let model;
-    let activeTools = [];
-    for (const event of events) {
-      if (event.kind === "started") { activeTools = []; model = null; since = event.created; }
-      if (event.kind === "model_request") model = event;
-      if (event.kind === "model_response") { model = null; since = event.created; }
-      if (event.kind === "tool_request") activeTools.push(event);
-      if (event.kind === "tool_result") {
-        const index = activeTools.findIndex(item => item.data.name === event.data.name);
-        if (index >= 0) activeTools.splice(index, 1);
+function toolDiagnosticMessage(call) {
+  const res = call?.result;
+  if (!res || typeof res !== "object") return "";
+  const err = res.error;
+  const reason = res.reason;
+  if (call.name === "web_search" && reason === "dns_non_public") return t("webSearchDnsNonPublic");
+  if (call.name === "web_search" && reason === "dns_lookup_failed") return t("webSearchDnsLookupFailed");
+  if (call.name === "web_fetch" && reason === "dns_non_public") return t("webFetchDnsNonPublic");
+  if (call.name === "web_fetch" && reason === "dns_lookup_failed") return t("webFetchDnsLookupFailed");
+  if (err && typeof err === "string") return t(err);
+  return "";
+}
+function failedToolDiagnosticsBanner(d) {
+  const notices = [];
+  const seen = new Set();
+  for (const c of d.calls || []) {
+    if (!c.result || !c.result.error) continue;
+    const reason = c.result.reason;
+    if (!reason || !["dns_non_public", "dns_lookup_failed"].includes(reason)) continue;
+    const msg = toolDiagnosticMessage(c);
+    if (!msg || seen.has(c.name + ":" + reason)) continue;
+    seen.add(c.name + ":" + reason);
+    notices.push(
+      '<div class="tool-diagnostic-banner" data-tool-diagnostic="' + esc(c.name) +
+      '" data-tool-reason="' + esc(reason) + '" role="status"><strong>' +
+      esc(toolLabel(c.name)) + ':</strong> ' + esc(msg) + '</div>',
+    );
+  }
+  return notices.join("");
+}
+function sortEventsBySeq(events) {
+  return (events || [])
+    .map((ev, idx) => ({ ev, idx, seq: typeof ev.seq === "number" ? ev.seq : idx }))
+    .sort((a, b) => a.seq - b.seq || a.idx - b.idx)
+    .map((x) => x.ev);
+}
+function activeSandboxPhaseForRun(d, run, sortedEvents) {
+  const runId = run?.run;
+  if (!runId) return null;
+  const activeProject = (d.sandboxes || []).find(
+    (p) => p.active_operation && p.active_operation.run === runId,
+  );
+  if (!activeProject || !activeProject.active_operation) return null;
+  const op = activeProject.active_operation;
+  if (!op.id || !op.run || op.attempt == null || op.generation == null) return null;
+  let matched = null;
+  for (const ev of sortedEvents) {
+    if (ev.kind !== "sandbox_phase") continue;
+    const v = ev.data || {};
+    if (
+      v.project === activeProject.id &&
+      v.operation === op.id &&
+      Number(v.attempt) === Number(op.attempt) &&
+      Number(v.generation) === Number(op.generation) &&
+      ["starting", "installing", "running"].includes(v.phase)
+    ) {
+      matched = ev;
+    }
+  }
+  return matched;
+}
+function summarizeActiveRun(d, run) {
+  const sorted = sortEventsBySeq(run?.events || []);
+  const callBySeq = new Map((d.calls || []).map((c) => [c.seq, c]));
+  let label = t(run?.state || d.status);
+  let since = sorted[0]?.created;
+  if (run?.state === "awaiting_children") {
+    since = sorted.findLast((e) => e.kind === "peer_wait" || e.kind === "delegated")?.created ?? since;
+  } else if (run?.state === "running") {
+    const pendingModels = new Map();
+    const pendingTools = new Map();
+    for (let i = 0; i < sorted.length; i++) {
+      const event = sorted[i];
+      const v = event.data || {};
+      if (event.kind === "started") {
+        pendingModels.clear();
+        pendingTools.clear();
+        since = event.created;
+      } else if (event.kind === "model_request") {
+        const reqKey = v.request_id || "__default__";
+        pendingModels.set(reqKey, { event, retrying: null, terminal: null });
+      } else if (event.kind === "model_attempt_failed") {
+        const reqKey = v.request_id || "__default__";
+        const cur = pendingModels.get(reqKey) || { event, retrying: null, terminal: null };
+        let willRetry;
+        if (typeof v.will_retry === "boolean") {
+          willRetry = v.will_retry;
+        } else {
+          // Legacy event without will_retry: require an observed next attempt in the same run.
+          willRetry = sorted.slice(i + 1).some(
+            (nxt) =>
+              (nxt.kind === "model_request" && (!v.request_id || nxt.data?.request_id === v.request_id)) ||
+              (nxt.kind === "model_attempt_failed" && Number(nxt.data?.attempt || 0) > Number(v.attempt || 0)),
+          );
+        }
+        if (willRetry) {
+          cur.retrying = { error: v.error || v.failure_class || "model_unavailable", attempt: v.attempt || 1, created: event.created };
+          cur.terminal = null;
+        } else {
+          cur.retrying = null;
+          cur.terminal = { error: v.error || v.failure_class || "model_unavailable", created: event.created };
+        }
+        pendingModels.set(reqKey, cur);
+      } else if (event.kind === "model_response") {
+        const reqKey = v.request_id || "__default__";
+        pendingModels.delete(reqKey);
+        if (!v.request_id && pendingModels.size === 1) pendingModels.clear();
+        since = event.created;
+      } else if (event.kind === "tool_request") {
+        const tKey = v.call_id || ((v.turn || "") + ":" + (v.name || "") + ":" + i);
+        pendingTools.set(tKey, { event, name: v.name, call_id: v.call_id, turn: v.turn });
+      } else if (event.kind === "tool_result") {
+        const rec = v.receipt_seq != null ? callBySeq.get(v.receipt_seq) : null;
+        const cid = v.call_id || rec?.call_id;
+        if (cid && pendingTools.has(cid)) {
+          pendingTools.delete(cid);
+        } else if (v.turn && v.name) {
+          for (const [k, item] of pendingTools.entries()) {
+            if (item.turn === v.turn && item.name === v.name) {
+              pendingTools.delete(k);
+              break;
+            }
+          }
+        }
         since = event.created;
       }
     }
-    if (model) { label = t("waitingForModel"); since = model.created; }
-    else if (activeTools.length) {
-      const tool = activeTools[0];
-      label = t("usingTool").replace("{tool}", () => toolLabel(tool.data.name));
-      since = tool.created;
+    const sbPhase = activeSandboxPhaseForRun(d, run, sorted);
+    if (sbPhase) {
+      const ph = sbPhase.data.phase;
+      label = t(ph === "starting" ? "sbPhaseStarting" : ph === "installing" ? "sbPhaseInstalling" : "sbPhaseRunning");
+      since = sbPhase.created;
+    } else if (pendingTools.size) {
+      const tool = [...pendingTools.values()].at(-1);
+      label = t("usingTool").replace("{tool}", () => toolLabel(tool.name));
+      since = tool.event.created;
+    } else if (pendingModels.size) {
+      const modelState = [...pendingModels.values()].at(-1);
+      if (modelState.retrying) {
+        label = t("modelRetrying")
+          .replace("{error}", () => t(modelState.retrying.error))
+          .replace("{attempt}", () => String(modelState.retrying.attempt));
+        since = modelState.retrying.created;
+      } else if (modelState.terminal) {
+        label = t("modelTerminalError").replace("{error}", () => t(modelState.terminal.error));
+        since = modelState.terminal.created;
+      } else {
+        label = t("waitingForModel");
+        since = modelState.event.created;
+      }
     }
   }
-  return '<div class="run-progress">' + agentAvatar(d.agent_id, agentName(d)) +
-    '<span role="status"><b>' + esc(agentName(d)) + '</b> ' + esc(label) +
-    '</span><span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span>' +
-    (since == null ? "" : '<time data-since="' + esc(since) + '"></time>') + '</div>';
+  const runAgentId = run?.agent_id || d.agent_id;
+  const runAgentName = run?.agent || agentName(d);
+  return { runId: run?.run || "", agentId: runAgentId, agentName: runAgentName, label, since };
+}
+function runProgress(d) {
+  const activeRuns = (d.execution_log || []).filter((r) => inFlight(r.state));
+  if (!activeRuns.length && !inFlight(d.status)) return "";
+  const targets = activeRuns.length ? activeRuns : [d.execution_log?.at(-1) || { state: d.status, events: [] }];
+  return targets
+    .map((run) => {
+      const info = summarizeActiveRun(d, run);
+      return '<div class="run-progress" data-progress-run="' + esc(info.runId) + '">' +
+        agentAvatar(info.agentId, info.agentName) +
+        '<span role="status"><b>' + esc(info.agentName) + '</b> ' + esc(info.label) +
+        '</span><span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span>' +
+        (info.since == null ? "" : '<time data-since="' + esc(info.since) + '"></time>') + '</div>';
+    })
+    .join("");
 }
 
 let progressClock;
 function startProgressClock() {
-  const clock = root.querySelector(".run-progress time");
-  if (!clock) return;
+  const clocks = [...root.querySelectorAll(".run-progress time")];
+  if (!clocks.length) return;
   function tick() {
-    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(clock.dataset.since)));
-    clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    for (const clock of clocks) {
+      const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(clock.dataset.since)));
+      clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
   }
   tick();
   progressClock = setInterval(tick, 1000);
@@ -1644,7 +1802,11 @@ function executionLog(d) {
           rubric_evaluation: "核验评估",
           model_cooldown: "共享额度冷却跳过",
           model_fallback: "切换备用模型",
-          model_attempt_failed: "模型调用重试",
+          model_attempt_failed: "模型调用失败",
+          sandbox_phase: "沙箱阶段",
+          starting: "启动沙箱",
+          installing: "安装依赖",
+          running: "执行命令",
           select: "选择 Agent",
           ask: "向用户追问",
           finish: "生成回复",
@@ -1703,6 +1865,10 @@ function executionLog(d) {
           model_cooldown: "Skipped cooled-down connection",
           model_fallback: "Switched to fallback model",
           model_attempt_failed: "Model attempt failed",
+          sandbox_phase: "Sandbox phase",
+          starting: "Starting sandbox",
+          installing: "Installing packages",
+          running: "Running command",
           select: "Select agent",
           ask: "Ask for input",
           finish: "Produce answer",
@@ -1735,6 +1901,9 @@ function executionLog(d) {
     const info = [
       labels[v.mode],
       labels[v.stage] || (typeof v.stage === "string" && v.stage.startsWith("sub:") ? v.stage : ""),
+      e.kind === "sandbox_phase" && v.phase && (labels[v.phase] || v.phase),
+      e.kind === "model_attempt_failed" && v.will_retry === true && (locale === "zh-CN" ? "将重试" : "retrying"),
+      e.kind === "model_attempt_failed" && v.will_retry === false && (locale === "zh-CN" ? "已终止" : "terminal"),
       e.kind === "readme_source" && labels["readme_" + v.source],
       v.connection_name,
       v.model,
@@ -2015,6 +2184,7 @@ function syncCapabilityGroupState(form) {
     const anySkillChecked = Boolean(form.querySelector("[data-skill]:checked"));
     skillWarn.hidden = !anySkillChecked || checkedGroups.has("files_read");
   }
+  syncSandboxGrantState(form);
 }
 function toolCheckbox(id, checked) {
   const definition = catalog.definitions?.find(tool => tool.id === id);
@@ -2303,7 +2473,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + "</section>" + sandboxSidebar(d) + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
+      runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + sandboxSidebar(d) + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2332,18 +2502,22 @@ function body() {
       "</summary>" +
       (d.calls
         .map(
-          (c) =>
-            '<details id="receipt-' +
-            esc(c.seq) +
-            '"><summary>' +
-            esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) +
-            " · " +
-            t(c.status) +
-            "</summary><pre>" +
-            esc(
-              JSON.stringify({ arguments: c.args, result: c.result }, null, 2),
-            ) +
-            "</pre></details>",
+          (c) => {
+            const diag = toolDiagnosticMessage(c);
+            return '<details id="receipt-' +
+              esc(c.seq) +
+              '"><summary>' +
+              esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) +
+              " · " +
+              t(c.status) +
+              "</summary>" +
+              (diag ? '<p class="sb-warn" data-receipt-diagnostic="' + esc(c.seq) + '">' + esc(diag) + "</p>" : "") +
+              "<pre>" +
+              esc(
+                JSON.stringify({ arguments: c.args, result: c.result }, null, 2),
+              ) +
+              "</pre></details>";
+          },
         )
         .join("") || t("noCalls")) +
       "</details>" +
@@ -3921,11 +4095,36 @@ root.addEventListener("submit", async (e) => {
         tools: v.tools, skill_ids: v.skill_ids,
       };
       const skillsChanged = v.skill_ids.length !== bound.length || v.skill_ids.some(release => !bound.includes(release));
-      const sandboxChanged = f.elements.sandbox_profile &&
-        (f.elements.sandbox_profile.value || null) !== (boundAgent?.sandbox_profile || null);
-      if (sandboxChanged) {
-        definition.sandbox_profile = f.elements.sandbox_profile.value || null;
-        if (id) definition.expected_version = boundAgent.version;
+      const sbToggle = f.elements.sandbox_enabled;
+      const sbRevSelect = f.elements.sandbox_profile_revision;
+      let sandboxChanged = false;
+      if (sbToggle) {
+        const hasFiles = selectedCapGroups.includes("files_read") && selectedCapGroups.includes("files_write");
+        const existingGrant = boundAgent?.sandbox_profile || null;
+        if (sbToggle.checked && !hasFiles) {
+          throw new Error("sandbox_files_required");
+        }
+        const enabledProfiles = (sandboxConfig.profiles || []).filter(p => p.enabled && !p.revoked);
+        let desiredGrant = null;
+        if (sbToggle.checked) {
+          if (sbRevSelect) {
+            if (!sbRevSelect.value) {
+              throw new Error("sbSelectRevisionPlaceholder");
+            }
+            desiredGrant = sbRevSelect.value;
+          } else if (existingGrant && sbToggle.defaultChecked) {
+            desiredGrant = existingGrant;
+          } else if (enabledProfiles.length === 1) {
+            desiredGrant = enabledProfiles[0].id;
+          } else {
+            throw new Error("sandbox_unavailable");
+          }
+        }
+        sandboxChanged = desiredGrant !== existingGrant;
+        if (sandboxChanged) {
+          definition.sandbox_profile = desiredGrant;
+          if (id) definition.expected_version = boundAgent.version;
+        }
       }
       const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
@@ -3998,8 +4197,32 @@ root.addEventListener("submit", async (e) => {
       const prevTokKey = JSON.stringify(submission?.body?.mention_tokens || []);
       const prevPickedKey = JSON.stringify(submission?.body?.agent_ids || []);
       const explicit = pickedAgentIds.length ? pickedAgentIds : validTokens.map(token => token.agent_id);
-      const choices = Object.fromEntries([...f.querySelectorAll("[data-sb-agent]")]
-        .filter(el => explicit.includes(el.dataset.sbAgent)).map(el => [el.dataset.sbAgent, el.value]));
+      const eligibleExplicit = !isReply && sandboxConfig.enabled
+        ? agents.filter(a => explicit.includes(a.id) && sandboxConfig.profiles.some(pr => pr.enabled && !pr.revoked && pr.id === a.sandbox_profile))
+        : [];
+      const choices = {};
+      for (const ag of eligibleExplicit) {
+        const domSel = f.querySelector('[data-sb-agent="' + ag.id + '"]');
+        const mode = domSel ? domSel.value : (sandboxSelection.get(p + "/" + ag.id) || "dedicated");
+        choices[ag.id] = mode;
+      }
+      const sharedIds = Object.entries(choices).filter(([, m]) => m === "shared").map(([aid]) => aid);
+      const composeConfirmKey = "compose/" + p;
+      const pendingComposeConfirm = sandboxPendingConfirm.get(composeConfirmKey);
+      if (sharedIds.length && (!pendingComposeConfirm || !pendingComposeConfirm.approved || JSON.stringify(pendingComposeConfirm.choices) !== JSON.stringify(choices))) {
+        const reqId = pendingComposeConfirm?.requestId || crypto.randomUUID();
+        const names = sharedIds.map(aid => agents.find(a => a.id === aid)?.name || aid).join(", ");
+        sandboxPendingConfirm.set(composeConfirmKey, {
+          type: "compose_shared",
+          requestId: reqId,
+          choices,
+          names,
+          approved: false,
+        });
+        sandboxAdvancedOpen.set(p, true);
+        syncReasoningPicker();
+        return;
+      }
       if (
         !submission ||
         submission.body.text !== text ||
@@ -4011,17 +4234,18 @@ root.addEventListener("submit", async (e) => {
         prevAttKey !== readyAttachmentIds.join(",") ||
         (replyQid && submission.body.question_id !== replyQid)
       ) {
-        const body = { text, request_id: crypto.randomUUID() };
+        const reqId = pendingComposeConfirm?.approved ? pendingComposeConfirm.requestId : crypto.randomUUID();
+        const body = { text, request_id: reqId };
         if (replyQid) body.question_id = replyQid;
         if (pickedAgentIds.length) body.agent_ids = pickedAgentIds;
         else if (singleMentionId) body.agent_id = singleMentionId;
         if (Object.keys(choices).length) {
-          if (Object.values(choices).includes("shared")) {
-            if (!confirm(t("sbShare"))) return;
+          if (sharedIds.length) {
             body.confirm_shared = true;
           }
           body.sandbox_choices = choices;
         }
+        sandboxPendingConfirm.delete(composeConfirmKey);
         if (validTokens.length) body.mention_tokens = validTokens;
         if (turnEffort) body.reasoning_effort = turnEffort;
         if (readyAttachmentIds.length) body.attachment_ids = readyAttachmentIds;
@@ -4113,9 +4337,10 @@ async function refreshShared() {
   refreshing = true;
   try {
     if ($("#definition")) {
-      const latest = await api("agents");
+      const [latest, latestSandbox] = await Promise.all([api("agents"), api("sandbox/profiles")]);
       if (user && n === revision && p === path()) {
         agents = latest;
+        sandboxConfig = latestSandbox;
       }
       return;
     }
@@ -4158,12 +4383,13 @@ async function refreshShared() {
       draw();
       return;
     }
-    const [latestAgents, rows, threadDetail, latestTraces, meter] = await Promise.all([
+    const [latestAgents, rows, threadDetail, latestTraces, meter, latestSandbox] = await Promise.all([
       api("agents"),
       api("tasks"),
       readThread(p),
       readThreadTraces(p),
       p === "tasks" ? api("usage") : null,
+      api("sandbox/profiles"),
     ]);
     if (!user || n !== revision || p !== path()) return;
     if (composing || pending) {
@@ -4171,8 +4397,10 @@ async function refreshShared() {
       return;
     }
     const agentsChanged = JSON.stringify(latestAgents) !== JSON.stringify(agents);
+    const sandboxChanged = JSON.stringify(latestSandbox) !== JSON.stringify(sandboxConfig);
     if (
       !agentsChanged &&
+      !sandboxChanged &&
       JSON.stringify(rows) === JSON.stringify(tasks) &&
       JSON.stringify(threadDetail) === JSON.stringify(detail) &&
       JSON.stringify(latestTraces) === JSON.stringify(threadTraces) &&
@@ -4183,6 +4411,7 @@ async function refreshShared() {
       return;
     }
     agents = latestAgents;
+    sandboxConfig = latestSandbox;
     if (agentsChanged) refreshStagedFiles(p);
     tasks = rows;
     detail = threadDetail;
@@ -4289,77 +4518,465 @@ try {
 }
 await load().catch(report);
 
+function sandboxProfileLabel(profile) {
+  if (!profile) return "";
+  const net = t(profile.network === "packages" ? "sbPackages" : "sbHttps");
+  const suffix = profile.revoked ? " · " + t("sbRevoked") : !profile.enabled ? " · " + t("sbDisabled") : "";
+  return t("sbGeneral") + " v" + profile.revision + " · " + net + suffix;
+}
+function sandboxConfirmHtml(confirmKey) {
+  const pending = sandboxPendingConfirm.get(confirmKey);
+  if (!pending || pending.approved) return "";
+  let titleText = "";
+  let bodyText = "";
+  let danger = false;
+  if (pending.type === "compose_shared" || pending.type === "assign_shared") {
+    titleText = t("sbConfirmSharedTitle");
+    bodyText = t("sbSharedWarningNamed").replace("{agents}", () => pending.names || "");
+  } else if (pending.type === "recycle") {
+    titleText = t("sbRecycle");
+    bodyText = t("sbRecycleWarn") + (pending.names ? " (" + pending.names + ")" : "");
+  } else if (pending.type === "delete") {
+    titleText = t("sbDelete");
+    bodyText = t("sbDeleteWarn") + (pending.shortRef ? " [#" + pending.shortRef + "]" : "");
+    danger = true;
+  } else if (pending.type === "revoke") {
+    titleText = t("sbRevoke");
+    bodyText = t("sbRevoke") + "?";
+    danger = true;
+  }
+  return '<div class="sb-confirm" data-sb-confirm-box="' + esc(confirmKey) + '" role="alertdialog">' +
+    '<strong>' + esc(titleText) + '</strong><p>' + esc(bodyText) + '</p>' +
+    '<div class="sb-row-actions">' +
+    '<button type="button" data-sb-confirm-yes="' + esc(confirmKey) + '"' + (danger ? ' data-sb-confirm-danger="1"' : "") + '>' + esc(t("sbConfirm")) + '</button>' +
+    '<button type="button" data-sb-confirm-no="' + esc(confirmKey) + '">' + esc(t("sbCancel")) + '</button>' +
+    '</div></div>';
+}
 function sandboxProfiles() {
   if (!user.admin || !sandboxConfig.enabled) return "";
   const rows = sandboxConfig.profiles.filter(p => !p.revoked).map(p =>
     '<div class="sb-row"><strong>' + t("sbGeneral") + ' v' + p.revision + '</strong><span>' +
-    t(p.network === "packages" ? "sbPackages" : "sbHttps") + '</span>' +
+    t(p.network === "packages" ? "sbPackages" : "sbHttps") +
+    (p.enabled ? "" : " · " + t("sbDisabled")) + '</span>' +
     sandboxButton(p.enabled ? "pause" : "resume", p.id) + sandboxButton("revoke", p.id) + '</div>'
   ).join("");
-  return '<details class="sb-card"><summary>' + t("sbGrant") + '</summary><p>' + t("sbHelp") +
+  return '<details class="sb-card" id="sb-policies"' + (sandboxPoliciesOpen ? " open" : "") + '><summary>' + t("sbGrant") + '</summary><p>' + t("sbHelp") +
     '</p>' + rows + '<div class="sb-row"><select id="sb-network"><option value="packages">' +
     t("sbPackages") + '</option><option value="approved_https">' + t("sbHttps") + '</option></select>' +
-    sandboxButton("create", "") + '</div></details>';
+    sandboxButton("create", "") + '</div>' + sandboxConfirmHtml("profiles") + '</details>';
 }
-function sandboxButton(action, id) {
-  return '<button type="button" data-sb-action="' + action + '" data-sb-id="' + esc(id) + '">' +
-    t("sb" + action[0].toUpperCase() + action.slice(1)) + '</button>';
+function sandboxButton(action, id, labelKey = null, extraAttrs = "") {
+  const key = labelKey || ("sb" + action[0].toUpperCase() + action.slice(1));
+  return '<button type="button" data-sb-action="' + esc(action) + '" data-sb-id="' + esc(id) + '"' +
+    (extraAttrs ? " " + extraAttrs : "") + '>' + esc(t(key)) + '</button>';
 }
 function sandboxGrant(agent) {
-  const grant = agent?.sandbox_profile;
-  if (!sandboxConfig.enabled && !grant) return "";
-  const opts = sandboxConfig.profiles.filter(p => (p.enabled && !p.revoked) || p.id === grant);
-  return '<label>' + t("sbGrant") + '<select name="sandbox_profile"><option value="">' + t("sbNone") +
-    '</option>' + opts.map(p => '<option value="' + esc(p.id) + '"' + (p.id === grant ? " selected" : "") +
-    '>' + t("sbGeneral") + ' v' + p.revision + (p.enabled ? "" : " · " + t("sbDisabled")) +
-    '</option>').join("") + '</select></label><small>' + t("sbHelp") + '</small>';
+  const grant = agent?.sandbox_profile || null;
+  const allProfiles = sandboxConfig.profiles || [];
+  const enabledProfiles = allProfiles.filter(p => p.enabled && !p.revoked);
+  const pinned = grant ? allProfiles.find(p => p.id === grant) : null;
+  if (!sandboxConfig.enabled && !grant) {
+    return '<fieldset class="sb-grant-box" id="sb-grant-box"><legend>' + esc(t("sbGrant")) + '</legend>' +
+      '<small class="sb-hint">' + esc(t("sbDeploymentOff")) + '</small></fieldset>';
+  }
+  const hasUsable = sandboxConfig.enabled && enabledProfiles.length > 0;
+  const checked = Boolean(grant);
+  const showChooser = enabledProfiles.length > 1 || (pinned && (!pinned.enabled || pinned.revoked) && enabledProfiles.length >= 1);
+  const displayProfile = pinned || (enabledProfiles.length === 1 ? enabledProfiles[0] : null);
+  const badgeHtml = displayProfile
+    ? '<span class="sb-pill' + (pinned && (!pinned.enabled || pinned.revoked) ? ' sb-pill-warn' : '') + '">' + esc(sandboxProfileLabel(displayProfile)) + '</span>'
+    : "";
+  const statusWarn = pinned?.revoked
+    ? '<small class="sb-warn">' + esc(t("sbPinnedRevoked")) + '</small>'
+    : pinned && !pinned.enabled
+      ? '<small class="sb-warn">' + esc(t("sbPinnedPaused")) + '</small>'
+      : !hasUsable && !grant
+        ? '<small class="sb-warn">' + esc(t("sbNoPolicyAvailable")) + '</small>'
+        : "";
+  const chooserOpts = allProfiles.filter(p => (p.enabled && !p.revoked) || p.id === grant);
+  const chooserHtml = showChooser
+    ? '<label id="sb-rev-wrap"' + (checked ? "" : " hidden") + '>' + esc(t("sbChooseRevision")) +
+      ' <select name="sandbox_profile_revision">' +
+      (!grant ? '<option value="">' + esc(t("sbSelectRevisionPlaceholder")) + '</option>' : "") +
+      chooserOpts.map(p =>
+        '<option value="' + esc(p.id) + '"' + (p.id === grant ? " selected" : "") + '>' +
+        esc(sandboxProfileLabel(p)) + '</option>'
+      ).join("") + '</select></label>'
+    : "";
+  const toggleDisabled = !checked && !hasUsable;
+  return '<fieldset class="sb-grant-box" id="sb-grant-box" data-has-usable="' + (hasUsable ? "1" : "0") +
+    '" data-existing-grant="' + esc(grant || "") + '"><legend>' + esc(t("sbGrant")) + '</legend>' +
+    '<div class="sb-grant-head"><label><input type="checkbox" name="sandbox_enabled" id="sb-grant-toggle"' +
+    (checked ? " checked" : "") + (toggleDisabled ? " disabled" : "") + '> <span>' + esc(t("sbAllowExec")) +
+    '</span></label>' + badgeHtml +
+    (user.admin && sandboxConfig.enabled ? ' <a href="#agents" data-sb-open-policies="1">' + esc(t("sbManageProfiles")) + '</a>' : "") +
+    '</div>' + chooserHtml + statusWarn +
+    '<small class="sb-warn" id="sb-files-needed-warn" hidden>' + esc(t("sbFilesNeededHint")) + '</small>' +
+    '<small class="sb-warn" id="sb-disable-first-warn" hidden>' + esc(t("sbDisableGrantFirst")) + '</small>' +
+    '<small class="sb-hint">' + esc(t("sbGrantHint")) + '</small></fieldset>';
+}
+function syncSandboxGrantState(form) {
+  const box = form?.querySelector("#sb-grant-box");
+  if (!box) return;
+  const toggle = box.querySelector("#sb-grant-toggle");
+  if (!toggle) return;
+  const checkedGroups = new Set(
+    Array.from(form.querySelectorAll('input[name="capability_groups"]:checked'), el => el.value)
+  );
+  const hasFiles = checkedGroups.has("files_read") && checkedGroups.has("files_write");
+  const hasUsable = box.dataset.hasUsable === "1";
+  const needWarn = box.querySelector("#sb-files-needed-warn");
+  const disableWarn = box.querySelector("#sb-disable-first-warn");
+  const revWrap = box.querySelector("#sb-rev-wrap");
+  if (!toggle.checked) {
+    toggle.disabled = !hasFiles || !hasUsable;
+    if (needWarn) needWarn.hidden = hasFiles || !hasUsable;
+    if (disableWarn) disableWarn.hidden = true;
+  } else {
+    toggle.disabled = false;
+    if (needWarn) needWarn.hidden = true;
+    if (disableWarn) disableWarn.hidden = hasFiles;
+  }
+  if (revWrap) revWrap.hidden = !toggle.checked;
 }
 function sandboxOptions(value) {
   return ["dedicated", "shared", "none"].map(mode => '<option value="' + mode + '"' +
     (mode === value ? " selected" : "") + '>' + t("sb" + mode[0].toUpperCase() + mode.slice(1)) + '</option>').join("");
 }
 function sandboxPicker() {
-  if (!sandboxConfig.enabled || path().startsWith("thread/")) return "";
-  const picked = [...(selectedTaskAgents.get(path()) || [])];
-  const ids = picked.length ? picked : getRouteMentions(path()).map(m => m.agent_id);
-  const choices = agents.filter(a => ids.includes(a.id) && sandboxConfig.profiles.some(p => p.enabled && p.id === a.sandbox_profile));
+  const p = path();
+  if (!sandboxConfig.enabled || p.startsWith("thread/")) return "";
+  const picked = [...(selectedTaskAgents.get(p) || [])];
+  const ids = picked.length ? picked : getRouteMentions(p).map(m => m.agent_id);
+  const choices = agents.filter(a => ids.includes(a.id) && sandboxConfig.profiles.some(pr => pr.enabled && !pr.revoked && pr.id === a.sandbox_profile));
   if (!choices.length) return "";
-  return '<div class="sb-row" id="sb-picker">' + choices.map(a => '<label>' + esc(a.name) +
-    ' <select data-sb-agent="' + esc(a.id) + '">' + sandboxOptions(sandboxSelection.get(path() + "/" + a.id) || "dedicated") +
-    '</select></label>').join("") + '</div>';
+  const isOpen = Boolean(sandboxAdvancedOpen.get(p));
+  const modeOf = a => sandboxSelection.get(p + "/" + a.id) || "dedicated";
+  const summaryRows = choices.map(a => {
+    const mode = modeOf(a);
+    const descKey = mode === "shared" ? "sbSharedPreview" : mode === "none" ? "sbOffPreview" : "sbDedicatedStartsFirstUse";
+    return '<span class="sb-row-main"><strong>' + esc(a.name) + '</strong> · ' + esc(t(descKey)) + '</span>';
+  }).join("");
+  const sharedAgents = choices.filter(a => modeOf(a) === "shared").map(a => a.name);
+  const advHtml = isOpen
+    ? '<div class="sb-advanced" data-sb-advanced="1">' +
+      choices.map(a =>
+        '<div class="sb-row"><label>' + esc(a.name) +
+        ' <select data-sb-agent="' + esc(a.id) + '">' + sandboxOptions(modeOf(a)) + '</select></label></div>'
+      ).join("") +
+      (sharedAgents.length
+        ? '<small class="sb-warn">' + esc(t("sbSharedWarningNamed").replace("{agents}", () => sharedAgents.join(", "))) + '</small>'
+        : "") +
+      '</div>'
+    : "";
+  return '<div class="sb-row" id="sb-picker">' + summaryRows +
+    '<button type="button" data-sb-toggle-settings="1" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+    esc(t("sbSettings")) + '</button>' + advHtml + sandboxConfirmHtml("compose/" + p) + '</div>';
+}
+function formatShortTime(epoch) {
+  if (!epoch) return "";
+  return new Date(epoch * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+}
+function formatFullTime(epoch) {
+  if (!epoch) return "";
+  return new Date(epoch * 1000).toLocaleString(locale);
+}
+function sandboxSeedBadge(s) {
+  if (s.seed_kind === "baseline" || s.baseline === true) return t("sbStagedBaseline");
+  if (s.seed_kind === "copy" || s.baseline === false) return t("sbStagedCopy");
+  return "";
+}
+function sandboxProjectStatusParts(s, participantName) {
+  const parts = [];
+  const hints = [];
+  if (s.profile_state === "revoked") parts.push(t("sbRevoked"));
+  else if (s.profile_state === "paused") parts.push(t("sbDisabled"));
+  else if (s.profile_state === "unavailable") parts.push(t("sandbox_unavailable"));
+  if (s.incident || s.state === "quarantined") {
+    parts.push(t("sbQuarantined"));
+  } else if (s.state === "missing" || s.recovery === "missing") {
+    parts.push(t("sbMissing"));
+  } else if (s.state === "deleting") {
+    parts.push(t("sbDeleting"));
+  } else if (s.state === "creating") {
+    parts.push(t("sbCreating"));
+  } else if (s.state === "stopping") {
+    parts.push(t("sbStopping"));
+  } else if (s.state === "live") {
+    parts.push(t("sbLive"));
+    if (s.expires) parts.push(t("sbSleepsAt").replace("{time}", () => formatShortTime(s.expires)));
+  } else if (s.state === "idle" && Number(s.generation || 0) === 0) {
+    parts.push(t("sbWaitingFirstUse"));
+    hints.push(t("sbWaitingHint").replace("{name}", () => participantName));
+  } else if (s.state === "idle" && Number(s.generation || 0) > 0) {
+    parts.push(t("sbSleeping"));
+    if (s.reset_at) parts.push(t("sbLastReset").replace("{time}", () => formatFullTime(s.reset_at)));
+    hints.push(t("sbSleepingHint"));
+  }
+  const seedBadge = sandboxSeedBadge(s);
+  if (seedBadge) parts.push(seedBadge);
+  if (s.failure) parts.push(t(s.failure));
+  return { parts, hints };
 }
 function sandboxSelections(s) {
   if (!sandboxConfig.enabled || !["idle", "live"].includes(s.state)) return "";
-  if (!s.generation) return s.baseline == null ? sandboxButton("baseline", s.id) + sandboxButton("seed", s.id) : "";
+  if (!s.generation) return s.seed_kind === "none" && s.baseline == null ? sandboxButton("baseline", s.id) + sandboxButton("seed", s.id) : "";
   const saved = (s.captures || []).map(key => "<code>" + esc(key) + "</code>").join(" ");
-  return sandboxButton("capture", s.id) + (saved ? "<span>" + t("sbSaved") + " " + saved + "</span>" : "");
+  return sandboxButton("capture", s.id) + (saved ? "<span>" + esc(t("sbSaved")) + " " + saved + "</span>" : "");
+}
+function sandboxViewFilesHtml(d) {
+  if (!sandboxFilesOpen.get(d.thread_id)) return "";
+  const list = Array.isArray(d.exports) ? d.exports : [];
+  const body = list.length
+    ? list.map(exp => {
+        const origin = exp.source_scope === "sandbox" ? t("sbOriginSandbox") : t("sbOriginThread");
+        const meta = [exp.agent_name, exp.mime_type, formatBytes(exp.size_bytes)].filter(Boolean).join(" · ");
+        return '<div class="sb-row"><span class="sb-row-main"><a href="/api/threads/' +
+          encodeURIComponent(d.thread_id) + '/files/' + encodeURIComponent(exp.id) +
+          '" download="' + esc(exp.display_name) + '"><strong>' + esc(exp.display_name) +
+          '</strong></a> <span class="sb-pill" data-export-origin="' + esc(exp.source_scope || "thread") + '">' +
+          esc(origin) + '</span><small class="sb-hint">' + esc(meta) + '</small></span></div>';
+      }).join("")
+    : '<p class="sb-hint" data-sb-files-empty="1">' + esc(t("sbPublishedFilesEmpty")) + '</p>';
+  return '<div class="sb-files-panel" id="sb-files-panel">' +
+    '<div class="sb-head"><strong>' + esc(t("sbPublishedFilesTitle")) + '</strong>' +
+    '<button type="button" data-sb-close-files="1">' + esc(t("sbClose")) + '</button></div>' +
+    body + '</div>';
+}
+function sandboxChoicePanelHtml(d, projects) {
+  const promptState = sandboxChoicePrompt.get(d.thread_id);
+  if (!promptState || d.owner !== user.id) return "";
+  const candidates = projects.filter(
+    p => !p.agents.length && p.dedicated_agent === promptState.agentId && p.recovery === "reusable" && p.meaningful === true,
+  );
+  const hasBlocked = promptState.blockedWarn || projects.some(
+    p => !p.agents.length && p.dedicated_agent === promptState.agentId && p.meaningful === true && p.recovery !== "reusable",
+  );
+  const bodyKey = promptState.unavailableOnly ? "sbHistoryUnavailableBody" : "sbChoiceRequiredBody";
+  const rows = promptState.unavailableOnly
+    ? ""
+    : candidates.map(c => {
+        const ref = c.id.slice(0, 8);
+        const seedText = sandboxSeedBadge(c) || t("sbNoSeed");
+        return '<div class="sb-row"><span class="sb-row-main"><code>' + esc(ref) + '</code> · ' +
+          esc(formatFullTime(c.created)) + ' · ' + esc(t("sbGeneral") + " v" + c.profile_revision) +
+          ' · g' + esc(String(c.generation)) + ' · ' + esc(seedText) + '</span>' +
+          sandboxButton("restore", c.id, "sbRestoreProject", 'data-sb-agent-id="' + esc(promptState.agentId) + '"') +
+          '</div>';
+      }).join("");
+  return '<div class="sb-choice-panel" id="sb-choice-panel" role="alertdialog">' +
+    '<div class="sb-head"><strong>' + esc(t("sbChoiceRequiredTitle")) + '</strong>' +
+    '<button type="button" data-sb-dismiss-choice="1">' + esc(t("sbClose")) + '</button></div>' +
+    '<p>' + esc(t(bodyKey).replace("{name}", () => promptState.agentName || "")) + '</p>' +
+    (hasBlocked ? '<p class="sb-warn">' + esc(t("sbChoiceBlockedWarn")) + '</p>' : "") +
+    rows + '</div>';
 }
 function sandboxSidebar(d) {
   const owner = d.owner === user.id;
   const projects = d.sandboxes || [];
-  const eligible = activeThreadAgents(d).filter(a => a.sandbox_profile);
-  if (!projects.length && !(sandboxConfig.enabled && eligible.length && owner)) return "";
-  const controls = owner && sandboxConfig.enabled ? eligible.map(a => {
-    const mode = projects.find(s => s.agents.includes(a.agent_id))?.mode || "none";
-    return '<div class="sb-row"><label>' + esc(a.name) + ' <select>' + sandboxOptions(mode) + '</select></label>' +
-      sandboxButton("apply", a.agent_id) + '</div>';
-  }).join("") : "";
-  return '<aside class="sb-card"><strong>' + t("sbTitle") + '</strong>' + projects.map(s =>
-    '<div class="sb-row"><span>' + (s.agents.map(id => esc(agents.find(a => a.id === id)?.name || id)).join(", ") || t("sbRetained")) +
-    ' · ' + t(s.mode === "shared" ? "sbShared" : "sbDedicated") + ' · ' + t("sb" + s.state[0].toUpperCase() + s.state.slice(1)) +
-    ' · ' + t("sbGeneral") + ' v' + esc(String(s.profile_revision)) +
-    (s.baseline ? ' · ' + t("sbBaselinePath") : "") +
-    (s.failure ? ' · ' + esc(t(s.failure)) : "") + (s.reset_at ? ' · ' + t("sbReset") : "") +
-    (s.expires ? ' · ' + t("sbExpiry") + " " + new Date(s.expires * 1000).toLocaleString(locale) : "") + '</span>' +
-    (!owner || s.state === "deleting" ? "" : s.incident ? sandboxButton("inspect", s.id) + sandboxButton("delete", s.id) :
-      sandboxSelections(s) + sandboxButton("recycle", s.id) + sandboxButton("delete", s.id)) + '</div>'
-  ).join("") + controls + '</aside>';
+  const roster = activeThreadAgents(d);
+  const assignedIds = new Set(projects.flatMap(p => p.agents || []));
+  const participants = roster.filter(a => a.sandbox_profile || assignedIds.has(a.agent_id));
+  const historyProjects = projects.filter(p => !(p.agents || []).length);
+  if (!projects.length && !participants.length) return "";
+  const participantName = id => {
+    const r = roster.find(a => a.agent_id === id);
+    return r?.display_name || r?.name || agents.find(a => a.id === id)?.name || id;
+  };
+  const currentRows = participants.map(a => {
+    const cur = projects.find(p => (p.agents || []).includes(a.agent_id));
+    const name = a.display_name || a.name || a.agent_id;
+    if (!cur) {
+      const canEnable = owner && sandboxConfig.enabled && sandboxConfig.profiles.some(pr => pr.enabled && !pr.revoked && pr.id === a.sandbox_profile);
+      return '<div class="sb-row" data-sb-participant="' + esc(a.agent_id) + '">' +
+        '<div class="sb-row-main"><strong>' + esc(name) + '</strong> · ' + esc(t("sbOffForThread")) + '</div>' +
+        '<div class="sb-row-actions">' +
+        (canEnable ? sandboxButton("enable", a.agent_id, "sbEnableAccess") : "") +
+        '</div></div>';
+    }
+    const modeLabel = cur.mode === "shared"
+      ? t("sbShared") + (cur.agents.length > 1 ? " (" + cur.agents.map(participantName).join(", ") + ")" : "")
+      : t("sbDedicated");
+    const policyLabel = t("sbGeneral") + " v" + cur.profile_revision + (cur.profile_network ? " · " + t(cur.profile_network === "packages" ? "sbPackages" : "sbHttps") : "");
+    const { parts, hints } = sandboxProjectStatusParts(cur, name);
+    const busyOrTransition = Boolean(cur.active_operation) || ["creating", "stopping", "deleting"].includes(cur.state);
+    const canRecycle = owner && cur.state === "live" && !cur.active_operation && !cur.incident;
+    const canDelete = owner && cur.state !== "deleting" && !busyOrTransition && cur.state !== "live";
+    const moreKey = "cur:" + cur.id + ":" + a.agent_id;
+    const moreActions = [];
+    if (owner && cur.state !== "deleting") {
+      if (sandboxConfig.enabled) {
+        moreActions.push(sandboxButton("turnoff", a.agent_id, "sbTurnOff"));
+        if (cur.mode === "dedicated") {
+          moreActions.push(sandboxButton("share", a.agent_id, "sbJoinShared"));
+        } else {
+          moreActions.push(sandboxButton("enable", a.agent_id, "sbUseDedicated"));
+        }
+      }
+      if (!cur.incident && !busyOrTransition) {
+        const sel = sandboxSelections(cur);
+        if (sel) moreActions.push(sel);
+      }
+      if (canDelete) {
+        moreActions.push(sandboxButton("delete", cur.id));
+      } else if (cur.state === "live" || busyOrTransition) {
+        moreActions.push('<small class="sb-hint">' + esc(t("sbDeleteNeedStop")) + '</small>');
+      }
+    }
+    const primaryActions = [];
+    if (owner && cur.incident && cur.state !== "deleting") {
+      primaryActions.push(sandboxButton("inspect", cur.id));
+    } else if (canRecycle) {
+      primaryActions.push(sandboxButton("recycle", cur.id));
+    }
+    const moreHtml = moreActions.length
+      ? '<details class="sb-more" data-sb-more-key="' + esc(moreKey) + '"' + (sandboxMoreOpen.has(moreKey) ? " open" : "") + '>' +
+        '<summary>' + esc(t("sbMore")) + '</summary><div class="sb-more-body">' + moreActions.join("") + '</div></details>'
+      : "";
+    return '<div class="sb-row" data-sb-participant="' + esc(a.agent_id) + '" data-sb-project="' + esc(cur.id) + '">' +
+      '<div class="sb-row-main"><strong>' + esc(name) + '</strong> · ' + esc(modeLabel) +
+      ' · ' + esc(parts.join(" · ")) +
+      ' <span class="sb-pill">' + esc(policyLabel) + '</span>' +
+      hints.map(h => '<small class="sb-hint">' + esc(h) + '</small>').join("") +
+      moreHtml + '</div>' +
+      '<div class="sb-row-actions">' + primaryActions.join("") + '</div></div>';
+  }).join("");
+
+  const historyHtml = historyProjects.length
+    ? '<details class="sb-history" id="sb-history"' + (sandboxHistoryOpen.get(d.thread_id) ? " open" : "") + '>' +
+      '<summary>' + esc(t("sbHistory")) + ' (' + historyProjects.length + ')</summary>' +
+      historyProjects.map(p => {
+        const who = p.dedicated_agent ? participantName(p.dedicated_agent) : t("sbShared");
+        const ref = p.id.slice(0, 8);
+        const recLabel = t("sbRecovery_" + (p.recovery || "unavailable"));
+        const seedText = sandboxSeedBadge(p);
+        const meta = [
+          who,
+          "#" + ref,
+          formatFullTime(p.created),
+          t("sbGeneral") + " v" + p.profile_revision,
+          p.generation ? "g" + p.generation : null,
+          seedText || null,
+          p.failure ? t(p.failure) : null,
+        ].filter(Boolean).join(" · ");
+        const acts = [];
+        if (owner && p.state !== "deleting") {
+          if (p.incident) acts.push(sandboxButton("inspect", p.id));
+          if (
+            sandboxConfig.enabled &&
+            p.recovery === "reusable" &&
+            p.dedicated_agent &&
+            roster.some(r => r.agent_id === p.dedicated_agent)
+          ) {
+            acts.push(sandboxButton("restore", p.id, "sbRestoreProject", 'data-sb-agent-id="' + esc(p.dedicated_agent) + '"'));
+          }
+          const stopped = !p.active_operation && !["live", "creating", "stopping", "deleting"].includes(p.state);
+          if (stopped) acts.push(sandboxButton("delete", p.id));
+        }
+        return '<div class="sb-row" data-sb-history-project="' + esc(p.id) + '">' +
+          '<span class="sb-row-main">' + esc(meta) +
+          ' <span class="sb-pill' + (["inspection", "missing", "unavailable", "incompatible"].includes(p.recovery) ? " sb-pill-warn" : "") + '">' +
+          esc(recLabel) + '</span></span>' +
+          '<div class="sb-row-actions">' + acts.join("") + '</div></div>';
+      }).join("") + '</details>'
+    : "";
+
+  return '<aside class="sb-card" id="sb-panel">' +
+    '<div class="sb-head"><strong>' + esc(t("sbTitle")) + '</strong>' +
+    '<button type="button" data-sb-view-files="1">' + esc(t("sbViewFiles")) + '</button></div>' +
+    currentRows +
+    sandboxChoicePanelHtml(d, projects) +
+    sandboxConfirmHtml("thread/" + d.thread_id) +
+    sandboxViewFilesHtml(d) +
+    historyHtml + '</aside>';
 }
+root.addEventListener("toggle", event => {
+  const det = event.target;
+  if (!(det instanceof HTMLDetailsElement)) return;
+  if (det.id === "sb-policies") sandboxPoliciesOpen = det.open;
+  if (det.id === "sb-history" && detail) sandboxHistoryOpen.set(detail.thread_id, det.open);
+  if (det.dataset.sbMoreKey) {
+    if (det.open) sandboxMoreOpen.add(det.dataset.sbMoreKey);
+    else sandboxMoreOpen.delete(det.dataset.sbMoreKey);
+  }
+}, true);
 root.addEventListener("change", event => {
+  if (event.target.id === "sb-grant-toggle") {
+    syncSandboxGrantState(event.target.form);
+    return;
+  }
   const aid = event.target.dataset.sbAgent;
-  if (aid) sandboxSelection.set(path() + "/" + aid, event.target.value);
+  if (aid) {
+    sandboxSelection.set(path() + "/" + aid, event.target.value);
+    sandboxPendingConfirm.delete("compose/" + path());
+    syncReasoningPicker();
+  }
 });
 root.addEventListener("click", async event => {
+  if (event.target.closest("[data-sb-open-policies]")) {
+    sandboxPoliciesOpen = true;
+    return;
+  }
+  if (event.target.closest("[data-sb-toggle-settings]")) {
+    const p = path();
+    sandboxAdvancedOpen.set(p, !sandboxAdvancedOpen.get(p));
+    syncReasoningPicker();
+    return;
+  }
+  if (event.target.closest("[data-sb-view-files]") && detail) {
+    sandboxFilesOpen.set(detail.thread_id, !sandboxFilesOpen.get(detail.thread_id));
+    draw();
+    return;
+  }
+  if (event.target.closest("[data-sb-close-files]") && detail) {
+    sandboxFilesOpen.set(detail.thread_id, false);
+    draw();
+    return;
+  }
+  if (event.target.closest("[data-sb-dismiss-choice]") && detail) {
+    sandboxChoicePrompt.delete(detail.thread_id);
+    draw();
+    return;
+  }
+  const confirmNo = event.target.closest("[data-sb-confirm-no]");
+  if (confirmNo) {
+    const key = confirmNo.dataset.sbConfirmNo;
+    sandboxPendingConfirm.delete(key);
+    if (key.startsWith("compose/")) syncReasoningPicker();
+    else draw();
+    return;
+  }
+  const confirmYes = event.target.closest("[data-sb-confirm-yes]");
+  if (confirmYes) {
+    const key = confirmYes.dataset.sbConfirmYes;
+    const item = sandboxPendingConfirm.get(key);
+    if (!item) return;
+    if (item.type === "compose_shared") {
+      item.approved = true;
+      $("#compose")?.requestSubmit();
+      return;
+    }
+    confirmYes.disabled = true;
+    try {
+      if (item.type === "revoke") {
+        await api("sandbox/profiles", "POST", item.payload);
+      } else if (detail) {
+        await api("tasks/" + detail.id + "/sandboxes", "POST", {
+          request_id: item.requestId,
+          ...item.payload,
+        });
+      }
+      sandboxPendingConfirm.delete(key);
+      if (detail) sandboxChoicePrompt.delete(detail.thread_id);
+      await load();
+    } catch (error) {
+      sandboxPendingConfirm.delete(key);
+      report(error);
+    } finally {
+      confirmYes.disabled = false;
+    }
+    return;
+  }
   const button = event.target.closest("[data-sb-action]");
   if (!button) return;
   const action = button.dataset.sbAction, id = button.dataset.sbId;
@@ -4367,38 +4984,106 @@ root.addEventListener("click", async event => {
   try {
     if (["create", "pause", "resume", "revoke"].includes(action)) {
       const profile = sandboxConfig.profiles.find(p => p.id === id);
-      if (action === "revoke" && !confirm(t("sbRevoke") + "?")) return;
-      await api("sandbox/profiles", "POST", {action, profile: id || null,
+      const payload = {
+        action,
+        profile: id || null,
         expected_revision: profile?.revision ?? sandboxConfig.profiles[0]?.revision ?? 0,
-        network: $("#sb-network").value});
-    } else {
-      const endpoint = "tasks/" + detail.id + "/sandboxes";
-      const submit = payload => api(endpoint, "POST", {request_id: crypto.randomUUID(), ...payload});
-      if (action === "apply") {
-        const mode = button.closest(".sb-row").querySelector("select").value;
-        if (mode === "shared" && !confirm(t("sbShare"))) return;
-        await submit({action:"assign", agent:id, mode, expected_revision:detail.sandbox_revision, confirmed:mode === "shared"});
-      } else {
-        const project = detail.sandboxes.find(s => s.id === id);
-        const opts = {project:id, expected_revision:project.revision};
-        if (action === "capture") {
-          const paths = prompt(t("sbSelection"))?.split(/[,\n]/).map(p => p.trim()).filter(Boolean);
-          if (!paths?.length) return;
-          await submit({...opts, action, paths});
-        } else if (action === "baseline" || action === "seed") {
-          const source = prompt(t("sbSource"))?.trim();
-          if (!source) return;
-          await submit({...opts, action:"seed", baseline:action === "baseline", source_revision:source});
-        } else if (action === "inspect") {
-          const result = await submit({...opts, action, incident:project.incident});
-          if (!confirm(t("sbWarning") + "\n" + JSON.stringify(result.evidence) + "\n" + t("sbAck"))) return;
-          await submit({...opts, action:"acknowledge", incident:project.incident, inspection:result.inspection, confirmed:true});
-        } else {
-          if (!confirm(t(action === "delete" ? "sbDeleteWarn" : "sbRecycleWarn"))) return;
-          await submit({...opts, action, confirmed:true});
-        }
+        network: $("#sb-network")?.value || "packages",
+      };
+      if (action === "revoke") {
+        sandboxPendingConfirm.set("profiles", { type: "revoke", requestId: crypto.randomUUID(), payload });
+        draw();
+        return;
       }
+      await api("sandbox/profiles", "POST", payload);
+      await load();
+      return;
     }
-    await load();
+    if (!detail) return;
+    const endpoint = "tasks/" + detail.id + "/sandboxes";
+    const submit = (payload, reqId = crypto.randomUUID()) =>
+      api(endpoint, "POST", { request_id: reqId, ...payload });
+    const confirmKey = "thread/" + detail.thread_id;
+    const roster = activeThreadAgents(detail);
+    const nameFor = aid => roster.find(a => a.agent_id === aid)?.name || agents.find(a => a.id === aid)?.name || aid;
+
+    if (action === "enable" || action === "turnoff" || action === "share" || action === "restore") {
+      const agentId = action === "restore" ? button.dataset.sbAgentId : id;
+      const mode = action === "turnoff" ? "none" : action === "share" ? "shared" : "dedicated";
+      const explicitProject = action === "restore" ? id : null;
+      const payload = {
+        action: "assign",
+        agent: agentId,
+        mode,
+        expected_revision: detail.sandbox_revision,
+        confirmed: mode === "shared",
+        ...(explicitProject ? { project: explicitProject } : {}),
+      };
+      if (mode === "shared") {
+        const currentShared = (detail.sandboxes || []).find(p => p.mode === "shared" && (p.agents || []).length);
+        const affected = [...new Set([...(currentShared?.agents || []), agentId])].map(nameFor).join(", ");
+        sandboxPendingConfirm.set(confirmKey, {
+          type: "assign_shared",
+          requestId: crypto.randomUUID(),
+          names: affected,
+          payload,
+        });
+        draw();
+        return;
+      }
+      try {
+        await submit(payload);
+        sandboxChoicePrompt.delete(detail.thread_id);
+        await load();
+      } catch (err) {
+        if (err.message === "sandbox_choice_required" || err.message === "sandbox_history_unavailable") {
+          await load();
+          const freshInv = await api(endpoint);
+          if (detail) detail.sandboxes = freshInv;
+          sandboxChoicePrompt.set(detail.thread_id, {
+            agentId,
+            agentName: nameFor(agentId),
+            blockedWarn: err.message === "sandbox_history_unavailable",
+            unavailableOnly: err.message === "sandbox_history_unavailable",
+          });
+          if (err.message === "sandbox_history_unavailable") {
+            sandboxHistoryOpen.set(detail.thread_id, true);
+          }
+          draw();
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+    const project = (detail.sandboxes || []).find(s => s.id === id);
+    if (!project) return;
+    const opts = { project: id, expected_revision: project.revision };
+    if (action === "capture") {
+      const paths = prompt(t("sbSelection"))?.split(/[,\n]/).map(p => p.trim()).filter(Boolean);
+      if (!paths?.length) return;
+      await submit({ ...opts, action, paths });
+      await load();
+    } else if (action === "baseline" || action === "seed") {
+      const source = prompt(t("sbSource"))?.trim();
+      if (!source) return;
+      await submit({ ...opts, action: "seed", baseline: action === "baseline", source_revision: source });
+      await load();
+    } else if (action === "inspect") {
+      const result = await submit({ ...opts, action, incident: project.incident });
+      if (!confirm(t("sbWarning") + "\n" + JSON.stringify(result.evidence) + "\n" + t("sbAck"))) return;
+      await submit({ ...opts, action: "acknowledge", incident: project.incident, inspection: result.inspection, confirmed: true });
+      await load();
+    } else if (action === "delete" || action === "recycle") {
+      const peerNames = (project.agents || []).map(nameFor).join(", ");
+      sandboxPendingConfirm.set(confirmKey, {
+        type: action,
+        requestId: crypto.randomUUID(),
+        shortRef: project.id.slice(0, 8),
+        names: project.mode === "shared" ? peerNames : "",
+        payload: { ...opts, action, confirmed: true },
+      });
+      draw();
+    }
   } catch (error) { report(error); } finally { button.disabled = false; }
 });

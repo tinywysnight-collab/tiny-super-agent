@@ -7,10 +7,11 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Protocol
+from typing import Literal, Protocol
 
 from .db import TxConn, jsonb
 from .sandbox_journal import Project, Slot, Ticket, abandon, retained_access
@@ -28,6 +29,32 @@ class Provider(Protocol):
     async def command(
         self, plan: Row, command: str, cwd: str, timeout: float, background: bool
     ) -> Row: ...
+
+
+_INSTALL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./@=:+,-]+$")
+_INSTALL_PREFIXES: tuple[tuple[str, ...], ...] = (
+    ("npm", "install"),
+    ("npm", "ci"),
+    ("pip", "install"),
+    ("pip3", "install"),
+    ("uv", "pip", "install"),
+    ("uv", "sync"),
+    ("apt", "install"),
+    ("apt-get", "install"),
+)
+
+
+def classify_sandbox_command_phase(command: str) -> Literal["installing", "running"]:
+    """Return 'installing' only for unambiguous space-separated literal install commands."""
+    if not command or any(ch in command for ch in ("\t", "\n", "\r", "\v", "\f")):
+        return "running"
+    tokens = [tok for tok in command.split(" ") if tok]
+    if not tokens or not all(_INSTALL_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        return "running"
+    for prefix in _INSTALL_PREFIXES:
+        if tuple(tokens[: len(prefix)]) == prefix:
+            return "installing"
+    return "running"
 
 
 def safe_relative(value: str) -> bool:
@@ -65,7 +92,13 @@ def configuration(s: Row, instance: Row, volumes: list[Row]) -> Row:
     }
 
 
-def validate_seed(store: Store, db: TxConn, s: Row) -> None:
+class _TaskAccessStore(Protocol):
+    def can_access_task(
+        self, ws: str, user_id: str, task_id: str, *, db: TxConn | None = None
+    ) -> bool: ...
+
+
+def validate_seed(store: _TaskAccessStore, db: TxConn, s: Row) -> None:
     seed = db.execute(
         """SELECT b.author,src.task,r.manifest=b.manifest AS intact
         FROM sandbox_seeds b
@@ -221,6 +254,8 @@ class Engine:
                     WHERE project=%s AND generation=%s""",
                     (state, provider_id, time.time() + 900, t.project, t.generation),
                 )
+                if state == "creating":
+                    self.project.record_phase(db, t, "starting")
                 if state == "live":
                     if current["state"] == "creating":
                         validate_seed(self.project.store, db, current)
@@ -463,12 +498,14 @@ class Engine:
                 receipts = await stage(self, p, t, slot, inputs)
                 if command is None:
                     return {"inputs": receipts, "generation": t.generation}
-                await asyncio.to_thread(self.project.renew, t)
             timeout = min(float(timeout_seconds or 120), budget() if budget else 600)
             if timeout <= 0:
                 raise Problem(409, "budget_exhausted")
-            if not inputs:
-                await asyncio.to_thread(self.project.dispatched, t)
+            cmd_phase = classify_sandbox_command_phase(str(command))
+            if inputs:
+                await asyncio.to_thread(self.project.renew, t, phase=cmd_phase)
+            else:
+                await asyncio.to_thread(self.project.dispatched, t, phase=cmd_phase)
             start = time.monotonic()
             async with asyncio.timeout(timeout):
                 result = await self.provider.command(

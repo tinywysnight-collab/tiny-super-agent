@@ -1,10 +1,12 @@
 """Read-only public lookups. Never send model credentials or fetch a result URL."""
 
 import asyncio
+import inspect
 import json
 import math
 import os
 import re
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -16,7 +18,10 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.session import RequestResponder
 
 from .store import WEB_SEARCH, Problem, Row
-from .web_fetch import PinnedAsyncTransport, PinnedPublicNetworkBackend
+from .web_fetch import (
+    PinnedAsyncTransport,
+    build_direct_web_network_backend,
+)
 
 EXA_SEARCH = "web_search_advanced_exa"
 EXA = f"https://mcp.exa.ai/mcp?tools={EXA_SEARCH}"
@@ -151,14 +156,23 @@ def _ensure_bounded_transport(client: httpx.AsyncClient) -> _BoundedSearchTransp
     return wrapped
 
 
-def _client() -> httpx.AsyncClient:
+def _client(
+    *,
+    deadline: float | None = None,
+    dns_phase_state: dict[str, bool] | None = None,
+) -> httpx.AsyncClient:
     proxy = os.getenv("AGENTOS_WEB_SEARCH_PROXY", "").strip() or None
     if proxy and (urlsplit(proxy).scheme not in ("http", "https") or not urlsplit(proxy).hostname):
         raise Problem(503, "search_unavailable")
     transport = (
         httpx.AsyncHTTPTransport(proxy=proxy, trust_env=False)
         if proxy is not None
-        else PinnedAsyncTransport(network_backend=PinnedPublicNetworkBackend())
+        else PinnedAsyncTransport(
+            network_backend=build_direct_web_network_backend(
+                deadline=deadline,
+                dns_phase_state=dns_phase_state,
+            )
+        )
     )
     return httpx.AsyncClient(
         proxy=None,
@@ -202,7 +216,10 @@ async def _web(client: httpx.AsyncClient, query: str, domain: str) -> Row:
         | Exception,
     ) -> None:
         if isinstance(message, Exception) and not bounded.last_response_sse:
-            raise _SearchAbort(Problem(502, "search_unavailable")) from message
+            translated = _translate_search_error(message)
+            if translated is None:
+                raise message
+            raise _SearchAbort(translated) from message
 
     async with (
         streamable_http_client(EXA, http_client=client, terminate_on_close=False) as (read_stream, write_stream, _),
@@ -352,37 +369,112 @@ async def _weather(client: httpx.AsyncClient, query: str) -> Row:
     }
 
 
-def _translate_search_error(exc: BaseException) -> Problem | None:
-    pending: list[BaseException] = [exc]
+def _translate_search_error(
+    exc: BaseException,
+    *,
+    dns_phase_active: bool = False,
+) -> Problem | None:
+    pending: list[tuple[BaseException, bool]] = [(exc, True)]
+    seen: set[int] = set()
     saw_timeout = False
+    dns_non_public: Problem | None = None
+    dns_timeout: Problem | None = None
+    dns_lookup_failed: Problem | None = None
+    direct_problem: Problem | None = None
+
     while pending:
-        cur = pending.pop(0)
+        cur, is_primary = pending.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            if is_primary:
+                return None
+            continue
         if isinstance(cur, BaseExceptionGroup):
-            pending.extend(cur.exceptions)
+            pending.extend((child, is_primary) for child in cur.exceptions)
             continue
         if isinstance(cur, _SearchAbort):
-            return cur.problem
+            cur_prob = cur.problem
+            if cur_prob.reason == "dns_non_public":
+                dns_non_public = dns_non_public or Problem(502, "search_unavailable", reason="dns_non_public")
+            elif cur_prob.code == "search_timeout" and cur_prob.reason == "dns_lookup_failed":
+                dns_timeout = dns_timeout or Problem(504, "search_timeout", reason="dns_lookup_failed")
+            elif cur_prob.reason == "dns_lookup_failed":
+                dns_lookup_failed = dns_lookup_failed or Problem(502, "search_unavailable", reason="dns_lookup_failed")
+            elif direct_problem is None:
+                direct_problem = cur_prob
+            if cur.__cause__ is not None:
+                pending.append((cur.__cause__, False))
+            continue
         if isinstance(cur, Problem):
+            if cur.reason == "dns_non_public":
+                dns_non_public = dns_non_public or Problem(502, "search_unavailable", reason="dns_non_public")
+                continue
             if cur.code == "fetch_timeout":
-                return Problem(504, "search_timeout")
+                if cur.reason == "dns_lookup_failed":
+                    dns_timeout = dns_timeout or Problem(504, "search_timeout", reason="dns_lookup_failed")
+                else:
+                    saw_timeout = True
+                continue
             if cur.code in ("fetch_destination_denied", "fetch_invalid_url", "fetch_network_error"):
-                return Problem(502, "search_unavailable")
-            return cur
+                if cur.reason == "dns_lookup_failed":
+                    dns_lookup_failed = dns_lookup_failed or Problem(502, "search_unavailable", reason="dns_lookup_failed")
+                elif direct_problem is None:
+                    direct_problem = Problem(502, "search_unavailable")
+                continue
+            if cur.code == "search_timeout" and cur.reason == "dns_lookup_failed":
+                dns_timeout = dns_timeout or cur
+                continue
+            if cur.reason == "dns_lookup_failed":
+                dns_lookup_failed = dns_lookup_failed or Problem(502, "search_unavailable", reason="dns_lookup_failed")
+                continue
+            if direct_problem is None:
+                direct_problem = cur
+            continue
         if isinstance(cur, (httpx.TimeoutException, TimeoutError)) or (
             isinstance(cur, McpError) and getattr(cur.error, "code", None) in (408, -32001)
         ):
             saw_timeout = True
+            if cur.__cause__ is not None:
+                pending.append((cur.__cause__, False))
+            if cur.__context__ is not None:
+                pending.append((cur.__context__, False))
             continue
         if isinstance(cur, httpx.HTTPStatusError) and cur.response.status_code == 429:
-            return Problem(429, "search_rate_limited")
-        if isinstance(cur, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-            return None
+            if direct_problem is None:
+                direct_problem = Problem(429, "search_rate_limited")
+            continue
+        if cur.__cause__ is not None:
+            pending.append((cur.__cause__, False))
+        if cur.__context__ is not None:
+            pending.append((cur.__context__, False))
+
+    if dns_non_public is not None:
+        return dns_non_public
+    if dns_timeout is not None:
+        return dns_timeout
+    if saw_timeout and dns_phase_active:
+        return Problem(504, "search_timeout", reason="dns_lookup_failed")
+    if dns_lookup_failed is not None:
+        return dns_lookup_failed
+    if direct_problem is not None:
+        return direct_problem
     if saw_timeout:
         return Problem(504, "search_timeout")
     return Problem(502, "search_unavailable")
 
 
-async def search(args: Row) -> Row:
+def _open_client(deadline: float, dns_phase_state: dict[str, bool]) -> httpx.AsyncClient:
+    sig = inspect.signature(_client)
+    if "deadline" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return _client(deadline=deadline, dns_phase_state=dns_phase_state)
+    return _client()
+
+
+async def search(args: Row, *, remaining_budget_seconds: float | None = None) -> Row:
     query, kind, domain = args.get("query"), args.get("kind", "web"), args.get("domain", "")
     if kind == "time":
         raise Problem(
@@ -412,15 +504,22 @@ async def search(args: Row) -> Row:
     ):
         raise Problem(422, "search_invalid")
     query = query.strip()
+    eff_timeout = float(SEARCH_TIMEOUT_SECONDS)
+    if remaining_budget_seconds is not None:
+        eff_timeout = min(eff_timeout, float(remaining_budget_seconds))
+    if eff_timeout <= 0:
+        raise Problem(504, "search_timeout")
+    deadline = time.monotonic() + eff_timeout
+    dns_phase_state: dict[str, bool] = {"active": False}
     try:
-        async with asyncio.timeout(SEARCH_TIMEOUT_SECONDS), _client() as client:
+        async with asyncio.timeout(eff_timeout), _open_client(deadline, dns_phase_state) as client:
             if kind == "web":
                 data = await _web(client, query, domain.lower())
             else:
                 data = await _weather(client, query)
         return {**data, "retrieved_at": datetime.now(UTC).isoformat(timespec="seconds")}
     except BaseException as exc:
-        translated = _translate_search_error(exc)
+        translated = _translate_search_error(exc, dns_phase_active=dns_phase_state["active"])
         if translated is None:
             raise
         raise translated from None

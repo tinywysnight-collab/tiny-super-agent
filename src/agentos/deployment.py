@@ -83,6 +83,11 @@ def validate(command: str, mode: str | None) -> None:
             for source in os.getenv(field, "127.0.0.1,::1").split(","):
                 if ipaddress.ip_network(source.strip()).prefixlen == 0:
                     raise ValueError
+        if command == "worker":
+            from .web_fetch import parse_worker_web_dns_mode
+
+            field = "AGENTOS_WEB_DNS_MODE"
+            parse_worker_web_dns_mode()
         if command == "worker" and any(
             k in os.environ
             for k in ("AGENTOS_WORKER_ID", "AGENTOS_WORKER_TOKEN", "AGENTOS_API_URL")
