@@ -382,6 +382,94 @@ async def test_web_fetch_ssrf_dial_pinning_redirects_limits_and_extraction(
     assert bin_exc.value.code == "fetch_unsupported_content_type"
 
 
+async def _fetch_json_response(
+    payload: bytes, *, gzip_body: bool = False
+) -> tuple[dict[str, Any], bytes]:
+    encoding = b"Content-Encoding: gzip\r\n" if gzip_body else b""
+    stream = _FakeStream(
+        b"HTTP/1.1 200 OK\r\nContent-Type: Application/JSON; charset=utf-8\r\n"
+        + encoding
+        + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        + payload
+    )
+
+    async def serve(ip: str, port: int) -> httpcore.AsyncNetworkStream:
+        return stream
+
+    backend = PinnedPublicNetworkBackend(
+        resolver=lambda h, p: ["93.184.216.34"], inner=_SyntheticTransportBackend(serve)
+    )
+    page = await fetch_public_page(
+        "https://forecast.example.com/data?query=private-marker", network_backend=backend
+    )
+    return page, b"".join(stream.requests_received)
+
+
+async def test_fetch_json_preserves_untrusted_text_and_safe_receipt() -> None:
+    from agentos.general_tools import sanitize_tool_diagnostic_result
+    from agentos.web_fetch import DEFINITION
+
+    source = ' {"label":"北京\u2028forecast-marker","n":1e30,"n":2,"values":[null,true]} \n'
+    page, request = await _fetch_json_response(gzip.compress(source.encode()), gzip_body=True)
+    assert "JSON" in DEFINITION["description"]
+    assert b"application/json" in request and b"query=private-marker" in request
+    assert page["text"] == source and page["text_chars"] == len(source)
+    assert page["untrusted"] and not page["truncated"] and page["title"] is None
+    assert page["original_url"] == page["final_url"] == "https://forecast.example.com/data"
+    receipt = sanitize_tool_diagnostic_result("web_fetch", page)
+    assert receipt["content_type"] == "application/json" and receipt["retrieved_at"]
+    assert "text" not in receipt
+    assert "private-marker" not in str(receipt) and "forecast-marker" not in str(receipt)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"private-marker":', b'"\xff"', b"[NaN]", b"Infinity", b"-Infinity"],
+)
+async def test_fetch_json_rejects_malformed_without_body(body: bytes) -> None:
+    with pytest.raises(Problem) as exc:
+        await _fetch_json_response(body)
+    assert exc.value.code == "fetch_unsupported_content_type"
+    assert "private-marker" not in str(exc.value)
+
+
+async def test_fetch_json_decoder_nesting_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The depth that triggers a recursion error varies with Python and the thread stack.
+    def too_deep(*args: Any, **kwargs: Any) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(Problem) as exc:
+        await _fetch_json_response(b"[[[]]]")
+    assert exc.value.code == "fetch_unsupported_content_type"
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [gzip.compress(b"1")[:-8], gzip.compress(b"1") + gzip.compress(b"2")],
+    ids=["missing-trailer", "extra-member"],
+)
+async def test_fetch_json_rejects_partial_compressed_documents(stream: bytes) -> None:
+    with pytest.raises(Problem) as exc:
+        await _fetch_json_response(stream, gzip_body=True)
+    assert exc.value.code == "fetch_network_error"
+
+
+async def test_fetch_json_limits_and_recovery() -> None:
+    oversized = json.dumps("a" * MAX_FETCH_BYTES).encode()
+    for compress in (False, True):
+        with pytest.raises(Problem) as exc:
+            payload = gzip.compress(oversized) if compress else oversized
+            await _fetch_json_response(payload, gzip_body=compress)
+        assert exc.value.code == "fetch_response_too_large"
+    text = json.dumps(["b" * MAX_FETCH_TEXT_CHARS])
+    page, _ = await _fetch_json_response(text.encode())
+    assert page["truncated"] and page["text"] == text[:MAX_FETCH_TEXT_CHARS]
+    assert page["text_chars"] == MAX_FETCH_TEXT_CHARS
+    valid, _ = await _fetch_json_response(b'{"ok":true}')
+    assert valid["text"] == '{"ok":true}'
+
+
 async def test_offline_current_time_and_independent_fetch_search_selection(
     pg_dsn: str,
     monkeypatch: pytest.MonkeyPatch,

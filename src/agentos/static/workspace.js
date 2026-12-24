@@ -1,5 +1,5 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=7ff831d958e3";
+import { copy } from "./strings.js?v=808a3237b1d1";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=4f2d39c262d0";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
@@ -276,6 +276,7 @@ const iconPaths = {
   pull: "M6 5v14 M18 19v-7a5 5 0 0 0-5-5h-2 M14 4l-3 3 3 3 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M18 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   plus: "M12 5v14M5 12h14",
   layout: "M3 5h18v14H3z M9 5v14",
+  sandbox: "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M6 9l3 3-3 3 M12 15h5",
   menu: "M3 6h18M3 12h18M3 18h18",
   chat: "M4 4h16v12H9l-5 4z",
   close: "m6 6 12 12M18 6 6 18",
@@ -845,7 +846,8 @@ function renderPanel() {
   );
   return (
     '<div class="inspector" id="conversation-panels">' +
-    (detail && path() === "thread/" + detail.thread_id ? threadMembers(detail) : "") +
+    (detail && path() === "thread/" + detail.thread_id
+      ? threadMembers(detail) + sandboxSidebar(detail) : "") +
     '<details id="thread-index" class="panel-group"' +
     (path().startsWith("thread/") ? "" : " open") + '><summary>' +
     icon("threads") +
@@ -2572,7 +2574,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + sandboxSidebar(d) + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
+      runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2721,6 +2723,9 @@ function draw() {
   const detailStates = sameView
     ? Array.from(root.querySelectorAll("details[id]"), (el) => [el.id, el.open])
     : [];
+  const panelScroll = sameView
+    ? Array.from(root.querySelectorAll("#conversation-panels, #sb-panel[open]"), el => [el.id, el.scrollTop])
+    : [];
   const focusedPanel = sameView && document.activeElement?.matches(".panel-group > summary")
     ? document.activeElement.parentElement.id
     : null;
@@ -2818,6 +2823,10 @@ function draw() {
   for (const [id, open] of detailStates) {
     const item = document.getElementById(id);
     if (item) item.open = open;
+  }
+  for (const [id, top] of panelScroll) {
+    const panel = document.getElementById(id);
+    if (panel) panel.scrollTop = top;
   }
   if (focusedPanel) document.querySelector("#" + focusedPanel + " > summary")?.focus({ preventScroll: true });
   const canvas = $(".hero canvas");
@@ -3046,6 +3055,7 @@ async function load() {
   if (p !== root.dataset.view) {
     $("#compose")?.remove();
     $("#thread-members")?.remove();
+    $("#sb-panel")?.remove();
   }
   loading = true;
   try {
@@ -4748,6 +4758,7 @@ function sandboxConfirmHtml(confirmKey) {
 }
 function sandboxProfiles() {
   if (!user.admin || !sandboxConfig.enabled) return "";
+  const httpsAvailable = sandboxConfig.approved_https_available === true;
   const rows = sandboxConfig.profiles.filter(p => !p.revoked).map(p =>
     '<div class="sb-row"><strong>' + t("sbGeneral") + ' v' + p.revision + '</strong><span>' +
     t(p.network === "packages" ? "sbPackages" : "sbHttps") +
@@ -4755,9 +4766,12 @@ function sandboxProfiles() {
     sandboxButton(p.enabled ? "pause" : "resume", p.id) + sandboxButton("revoke", p.id) + '</div>'
   ).join("");
   return '<details class="sb-card" id="sb-policies"' + (sandboxPoliciesOpen ? " open" : "") + '><summary>' + t("sbGrant") + '</summary><p>' + t("sbHelp") +
-    '</p>' + rows + '<div class="sb-row"><select id="sb-network"><option value="packages">' +
-    t("sbPackages") + '</option><option value="approved_https">' + t("sbHttps") + '</option></select>' +
-    sandboxButton("create", "") + '</div>' + sandboxConfirmHtml("profiles") + '</details>';
+    '</p>' + rows + '<div class="sb-row"><select id="sb-network"' +
+    (httpsAvailable ? "" : ' aria-describedby="sb-https-unavailable"') + '><option value="packages">' +
+    t("sbPackages") + '</option><option value="approved_https"' + (httpsAvailable ? "" : " disabled") +
+    '>' + t("sbHttps") + '</option></select>' + sandboxButton("create", "") + '</div>' +
+    (httpsAvailable ? "" : '<small id="sb-https-unavailable" class="sb-hint">' + esc(t("sbHttpsUnavailable")) + '</small>') +
+    sandboxConfirmHtml("profiles") + '</details>';
 }
 function sandboxButton(action, id, labelKey = null, extraAttrs = "") {
   const key = labelKey || ("sb" + action[0].toUpperCase() + action.slice(1));
@@ -5075,14 +5089,15 @@ function sandboxSidebar(d) {
       }).join("") + '</details>'
     : "";
 
-  return '<aside class="sb-card" id="sb-panel">' +
-    '<div class="sb-head"><strong>' + esc(t("sbTitle")) + '</strong>' +
-    '<button type="button" data-sb-view-files="1">' + esc(t("sbViewFiles")) + '</button></div>' +
+  return '<details class="panel-group sb-card" id="sb-panel"><summary>' +
+    icon("sandbox") + esc(t("sbTitle")) + ' <small>' + projects.length + '</small></summary>' +
+    '<div class="sb-projects-body"><button type="button" data-sb-view-files="1">' +
+    esc(t("sbViewFiles")) + '</button>' +
     currentRows +
     sandboxChoicePanelHtml(d, projects) +
     sandboxConfirmHtml("thread/" + d.thread_id) +
     sandboxViewFilesHtml(d) +
-    historyHtml + '</aside>';
+    historyHtml + '</div></details>';
 }
 root.addEventListener("toggle", event => {
   const det = event.target;

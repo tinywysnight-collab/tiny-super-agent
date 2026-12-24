@@ -101,3 +101,16 @@ The Worker SHALL use system DNS by default and allow an operator to select a fix
 - **WHEN** an operator configures a search proxy and encrypted web DNS together, or an Agent tries to supply transport options
 - **THEN** the explicit proxy continues to govern search and weather only. Fetch keeps its own direct validated path. Invalid overrides cause no network call. Cluster names ending in `.svc` or `.cluster.local` are refused before external resolution, including redirects or alias follow-ups. The setting never redirects model, plugin, cluster, offline clock or sandbox traffic.
 - **AND** changing the single `web` capability group changes both Web tools together for new versions. Existing pinned threads keep their tools and the `conversation` group still governs `current_time`.
+
+### Requirement: Read public JSON with the existing web fetch grant
+
+An Agent with web_fetch SHALL be able to read a public UTF-8 `application/json` document as bounded untrusted text. The tool MUST preserve JSON syntax and values before any reported clipping, retain the source and retrieval metadata, and apply the same per-hop public destination, credential, size and time constraints as page reads. Tool receipts and trace diagnostics MUST omit response text and URL query values.
+
+#### Scenario: Read a public forecast as JSON
+- **WHEN** an authorized Agent fetches a public JSON forecast for Beijing
+- **THEN** it can read daily high and low temperatures, current humidity and wind speed with their units, location context and times. The result reports application/json, untrusted text, retrieval time and truncation status. No sandbox permission is needed.
+
+#### Scenario: Limit and reject unusable JSON safely
+- **WHEN** a JSON document exceeds the text limit but stays within both byte limits
+- **THEN** the result carries a bounded prefix and indicates truncation. A clipped prefix is never represented as a complete document.
+- **AND** malformed or invalidly encoded JSON, incomplete compressed bodies or trailing compressed data, unsupported binary content, excessive wire or decoded sizes and nonpublic redirects yield safe errors without a response body. A later valid request remains available.

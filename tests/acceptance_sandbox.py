@@ -342,8 +342,26 @@ class Fixture(Controlled):
                 raise ValueError("Invalid fixture seed")
 
 
-def check_browser(base, password, ids):
+def check_browser(base, password, ids, https_configured):
     from playwright.sync_api import expect, sync_playwright
+
+    def open_sandbox_panel(page):
+        panel = page.locator("#conversation-panels > details#sb-panel.panel-group.sb-card")
+        summary = panel.locator(":scope > summary")
+        expect(summary).to_be_visible()
+        expect(summary).to_contain_text("Sandbox projects")
+        expect(page.locator("#thread-members + #sb-panel + #thread-index")).to_have_count(1)
+        expect(page.locator("#sb-panel")).to_have_count(1)
+        expect(page.locator(".thread-content #sb-panel")).to_have_count(0)
+        expect(panel).to_have_js_property("open", False)
+        expect(panel.locator(".sb-projects-body")).to_be_hidden()
+        summary.click()
+        expect(panel.locator(".sb-projects-body")).to_be_visible()
+        chat = page.locator(".thread-scroll").bounding_box()
+        sidebar = panel.bounding_box()
+        assert chat and sidebar and chat["x"] + chat["width"] <= sidebar["x"]
+        expect(page.locator("#composer")).to_be_in_viewport()
+        return panel
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=os.getenv("AGENTOS_BROWSER", "chrome"))
@@ -357,7 +375,8 @@ def check_browser(base, password, ids):
             expect(page.locator("#logout")).to_be_attached()
             tid = ids["foreign_thread" if role == "foreign" else "thread"]
             page.goto(base + "/#thread/" + tid)
-            expect(page.locator(".sb-card")).to_be_visible()
+            panel = open_sandbox_panel(page)
+            summary = panel.locator(":scope > summary")
             # View files opens published thread files panel for both owner and member without waking compute.
             page.locator("[data-sb-view-files]").click()
             expect(page.locator("#sb-files-panel")).to_be_visible()
@@ -377,6 +396,11 @@ def check_browser(base, password, ids):
                     ).to_be_visible()
             # Language switch preserves draft and any open inline confirmation!
             page.locator("#composer").fill("draft retained")
+            summary.click()
+            expect(panel.locator("[data-sb-view-files]")).to_be_hidden()
+            expect(page.locator("#composer")).to_have_value("draft retained")
+            summary.press("Enter")
+            expect(panel.locator("[data-sb-view-files]")).to_be_visible()
             opened_confirm = False
             if role == "owner":
                 trigger = page.locator("[data-sb-action=recycle], [data-sb-action=delete]").first
@@ -385,15 +409,32 @@ def check_browser(base, password, ids):
                     expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
                     opened_confirm = True
             page.locator("#locale").select_option("zh-CN", force=True)
-            expect(page.locator(".sb-card")).to_contain_text("沙箱项目")
+            expect(summary).to_contain_text("沙箱项目")
+            expect(panel).to_have_js_property("open", True)
             expect(page.locator("#composer")).to_have_value("draft retained")
             if opened_confirm:
                 expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
                 page.locator("[data-sb-confirm-no]").click()
                 expect(page.locator("[data-sb-confirm-box]")).to_have_count(0)
-            # Narrow viewport responsiveness check.
+            # The phone's thread drawer is independent of the sandbox disclosure.
+            summary.click()
             page.set_viewport_size({"width": 390, "height": 844})
-            expect(page.locator(".sb-card")).to_be_visible()
+            expect(panel).to_be_hidden()
+            expect(page.locator("#composer")).to_be_in_viewport()
+            drawer = page.locator('#mobile-threads[aria-controls="conversation-panels"]')
+            drawer.click()
+            expect(summary).to_be_visible()
+            expect(panel).to_have_js_property("open", False)
+            summary.click()
+            expect(panel.locator("[data-sb-view-files]")).to_be_visible()
+            expect(page.locator("#composer")).to_be_in_viewport()
+            panel.locator("[data-sb-view-files]").click()
+            expect(panel.locator("#sb-files-panel")).to_be_visible()
+            panel.locator("[data-sb-close-files]").click()
+            expect(panel.locator("#sb-files-panel")).to_have_count(0)
+            drawer.click()
+            expect(panel).to_be_hidden()
+            expect(page.locator("#composer")).to_have_value("draft retained")
             page.set_viewport_size({"width": 1280, "height": 800})
             page.locator("#locale").select_option("en", force=True)
             # Agents & profile administration + single-switch Agent editor checks (SC-01).
@@ -403,15 +444,37 @@ def check_browser(base, password, ids):
                 1 if role == "owner" else 0
             )
             if role == "owner":
-                # Create second policy with approved_https using test-only placeholder (zero real network I/O).
                 page.locator("#sb-policies summary").click()
-                page.locator("#sb-network").select_option("approved_https")
+                network = page.locator("#sb-network")
+                option = network.locator('option[value="approved_https"]')
+                hint = page.locator("#sb-https-unavailable")
+                expect(network).to_have_value("packages")
+                if https_configured:
+                    expect(option).to_be_enabled()
+                    expect(hint).to_have_count(0)
+                    network.select_option("approved_https")
+                else:
+                    expect(option).to_be_disabled()
+                    expect(hint).to_be_visible()
+                    expect(hint).to_contain_text("HTTPS proxy")
+                    page.locator("#locale").select_option("zh-CN", force=True)
+                    expect(hint).to_contain_text("HTTPS 代理")
+                    expect(option).to_be_disabled()
+                    page.locator("#locale").select_option("en", force=True)
+                    expect(hint).to_contain_text("HTTPS proxy")
+                    expect(network).to_have_value("packages")
+                assert "proxy.invalid" not in page.locator("#sb-policies").inner_text()
                 with page.expect_response(
                     lambda r: r.url.endswith("/api/sandbox/profiles") and r.request.method == "POST"
                 ) as created_prof:
                     page.locator("[data-sb-action=create]").click()
                 assert created_prof.value.ok
-                expect(page.locator("#sb-policies")).to_contain_text("v2")
+                created_policy = created_prof.value.json()
+                expected_policy = "approved_https" if https_configured else "packages"
+                assert created_policy["network"] == expected_policy
+                expect(page.locator("#sb-policies")).to_contain_text(f"v{created_policy['revision']}")
+                (original,) = page.request.get("/api/tasks/" + ids["task"] + "/sandboxes").json()
+                assert original["profile_network"] == "packages" and original["profile_revision"] == 1
                 # Edit Coordinator: check single switch, file-permission gate, and revision chooser with 2 policies.
                 page.goto(base + "/#edit/" + ids["agents"]["Coordinator"])
                 expect(page.locator("#sb-grant-toggle")).to_be_visible()
@@ -461,7 +524,7 @@ def check_browser(base, password, ids):
                 # Exercise 409 sandbox_choice_required chooser when --history two-used is seeded (SC-05).
                 if ids.get("history_variant") == "two-used" and ids.get("history_thread"):
                     page.goto(base + "/#thread/" + ids["history_thread"])
-                    expect(page.locator(".sb-card")).to_be_visible()
+                    open_sandbox_panel(page)
                     with page.expect_response(
                         lambda r: r.url.endswith("/sandboxes") and r.request.method == "POST"
                     ) as conflict:
@@ -659,7 +722,10 @@ async def serve(store, folder, args, ids):
         tasks.append(asyncio.create_task(monitor()))
         try:
             if args.check_browser:
-                await asyncio.to_thread(check_browser, url, (folder / "password").read_text(), ids)
+                await asyncio.to_thread(
+                    check_browser, url, (folder / "password").read_text(), ids,
+                    args.https_proxy == "configured",
+                )
                 server.should_exit = True
             await running
         finally:
@@ -675,6 +741,7 @@ def main():
     parser.add_argument("command", choices=["serve"])
     parser.add_argument("--seed-foreign", action="store_true")
     parser.add_argument("--check-browser", action="store_true")
+    parser.add_argument("--https-proxy", choices=["configured", "missing", "blank"], default="configured")
     parser.add_argument("--workers", type=int, choices=[1, 2], default=2)
     parser.add_argument(
         "--history",
@@ -691,6 +758,8 @@ def main():
         default=None,
     )
     args = parser.parse_args()
+    if args.history and args.https_proxy != "configured":
+        parser.error("--history requires the configured fixture proxy for its second policy")
     dsn = guard(os.getenv("AGENTOS_TEST_DB_URL", "postgresql:///agentos_test"))
     with (
         temporary_test_schema(dsn, prefix="sw_test") as (schema, scoped),
@@ -711,9 +780,14 @@ def main():
             AGENTOS_SANDBOX_IMAGE="fixture@sha256:" + "a" * 64,
             AGENTOS_SANDBOX_CACHE_IP="10.96.1.2",
             AGENTOS_SANDBOX_CERT_SHA256="b" * 64,
-            AGENTOS_SANDBOX_HTTPS_PROXY="http://proxy.invalid:3128",
             AGENTOS_MODEL_KEY="controlled-only",
         )
+        if args.https_proxy == "missing":
+            os.environ.pop("AGENTOS_SANDBOX_HTTPS_PROXY", None)
+        else:
+            os.environ["AGENTOS_SANDBOX_HTTPS_PROXY"] = (
+                "http://proxy.invalid:3128" if args.https_proxy == "configured" else "  "
+            )
         store = Store(Settings(scoped, password=password))
         try:
             store.initialize()

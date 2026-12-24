@@ -118,6 +118,64 @@ def agent(api, name, profile=None):
     return api.post("/api/agents", json=data).raise_for_status().json()["id"]
 
 
+@pytest.mark.parametrize("proxy", [None, "", " \t "])
+def test_approved_https_unavailable_keeps_packages(enabled, monkeypatch, proxy):
+    _, api = enabled
+    path = "/api/sandbox/profiles"
+    setting = "AGENTOS_SANDBOX_HTTPS_PROXY"
+    if proxy is None:
+        monkeypatch.delenv(setting, raising=False)
+    else:
+        monkeypatch.setenv(setting, proxy)
+    assert api.get(path).raise_for_status().json() == {
+        "enabled": True,
+        "approved_https_available": False,
+        "profiles": [],
+    }
+    response = api.post(path, json={"network": "approved_https", "expected_revision": 0})
+    assert response.status_code == 422 and response.json()["error"] == "sandbox_unavailable"
+    assert api.get(path).json()["profiles"] == []
+    p = allow(api)
+    (profile,) = api.get(path).json()["profiles"]
+    assert profile["id"] == p and profile["network"] == "packages"
+
+
+def test_approved_https_availability_and_pins(enabled, monkeypatch):
+    store, api = enabled
+    path = "/api/sandbox/profiles"
+    setting = "AGENTOS_SANDBOX_HTTPS_PROXY"
+    proxy = "http://proxy.invalid:3128"
+    monkeypatch.setenv(setting, proxy)
+    p = allow(api)
+    aid = agent(api, "Developer", p)
+    original = api.get(path).json()
+    assert original["approved_https_available"] is True
+    create = {"network": "approved_https", "expected_revision": 1}
+    profile = api.post(path, json=create).raise_for_status().json()
+    assert profile["network"] == "approved_https" and profile["revision"] == 2
+    assert api.post(path, json=create).status_code == 409
+    profiles = [profile, *original["profiles"]]
+    assert api.get(path).json()["profiles"] == profiles
+    assert "proxy.invalid" not in api.get(path).text
+    pinned = next(a for a in api.get("/api/agents").json() if a["id"] == aid)
+    assert pinned["sandbox_profile"] == p and pinned["version"] == 1
+
+    # A browser can submit a previously valid selection after a configuration change.
+    create["expected_revision"] = 2
+    monkeypatch.setenv(setting, "  ")
+    assert api.post(path, json=create).status_code == 422
+    assert api.get(path).json()["approved_https_available"] is False
+    monkeypatch.setenv(setting, proxy)
+    monkeypatch.setenv("AGENTOS_SANDBOX_ENABLED", "0")
+    assert api.get(path).json()["approved_https_available"] is False
+    assert api.post(path, json=create).status_code == 422
+    monkeypatch.setenv("AGENTOS_SANDBOX_ENABLED", "1")
+    store.add_member("reader", "reader-pass")
+    api.post("/api/login", json={"username": "reader", "password": "reader-pass"}).raise_for_status()
+    assert api.post(path, json=create).status_code == 403
+    assert api.get(path).json()["profiles"] == profiles
+
+
 def test_pinned_grant_and_isolation(enabled, monkeypatch):
     store, api = enabled
     p = allow(api)

@@ -59,7 +59,12 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: agentos-approved-https, namespace: {{ $v.boxes }}}
 spec:
-  podSelector: {matchLabels: {agentos-network: approved_https}}
+  podSelector:
+    matchLabels:
+      agentos-network: approved_https
+      {{- if $v.githubProxyIP }}
+      agentos-role: execute
+      {{- end }}
   policyTypes: [Egress]
   egress:
     - to:

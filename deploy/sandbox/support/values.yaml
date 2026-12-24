@@ -10,3 +10,5 @@ certificate: ""
 cacheIP: ""
 enabled: false
 httpsProxy: false
+# With httpsProxy enabled, an empty pin selects the existing external proxy.
+githubProxyIP: ""

@@ -74,7 +74,7 @@ SYSTEM_TOOL_DESCRIPTIONS: dict[str, str] = {
     "write_todos": "Create or update this Agent's task checklist.",
     "ask_user": "Ask a required question and pause until a member answers.",
     "web_search": "Send a public search query for source excerpts or current weather.",
-    "web_fetch": "Open one public link and read its text without signing in.",
+    "web_fetch": "Read public web pages and JSON without signing in.",
     "apply_patch": "Change several thread files together. Each edit needs its matching file permission.",
     "export_file": "Share a downloadable copy of a permitted file with this thread's members.",
     "current_time": "Read the current time in UTC or a named time zone without network access.",

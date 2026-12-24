@@ -38,6 +38,10 @@ def capable_worker() -> bool:
     )
 
 
+def approved_https_available() -> bool:
+    return sandbox_enabled() and bool(os.getenv("AGENTOS_SANDBOX_HTTPS_PROXY", "").strip())
+
+
 def operator_profile() -> tuple[str, str, str]:
     image = os.getenv("AGENTOS_SANDBOX_IMAGE", "")
     cert = os.getenv("AGENTOS_SANDBOX_CERT_SHA256", "")
@@ -111,7 +115,7 @@ def profile_change(db: TxConn, user: Row, data: ProfileInput) -> Row:
     one(db, "SELECT id FROM workspaces WHERE id=%s FOR UPDATE", (ws,))
     if data.action == "create":
         image, ip, cert = operator_profile()
-        if data.network == "approved_https" and not os.getenv("AGENTOS_SANDBOX_HTTPS_PROXY"):
+        if data.network == "approved_https" and not approved_https_available():
             raise Problem(422, "sandbox_unavailable")
         current = one(
             db, "SELECT COALESCE(max(revision),0) AS n FROM sandbox_profiles WHERE ws=%s", (ws,)
@@ -906,7 +910,11 @@ def mount_projects(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None
                 WHERE ws=%s ORDER BY revision DESC""",
                 (user["ws"],),
             ).fetchall()
-            return {"enabled": sandbox_enabled(), "profiles": rows}
+            return {
+                "enabled": sandbox_enabled(),
+                "approved_https_available": approved_https_available(),
+                "profiles": rows,
+            }
 
     @app.post("/api/sandbox/profiles")
     def change_profile(data: ProfileInput, user: Annotated[Row, Depends(auth)]) -> Row:

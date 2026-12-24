@@ -155,10 +155,55 @@ The optional Worker client uses OpenSandbox 1.3.1. Use a dedicated server and it
 2. Run `helm install support deploy/sandbox/support --kube-context minikube -n "$CACHE" --set boxes="$BOX",system="$CONTROL",workers="$NS"`. The first pass reserves the package Service, the 5 GiB local cache claim and policies. The cache holds 384 MB in RAM and up to 4 GiB on disk. Losing the node can lose both cache and project volumes. Keep independent backups.
 3. Obtain the actual Service IP and issue a certificate with that IP as a subject alternative name. Install a TLS Secret named `osb-packages` in the cache namespace. Follow [the sandbox build procedure](../deploy/sandbox/README.md) using the trial namespace for both lookups. Record the certificate SHA-256 over DER, expiry, IP, image tag and the manifest digest from the node's containerd inventory. Ensure the digest reference resolves locally. Test the fixed apt, pip, npm, trust chain and NO_PROXY settings in a disposable Pod. A changed IP or certificate requires a rebuild and new profile. A proxy Pod replacement alone does not.
 4. Prepare a high-entropy `AGENTOS_SANDBOX_INVENTORY_KEY` in the cache namespace Secret `sandbox-inventory`. In the application namespace supply the same key and the OpenSandbox server's `AGENTOS_SANDBOX_API_KEY` in a Worker-only Secret. Do not place credential values in chart values or release logs. The inventory Service account can inspect attachments and manage PVCs only in the designated workload namespace. The API and Worker run without service-account tokens.
-5. Upgrade the support release with `--reuse-values --set enabled=true,inventoryImage="$IMAGE",image="$PIN",cacheIP="$IP",certificate="$CERT"`. The operator image is the AgentOS application image. The sandbox `PIN` is a repository with an immutable SHA-256 manifest digest. The default proxy image is a local trial dependency. Override `proxyImage` when importing it under another name. The package proxy permits selected GET/HEAD routes and rejects credential headers. The optional approved HTTPS route requires a separately managed CONNECT allowlist on port 3128, a matching Pod selector and `httpsProxy=true`. Restrict it to approved hosts on port 443. CONNECT cannot restrict individual Git operations.
+5. Upgrade the support release with `--reuse-values --set enabled=true,inventoryImage="$IMAGE",image="$PIN",cacheIP="$IP",certificate="$CERT"`. The operator image is the AgentOS application image. The sandbox `PIN` is a repository with an immutable SHA-256 manifest digest. The default proxy image is a local trial dependency. Override `proxyImage` when importing it under another name. The package proxy permits selected GET/HEAD routes and rejects credential headers. For an optional CONNECT allowlist, use the [managed GitHub proxy](#approved-https-for-github-on-minikube) or an external proxy with the matching `app.kubernetes.io/name: osb-squid` selector, port 3128 and `httpsProxy=true`. Limit external proxies to approved hosts on port 443 and approved execution Pods.
 6. Set application chart values `sandbox.enabled`, `sandbox.existingSecret`, `sandbox.namespace`, `sandbox.image`, `sandbox.cacheIP`, `sandbox.certificate`, `sandbox.endpoint` and `sandbox.inventory`. The endpoint is the provider server origin, and the operator origin is `http://sandbox-inventory.<cache-namespace>.svc.cluster.local:5185` in an isolated local cluster. Outside that trust boundary use authenticated TLS. Leave `sandbox.httpsProxy` empty for packages only. Check positive and negative network probes, volumes and operator cleanup before enabling the General profile. Mismatched UID or provenance blocks an operation. Inspect cleanup failures through the owner panel, restore the original claim or operator access and let the Worker retry. Never remove a same-name replacement.
 
 The Worker retries only the short inventory checks `verify` and `attest` on transient transport failures and HTTP 502, 503 or 504. Each check has up to three attempts within 12 seconds. If a check remains unavailable before dispatch, the tool fails and releases its reservation on the live instance without extending its expiry. A later call must pass the checks again. A missing or mismatched volume still blocks access. These retries never repeat a create, delete or user command. If a dispatched operation loses its outcome, inspect the quarantined project before recovery. Use the inventory operation, attempt, failure class or HTTP status and elapsed time in the logs to investigate interruptions.
+
+### Approved HTTPS for GitHub on minikube
+
+The package cache and approved HTTPS have separate Services. The managed option allows CONNECT to exactly `github.com:443`. Other hosts including GitHub subdomains, numeric addresses and other ports are outside the policy. The tunnel carries encrypted traffic. It cannot limit access to particular repositories, paths or Git operations. Keep client TLS verification enabled. Git LFS, submodules and downloads that use other hosts may fail.
+
+Use the existing support release, a policy-enforcing CNI and a Worker with the OpenSandbox adapter. Set `WORKER` to its Deployment name, for example `agentos-worker-local-worker`. On a synthetic DNS network, use the encrypted lookup below only with the authorization described in the Worker DNS section. It validates a public GitHub address with TLS before pinning it. Review the address and both rendered releases before applying.
+
+```sh
+GITHUB_IP=$(
+kubectl --context=minikube -n "$NS" exec -i "deploy/$WORKER" -c worker -- python -B - <<'PY'
+import asyncio
+import ipaddress
+import socket
+import ssl
+from agentos.web_fetch import resolve_google_doh
+
+addresses = asyncio.run(resolve_google_doh("github.com"))
+ip = next(addr for addr in addresses if ipaddress.ip_address(addr).version == 4)
+with socket.create_connection((ip, 443), timeout=10) as conn:
+    with ssl.create_default_context().wrap_socket(conn, server_hostname="github.com"):
+        print(ip)
+PY
+)
+test -n "$GITHUB_IP" || exit 1
+helm upgrade support deploy/sandbox/support --kube-context minikube -n "$CACHE" \
+  --reuse-values --set httpsProxy=true --set-string githubProxyIP="$GITHUB_IP" --atomic --wait
+SQUID_IP=$(kubectl --context=minikube -n "$CACHE" get svc osb-squid -o jsonpath='{.spec.clusterIP}')
+test -n "$SQUID_IP" || exit 1
+```
+
+The pin supplies both Squid's hosts file and its sole outbound TCP 443 destination. Refresh it with the same procedure if GitHub rotates addresses or the clone fails. A different DNS answer can also reflect load balancing. The package claim, cache TLS certificate and sandbox image are independent. For an existing externally managed proxy, keep `githubProxyIP` empty and use its Service address.
+
+Add `--set-string sandbox.httpsProxy="http://$SQUID_IP:3128"` to the normal application upgrade with all existing overlays, secrets and post-renderer options preserved. This numeric Service address allows execution without sandbox DNS. If separately authorized, add `--set-string worker.webDnsMode=google_doh` for public web tools. Keep both selections in the local operator values for future upgrades. Check the API and every Worker after rollout.
+
+Run the following smoke test. It starts and terminates two fresh sessions without project volumes. Observe the Pod runtime and labels in another terminal with `kubectl --context=minikube -n "$BOX" get pods -w -L agentos-network,agentos-role` and check `spec.runtimeClassName` for each. Compare the list of Pods and claim UIDs before and after the run.
+
+```sh
+kubectl --context=minikube -n "$NS" exec -i "deploy/$WORKER" -c worker -- \
+  python -u -B - < deploy/sandbox/check-https.py
+kubectl --context=minikube -n "$CACHE" logs deploy/osb-squid --since=3m
+```
+
+Expect a verified Git clone and integrity check, four rejected CONNECTs, no direct external connection and a successful package index lookup. The package-only session must fail to connect even with an explicit proxy. In Agents → Sandbox permission, an administrator can then choose **Packages and approved HTTPS** and **Enable General**. Select that policy revision on the intended Agent and save a new version. Existing versions and threads retain their grants. A missing or blank proxy disables the option with an explanation in both languages. Availability indicates configuration only. Rerun the smoke test to check connectivity.
+
+To roll back, pause affected profiles, drain or recycle approved sessions and clear the application setting with `--set-string sandbox.httpsProxy=""` in the usual upgrade. Restore the operator overlay too. Once the application is ready, upgrade the support release with `--reuse-values --set httpsProxy=false --set-string githubProxyIP=""`. The flag must be a boolean. Verify the additional Service and policies disappeared and the cache claim and projects remain. Worker DNS can be rolled back independently.
 
 ### Worker direct web DNS (`worker.webDnsMode`)
 

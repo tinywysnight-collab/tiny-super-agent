@@ -361,3 +361,15 @@ Only administrators (`admin`) SHALL bind optional `image_model_connection` (same
 
 - **WHEN** an administrator submits `image_model_connection` pointing to a `kind="chat"`, unknown, or foreign-workspace connection, clears `files_read` or `files_write` while keeping `image_model_connection`, or submits `max_image_calls` outside `1..32`, and separately grants both a wheel plugin with entry-point ID `generate_image` and an MCP operation with remote name `generate_image` (`mcp_<uid>`) alongside or without `image_model_connection`
 - **THEN** invalid Agent saves fail with HTTP 422 without creating a version, the wheel receives its `agentos_wheel_<sha256>` wire alias and the MCP operation keeps its `mcp_<uid>` wire ID without shadowing `generate_image`, granting them alongside `image_model_connection` exposes three distinct wire names and attributable receipts, and forged `generate_image` calls on unbound versions invoke neither built-in Gemini nor external tools.
+
+### Requirement: Explain approved HTTPS availability before profile creation
+
+The service SHALL report approved HTTPS configuration as a boolean without exposing the proxy endpoint. The administrator interface MUST disable unsupported approved HTTPS selection and explain the missing configuration in English and Simplified Chinese. Server authorization and existing policy pins MUST remain authoritative.
+
+#### Scenario: Keep package access available without a proxy
+- **WHEN** sandbox administration is enabled but the proxy setting is absent or blank
+- **THEN** the administrator can still create a package-only profile, sees a disabled approved HTTPS option and an explanation, and cannot create the latter by direct submission. No failed attempt adds a revision.
+
+#### Scenario: Enable a distinct approved profile
+- **WHEN** an operator configures the proxy and an administrator enables approved HTTPS
+- **THEN** the option is available and a new profile records the selected policy. Existing package-only revisions, Agents and threads retain their access. The option does not change Worker DNS.
