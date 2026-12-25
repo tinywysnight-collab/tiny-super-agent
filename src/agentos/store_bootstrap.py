@@ -277,6 +277,8 @@ class _StoreBootstrapMixin:
                        WHERE queued_at IS NULL"""
                 )
                 self._backfill_multi_agent_upgrade(db)
+        with self.connection(write=True) as db:
+            db.execute("SET LOCAL lock_timeout = '30s'")
             if need_sandbox_ddl:
                 db.execute(bundle.sandbox_sql)
             if need_core_ddl or need_sandbox_ddl:
@@ -309,6 +311,8 @@ class _StoreBootstrapMixin:
                        ON CONFLICT (id) DO NOTHING""",
                     (Fernet.generate_key(),),
                 )
+        with self.connection(write=True) as db:
+            db.execute("SET LOCAL lock_timeout = '30s'")
             rolling_ts = rolling_partition_timestamps()
             for tbl in PARTITIONED_TABLES:
                 ensure_table_partitions_on_conn(

@@ -37,7 +37,8 @@ def temporary_test_schema(
     try:
         yield schema, scoped_dsn
     finally:
-        with psycopg.connect(root_dsn, autocommit=True) as conn:
+        with psycopg.connect(root_dsn, autocommit=True) as conn, conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(781920451)")
             conn.execute(
                 sql.SQL("DROP SCHEMA IF EXISTS {s} CASCADE").format(
                     s=sql.Identifier(schema)

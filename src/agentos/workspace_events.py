@@ -75,7 +75,21 @@ class WorkspaceEvents:
         self.store = store
         self.rollouts = Rollouts(store)
         self.clients: set[ClientSubscription] = set()
-        self._commit_wakeup = asyncio.Event()
+        self._commit_wakeups: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    def _trigger_commit_wakeup(self) -> None:
+        current_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            current_loop = asyncio.get_running_loop()
+        for loop, wakeup in list(self._commit_wakeups):
+            if loop.is_closed():
+                self._commit_wakeups.discard((loop, wakeup))
+                continue
+            if loop is current_loop:
+                wakeup.set()
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(wakeup.set)
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
@@ -110,26 +124,34 @@ class WorkspaceEvents:
             )
 
     async def poll_commits(self) -> None:
-        while True:
-            try:
-                await asyncio.wait_for(self._commit_wakeup.wait(), timeout=5.0)
-            except TimeoutError:
-                pass
-            self._commit_wakeup.clear()
-            if not self.clients:
-                continue
-            await asyncio.sleep(0.01)
-            self._commit_wakeup.clear()
-            snapshot = list(self.clients)
-            if not snapshot:
-                continue
-            try:
-                await self._push_revisions_to_snapshot(snapshot)
-            except Exception as exc:
-                if not is_transient_db_error(exc):
-                    raise
-                await asyncio.sleep(0.5)
-                self._commit_wakeup.set()
+        loop = asyncio.get_running_loop()
+        wakeup = asyncio.Event()
+        wakeup.set()
+        entry = (loop, wakeup)
+        self._commit_wakeups.add(entry)
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(wakeup.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
+                wakeup.clear()
+                if not self.clients:
+                    continue
+                await asyncio.sleep(0.01)
+                wakeup.clear()
+                snapshot = list(self.clients)
+                if not snapshot:
+                    continue
+                try:
+                    await self._push_revisions_to_snapshot(snapshot)
+                except Exception as exc:
+                    if not is_transient_db_error(exc):
+                        raise
+                    await asyncio.sleep(0.5)
+                    wakeup.set()
+        finally:
+            self._commit_wakeups.discard(entry)
 
     async def listen_live_traces(
         self,
@@ -153,12 +175,12 @@ class WorkspaceEvents:
                     await conn.execute(
                         sql.SQL("LISTEN {ch}").format(ch=sql.Identifier(rev_channel))
                     )
-                    self._commit_wakeup.set()
+                    self._trigger_commit_wakeup()
                     if listen_ready is not None:
                         listen_ready.set()
                     async for notify in conn.notifies():
                         if notify.channel == rev_channel:
-                            self._commit_wakeup.set()
+                            self._trigger_commit_wakeup()
                         else:
                             await self.handle_raw_notification(notify.payload)
             except asyncio.CancelledError:
