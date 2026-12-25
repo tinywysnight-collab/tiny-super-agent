@@ -185,6 +185,9 @@ def build_tool_search_tool(
             if isinstance(runtime.state, Mapping)
             else set()
         )
+        pre_unlocked_set = {
+            str(w) for w in (run.get("pre_unlocked_mcp_wires") or ()) if w
+        }
         entries: list[tuple[int, str, dict[str, Any]]] = []
 
         from .sandbox_tools import discovery
@@ -319,12 +322,18 @@ def build_tool_search_tool(
             if "server" in pdef:
                 srv_name = str(pdef.get("server_name") or pdef["server"])
                 op_name = str(pdef.get("remote_name") or pdef.get("name") or ext_id)
+                is_pre_unlocked = wname in pre_unlocked_set
                 disc_path = (
                     f"/mcp-tools/{scope_name}/{operation_slug(wname)}/SKILL.md"
-                    if (lazy_mcp_active and read_ok)
+                    if (lazy_mcp_active and read_ok and not is_pre_unlocked)
                     else None
                 )
-                is_ready = (not lazy_mcp_active) or (not read_ok) or (wname in disclosed_wires)
+                is_ready = (
+                    (not lazy_mcp_active)
+                    or (not read_ok)
+                    or is_pre_unlocked
+                    or (wname in disclosed_wires)
+                )
                 entries.append(
                     (
                         2,

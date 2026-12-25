@@ -27,8 +27,8 @@ from .web_fetch import (
 )
 
 DEFAULT_CONTEXT_WINDOW = 128000
-ConnectionKind = Literal["chat", "image"]
-VALID_KINDS: tuple[str, ...] = ("chat", "image")
+ConnectionKind = Literal["chat", "image", "decision"]
+VALID_KINDS: tuple[str, ...] = ("chat", "image", "decision")
 ModelProtocol = Literal["openai", "anthropic", "gemini"]
 VALID_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 InputModality = Literal["image", "pdf", "pdf_text"]
@@ -167,7 +167,7 @@ _ROUTING_TRANSPORT_CACHE: weakref.WeakKeyDictionary[
 
 
 def validate_gemini_model_name(model_name: str) -> str:
-    cleaned = model_name.strip()
+    cleaned = model_name.strip().removeprefix("models/")
     if not _SAFE_GEMINI_MODEL_RE.fullmatch(cleaned):
         raise Problem(422, "invalid_model_name")
     return cleaned
@@ -188,6 +188,8 @@ def normalize_kind(raw: Any) -> ConnectionKind:
     val = str(raw or "chat").strip().lower()
     if val == "image":
         return "image"
+    if val == "decision":
+        return "decision"
     return "chat"
 
 
@@ -253,7 +255,11 @@ def catalog(db: TxConn, ws: str) -> list[Row]:
                EXISTS(
                    SELECT 1 FROM workspace_model_defaults d
                    WHERE d.ws = c.ws AND d.connection = c.id
-               ) AS is_default
+               ) AS is_default,
+               EXISTS(
+                   SELECT 1 FROM workspace_decision_defaults dd
+                   WHERE dd.ws = c.ws AND dd.connection = c.id
+               ) AS is_decision_default
         FROM model_connections c
         JOIN model_connection_revisions v ON v.revision = c.current_revision
         LEFT JOIN model_revision_prices p ON p.revision = v.revision
@@ -373,6 +379,34 @@ def resolve_image(
     }
 
 
+def resolve_decision(db: TxConn, ws: str) -> Row | None:
+    """Resolve the active workspace-default Gemini Decision model connection, if configured."""
+    row = db.execute(
+        """SELECT c.id AS connection_id, v.revision, v.name AS connection_name,
+                  v.base_url, v.model,
+                  COALESCE(v.kind, 'chat') AS kind,
+                  COALESCE(v.protocol, 'openai') AS protocol
+           FROM workspace_decision_defaults dd
+           JOIN model_connections c ON c.id = dd.connection AND c.ws = dd.ws
+           JOIN model_connection_revisions v ON v.revision = c.current_revision
+           WHERE dd.ws = %s""",
+        (ws,),
+    ).fetchone()
+    if row is None:
+        return None
+    if normalize_kind(row.get("kind")) != "decision" or normalize_protocol(row.get("protocol")) != "gemini":
+        return None
+    return {
+        "connection_id": str(row["connection_id"]),
+        "connection_name": str(row["connection_name"]),
+        "revision": int(row["revision"]),
+        "base_url": str(row["base_url"]),
+        "model": str(row["model"]).strip().removeprefix("models/"),
+        "kind": "decision",
+        "protocol": "gemini",
+    }
+
+
 def bind(
     db: TxConn,
     run: str,
@@ -400,6 +434,9 @@ def bind(
         rev_proto = normalize_protocol(rev_meta["protocol"])
         if stage == "image_gen":
             if rev_kind != "image" or rev_proto != "gemini":
+                raise Problem(422, "invalid_model_connection_kind")
+        elif stage == "decision":
+            if rev_kind != "decision" or rev_proto != "gemini":
                 raise Problem(422, "invalid_model_connection_kind")
         elif rev_kind != "chat":
             raise Problem(422, "invalid_model_connection_kind")
@@ -504,7 +541,9 @@ def binding(db: TxConn, run: str, stage: str) -> Row:
     if not row:
         return {}
     out = dict(row)
-    default_kind: ConnectionKind = "image" if stage == "image_gen" else "chat"
+    default_kind: ConnectionKind = (
+        "image" if stage == "image_gen" else ("decision" if stage == "decision" else "chat")
+    )
     out["kind"] = (
         normalize_kind(out.get("kind")) if out.get("revision") is not None else default_kind
     )
@@ -572,6 +611,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             }
             kind: ConnectionKind = body.kind
             protocol: str = body.protocol
+            model_name: str = body.model
             media_list = normalize_input_media(body.input_media)
             is_new = cid is None
             if is_new:
@@ -582,8 +622,13 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                         raise Problem(422, "image_connection_cannot_be_default")
                     if any(m != "image" for m in media_list):
                         raise Problem(422, "invalid_input")
+                elif kind == "decision":
+                    if protocol != "gemini":
+                        raise Problem(422, "decision_protocol_unsupported")
+                    if media_list:
+                        raise Problem(422, "invalid_input")
                 if protocol == "gemini":
-                    validate_gemini_model_name(body.model)
+                    model_name = validate_gemini_model_name(body.model)
                 cid = uuid4().hex
                 db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES (%s, %s, 0)", (cid, ws))
             else:
@@ -613,51 +658,73 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     window = old["context_window"]
                 if "input_media" not in body.model_fields_set:
                     media_list = normalize_input_media(old["input_media"])
+                in_chat_use = (
+                    db.execute(
+                        """SELECT 1
+                           WHERE EXISTS (
+                               SELECT 1 FROM workspace_model_defaults d
+                               WHERE d.ws = %s AND d.connection = %s
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM version_model_connections m
+                               JOIN agents a ON a.id = m.agent
+                               WHERE a.ws = %s AND m.connection = %s
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM version_reasoning_policy p
+                               JOIN agents a ON a.id = p.agent
+                               WHERE a.ws = %s AND p.fallback_connection = %s
+                           )""",
+                        (ws, cid, ws, cid, ws, cid),
+                    ).fetchone()
+                    is not None
+                )
+                in_image_use = (
+                    db.execute(
+                        """SELECT 1 FROM version_reasoning_policy p
+                           JOIN agents a ON a.id = p.agent
+                           WHERE a.ws = %s AND p.image_connection = %s
+                           LIMIT 1""",
+                        (ws, cid),
+                    ).fetchone()
+                    is not None
+                )
+                in_decision_use = (
+                    db.execute(
+                        """SELECT 1 FROM workspace_decision_defaults dd
+                           WHERE dd.ws = %s AND dd.connection = %s
+                           LIMIT 1""",
+                        (ws, cid),
+                    ).fetchone()
+                    is not None
+                )
                 if kind == "image":
-                    in_chat_use = (
-                        db.execute(
-                            """SELECT 1
-                               WHERE EXISTS (
-                                   SELECT 1 FROM workspace_model_defaults d
-                                   WHERE d.ws = %s AND d.connection = %s
-                               )
-                               OR EXISTS (
-                                   SELECT 1 FROM version_model_connections m
-                                   JOIN agents a ON a.id = m.agent
-                                   WHERE a.ws = %s AND m.connection = %s
-                               )
-                               OR EXISTS (
-                                   SELECT 1 FROM version_reasoning_policy p
-                                   JOIN agents a ON a.id = p.agent
-                                   WHERE a.ws = %s AND p.fallback_connection = %s
-                               )""",
-                            (ws, cid, ws, cid, ws, cid),
-                        ).fetchone()
-                        is not None
-                    )
                     if in_chat_use:
                         raise Problem(422, "connection_in_use_for_chat")
+                    if in_decision_use:
+                        raise Problem(422, "connection_in_use_for_decision")
                     if protocol != "gemini":
                         raise Problem(422, "image_protocol_unsupported")
                     if body.default:
                         raise Problem(422, "image_connection_cannot_be_default")
                     if any(m != "image" for m in media_list):
                         raise Problem(422, "invalid_input")
-                else:
-                    in_image_use = (
-                        db.execute(
-                            """SELECT 1 FROM version_reasoning_policy p
-                               JOIN agents a ON a.id = p.agent
-                               WHERE a.ws = %s AND p.image_connection = %s
-                               LIMIT 1""",
-                            (ws, cid),
-                        ).fetchone()
-                        is not None
-                    )
+                elif kind == "decision":
+                    if in_chat_use:
+                        raise Problem(422, "connection_in_use_for_chat")
                     if in_image_use:
                         raise Problem(422, "connection_in_use_for_image")
+                    if protocol != "gemini":
+                        raise Problem(422, "decision_protocol_unsupported")
+                    if media_list:
+                        raise Problem(422, "invalid_input")
+                else:
+                    if in_image_use:
+                        raise Problem(422, "connection_in_use_for_image")
+                    if in_decision_use:
+                        raise Problem(422, "connection_in_use_for_decision")
                 if protocol == "gemini":
-                    validate_gemini_model_name(body.model)
+                    model_name = validate_gemini_model_name(body.model)
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if (
@@ -673,7 +740,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                        connection, name, kind, protocol, base_url, model, secret, context_window, input_media
                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                    RETURNING revision""",
-                (cid, body.name, kind, protocol, base, body.model, secret, window, jsonb(media_list)),
+                (cid, body.name, kind, protocol, base, model_name, secret, window, jsonb(media_list)),
             ).fetchone()
             assert rev_row is not None
             rev = int(rev_row["revision"])
@@ -686,14 +753,28 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                 "UPDATE model_connections SET current_revision = %s WHERE id = %s",
                 (rev, cid),
             )
-            if body.default:
+            if kind == "decision":
+                if "default" in body.model_fields_set or is_new:
+                    if body.default:
+                        db.execute(
+                            """INSERT INTO workspace_decision_defaults (ws, connection)
+                               VALUES (%s, %s)
+                               ON CONFLICT (ws) DO UPDATE SET connection = EXCLUDED.connection""",
+                            (ws, cid),
+                        )
+                    else:
+                        db.execute(
+                            "DELETE FROM workspace_decision_defaults WHERE ws = %s AND connection = %s",
+                            (ws, cid),
+                        )
+            elif body.default:
                 db.execute(
                     """INSERT INTO workspace_model_defaults (ws, connection)
                        VALUES (%s, %s)
                        ON CONFLICT (ws) DO UPDATE SET connection = EXCLUDED.connection""",
                     (ws, cid),
                 )
-            else:
+            elif is_new or "default" in body.model_fields_set:
                 db.execute(
                     "DELETE FROM workspace_model_defaults WHERE ws = %s AND connection = %s",
                     (ws, cid),

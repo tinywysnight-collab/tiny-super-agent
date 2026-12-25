@@ -183,3 +183,12 @@ The workspace UI SHALL localize Model Connection `kind` (`Chat` vs `Image genera
 
 - **WHEN** an administrator edits a `kind="image"` connection and an Agent's `image_model_connection` with unsaved changes, and a thread member opens an exported PNG's zoom preview with an unsent reply draft while switching between English and Simplified Chinese
 - **THEN** connection purpose badges, Agent image-model labels, preview/close/download controls, and image-limit error notices switch immediately to the selected language while preserving unsaved configuration fields, the open image preview, original filenames, and the unsent draft.
+
+### Requirement: Localize decision model connection controls and badges
+
+The `#models` governance view SHALL localize `kind="decision"` labels, Gemini protocol lock guidance, and workspace decision-default badges in English and Simplified Chinese, preserving unsaved form inputs across in-place language switches.
+
+#### Scenario: Switch languages while editing a decision model connection
+
+- **WHEN** an administrator selects the `decision` connection kind in `#models`, enters a name and `gemini-decision-2` model identifier, and toggles the workspace language between English and Simplified Chinese
+- **THEN** the connection kind badge, Gemini protocol lock notice, and workspace decision-default checkbox re-render in the chosen language while keeping the unsaved draft values intact and hiding inapplicable media and context-window fields.

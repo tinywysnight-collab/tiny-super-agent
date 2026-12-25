@@ -271,7 +271,7 @@ CREATE TABLE IF NOT EXISTS model_connection_revisions (
     name TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'chat'
         CONSTRAINT model_connection_revisions_kind_check
-        CHECK (kind IN ('chat', 'image')),
+        CHECK (kind IN ('chat', 'image', 'decision')),
     protocol TEXT NOT NULL DEFAULT 'openai'
         CONSTRAINT model_connection_revisions_protocol_check
         CHECK (protocol IN ('openai', 'anthropic', 'gemini')),
@@ -286,36 +286,60 @@ ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS protocol TEXT NO
 ALTER TABLE model_connection_revisions ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'chat';
 
 DO $$
+DECLARE
+    mcr_oid OID := to_regclass(format('%I.model_connection_revisions', current_schema()));
+    legacy_kind_con RECORD;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-          FROM pg_constraint c
-          JOIN pg_class r ON r.oid = c.conrelid
-          JOIN pg_namespace n ON n.oid = r.relnamespace
-         WHERE n.nspname = current_schema()
-           AND r.relname = 'model_connection_revisions'
-           AND c.conname = 'model_connection_revisions_protocol_check'
-    ) THEN
-        ALTER TABLE model_connection_revisions
-            ADD CONSTRAINT model_connection_revisions_protocol_check
-            CHECK (protocol IN ('openai', 'anthropic', 'gemini'));
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1
-          FROM pg_constraint c
-          JOIN pg_class r ON r.oid = c.conrelid
-          JOIN pg_namespace n ON n.oid = r.relnamespace
-         WHERE n.nspname = current_schema()
-           AND r.relname = 'model_connection_revisions'
-           AND c.conname = 'model_connection_revisions_kind_check'
-    ) THEN
-        ALTER TABLE model_connection_revisions
-            ADD CONSTRAINT model_connection_revisions_kind_check
-            CHECK (kind IN ('chat', 'image'));
+    IF mcr_oid IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1
+              FROM pg_constraint c
+             WHERE c.conrelid = mcr_oid
+               AND c.conname = 'model_connection_revisions_protocol_check'
+        ) THEN
+            ALTER TABLE model_connection_revisions
+                ADD CONSTRAINT model_connection_revisions_protocol_check
+                CHECK (protocol IN ('openai', 'anthropic', 'gemini'));
+        END IF;
+        FOR legacy_kind_con IN
+            SELECT c.conname
+              FROM pg_constraint c
+              JOIN pg_attribute a
+                ON a.attrelid = c.conrelid
+               AND a.attname = 'kind'
+               AND NOT a.attisdropped
+             WHERE c.conrelid = mcr_oid
+               AND c.contype = 'c'
+               AND a.attnum = ANY(c.conkey)
+               AND (
+                   c.conname != 'model_connection_revisions_kind_check'
+                   OR pg_get_constraintdef(c.oid) NOT LIKE '%decision%'
+               )
+        LOOP
+            EXECUTE format(
+                'ALTER TABLE model_connection_revisions DROP CONSTRAINT %I',
+                legacy_kind_con.conname
+            );
+        END LOOP;
+        IF NOT EXISTS (
+            SELECT 1
+              FROM pg_constraint c
+             WHERE c.conrelid = mcr_oid
+               AND c.conname = 'model_connection_revisions_kind_check'
+        ) THEN
+            ALTER TABLE model_connection_revisions
+                ADD CONSTRAINT model_connection_revisions_kind_check
+                CHECK (kind IN ('chat', 'image', 'decision'));
+        END IF;
     END IF;
 END $$;
 
 CREATE TABLE IF NOT EXISTS workspace_model_defaults (
+    ws TEXT PRIMARY KEY REFERENCES workspaces(id),
+    connection TEXT NOT NULL REFERENCES model_connections(id)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_decision_defaults (
     ws TEXT PRIMARY KEY REFERENCES workspaces(id),
     connection TEXT NOT NULL REFERENCES model_connections(id)
 );

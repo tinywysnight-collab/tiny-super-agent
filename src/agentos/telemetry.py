@@ -890,6 +890,7 @@ class RunTelemetry:
         threshold: int | None = None,
         turn_index: int | None = None,
         evidence_span_ids: Sequence[str] = (),
+        extra_attributes: Mapping[str, Any] | None = None,
         timestamp: float | None = None,
     ) -> None:
         if self.watchdog is None:
@@ -915,6 +916,8 @@ class RunTelemetry:
             "agentos.watchdog.turn_index": turn_index,
             "agentos.watchdog.evidence_span_ids": [str(x) for x in evidence_span_ids if x],
         }
+        if extra_attributes:
+            attrs.update(extra_attributes)
         label = action or outcome or proposed_action or reason
         await asyncio.to_thread(
             self.store.record_trace_span,

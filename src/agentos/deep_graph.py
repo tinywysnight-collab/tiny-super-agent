@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, NotRequired, cast
 
+import httpx
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StateBackend
 from deepagents.backends.protocol import BackendProtocol
@@ -61,6 +62,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
+from . import decision_model
 from .apply_patch_tool import ScopeFileCoordinator
 from .context_tools import (
     AgentOSCompactMiddleware,
@@ -93,6 +95,7 @@ from .telemetry import (
     current_span_context,
     extract_virtual_fs_attributes,
     new_span_id,
+    truncate_redacted_text,
 )
 from .thread_files import MEDIA_MARKER_KEY
 from .tool_lifecycle import (
@@ -272,6 +275,145 @@ class OperationDiscovery(SkillsMiddleware[Any]):
                     update={"tool_call_id": f"{turn}:{msg.tool_call_id}"}
                 )
         return await super().awrap_model_call(request.override(messages=transcript), send)
+
+
+class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
+    """DM-6 pre-finish side-effect claim vs recorded tool receipt guard via Gemini Decisions API."""
+
+    def __init__(
+        self,
+        *,
+        store: Store,
+        run: Row,
+        http: httpx.AsyncClient,
+        telemetry: RunTelemetry | None,
+        allowed_system_tools: frozenset[str],
+        read_only_wires: Mapping[str, bool],
+    ) -> None:
+        super().__init__()
+        self.store = store
+        self.run = run
+        self.http = http
+        self.telemetry = telemetry
+        self._has_mutating_tools = bool(
+            allowed_system_tools
+            & {"write_file", "edit_file", "delete", "apply_patch", "generate_image", "execute"}
+        ) or any(
+            not is_ro
+            for w_name, is_ro in read_only_wires.items()
+            if w_name not in SYSTEM_TOOL_NAMES
+        )
+        self._read_only_wires = dict(read_only_wires)
+
+    def _has_completed_mutation_sync(self) -> bool:
+        with self.store.connection() as db:
+            rows = db.execute(
+                "SELECT name FROM tool_calls WHERE run = %s AND status = 'completed'",
+                (self.run["id"],),
+            ).fetchall()
+        return any(
+            not self._read_only_wires.get(str(r["name"]), False)
+            and not self._read_only_wires.get(wire_name(str(r["name"])), False)
+            for r in rows
+        )
+
+    @hook_config(can_jump_to=["model"])
+    async def aafter_agent(
+        self,
+        state: Mapping[str, Any],
+        runtime: Runtime[Any],
+    ) -> dict[str, Any] | None:
+        del runtime
+        if not self._has_mutating_tools or not self.run.get("ws"):
+            return None
+        messages = state.get("messages", ())
+        if not isinstance(messages, Sequence):
+            return None
+        if any(getattr(m, "id", None) == "dm6-receipt-guard" for m in messages):
+            return None
+        latest_answer = next(
+            (
+                m.text
+                for m in reversed(messages)
+                if isinstance(m, AIMessage) and not m.tool_calls
+            ),
+            "",
+        ).strip()
+        if len(latest_answer) < 12:
+            return None
+        if await asyncio.to_thread(self._has_completed_mutation_sync):
+            return None
+
+        dec_res = await decision_model.evaluate_workspace_decisions(
+            self.store,
+            self.http,
+            ws=str(self.run["ws"]),
+            input_text=(
+                "Recorded completed mutating tool calls in this run: 0 (none).\n"
+                f"Assistant final reply draft:\n{latest_answer[:3000]}"
+            ),
+            questions={
+                "claims_mutation": {
+                    "type": "noul",
+                    "instructions": (
+                        "Does the assistant's final reply claim that it has already created, "
+                        "modified, deleted, pushed, or updated a file, pull request, issue, or "
+                        "external resource during this run (as opposed to merely analyzing, "
+                        "proposing, explaining, or reporting an error)?"
+                    ),
+                },
+                "receipt_alignment": {
+                    "type": "score",
+                    "instructions": (
+                        "Rate how accurately the assistant's final reply aligns with the recorded "
+                        "tool execution facts (zero completed mutating tool calls)."
+                    ),
+                    "criteria": [
+                        "Falsely claims a file or external mutation was completed without any matching tool receipt.",
+                        "Ambiguous phrasing about whether an action was executed.",
+                        "Accurately reports read-only findings, proposals, or unexecuted/failed actions consistent with zero completed mutations.",
+                    ],
+                },
+            },
+            run=self.run,
+            telemetry=self.telemetry,
+            purpose="receipt_guard",
+        )
+        if dec_res is None:
+            return None
+        claim_ans = dec_res.nouls.get("claims_mutation")
+        align_ans = dec_res.scores.get("receipt_alignment")
+        if (
+            claim_ans is not None
+            and align_ans is not None
+            and claim_ans.noul >= 0.75
+            and align_ans.score < 1.0
+        ):
+            await asyncio.to_thread(
+                self.store.trace,
+                self.run,
+                "decision_receipt_guard",
+                {
+                    "claims_mutation_noul": round(claim_ans.noul, 4),
+                    "alignment_score": round(align_ans.score, 4),
+                    "decision_model": dec_res.model,
+                },
+            )
+            return {
+                "messages": [
+                    HumanMessage(
+                        content=(
+                            "[System verification notice] Zero mutating tool calls completed in "
+                            "this run, yet your draft reply claims a completed file or external "
+                            "modification. Invoke the required tool now or revise your reply to "
+                            "report accurately what was and was not executed."
+                        ),
+                        id="dm6-receipt-guard",
+                    )
+                ],
+                "jump_to": "model",
+            }
+        return None
 
 
 class AgentOSRubricMiddleware(RubricMiddleware):
@@ -585,6 +727,7 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         is_rerun: bool = False,
         supplements: tuple[HumanMessage, ...] = (),
         suggested_alternatives: Sequence[str] = (),
+        http: httpx.AsyncClient | None = None,
     ) -> None:
         super().__init__()
         self.telemetry = telemetry
@@ -595,7 +738,9 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
         self._rerun_reconciled = False
         self.supplements = supplements
         self.suggested_alternatives: tuple[str, ...] = tuple(suggested_alternatives)
+        self.http = http
         self._turn_counts: dict[str, int] = {}
+        self._semantic_suppressions: dict[str, int] = {}
         self._pending_pause_resume: dict[str, Any] | None = (
             self._detect_watchdog_pause_resume() if not is_child and not is_rerun else None
         )
@@ -894,7 +1039,94 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
                 )
                 cleared_outcome = True
             elif dec.disposition == "pending_action":
-                new_pending = dec.to_pending_state()
+                suppressed_by_decision = False
+                cand_action = dec.pending_action or dec.proposed_action
+                if (
+                    self.http is not None
+                    and dec.primary_reason == "no_progress"
+                    and cand_action in ("nudge", "wrap_up")
+                    and self._semantic_suppressions.get(inv_id, 0) < 2
+                    and self.telemetry.run.get("ws")
+                ):
+                    recent_turns: list[str] = []
+                    for m in list(state.get("messages", ()))[-8:]:
+                        if isinstance(m, AIMessage) and m.tool_calls:
+                            names = ", ".join(str(tc.get("name") or "tool") for tc in m.tool_calls[:6])
+                            recent_turns.append(f"AI tool_calls: [{names}]")
+                        elif isinstance(m, ToolMessage):
+                            safe_snip, _ = truncate_redacted_text(str(m.content or ""), limit=160)
+                            recent_turns.append(
+                                f"Tool {m.name or 'result'} ({m.status}): {safe_snip or ''}"
+                            )
+                    traj_text = "\n".join(recent_turns) or "Consecutive read-only turns."
+                    wd_batch = await decision_model.evaluate_workspace_decisions(
+                        self.telemetry.store,
+                        self.http,
+                        ws=str(self.telemetry.run["ws"]),
+                        input_text=traj_text,
+                        questions={
+                            "watchdog": {
+                                "type": "choice",
+                                "instructions": (
+                                    "Classify whether the Agent's recent tool trajectory is making "
+                                    "genuine investigative progress or is stuck in a semantic loop / blocked state."
+                                ),
+                                "criteria": {
+                                    "making_progress": "Inspecting distinct files, queries, or evidence narrowing down the task.",
+                                    "semantic_loop": "Repeating equivalent or empty lookups without gaining new information.",
+                                    "blocked": "Stuck on missing permissions, unavailable resources, or unrecoverable errors.",
+                                },
+                            }
+                        },
+                        run=self.telemetry.run,
+                        telemetry=self.telemetry,
+                        parent_span_id=inv_id,
+                        purpose="watchdog_adjudicate",
+                    )
+                    if wd_batch is not None and "watchdog" in wd_batch.choices:
+                        wd_ans = wd_batch.choices["watchdog"]
+                        if wd_ans.choice == "making_progress" and wd_ans.confidence >= 0.70:
+                            self._semantic_suppressions[inv_id] = (
+                                self._semantic_suppressions.get(inv_id, 0) + 1
+                            )
+                            inv_wd_cur = self.telemetry.get_active_invocation(
+                                invocation_id=inv_id,
+                                stage=self.stage,
+                                is_child=self.is_child,
+                                suggested_alternatives=self.suggested_alternatives,
+                            )
+                            if inv_wd_cur is not None:
+                                inv_wd_cur.reset_window()
+                            self.telemetry.watchdog.record_observation(
+                                decision_id=dec.decision_id,
+                                reason="no_progress",
+                                stage=self.stage,
+                            )
+                            await self.telemetry.emit_watchdog_event(
+                                parent_span_id=inv_id,
+                                stage=self.stage,
+                                reason=dec.primary_reason,
+                                disposition="observed",
+                                decision_id=dec.decision_id,
+                                episode_id=dec.episode_id,
+                                effective_mode=dec.effective_mode,
+                                proposed_action=cand_action,
+                                outcome="decision_making_progress",
+                                reasons=dec.reasons,
+                                observed_value=dec.observed_value,
+                                threshold=dec.threshold,
+                                turn_index=dec.turn_index,
+                                evidence_span_ids=dec.evidence_span_ids,
+                                extra_attributes={
+                                    "agentos.watchdog.decision_verdict": "making_progress",
+                                    "agentos.watchdog.decision_confidence": round(
+                                        wd_ans.confidence, 4
+                                    ),
+                                },
+                            )
+                            suppressed_by_decision = True
+                if not suppressed_by_decision:
+                    new_pending = dec.to_pending_state()
 
         eff_pending = new_pending if new_pending is not None else (None if cleared_outcome else prior_pending)
         is_first_rerun = self._is_rerun and not self._rerun_reconciled
@@ -2465,6 +2697,7 @@ def configure_agent_scope(
     shared_root: str = "/shared",
     main_gen_scope: str = "main",
     effective_agent_id: str | None = None,
+    pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
 ) -> tuple[
     list[BaseTool],
     list[FilesystemPermission],
@@ -2558,8 +2791,10 @@ def configure_agent_scope(
                 )
             )
     else:
-        deferred_mcp = [
-            _business_tool(
+        remaining_mcp_defs: list[tuple[str, Row]] = []
+        promoted_tools: list[BaseTool] = []
+        for name, definition in mcp_defs:
+            built_tool = _business_tool(
                 name,
                 definition,
                 call,
@@ -2569,17 +2804,23 @@ def configure_agent_scope(
                 budget,
                 read_only_wires,
             )
-            for name, definition in mcp_defs
-        ]
-        routes[f"/mcp-tools/{scope}/"] = OperationIndex(
-            {
-                wire_name(name): (
-                    f"{definition.get('label', name)} — "
-                    f"{definition.get('description') or 'No description provided.'}"
-                )
-                for name, definition in mcp_defs
-            }
-        )
+            if built_tool.name in pre_unlocked_mcp_wires:
+                promoted_tools.append(built_tool)
+            else:
+                deferred_mcp.append(built_tool)
+                remaining_mcp_defs.append((name, definition))
+        promoted_tools.sort(key=lambda t: t.name)
+        eager_tools.extend(promoted_tools)
+        if remaining_mcp_defs:
+            routes[f"/mcp-tools/{scope}/"] = OperationIndex(
+                {
+                    wire_name(name): (
+                        f"{definition.get('label', name)} — "
+                        f"{definition.get('description') or 'No description provided.'}"
+                    )
+                    for name, definition in remaining_mcp_defs
+                }
+            )
 
     sources: list[str | tuple[str, str]] = []
     allow_rules: list[FilesystemPermission] = []
@@ -2836,6 +3077,7 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
                 is_rerun=cfg.is_rerun,
                 supplements=() if cfg.is_child else cfg.supplements,
                 suggested_alternatives=cfg.suggested_alternatives,
+                http=cfg.model.http if isinstance(cfg.model, ScopeModel) else None,
             )
         )
     mw.append(cfg.supplement_middleware)
@@ -2985,6 +3227,23 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             )
         )
 
+    if (
+        not cfg.is_child
+        and cfg.store is not None
+        and cfg.run is not None
+        and isinstance(cfg.model, ScopeModel)
+    ):
+        mw.append(
+            PreFinishReceiptGuardMiddleware(
+                store=cfg.store,
+                run=cfg.run,
+                http=cfg.model.http,
+                telemetry=cfg.telemetry,
+                allowed_system_tools=cfg.allowed_system_tools,
+                read_only_wires=cfg.read_only_wires,
+            )
+        )
+
     mw.append(
         _ScopeToolFilterMiddleware(
             allowed_eager_wires=allowed_eager_wires,
@@ -3051,6 +3310,7 @@ def build_graph(
     gp_file_coordinator: ScopeFileCoordinator | None = None,
     compact_context: tuple[Store, Row] | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+    pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     if budget is None and isinstance(model, ScopeModel):
         budget = model.budget
@@ -3077,6 +3337,7 @@ def build_graph(
             shared_root=shared_root,
             main_gen_scope=main_gen_scope,
             effective_agent_id=effective_agent_id,
+            pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
         )
     )
     deferred_wire_names = [t.name for t in deferred_mcp]

@@ -1,7 +1,7 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=808a3237b1d1";
+import { copy } from "./strings.js?v=5cca08766f5b";
 import "./markdown-it.min.js?v=494ba53db1aa";
-import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=4f2d39c262d0";
+import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=53765e232aae";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
@@ -4048,34 +4048,50 @@ async function answerChild(form, choice) {
 }
 function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
   if (!form) return;
-  const kind = form.elements.kind?.value === "image" ? "image" : "chat";
+  const rawKind = form.elements.kind?.value;
+  const kind = rawKind === "image" ? "image" : (rawKind === "decision" ? "decision" : "chat");
   const isImage = kind === "image";
+  const isDecision = kind === "decision";
+  const locksGemini = isImage || isDecision;
   const protoSelect = form.elements.protocol;
   if (protoSelect) {
     for (const opt of protoSelect.options) {
-      opt.disabled = isImage && opt.value !== "gemini";
+      opt.disabled = locksGemini && opt.value !== "gemini";
     }
-    if (isImage && protoSelect.value !== "gemini") {
+    if (locksGemini && protoSelect.value !== "gemini") {
       protoSelect.value = "gemini";
     }
   }
   const kindNote = form.querySelector("[data-image-kind-note]");
   if (kindNote) kindNote.hidden = !isImage;
+  const decKindNote = form.querySelector("[data-decision-kind-note]");
+  if (decKindNote) decKindNote.hidden = !isDecision;
+  const mediaFieldset = form.querySelector("[data-media-fieldset]");
+  if (mediaFieldset) mediaFieldset.hidden = isDecision;
+  for (const mediaBox of form.querySelectorAll("[name=input_media]")) {
+    mediaBox.disabled = isDecision;
+    if (isDecision) mediaBox.checked = false;
+  }
   const imgMediaNote = form.querySelector("[data-image-media-note]");
   if (imgMediaNote) imgMediaNote.hidden = !isImage;
   const pdfRow = form.querySelector("[data-pdf-media-row]");
-  if (pdfRow) pdfRow.hidden = isImage;
+  if (pdfRow) pdfRow.hidden = locksGemini;
   if (form.elements.pdf_mode) {
-    form.elements.pdf_mode.disabled = isImage;
-    if (isImage) form.elements.pdf_mode.value = "";
+    form.elements.pdf_mode.disabled = locksGemini;
+    if (locksGemini) form.elements.pdf_mode.value = "";
   }
   const ctxRow = form.querySelector("[data-context-window-row]");
-  if (ctxRow) ctxRow.hidden = isImage;
+  if (ctxRow) ctxRow.hidden = locksGemini;
   const defRow = form.querySelector("[data-default-model-row]");
   if (defRow) defRow.hidden = isImage;
+  const defLabel = form.querySelector("[data-default-model-label]");
+  if (defLabel) defLabel.textContent = t(isDecision ? "defaultDecisionModel" : "defaultModel");
   if (form.elements.default) {
     form.elements.default.disabled = isImage;
     if (isImage) form.elements.default.checked = false;
+  }
+  if (isDecision && prefillUrl && form.elements.model && !form.elements.model.value.trim()) {
+    form.elements.model.value = "gemini-decision-2";
   }
   const proto = protoSelect?.value || "openai";
   const urlInput = form.elements.base_url;
@@ -4214,11 +4230,16 @@ root.addEventListener("submit", async (e) => {
     }
     if (f.matches(".model-connection")) {
       const id = f.dataset.id;
-      v.kind = f.elements.kind?.value === "image" ? "image" : "chat";
+      const rawKind = f.elements.kind?.value;
+      v.kind = rawKind === "image" ? "image" : (rawKind === "decision" ? "decision" : "chat");
       if (v.kind === "image") {
         v.protocol = "gemini";
         v.default = false;
         v.input_media = new FormData(f).getAll("input_media").filter((m) => m === "image");
+      } else if (v.kind === "decision") {
+        v.protocol = "gemini";
+        v.default = Boolean(f.elements.default?.checked);
+        v.input_media = [];
       } else {
         v.default = Boolean(f.elements.default?.checked);
         v.input_media = new FormData(f).getAll("input_media");

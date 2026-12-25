@@ -25,6 +25,7 @@ from cryptography.fernet import InvalidToken
 
 from .crypto import decrypt_secret
 from .db import TxConn, run_with_db_retry
+from .decision_model import evaluate_workspace_decisions
 from .execution_log import record
 from .store import Problem, Row, Store, one, uid
 from .store_execution import _StoreExecutionMixin
@@ -127,6 +128,13 @@ def matches_trigger(text: str, trigger_handle: str) -> bool:
     cleaned = _HTML_COMMENT.sub("", text)
     pattern = rf"(?<![A-Za-z0-9_-])@{re.escape(trigger_handle)}(?![A-Za-z0-9_-])"
     return re.search(pattern, cleaned, re.IGNORECASE) is not None
+
+
+def _strip_trigger_for_triage(text: str, trigger_handle: str) -> str:
+    cleaned = _HTML_COMMENT.sub(" ", text or "")
+    pattern = rf"(?<![A-Za-z0-9_-])@{re.escape(trigger_handle)}(?![A-Za-z0-9_-])"
+    without_handle = re.sub(pattern, " ", cleaned, flags=re.IGNORECASE)
+    return " ".join(without_handle.split())
 
 
 def _parse_iso_ts(value: object) -> float | None:
@@ -1081,9 +1089,95 @@ class _StaleChannelLeaseError(Exception):
 
 
 class ChannelPoller:
-    def __init__(self, store: Store, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        store: Store,
+        client: httpx.AsyncClient,
+        *,
+        decision_http: httpx.AsyncClient | None = None,
+    ) -> None:
         self.store = store
         self.client = client
+        self.decision_http = decision_http if decision_http is not None else client
+
+    async def _triage_non_actionable_comments(
+        self,
+        *,
+        channel: Row,
+        comments: list[tuple[str, str, Row]],
+        existing_evals: set[tuple[str, str]],
+        snap: ChannelMapSnapshot,
+    ) -> set[tuple[str, str]]:
+        if snap.status != "ok":
+            return set()
+        ws = str(channel["ws"])
+        trigger_handle = str(channel["trigger_handle"])
+        events_enabled: set[str] = channel["events"]
+        ignored: set[tuple[str, str]] = set()
+        triaged_count = 0
+        for repo, prefix, comment in comments:
+            if triaged_count >= 8:
+                break
+            number = _extract_item_number(comment)
+            comment_id = comment.get("id")
+            if number is None or comment_id is None:
+                continue
+            if prefix == "pull_comment" and "pr_mention" not in events_enabled:
+                continue
+            body = str(comment.get("body") or "")
+            eval_key = f"eval:{prefix}:{comment_id}:{_body_digest(body)}"
+            if (repo, eval_key) in existing_evals:
+                continue
+            if not matches_trigger(body, trigger_handle):
+                continue
+            author_login = str((comment.get("user") or {}).get("login") or "").strip().lower()
+            if author_login not in snap.github_to_user:
+                continue
+            stripped = _strip_trigger_for_triage(body, trigger_handle)
+            if len(stripped) > 280:
+                continue
+            triaged_count += 1
+            cleaned_body = _HTML_COMMENT.sub("", body).strip()[:500]
+            res = await evaluate_workspace_decisions(
+                self.store,
+                self.decision_http,
+                ws=ws,
+                input_text=(
+                    f"GitHub {prefix} on {repo}#{number} by @{author_login}:\n{cleaned_body}"
+                ),
+                questions={
+                    "triage": {
+                        "type": "choice",
+                        "instructions": (
+                            "Classify whether this @mention comment requests an action or "
+                            "answer from the agent, or is purely a non-actionable polite "
+                            "acknowledgement."
+                        ),
+                        "criteria": {
+                            "actionable_request": (
+                                "Asks a question, requests a code review, fix, check, merge, "
+                                "or explanation, reports a problem, or gives an instruction."
+                            ),
+                            "non_actionable_ack": (
+                                "Purely polite social acknowledgement or sign-off (such as "
+                                "thanks, thank you, LGTM, awesome, looks great) requiring zero "
+                                "agent reply or follow-up work."
+                            ),
+                        },
+                    }
+                },
+                purpose="channel_mention_triage",
+            )
+            if res is None:
+                continue
+            ans = res.choices.get("triage")
+            if (
+                ans is not None
+                and ans.choice == "non_actionable_ack"
+                and ans.confidence >= 0.85
+            ):
+                ignored.add((repo, eval_key))
+        return ignored
 
     def _housekeeping(self) -> None:
         def _step() -> None:
@@ -1305,7 +1399,10 @@ class ChannelPoller:
         *,
         statuses: dict[tuple[str, int], _GitHubStatus] | None = None,
         retry_details: list[tuple[str, int]] | None = None,
+        ignored_eval_keys: set[tuple[str, str]] | None = None,
     ) -> None:
+        ignored_set = set(ignored_eval_keys or ())
+
         def _step() -> None:
             snap = load_channel_map()
             ws = str(channel["ws"])
@@ -1493,6 +1590,29 @@ class ChannelPoller:
                                 (ws, repo, retry_key),
                             )
                             continue
+                        if (repo, eval_key) in ignored_set:
+                            db.execute(
+                                """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                                   VALUES (%s, 'github', %s, %s, %s),
+                                          (%s, 'github', %s, %s, %s)
+                                   ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                                (
+                                    ws,
+                                    repo,
+                                    eval_key,
+                                    wall_now,
+                                    ws,
+                                    repo,
+                                    f"ignored_non_actionable:{feed_prefix}:{comment_id}",
+                                    wall_now,
+                                ),
+                            )
+                            db.execute(
+                                """UPDATE channel_events SET deferred_prompt = NULL
+                                   WHERE ws = %s AND provider = 'github' AND repo = %s AND event_key = %s""",
+                                (ws, repo, retry_key),
+                            )
+                            continue
                         parent_item = fetched_parents.get((repo, item_num))
                         if parent_item is None:
                             db.execute(
@@ -1571,7 +1691,25 @@ class ChannelPoller:
                             )
 
                     want_event = "pr_mention" if item_kind == "pr" else "issue_mention"
-                    if eval_new and has_mention and want_event in events and author_id is not None:
+                    if (
+                        eval_new
+                        and has_mention
+                        and want_event in events
+                        and author_id is not None
+                        and (repo, eval_key) in ignored_set
+                    ):
+                        db.execute(
+                            """INSERT INTO channel_events (ws, provider, repo, event_key, created)
+                               VALUES (%s, 'github', %s, %s, %s)
+                               ON CONFLICT (ws, provider, repo, event_key) DO NOTHING""",
+                            (
+                                ws,
+                                repo,
+                                f"ignored_non_actionable:{feed_prefix}:{comment_id}",
+                                wall_now,
+                            ),
+                        )
+                    elif eval_new and has_mention and want_event in events and author_id is not None:
                         prompt = _format_mention_prompt(
                             repo,
                             item_num,
@@ -1752,6 +1890,12 @@ class ChannelPoller:
                 self._existing_eval_keys, channel["ws"], channel["repositories"]
             )
             snap = load_channel_map()
+            ignored_eval_keys = await self._triage_non_actionable_comments(
+                channel=channel,
+                comments=comments,
+                existing_evals=existing_evals,
+                snap=snap,
+            )
             fetched_parents: dict[tuple[str, int], Row] = {}
             missed_parents: set[tuple[str, int]] = set()
             trigger_handle = str(channel["trigger_handle"])
@@ -1773,7 +1917,7 @@ class ChannelPoller:
                     continue
                 body = str(comment.get("body") or "")
                 eval_key = f"eval:{prefix}:{comment_id}:{_body_digest(body)}"
-                if (repo, eval_key) in existing_evals:
+                if (repo, eval_key) in existing_evals or (repo, eval_key) in ignored_eval_keys:
                     continue
                 author_login = str((comment.get("user") or {}).get("login") or "").strip().lower()
                 if not matches_trigger(body, trigger_handle):
@@ -1832,6 +1976,7 @@ class ChannelPoller:
             stale_retry_keys,
             statuses=statuses,
             retry_details=retry_details,
+            ignored_eval_keys=ignored_eval_keys,
         )
         return True
 

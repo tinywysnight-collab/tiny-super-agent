@@ -21,7 +21,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai._common import GoogleGenerativeAIError
 from pydantic import BaseModel, Field
 
-from . import web_search
+from . import decision_model, web_search
 from .db import is_transient_db_error
 from .deep_model import FatalRunError, RouterTurnEvaluation, RunBudget, ScopeModel
 from .store import (
@@ -187,6 +187,54 @@ class ChatModel:
             }
             for a in agents
         ]
+        if len(agents) >= 2 and run.get("ws"):
+            route_criteria = {
+                str(c["id"]): (
+                    f"{c['name']}: {str(c['instructions'])[:240]} "
+                    f"(tools: {', '.join(str(t) for t in c['tools'][:12]) or 'system'})"
+                )
+                for c in catalog[:255]
+            }
+            dec_batch = await decision_model.evaluate_workspace_decisions(
+                store,
+                self.http,
+                ws=str(run["ws"]),
+                input_text=text,
+                questions={
+                    "route": {
+                        "type": "choice",
+                        "instructions": (
+                            "Choose the single best Agent ID for fulfilling this request based on "
+                            "enabled tools and specialization. Prefer 'general' if no specialist fits."
+                        ),
+                        "criteria": route_criteria,
+                    }
+                },
+                run=run,
+                purpose="route_task",
+            )
+            if dec_batch is not None and "route" in dec_batch.choices:
+                ans = dec_batch.choices["route"]
+                matched_dec = next(
+                    (a for a in agents if str(a["id"]) == ans.choice), None
+                )
+                if matched_dec is not None and ans.confidence >= 0.55:
+                    await asyncio.to_thread(
+                        store.trace,
+                        run,
+                        "router_decision",
+                        {
+                            "stage": "router",
+                            "action": "select",
+                            "selected_id": ans.choice,
+                            "agent": matched_dec["name"],
+                            "version": matched_dec["version"],
+                            "decision_source": "gemini_decision",
+                            "confidence": round(ans.confidence, 4),
+                        },
+                    )
+                    return dict(matched_dec)
+
         router_llm = await self._router_scope_model(store, run)
 
         def _evaluate_route(parsed: Any, content_str: str) -> RouterTurnEvaluation:
@@ -262,6 +310,72 @@ class ChatModel:
             }
             for m in list(recent_messages)[-5:]
         ]
+        if 2 <= len(ordered_agents) <= 4 and run.get("ws"):
+            topo_map: dict[str, list[list[str]] | None] = {
+                "parallel_all": [list(ordered_agents)],
+                "sequential_forward": [[aid] for aid in ordered_agents],
+                "complex_llm_plan": None,
+            }
+            topo_criteria: dict[str, str] = {
+                "parallel_all": "All mentioned target Agents work independently in parallel in a single stage.",
+                "sequential_forward": "Sequential relay in mention order where each later Agent depends on, reviews, or builds upon the earlier Agent's output.",
+                "complex_llm_plan": "Complex multi-stage dependency graph or ambiguous order requiring full generative planning.",
+            }
+            if len(ordered_agents) == 2:
+                topo_map["sequential_reverse"] = [[ordered_agents[1]], [ordered_agents[0]]]
+                topo_criteria["sequential_reverse"] = (
+                    "Sequential relay where the second mentioned Agent executes first and the first mentioned Agent reviews or synthesizes."
+                )
+            if can_mention_by_agent.get(ordered_agents[0], False):
+                topo_map["lead_first_only"] = [[ordered_agents[0]]]
+                topo_criteria["lead_first_only"] = (
+                    "Lead-orchestrated workflow where the first mentioned Agent has can_mention_peers=true and is explicitly asked to consult the other peers dynamically and synthesize their feedback."
+                )
+            dec_plan = await decision_model.evaluate_workspace_decisions(
+                store,
+                self.http,
+                ws=str(run["ws"]),
+                input_text=json.dumps(
+                    {
+                        "targets": catalog,
+                        "recent_messages": bounded_recent,
+                        "request": text,
+                    },
+                    ensure_ascii=False,
+                ),
+                questions={
+                    "topology": {
+                        "type": "choice",
+                        "instructions": "Select the execution stage topology that matches the user's request for the mentioned target Agents.",
+                        "criteria": topo_criteria,
+                    }
+                },
+                run=run,
+                purpose="plan_stages",
+            )
+            if dec_plan is not None and "topology" in dec_plan.choices:
+                t_ans = dec_plan.choices["topology"]
+                cand_stages = topo_map.get(t_ans.choice)
+                if cand_stages is not None and t_ans.confidence >= 0.65:
+                    validated_stages, is_ok = validate_stage_plan_stages(
+                        cand_stages, ordered_agents, can_mention_by_agent
+                    )
+                    if is_ok:
+                        await asyncio.to_thread(
+                            store.trace,
+                            run,
+                            "router_decision",
+                            {
+                                "stage": "router",
+                                "action": "plan_stages",
+                                "stages": validated_stages,
+                                "decision_source": "gemini_decision",
+                                "topology": t_ans.choice,
+                                "confidence": round(t_ans.confidence, 4),
+                            },
+                        )
+                        return validated_stages, None
+
         router_llm = await self._router_scope_model(store, run)
 
         def _evaluate_plan(parsed: Any, content_str: str) -> RouterTurnEvaluation:

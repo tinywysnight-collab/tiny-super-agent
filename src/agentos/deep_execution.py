@@ -52,11 +52,13 @@ from .context_tools import (
     build_tool_search_tool,
     team_max_hops,
 )
+from .decision_model import evaluate_workspace_decisions
 from .deep_graph import (
     LAZY_MCP_THRESHOLD,
     BusinessCall,
     ConversationMiddleware,
     build_graph,
+    wire_name,
 )
 from .deep_model import BusinessToolError, FatalRunError, RunBudget, ScopeModel
 from .general_tools import (
@@ -127,6 +129,197 @@ _DEFINITE_REJECTION_CODES = {
     *_FATAL_SHARED_MCP_CODES,
 }
 _DEFINITE_HTTP_REJECTIONS = {400, 401, 403, 404, 409, 422}
+
+
+def _load_persisted_turn0_preflight(
+    store: Store,
+    *,
+    task_id: str,
+    agent_id: object,
+    branch_tid: str,
+) -> Row | None:
+    eff_agent = str(agent_id) if agent_id else None
+    with store.connection() as db:
+        rows = db.execute(
+            """SELECT e.data
+                 FROM run_events e
+                 JOIN runs r ON r.id = e.run
+                WHERE r.task = %s
+                  AND e.kind = 'decision_turn0_preflight'
+                  AND (r.agent_id IS NOT DISTINCT FROM %s)
+                ORDER BY e.seq DESC
+                LIMIT 5""",
+            (task_id, eff_agent),
+        ).fetchall()
+    for row in rows:
+        det = row.get("data")
+        if isinstance(det, str):
+            with suppress(ValueError):
+                det = json.loads(det)
+        if isinstance(det, Mapping):
+            saved_btid = det.get("branch_thread_id")
+            if not saved_btid or str(saved_btid) == branch_tid:
+                return dict(det)
+    return None
+
+
+async def _run_turn0_decision_preflight(
+    store: Store,
+    chat: ChatModel,
+    *,
+    run: Row,
+    telemetry: RunTelemetry,
+    branch_tid: str,
+    enabled: Sequence[str],
+    plugins: Mapping[str, Row],
+    main_read_ok: bool,
+    is_checkpoint_resume: bool,
+) -> frozenset[str]:
+    is_continuation = bool(
+        is_checkpoint_resume
+        or run.get("interrupt_id")
+        or run.get("resume_payload")
+        or run.get("peer_resume")
+    )
+    persisted = await asyncio.to_thread(
+        _load_persisted_turn0_preflight,
+        store,
+        task_id=str(run["task"]),
+        agent_id=run.get("agent_id"),
+        branch_tid=branch_tid,
+    )
+    if persisted is not None:
+        raw_wires = persisted.get("pre_unlocked_mcp_wires")
+        wires_list = (
+            sorted({str(w) for w in raw_wires if isinstance(w, str) and w})
+            if isinstance(raw_wires, Sequence) and not isinstance(raw_wires, (str, bytes))
+            else []
+        )
+        saved_eff = persisted.get("reasoning_effort")
+        if (
+            is_continuation
+            and not run.get("reasoning_effort")
+            and saved_eff in ("low", "medium", "high")
+        ):
+            run["reasoning_effort"] = str(saved_eff)
+        run["pre_unlocked_mcp_wires"] = wires_list
+        return frozenset(wires_list)
+
+    if is_continuation:
+        run["pre_unlocked_mcp_wires"] = []
+        return frozenset()
+
+    questions: dict[str, Mapping[str, Any]] = {}
+    tool_key_to_wire: dict[str, str] = {}
+    if main_read_ok:
+        mcp_candidates = [
+            (name, plugins[name])
+            for name in enabled
+            if name in plugins and "server" in plugins[name]
+        ]
+        if len(mcp_candidates) >= LAZY_MCP_THRESHOLD:
+            for idx, (t_name, defn) in enumerate(mcp_candidates[:32]):
+                w_name = wire_name(t_name)
+                q_key = f"tool_{idx}"
+                tool_key_to_wire[q_key] = w_name
+                label = str(defn.get("label") or defn.get("remote_name") or t_name)
+                desc = str(defn.get("description") or "No description.")[:240]
+                questions[q_key] = {
+                    "type": "noul",
+                    "instructions": (
+                        f"Will the agent likely need the MCP tool `{w_name}` "
+                        f"({label}: {desc}) to complete the user's request?"
+                    ),
+                }
+
+    want_effort = bool(run.get("reasoning_enabled", False)) and not run.get("reasoning_effort")
+    if want_effort:
+        questions["reasoning_effort"] = {
+            "type": "choice",
+            "instructions": "Select the initial reasoning effort tier needed for this task.",
+            "criteria": {
+                "low": (
+                    "Simple factual lookup, formatting, greeting, or single-step direct operation."
+                ),
+                "medium": (
+                    "Standard multi-step coding, repository inspection, tool workflow, "
+                    "or summarization."
+                ),
+                "high": (
+                    "Complex architecture design, subtle concurrency/security debugging, "
+                    "or deep multi-file synthesis."
+                ),
+            },
+        }
+
+    if not questions:
+        run["pre_unlocked_mcp_wires"] = []
+        return frozenset()
+
+    input_chunks = [
+        str(item.get("text") or "").strip()
+        for item in (run.get("engine_inputs") or ())
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
+    user_prompt = "\n\n".join(input_chunks) if input_chunks else str(run.get("input") or "").strip()
+    if not user_prompt:
+        run["pre_unlocked_mcp_wires"] = []
+        return frozenset()
+
+    agent_label = str(run.get("agent_name") or run.get("agent_id") or "Agent")
+    role_excerpt = str(run.get("instructions") or "").strip()[:600]
+    decision_input = (
+        f"Agent: {agent_label}\n"
+        f"Role excerpt: {role_excerpt}\n\n"
+        f"User request:\n{user_prompt[:4000]}"
+    )
+    batch = await evaluate_workspace_decisions(
+        store,
+        chat.http,
+        ws=str(run["ws"]),
+        input_text=decision_input,
+        questions=questions,
+        run=run,
+        telemetry=telemetry,
+        purpose="turn0_preflight",
+    )
+    if batch is None:
+        run["pre_unlocked_mcp_wires"] = []
+        return frozenset()
+
+    scored_tools: list[tuple[float, str]] = []
+    for q_key, w_name in tool_key_to_wire.items():
+        n_res = batch.nouls.get(q_key)
+        if n_res is not None and n_res.noul >= 0.55:
+            scored_tools.append((n_res.noul, w_name))
+    scored_tools.sort(key=lambda item: (-item[0], item[1]))
+    promoted_sorted = sorted({w_name for _score, w_name in scored_tools[:5]})
+
+    chosen_effort: str | None = None
+    if want_effort:
+        c_res = batch.choices.get("reasoning_effort")
+        if (
+            c_res is not None
+            and c_res.choice in ("low", "medium", "high")
+            and c_res.confidence >= 0.55
+        ):
+            chosen_effort = c_res.choice
+            run["reasoning_effort"] = chosen_effort
+
+    with suppress(Exception):
+        await asyncio.to_thread(
+            store.trace,
+            run,
+            "decision_turn0_preflight",
+            {
+                "branch_thread_id": branch_tid,
+                "pre_unlocked_mcp_wires": promoted_sorted,
+                "reasoning_effort": chosen_effort,
+                "model": batch.model,
+            },
+        )
+    run["pre_unlocked_mcp_wires"] = promoted_sorted
+    return frozenset(promoted_sorted)
 
 
 def _checkpoint_thread_id(run: Row) -> str:
@@ -1647,6 +1840,22 @@ async def execute_graph(
             store.update_watchdog_summary, run, telemetry.watchdog.summary()
         )
 
+    main_read_ok = "read_file" in main_system_tools
+    is_checkpoint_resume = bool(
+        run.get("rerun_from_checkpoint") or run.get("takeover_active_checkpoint")
+    )
+    pre_unlocked_mcp_wires = await _run_turn0_decision_preflight(
+        store,
+        chat,
+        run=run,
+        telemetry=telemetry,
+        branch_tid=branch_tid,
+        enabled=enabled,
+        plugins=plugins,
+        main_read_ok=main_read_ok,
+        is_checkpoint_resume=is_checkpoint_resume,
+    )
+
     model = await ScopeModel.create_for_scope(
         http=chat.http,
         base_url=chat.base,
@@ -1672,7 +1881,6 @@ async def execute_graph(
         rubric_evaluations.append(ev)
         await asyncio.to_thread(store.trace, run, "rubric_evaluation", ev)
 
-    main_read_ok = "read_file" in main_system_tools
     instructions = execution_instructions(run["instructions"])
     selected_skills = await asyncio.to_thread(skills.bound, store, run)
     skill_mount = SkillBackend(store, run, selected_skills) if selected_skills else None
@@ -1683,9 +1891,6 @@ async def execute_graph(
         else [str(x) for x in main_system_tools_raw]
     )
     legacy_checkpoint_ai_ids: set[str] = set()
-    is_checkpoint_resume = bool(
-        run.get("rerun_from_checkpoint") or run.get("takeover_active_checkpoint")
-    )
 
     failed_ref: Row | None = None
     candidate_draft: str | None = None
@@ -2000,6 +2205,7 @@ async def execute_graph(
                 gp_file_coordinator=gp_file_coordinator,
                 compact_context=(store, run),
                 get_active_checkpoint_ref=get_active_checkpoint_ref,
+                pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
             )
             prior_state = await graph.aget_state(config, subgraphs=is_checkpoint_resume)
             last_prior_ai_id: str | None = None

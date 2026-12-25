@@ -59,6 +59,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_deep_meter.py": ("models", "integration"),
     "test_meter_attempts.py": ("models", "integration"),
     "test_image_generation.py": ("models", "integration"),
+    "test_decision_models.py": ("models", "integration"),
     # 3. tools
     "test_media_policy.py": ("tools", "unit"),
     "test_deep_graph.py": ("tools", "unit"),
@@ -123,6 +124,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Gemini image generation", "testcases/add-image-generation.md"),
         ("SDK wrapper consolidation & protocol fixes", "testcases/replace-reinvented-runtime-wrappers.md"),
         ("Prompt caching, push wakeups & live chat streaming", "testcases/optimize-prompt-cache-and-live-streaming.md"),
+        ("Gemini Decision routing, tool pre-unlock & triage", "testcases/integrate-gemini-decision-models.md"),
     ),
     "tools": (
         ("Native DeepAgents & capability groups", "testcases/refactor-native-deepagent-runtime.md"),
@@ -166,6 +168,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
 
 # Ordered glob rules mapping repository paths to impacted domains (`"*"` = cross-cutting core).
 SOURCE_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("src/agentos/decision_model.py", ("models", "multi_agent", "tools", "mcp_channels", "observability")),
     ("src/agentos/image_generation.py", ("models",)),
     ("src/agentos/model_*.py", ("models",)),
     ("src/agentos/deep_model.py", ("models",)),

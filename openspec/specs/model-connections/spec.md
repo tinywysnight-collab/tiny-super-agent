@@ -135,7 +135,7 @@ The platform SHALL deliver local PDF text only to the model attempt answering th
 
 ### Requirement: Classify model connections by chat or image generation purpose
 
-Each model connection revision SHALL persist `kind` (`chat` or `image`, defaulting to `chat`). `kind="chat"` serves conversational roles; `kind="image"` requires `protocol="gemini"`, `default=false`, and `input_media` limited to `[]` or `["image"]`, serving exclusively as `image_model_connection`. Saves and `resolve`/`bind` MUST block role mismatches across all current and historical Agent versions.
+Each model connection revision SHALL persist `kind` (`chat`, `image`, or `decision`, defaulting to `chat`). `kind="chat"` serves conversational roles; `kind="image"` requires `protocol="gemini"`, `default=false`, and `input_media` limited to `[]` or `["image"]`; `kind="decision"` requires `protocol="gemini"` and `input_media=[]`, using `workspace_decision_defaults` when `default=true` without altering `workspace_model_defaults`. Saves and `resolve`/`bind` MUST block role mismatches.
 
 #### Scenario: Create a Gemini image connection and keep it separate from chat defaults
 
@@ -144,8 +144,13 @@ Each model connection revision SHALL persist `kind` (`chat` or `image`, defaulti
 
 #### Scenario: Reject unsupported image connection protocols or chat-role misbindings
 
-- **WHEN** an administrator submits a `kind="image"` connection with `default=true`, a non-`gemini` protocol, `pdf`/`pdf_text` in `input_media`, or an unknown `kind`, attempts to flip a `chat` connection referenced by workspace defaults or any current or historical Agent version's primary/fallback binding to `image` (or flip an `image` connection referenced by any Agent version's `image_model_connection` to `chat`, including concurrent Agent/connection saves), or binds a `kind="image"` connection as conversational `model_connection` or `fallback_model_connection`
-- **THEN** the API rejects every conflicting request atomically with HTTP 422 without publishing a mismatched revision or Agent version, and runtime `resolve`/`bind` (including legacy threads and post-Router bindings) refuses mismatched connection kinds rather than routing chat turns to an image model or image calls to a chat model.
+- **WHEN** an administrator submits a `kind="image"` connection with `default=true`, a non-`gemini` protocol, `pdf`/`pdf_text` in `input_media`, or an unknown `kind`, attempts to flip a `chat` connection referenced by workspace defaults or any current or historical Agent version's primary/fallback binding to `image` or `decision` (or flip an `image` connection referenced by any Agent version's `image_model_connection` to `chat` or `decision`), or binds a non-`chat` connection as conversational `model_connection` or `fallback_model_connection`
+- **THEN** the API rejects every conflicting request atomically with HTTP 422 without publishing a mismatched revision or Agent version, and runtime `resolve`/`bind` (including legacy threads and post-Router bindings) refuses mismatched connection kinds.
+
+#### Scenario: Configure a workspace-default Gemini decision connection independently of chat defaults
+
+- **WHEN** an administrator creates or updates `Gemini Decision` with `kind="decision"`, `protocol="gemini"`, `model="gemini-decision-2"`, `input_media=[]`, and `default=true` while a `kind="chat"` connection is already set as the workspace chat default
+- **THEN** `GET /api/models` marks `is_decision_default: true` on the decision connection and preserves `is_default: true` on the chat connection, conversational and image Agent pickers exclude `kind="decision"`, and non-`gemini` protocols or non-empty `input_media` on `kind="decision"` are rejected with HTTP 422.
 
 ### Requirement: Rotate master encryption keys and block unapproved internal model endpoints
 
@@ -173,3 +178,12 @@ Outgoing Anthropic Messages requests SHALL clear any top-level automatic tail ca
 
 - **WHEN** an Agent bound to an Anthropic Messages connection executes a multi-turn tool conversation where `deepagents` middleware or message content supplies cache metadata ahead of the current turn's ephemeral tail notice
 - **THEN** top-level `payload["cache_control"]` is omitted so mutated `messages[-1]` tail notices are not cache-written every turn, while `{"type": "ephemeral"}` markers remain on `tools[-1]`, `system`, and `messages[-2]` within the four-breakpoint limit.
+
+### Requirement: Meter zero-output decision calls with non-fatal fallback
+
+When a workspace has an active default `kind="decision"` connection, Workers SHALL evaluate structured `noul`, `choice`, and `score` questions over the SSRF-pinned model transport, record `stage="decision"` usage with `output=0` tokens and trace spans, and fall back non-fatally to baseline behavior if unconfigured, cooled down, or unreachable.
+
+#### Scenario: Record zero-output decision metering and survive upstream decision outages
+
+- **WHEN** a Run invokes the workspace default `kind="decision"` connection during routing or Turn-0 pre-flight, and on a subsequent Run the decision endpoint returns HTTP 503 or times out
+- **THEN** the first Run records `model_calls` (`output = 0`, `price_revision` pinned to the decision revision) and a `stage="decision"` trace span without leaking credentials, and the second Run falls back cleanly to standard generative routing and execution without failing the user's task.
