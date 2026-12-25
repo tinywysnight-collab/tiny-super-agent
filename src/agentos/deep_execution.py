@@ -186,6 +186,7 @@ async def _run_turn0_decision_preflight(
     main_read_ok: bool,
     is_checkpoint_resume: bool,
     budget: RunBudget | None = None,
+    bound_skills: Sequence[Mapping[str, Any]] = (),
 ) -> frozenset[str]:
     is_continuation = bool(
         is_checkpoint_resume
@@ -205,6 +206,11 @@ async def _run_turn0_decision_preflight(
         raw_wires = persisted.get("pre_unlocked_mcp_wires")
         if isinstance(raw_wires, Sequence) and not isinstance(raw_wires, (str, bytes)):
             prior_wires = {str(w) for w in raw_wires if isinstance(w, str) and w}
+        raw_skills = persisted.get("pre_selected_skills")
+        if isinstance(raw_skills, Sequence) and not isinstance(raw_skills, (str, bytes)):
+            run["pre_selected_skills"] = [
+                str(s) for s in raw_skills if isinstance(s, str) and s
+            ]
         saved_eff = persisted.get("reasoning_effort")
         if is_continuation:
             if not run.get("reasoning_effort") and saved_eff in ("low", "medium", "high"):
@@ -219,6 +225,7 @@ async def _run_turn0_decision_preflight(
 
     questions: dict[str, Mapping[str, Any]] = {}
     tool_key_to_wire: dict[str, str] = {}
+    skill_key_to_path: dict[str, str] = {}
     if main_read_ok:
         mcp_candidates = [
             (name, plugins[name])
@@ -241,6 +248,21 @@ async def _run_turn0_decision_preflight(
                         f"({label}: {desc}) to complete the user's request?"
                     ),
                 }
+        for s_idx, sk in enumerate(list(bound_skills)[:8]):
+            sk_name = str(sk.get("name") or "").strip()
+            if not sk_name:
+                continue
+            sk_path = f"/skills/main/{sk_name}/SKILL.md"
+            sk_desc = str(sk.get("description") or "Workspace skill procedure.")[:240]
+            sq_key = f"skill_{s_idx}"
+            skill_key_to_path[sq_key] = sk_path
+            questions[sq_key] = {
+                "type": "noul",
+                "instructions": (
+                    f"Will the agent likely need the bound workspace skill `{sk_name}` "
+                    f"({sk_desc}) at `{sk_path}` to complete the user's request?"
+                ),
+            }
 
     want_effort = bool(run.get("reasoning_enabled", False)) and not run.get("reasoning_effort")
     if want_effort:
@@ -307,6 +329,15 @@ async def _run_turn0_decision_preflight(
     scored_tools.sort(key=lambda item: (-item[0], item[1]))
     promoted_sorted = sorted(prior_wires | {w_name for _score, w_name in scored_tools[:5]})
 
+    scored_skills: list[tuple[float, str]] = []
+    for sq_key, sk_path in skill_key_to_path.items():
+        sn_res = batch.nouls.get(sq_key)
+        if sn_res is not None and sn_res.noul >= 0.60:
+            scored_skills.append((sn_res.noul, sk_path))
+    scored_skills.sort(key=lambda item: (-item[0], item[1]))
+    matched_skills = [sk_path for _score, sk_path in scored_skills[:2]]
+    run["pre_selected_skills"] = matched_skills
+
     chosen_effort: str | None = None
     if want_effort:
         c_res = batch.choices.get("reasoning_effort")
@@ -326,6 +357,7 @@ async def _run_turn0_decision_preflight(
             {
                 "branch_thread_id": branch_tid,
                 "pre_unlocked_mcp_wires": promoted_sorted,
+                "pre_selected_skills": matched_skills,
                 "reasoning_effort": chosen_effort,
                 "model": batch.model,
             },
@@ -738,12 +770,25 @@ def graph_input(
         for u in run.get("peer_updates", ())
     ]
     input_msgs: list[BaseMessage] = []
-    for item in inputs:
+    pre_skills = [
+        str(s)
+        for s in (run.get("pre_selected_skills") or ())
+        if isinstance(s, str) and s.startswith("/skills/")
+    ]
+    skill_hint_suffix = (
+        "\n\n[Matched workspace skill(s): "
+        + ", ".join(f"'{p}'" for p in pre_skills)
+        + ". Read the SKILL.md path directly with read_file without calling ls on skill subdirectories.]"
+        if (main_read_file and pre_skills)
+        else ""
+    )
+    for idx, item in enumerate(inputs):
         msg_id = (
             f"handoff-{run['id']}"
             if item.get("from_work_item") and item.get("trigger_kind") == "agent_handoff"
             else f"input-{item['seq']}"
         )
+        tail_hint = skill_hint_suffix if idx == len(inputs) - 1 else ""
         input_msgs.append(
             HumanMessage(
                 content=_format_handoff_text(item)
@@ -751,7 +796,8 @@ def graph_input(
                     item.get("attachments", ()),
                     attachments_root=attachments_root,
                     read_file_enabled=main_read_file,
-                ),
+                )
+                + tail_hint,
                 id=msg_id,
             )
         )
@@ -1856,6 +1902,8 @@ async def execute_graph(
     is_checkpoint_resume = bool(
         run.get("rerun_from_checkpoint") or run.get("takeover_active_checkpoint")
     )
+    selected_skills = await asyncio.to_thread(skills.bound, store, run)
+    skill_mount = SkillBackend(store, run, selected_skills) if selected_skills else None
     pre_unlocked_mcp_wires = await _run_turn0_decision_preflight(
         store,
         chat,
@@ -1867,6 +1915,7 @@ async def execute_graph(
         main_read_ok=main_read_ok,
         is_checkpoint_resume=is_checkpoint_resume,
         budget=budget,
+        bound_skills=selected_skills,
     )
 
     model = await ScopeModel.create_for_scope(
@@ -1895,8 +1944,6 @@ async def execute_graph(
         await asyncio.to_thread(store.trace, run, "rubric_evaluation", ev)
 
     instructions = execution_instructions(run["instructions"])
-    selected_skills = await asyncio.to_thread(skills.bound, store, run)
-    skill_mount = SkillBackend(store, run, selected_skills) if selected_skills else None
 
     main_sys_raw_seq: Sequence[str] | None = (
         None

@@ -632,12 +632,12 @@ While an Agent run is in flight, authorized thread viewers SHALL see redacted li
 
 ### Requirement: Execute Turn-0 pre-flight decision routing, sticky tool promotion, and effort selection
 
-When a workspace default `kind="decision"` connection is active, Turn-0 execution SHALL use structured `choice` and `noul` questions to route unmentioned tasks, pre-promote up to five high-probability deferred MCP tools into `allowed_eager_wires` stickily across checkpoint resumptions and monotonically across subsequent user turns in the same thread, and select initial `reasoning_effort` when enabled and left on automatic selection.
+When a workspace default `kind="decision"` connection is active, Turn-0 execution SHALL use structured `choice` and `noul` questions in one batched request to route unmentioned tasks, pre-promote up to five deferred MCP tools stickily across resumptions and monotonically across later turns, select initial `reasoning_effort` when left automatic, and pre-identify matching bound skills with direct `read_file` guidance.
 
 #### Scenario: Route an unmentioned task and pre-unlock Top-K deferred MCP tools without mid-run cache churn
 
-- **WHEN** a member submits an unmentioned task to a workspace with an active `gemini-decision-2` connection and an Agent binding deferred MCP tools with `reasoning_enabled=true` and automatic (`""` / omitted) per-message `reasoning_effort`, the Run resumes from a checkpoint, and the member later posts a second user prompt in the same thread needing additional deferred MCP tools
-- **THEN** `choice` routing selects the matching eligible Agent with calibrated confidence, Turn-0 pre-flight promotes at most five deferred MCP tools (`noul >= 0.55`, sorted deterministically) into eager callable tools and reuses the exact persisted set on checkpoint resume without mutating `tools[]` mid-run, the second user turn monotonically unions newly promoted tools onto the prior branch set while evaluating `reasoning_effort` for the new turn, and subagent `/shared/` patch idempotency keys remain unique across turns even when a provider reuses `tool_call_id` values.
+- **WHEN** a member submits an unmentioned task to a workspace with an active `gemini-decision-2` connection and an Agent binding deferred MCP tools, bound workspace skills, and `reasoning_enabled=true` with automatic `reasoning_effort`, the Run resumes from a checkpoint, and the member later posts a second user prompt in the same thread
+- **THEN** `choice` routing selects the matching eligible Agent, the single Turn-0 pre-flight request promotes up to five deferred MCP tools (`noul >= 0.55`), selects `reasoning_effort`, and highlights matching bound `/skills/main/<name>/SKILL.md` paths (`noul >= 0.60`) via a tail supplement without mutating `system_prompt` or adding extra HTTP requests, checkpoint resume reuses the persisted state, and Turn 2 monotonically unions newly promoted tools while keeping subagent `/shared/` patch keys turn-unique.
 
 ### Requirement: Verify side-effect claims against recorded tool receipts before final completion
 

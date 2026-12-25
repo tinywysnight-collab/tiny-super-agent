@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextvars
+import hashlib
 import json
 import math
 import re
@@ -43,6 +44,7 @@ from langchain_core.messages import (
     BaseMessage,
     BaseMessageChunk,
     HumanMessage,
+    SystemMessage,
     ToolCall,
     ToolMessage,
 )
@@ -506,8 +508,13 @@ def _enrich_tools_with_mcp_guidance(
     return enriched
 
 
-def _default_model_profile(context_window: int) -> ModelProfile:
-    return ModelProfile(
+def _default_model_profile(
+    context_window: int,
+    *,
+    protocol: str = "openai",
+    inline_tools: bool = True,
+) -> ModelProfile:
+    prof = ModelProfile(
         max_input_tokens=int(context_window or DEFAULT_CONTEXT_WINDOW),
         image_inputs=False,
         pdf_inputs=False,
@@ -515,6 +522,88 @@ def _default_model_profile(context_window: int) -> ModelProfile:
         video_inputs=False,
         structured_output=False,
     )
+    if protocol == "anthropic" and inline_tools:
+        prof["mid_conversation_tools"] = True
+        prof["mid_conversation_system_messages"] = True
+    return prof
+
+
+def _compute_prompt_cache_key(run_meta: Mapping[str, Any], stage: str) -> str:
+    ws = str(run_meta.get("ws") or "ws")
+    thread_or_task = str(
+        run_meta.get("thread_id") or run_meta.get("task") or run_meta.get("id") or "run"
+    )
+    agent_id = str(run_meta.get("agent_id") or run_meta.get("task_agent_id") or "general")
+    raw = f"agentos:pck:{ws}:{thread_or_task}:{agent_id}:{stage}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _extract_inline_tool_addition_defs(
+    messages: Sequence[BaseMessage],
+) -> list[dict[str, Any]]:
+    extracted: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, SystemMessage) or not isinstance(msg.content, list):
+            continue
+        for blk in msg.content:
+            if not isinstance(blk, Mapping) or blk.get("type") != "tool_addition":
+                continue
+            t_wrap = blk.get("tool")
+            defn = t_wrap.get("definition") if isinstance(t_wrap, Mapping) else None
+            if not isinstance(defn, Mapping):
+                continue
+            name = str(defn.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            extracted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": str(defn.get("description") or ""),
+                        "parameters": defn.get("input_schema")
+                        or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+    return extracted
+
+
+def _strip_inline_tool_addition_messages(
+    messages: Sequence[BaseMessage],
+    existing_tools: Sequence[Any],
+) -> tuple[list[AnyMessage], list[Any]]:
+    inline_defs = _extract_inline_tool_addition_defs(messages)
+    if not inline_defs:
+        return [cast("AnyMessage", m) for m in messages], list(existing_tools)
+    cleaned_msgs: list[AnyMessage] = []
+    for msg in messages:
+        if isinstance(msg, SystemMessage) and isinstance(msg.content, list):
+            kept = [
+                blk
+                for blk in msg.content
+                if not (isinstance(blk, Mapping) and blk.get("type") == "tool_addition")
+            ]
+            if kept:
+                cleaned_msgs.append(msg.model_copy(update={"content": kept}))
+            continue
+        cleaned_msgs.append(cast("AnyMessage", msg))
+    present_names: set[str] = set()
+    for t in existing_tools:
+        if isinstance(t, BaseTool):
+            present_names.add(t.name)
+        elif isinstance(t, Mapping):
+            fn = t.get("function")
+            t_name = t.get("name") or (fn.get("name") if isinstance(fn, Mapping) else None)
+            if t_name:
+                present_names.add(str(t_name))
+    merged_tools = list(existing_tools)
+    for spec in inline_defs:
+        if spec["function"]["name"] not in present_names:
+            merged_tools.append(spec)
+    return cleaned_msgs, merged_tools
 
 
 def _strip_budget_notice(
@@ -2056,6 +2145,9 @@ class AgentOSChatOpenAI(ChatOpenAI):
         ctx = _ACTIVE_ATTEMPT_CTX.get()
         ctx_cfg = ctx.attempt_settings if ctx is not None else {}
         extra_effort = kwargs.pop("_agentos_reasoning_effort", ctx_cfg.get("reasoning_effort"))
+        prompt_cache_key = kwargs.pop(
+            "_agentos_prompt_cache_key", ctx_cfg.get("prompt_cache_key")
+        )
         strip_tc = bool(kwargs.pop("_agentos_strip_tool_choice", ctx_cfg.get("strip_tool_choice", False)))
         extra_user_blocks = kwargs.pop("_agentos_extra_user_blocks", ctx_cfg.get("extra_user_blocks"))
         kwargs.pop("_agentos_disable_reasoning", None)
@@ -2096,6 +2188,8 @@ class AgentOSChatOpenAI(ChatOpenAI):
             payload.pop("tool_choice", None)
         if extra_effort:
             payload["reasoning_effort"] = extra_effort
+        if isinstance(prompt_cache_key, str) and prompt_cache_key:
+            payload["prompt_cache_key"] = prompt_cache_key
         return payload
 
     def _convert_chunk_to_generation_chunk(
@@ -2423,8 +2517,10 @@ def _inject_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> None:
 
     msgs = payload.get("messages")
     if budget_left > 0 and isinstance(msgs, list) and len(msgs) >= 2:
-        prefix_msg = msgs[-2]
-        if isinstance(prefix_msg, Mapping):
+        for p_idx in range(len(msgs) - 2, -1, -1):
+            prefix_msg = msgs[p_idx]
+            if not isinstance(prefix_msg, Mapping) or prefix_msg.get("role") == "system":
+                continue
             p_content = prefix_msg.get("content")
             if isinstance(p_content, str) and p_content:
                 updated_prefix = {
@@ -2437,15 +2533,23 @@ def _inject_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> None:
                         }
                     ],
                 }
-                payload["messages"] = [*msgs[:-2], updated_prefix, msgs[-1]]
-            elif isinstance(p_content, list) and p_content:
+                new_msgs = list(msgs)
+                new_msgs[p_idx] = updated_prefix
+                payload["messages"] = new_msgs
+                break
+            if isinstance(p_content, list) and p_content:
                 target_idx: int | None = None
                 for b_idx in range(len(p_content) - 1, -1, -1):
                     blk = p_content[b_idx]
                     if not isinstance(blk, Mapping):
                         continue
                     b_type = blk.get("type")
-                    if b_type in ("thinking", "redacted_thinking"):
+                    if b_type in (
+                        "thinking",
+                        "redacted_thinking",
+                        "tool_addition",
+                        "tool_deletion",
+                    ):
                         continue
                     if b_type == "text" and not str(blk.get("text") or ""):
                         continue
@@ -2457,8 +2561,10 @@ def _inject_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> None:
                         **p_content[target_idx],
                         "cache_control": {"type": "ephemeral"},
                     }
-                    updated_prefix = {**prefix_msg, "content": new_blocks}
-                    payload["messages"] = [*msgs[:-2], updated_prefix, msgs[-1]]
+                    new_msgs = list(msgs)
+                    new_msgs[p_idx] = {**prefix_msg, "content": new_blocks}
+                    payload["messages"] = new_msgs
+                    break
 
 
 class AgentOSChatAnthropic(ChatAnthropic):
@@ -2521,7 +2627,7 @@ class AgentOSChatAnthropic(ChatAnthropic):
             disable_streaming=not streaming,
             stream_usage=True,
             streaming=streaming,
-            profile=_default_model_profile(context_window),
+            profile=_default_model_profile(context_window, protocol="anthropic"),
         )
         inst._first_seconds = first_seconds
         inst._stall_seconds = stall_seconds
@@ -3133,6 +3239,8 @@ class _ScopeEndpointTarget:
     streaming_supported: bool = True
     reasoning_supported: bool = True
     tool_choice_supported: bool = True
+    prompt_cache_key_supported: bool = True
+    inline_tools_supported: bool = True
 
     @property
     def active_llm(self) -> AgentOSChatModel:
@@ -3174,6 +3282,7 @@ class _TurnExecutionState:
     turn_slow_call: bool = False
     action_confirmed_for_turn: bool = False
     delivered_watchdog_action: str | None = None
+    has_inline_tool_additions: bool = False
 
 
 _TURN_STATE_CTX: contextvars.ContextVar[_TurnExecutionState | None] = contextvars.ContextVar(
@@ -3243,6 +3352,30 @@ def _is_capability_downgrade_candidate(
             and ("tool_choice" in err_body or "toolconfig" in err_body or "tool_config" in err_body)
         ):
             return "tool_choice"
+        if (
+            target.protocol == "openai"
+            and target.prompt_cache_key_supported
+            and "prompt_cache_key" in err_body
+        ):
+            return "prompt_cache_key"
+        if (
+            target.protocol == "anthropic"
+            and target.inline_tools_supported
+            and turn_state.has_inline_tool_additions
+            and any(
+                kw in err_body
+                for kw in (
+                    "tool_addition",
+                    "inline-tools",
+                    "inline_tools",
+                    "mid-conversation-tool",
+                    "mid_conversation_tool",
+                    'unexpected role "system"',
+                    "unexpected role 'system'",
+                )
+            )
+        ):
+            return "inline_tools"
     return None
 
 
@@ -3426,7 +3559,13 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
             )
             turn_state.active_target = target
             if turn_state.use_fallback and self._on_profile_switch is not None:
-                self._on_profile_switch(_default_model_profile(target.context_window))
+                self._on_profile_switch(
+                    _default_model_profile(
+                        target.context_window,
+                        protocol=target.protocol,
+                        inline_tools=target.inline_tools_supported,
+                    )
+                )
 
             scope = model_recovery.binding_scope(target.run_meta, target.base_url, target.api_key)
             if cooled := await asyncio.to_thread(
@@ -3464,7 +3603,18 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                     if request.model_settings.get("response_format") is not None
                     else target.active_llm
                 )
-                return await handler(request.override(model=model))
+                eff_request = request.override(model=model)
+                if not (target.protocol == "anthropic" and target.inline_tools_supported):
+                    clean_msgs, merged_tools = _strip_inline_tool_addition_messages(
+                        eff_request.messages, eff_request.tools or ()
+                    )
+                    if len(merged_tools) != len(eff_request.tools or ()) or len(clean_msgs) != len(
+                        eff_request.messages
+                    ):
+                        eff_request = eff_request.override(
+                            messages=clean_msgs, tools=merged_tools
+                        )
+                return await handler(eff_request)
             except (FatalRunError, GraphBubbleUp):
                 raise
             except _MODEL_TRANSPORT_ERRORS as exc:
@@ -3514,6 +3664,19 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                     target.reasoning_supported = False
                 elif downgrade == "tool_choice":
                     target.tool_choice_supported = False
+                elif downgrade == "prompt_cache_key":
+                    target.prompt_cache_key_supported = False
+                elif downgrade == "inline_tools":
+                    target.inline_tools_supported = False
+                    downgraded_prof = _default_model_profile(
+                        target.context_window,
+                        protocol=target.protocol,
+                        inline_tools=False,
+                    )
+                    target.streaming_llm.profile = downgraded_prof
+                    target.non_streaming_llm.profile = downgraded_prof
+                    if not turn_state.use_fallback and self._on_profile_switch is not None:
+                        self._on_profile_switch(downgraded_prof)
                 if downgrade is not None:
                     continue
 
@@ -3799,6 +3962,10 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
             attempt_settings: dict[str, Any] = {}
             if turn_state.active_effort:
                 attempt_settings["reasoning_effort"] = turn_state.active_effort
+            if target.protocol == "openai" and target.prompt_cache_key_supported:
+                attempt_settings["prompt_cache_key"] = _compute_prompt_cache_key(
+                    actual, self._stage
+                )
             if not target.tool_choice_supported:
                 attempt_settings["strip_tool_choice"] = True
             if extra_blocks:
@@ -4013,6 +4180,9 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 })
             call_options["tool_choice"] = "required"
 
+        inline_tool_defs = _extract_inline_tool_addition_defs(request.messages)
+        formatted_tools.extend(inline_tool_defs)
+
         functions: dict[str, Row] = {
             t["function"]["name"]: t["function"]
             for t in formatted_tools
@@ -4079,6 +4249,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             deferred_wires=deferred_wires,
             call_options=call_options,
             active_target=self._initial_target,
+            has_inline_tool_additions=bool(inline_tool_defs),
         )
 
         async def _record_chat_span(
@@ -4767,8 +4938,6 @@ class ScopeModel:
         if self.budget is None:
             self.budget = RunBudget.from_run(self.run)
         window = int(self.run.get("context_window") or DEFAULT_CONTEXT_WINDOW)
-        self.profile = _default_model_profile(window)
-
         key_str = self.api_key.get_secret_value() if isinstance(self.api_key, SecretStr) else None
         self._primary_target = _make_endpoint_target(
             http=self.http,
@@ -4776,6 +4945,11 @@ class ScopeModel:
             api_key=key_str,
             run_meta=self.run | {"model": self.model_name},
             context_window=window,
+        )
+        self.profile = _default_model_profile(
+            window,
+            protocol=self._primary_target.protocol,
+            inline_tools=self._primary_target.inline_tools_supported,
         )
         fb_tuple = (
             self.resolved_fallback

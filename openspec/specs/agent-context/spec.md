@@ -8,12 +8,12 @@ An Agent can check its capabilities, working plan, time and remaining context, t
 
 ### Requirement: Discover authorized tools and procedures
 
-An Agent with at least one enabled capability group (automatically granting `tool_search`) SHALL list or filter its enabled tools (including `generate_image` when the version binds an `image_model_connection`), plugins, pinned skills, the `general-purpose` helper (when `collaboration` is enabled on the main Agent), and active multi-Agent `mention_agent` coordination. Results MUST report the source, callable name or discovery path, and availability without unlocking schemas or widening access.
+An Agent with at least one enabled capability group (granting `tool_search`) SHALL list or filter its enabled tools, plugins, pinned skills, `general-purpose` helper, and multi-Agent `mention_agent` coordination without widening access. Mid-run deferred MCP tool unlocking SHALL disclose schemas inline on Anthropic (falling back on HTTP 400/422 rejection) or append-only by first-read order elsewhere so prior prefix bytes stay stable.
 
 #### Scenario: Discover a deferred operation and a skill
 
-- **WHEN** an Agent with `files_read`, eight MCP operations, a wheel and a skill searches for a matching operation and procedure
-- **THEN** it receives the correct `/mcp-tools/main/...` and `/skills/main/...` paths and source names with deferred MCP operations still reporting `callable_now: false`. The MCP operation becomes callable only after reading its `/mcp-tools/main/.../SKILL.md` metadata file and advancing to a later model turn (remaining unlocked across subsequent turns even if the model reuses sequential tool call IDs). Reading a skill does not change grants.
+- **WHEN** an Agent with `files_read`, eight MCP operations, a wheel and a skill searches for a matching operation and procedure, and unlocks two deferred MCP operations across separate turns
+- **THEN** it receives the correct `/mcp-tools/main/...` and `/skills/main/...` paths with deferred MCP operations reporting `callable_now: false` until their `/mcp-tools/main/.../SKILL.md` file is read, Anthropic requests keep top-level `tools` unchanged via anchored inline `tool_addition` blocks (or fall back automatically if rejected by a proxy), non-inline protocols append newly unlocked tools strictly in first-read order without shifting earlier tools, and reading a skill does not change grants.
 
 #### Scenario: Separate the built-in helper catalog from its parent
 
@@ -70,12 +70,12 @@ Automatic `context_info` (when any capability group is active) and `conversation
 
 ### Requirement: Request context compaction within the current budget
 
-An Agent granted `compact_conversation` SHALL be able to request a summary of its eligible older context while preserving the recent exchange, outstanding tool pairs, virtual files, permissions and published history. Compaction SHALL use the same model accounting, hard limits and recovery rules as automatic summaries.
+An Agent granted `compact_conversation` (or reaching automatic summarization thresholds) SHALL compact eligible older context while preserving recent exchanges, tool pairs, virtual files, permissions, and published history. Pre-summarization argument truncation SHALL run ahead of full compaction, and generated summaries SHALL prepend a structured working-state anchor covering touched paths, active checklist items, completed write receipts, and high-priority user constraints.
 
 #### Scenario: Compact eligible context and keep working
 
-- **WHEN** an Agent with an unlocked MCP operation and a saved note requests compaction after reaching the engine threshold
-- **THEN** one summary is charged to that run, the original transcript remains visible, and the next turn can use the operation, plan and note without repeating completed calls.
+- **WHEN** an Agent with an unlocked MCP operation, active `write_todos` items, touched virtual or `/shared/` files, and user constraints requests compaction or crosses the automatic threshold
+- **THEN** one summary is charged to that run, the summary prepends a `[Preserved Working State]` anchor block preserving touched paths, pending checklist items, completed mutating tool names, and key user constraints (enriched via `kind="decision"` `noul` scoring when active), the original transcript remains visible, and subsequent turns continue without repeating completed calls.
 
 #### Scenario: Refuse premature or over-budget compaction
 

@@ -179,3 +179,415 @@ async def test_async_checkpointer_pool_reuse_and_commit_notify_trigger(pg_dsn: s
                     worker_store.close()
     finally:
         store.close()
+
+
+@pytest.mark.models
+@pytest.mark.asyncio
+async def test_cec01_mid_conversation_inline_tool_disclosure_and_append_only_order() -> None:
+    from deepagents.backends import CompositeBackend, StateBackend
+    from langchain_core.tools import StructuredTool
+
+    from agentos.deep_graph import OperationDiscovery
+    from agentos.deep_model import AgentOSChatAnthropic, AgentOSChatOpenAI
+    from agentos.skill_backend import OperationIndex
+
+    def _dummy_tool(name: str) -> StructuredTool:
+        async def _fn() -> str:
+            return name
+
+        return StructuredTool.from_function(
+            coroutine=_fn,
+            name=name,
+            description=f"Tool {name}",
+        )
+
+    eager_tool = _dummy_tool("read_file")
+    tool_z = _dummy_tool("mcp_zeta_tool")
+    tool_a = _dummy_tool("mcp_alpha_tool")
+    op_index = OperationIndex(
+        {
+            "mcp_zeta_tool": "Zeta — late tool unlocked first",
+            "mcp_alpha_tool": "Alpha — late tool unlocked second",
+        }
+    )
+    deferred_paths = {
+        "mcp_zeta_tool": "/mcp-tools/main/mcp-zeta-tool/SKILL.md",
+        "mcp_alpha_tool": "/mcp-tools/main/mcp-alpha-tool/SKILL.md",
+    }
+    comp_backend = CompositeBackend(
+        default=StateBackend(),
+        routes={"/mcp-tools/main/": op_index},
+    )
+    discovery = OperationDiscovery(
+        backend=comp_backend,
+        sources=[("/mcp-tools/main/", "MCP Operation")],
+        tools=[tool_z, tool_a],
+        deferred_paths=deferred_paths,
+    )
+
+    # Load skills metadata once via abefore_agent
+    init_update = await discovery.abefore_agent({"messages": []}, MagicMock(), {})
+    skills_meta = (init_update or {}).get("skills_metadata") or []
+
+    t1_ai = AIMessage(
+        content="",
+        id="turn_1",
+        tool_calls=[
+            {
+                "id": "call_dup",
+                "name": "read_file",
+                "args": {"file_path": "/mcp-tools/main/mcp-zeta-tool/SKILL.md"},
+            }
+        ],
+    )
+    t1_tm = ToolMessage(
+        content=op_index.entries["/mcp-zeta-tool/SKILL.md"],
+        tool_call_id="call_dup",
+        name="read_file",
+    )
+    t2_ai = AIMessage(
+        content="",
+        id="turn_2",
+        tool_calls=[
+            {
+                "id": "call_dup",
+                "name": "read_file",
+                "args": {"file_path": "/mcp-tools/main/mcp-alpha-tool/SKILL.md"},
+            }
+        ],
+    )
+    t2_tm = ToolMessage(
+        content=op_index.entries["/mcp-alpha-tool/SKILL.md"],
+        tool_call_id="call_dup",
+        name="read_file",
+    )
+    full_msgs = [HumanMessage(content="Run ops"), t1_ai, t1_tm, t2_ai, t2_tm]
+
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+
+    async with httpx.AsyncClient() as http_client:
+        ant_llm = AgentOSChatAnthropic.create(
+            http=http_client,
+            base_url="http://127.0.0.1:18980/anthropic",
+            api_key="ant-key",
+            model_name="claude-sonnet-4-5",
+            streaming=False,
+        )
+        assert ant_llm.profile.get("mid_conversation_tools") is True
+        assert ant_llm.profile.get("mid_conversation_system_messages") is True
+
+        captured_ant: list[ModelRequest[Any]] = []
+
+        async def _ant_handler(req: ModelRequest[Any]) -> ModelResponse[Any]:
+            captured_ant.append(req)
+            return ModelResponse(result=[AIMessage(content="done")])
+
+        ant_req = ModelRequest(
+            model=ant_llm,
+            system_message=SystemMessage(content="Base system"),
+            messages=full_msgs,
+            tool_choice=None,
+            tools=[eager_tool],
+            response_format=None,
+            state={"messages": full_msgs, "skills_metadata": skills_meta},
+            runtime=MagicMock(),
+        )
+        await discovery.awrap_model_call(ant_req, _ant_handler)
+        assert len(captured_ant) == 1
+        dispatched_ant = captured_ant[0]
+        # Top-level tools list stays 100% immutable on Anthropic!
+        assert [t.name for t in dispatched_ant.tools] == ["read_file"]  # type: ignore[union-attr]
+        # Original unprefixed tool_call_ids preserved alongside inline tool_addition SystemMessages!
+        inline_sys = [
+            m
+            for m in dispatched_ant.messages
+            if isinstance(m, SystemMessage) and isinstance(m.content, list)
+        ]
+        assert len(inline_sys) == 2
+        assert any(
+            isinstance(b, dict) and b.get("type") == "tool_addition"
+            for m in inline_sys
+            for b in m.content  # type: ignore[union-attr]
+        )
+        tool_msgs_sent = [m for m in dispatched_ant.messages if isinstance(m, ToolMessage)]
+        assert [m.tool_call_id for m in tool_msgs_sent] == ["call_dup", "call_dup"]
+
+        # Non-inline protocol (OpenAI Chat Completions): strictly append-only in first-read anchor order
+        oai_llm = AgentOSChatOpenAI.create(
+            http=http_client,
+            base_url="http://127.0.0.1:18980/openai/v1",
+            api_key="oai-key",
+            model_name="gpt-5.4",
+            streaming=False,
+        )
+        captured_oai: list[ModelRequest[Any]] = []
+
+        async def _oai_handler(req: ModelRequest[Any]) -> ModelResponse[Any]:
+            captured_oai.append(req)
+            return ModelResponse(result=[AIMessage(content="done")])
+
+        oai_req = ModelRequest(
+            model=oai_llm,
+            system_message=SystemMessage(content="Base system"),
+            messages=full_msgs,
+            tool_choice=None,
+            tools=[eager_tool],
+            response_format=None,
+            state={"messages": full_msgs, "skills_metadata": skills_meta},
+            runtime=MagicMock(),
+        )
+        await discovery.awrap_model_call(oai_req, _oai_handler)
+        assert len(captured_oai) == 1
+        # mcp_zeta_tool was unlocked at Turn 1 BEFORE mcp_alpha_tool at Turn 2 -> zeta MUST stay before alpha!
+        assert [t.name for t in captured_oai[0].tools] == [  # type: ignore[union-attr]
+            "read_file",
+            "mcp_zeta_tool",
+            "mcp_alpha_tool",
+        ]
+
+        # Proxy HTTP 400 inline_tools_unsupported downgrade converts tool_addition messages back to tools
+        from agentos.deep_model import _strip_inline_tool_addition_messages
+
+        fb_msgs, fb_tools = _strip_inline_tool_addition_messages(
+            dispatched_ant.messages, dispatched_ant.tools
+        )
+        assert not any(
+            isinstance(m, SystemMessage) and isinstance(m.content, list) for m in fb_msgs
+        )
+        fb_tool_names = [
+            t.name if hasattr(t, "name") else t["function"]["name"] for t in fb_tools
+        ]
+        assert fb_tool_names == ["read_file", "mcp_zeta_tool", "mcp_alpha_tool"]
+
+
+@pytest.mark.models
+@pytest.mark.asyncio
+async def test_cec02_openai_prompt_cache_key_and_gateway_400_fallback(pg_dsn: str) -> None:
+    from agentos.deep_model import RunBudget, ScopeModel
+
+    store = Store(Settings(database=pg_dsn, password="pw"))
+    store.initialize()
+    try:
+        owner = {"id": "owner", "ws": "workspace", "admin": True}
+        store.enqueue(owner, "Test OpenAI prompt_cache_key", "req-pck-1")
+        claimed = store.claim()
+        assert claimed is not None
+
+        seen_payloads: list[dict[str, Any]] = []
+        reject_first_pck = True
+
+        def _oai_gateway(req: httpx.Request) -> httpx.Response:
+            nonlocal reject_first_pck
+            import json as _json
+
+            body = _json.loads(req.content.decode("utf-8"))
+            seen_payloads.append(body)
+            if reject_first_pck and "prompt_cache_key" in body:
+                reject_first_pck = False
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Extra inputs are not permitted: prompt_cache_key"}},
+                    request=req,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl_pck_1",
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "OK cached"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                },
+                request=req,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_oai_gateway)) as http_c:
+            budget = RunBudget(max_input_tokens=50_000, max_model_calls=10, max_run_seconds=60)
+            sm = await ScopeModel.create_for_scope(
+                http=http_c,
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test-pck",
+                model_name="gpt-5.4-mini",
+                store=store,
+                run={**dict(claimed), "protocol": "openai", "streaming": False},
+                budget=budget,
+                telemetry=None,
+                stage="agent",
+            )
+            # Force non-streaming for simple JSON response check
+            sm._primary_target.streaming_supported = False
+            from langchain.agents.middleware.types import ModelRequest
+
+            async def _invoke_scope(msgs: list[Any]) -> AIMessage:
+                req = ModelRequest(
+                    model=sm.native_model,
+                    system_message=SystemMessage(content="System"),
+                    messages=msgs,
+                    tool_choice=None,
+                    tools=[],
+                    response_format=None,
+                    state={"messages": msgs},
+                    runtime=MagicMock(),
+                )
+                from agentos.deep_model import _run_model_middleware_pipeline
+
+                return await _run_model_middleware_pipeline(req, sm.scope_middleware)
+
+            reply_1 = await _invoke_scope([HumanMessage(content="Hello cache shard")])
+            assert reply_1.text == "OK cached"
+            assert len(seen_payloads) == 2
+            first_key = seen_payloads[0].get("prompt_cache_key")
+            assert isinstance(first_key, str) and len(first_key) == 32
+            assert "Hello" not in first_key and "workspace" not in first_key
+            assert "prompt_cache_key" not in seen_payloads[1]
+    finally:
+        store.close()
+
+
+@pytest.mark.models
+@pytest.mark.asyncio
+async def test_cec03_presummarization_truncation_and_preserved_working_state_anchors(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from agentos.deep_graph import _format_preserved_working_state
+
+    msgs = [
+        HumanMessage(content="Never modify legacy_v1 tables and keep all ports above 8000."),
+        AIMessage(
+            content="",
+            id="t1",
+            tool_calls=[
+                {
+                    "id": "c1",
+                    "name": "write_file",
+                    "args": {"file_path": "/shared/architecture.md", "content": "# Plan"},
+                },
+                {
+                    "id": "c2",
+                    "name": "write_todos",
+                    "args": {
+                        "todos": [
+                            {"content": "Draft schema", "status": "completed"},
+                            {"content": "Verify OAuth callback origin", "status": "in_progress"},
+                        ]
+                    },
+                },
+            ],
+        ),
+        ToolMessage(content="Wrote /shared/architecture.md", tool_call_id="c1", name="write_file"),
+        ToolMessage(content="Updated todos", tool_call_id="c2", name="write_todos"),
+    ]
+    anchor = _format_preserved_working_state(
+        msgs,
+        completed_mutations=["write_file"],
+        anchored_constraints=["Never modify legacy_v1 tables and keep all ports above 8000."],
+    )
+    assert anchor.startswith("[Preserved Working State]")
+    assert "/shared/architecture.md" in anchor
+    assert "Verify OAuth callback origin" in anchor
+    assert "write_file" in anchor
+    assert "Never modify legacy_v1 tables" in anchor
+
+    # Verify _AgentOSSummarizationMiddleware 60% arg truncation + >4,000 char offload + DM-4 Decision scoring
+    from cryptography.fernet import Fernet
+    from deepagents.backends import FilesystemBackend
+    from fastapi.testclient import TestClient
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    from agentos.api import create_app
+    from agentos.deep_graph import _AgentOSSummarizationMiddleware
+
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+    store = Store(Settings(database=pg_dsn, password="pw"))
+    store.initialize()
+    try:
+        owner = {"id": "owner", "ws": "workspace", "admin": True}
+        with TestClient(
+            create_app(store), headers={"X-Workspace-Request": "1"}
+        ) as client:
+            client.post(
+                "/api/login", json={"username": "owner", "password": "pw"}
+            ).raise_for_status()
+            client.post(
+                "/api/model-connections",
+                json={
+                    "name": "Gemini Decision DM4",
+                    "kind": "decision",
+                    "protocol": "gemini",
+                    "base_url": "http://127.0.0.1:18199",
+                    "model": "gemini-decision-2",
+                    "api_key": "AIzaSyDecisionDM4Key",
+                    "default": True,
+                },
+            ).raise_for_status()
+        store.enqueue(owner, "Test DM-4 compaction anchors", "req-cec03-1")
+        claimed = store.claim()
+        assert claimed is not None
+
+        dm4_calls = 0
+
+        def _dm4_transport(req: httpx.Request) -> httpx.Response:
+            nonlocal dm4_calls
+            import json as _json
+
+            dm4_calls += 1
+            body = _json.loads(req.content.decode("utf-8"))
+            ans = {
+                qk: {"type": "noul", "noul": 0.92, "confidence": 0.94}
+                for qk in body["questions"]
+            }
+            return httpx.Response(200, json={"answers": ans}, request=req)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_dm4_transport)) as dm4_http:
+            fake_llm = FakeListChatModel(responses=["Concise base summary of prior turns."])
+            backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+            summ_mw = _AgentOSSummarizationMiddleware(
+                model=fake_llm,
+                backend=backend,
+                trigger=("messages", 10),
+                keep=("messages", 2),
+                truncate_args_settings={
+                    "trigger": ("messages", 2),
+                    "keep": ("messages", 1),
+                    "max_length": 100,
+                },
+                store=store,
+                run=dict(claimed),
+                http=dm4_http,
+            )
+            full_summary = await summ_mw._acreate_summary(msgs)
+            assert dm4_calls == 1
+            assert full_summary.startswith("[Preserved Working State]")
+            assert "Never modify legacy_v1 tables" in full_summary
+            assert "Concise base summary of prior turns." in full_summary
+
+            huge_tm = ToolMessage(
+                content="LINE\n" * 1200,
+                tool_call_id="c_huge",
+                name="read_file",
+                id="tm_huge_1",
+            )
+            aged_in: list[Any] = [
+                HumanMessage(content="Read huge log"),
+                AIMessage(
+                    content="",
+                    id="t_huge",
+                    tool_calls=[
+                        {"id": "c_huge", "name": "read_file", "args": {"file_path": "/big.log"}}
+                    ],
+                ),
+                huge_tm,
+                HumanMessage(content="Recent follow-up"),
+            ]
+            aged_out, aged_rep = await summ_mw._aoffload_aged_large_tool_messages(aged_in, 5000)
+            assert len(aged_rep) == 1
+            assert "/large_tool_results/c_huge" in str(aged_out[2].content)
+    finally:
+        store.close()

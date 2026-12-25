@@ -8,6 +8,7 @@ import posixpath
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Annotated, Any, NotRequired, cast
 
@@ -17,6 +18,17 @@ from deepagents.backends import CompositeBackend, StateBackend
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.backends.utils import create_file_data, sanitize_tool_call_id
 from deepagents.middleware import FilesystemMiddleware
+from deepagents.middleware import skills as _da_skills
+from deepagents.middleware._message_eviction import (
+    _aoffload_tool_message_content,
+    _extract_text_from_message,
+)
+from deepagents.middleware._tool_disclosure import (
+    DEFER_LOADING,
+    discard_rejected_schemas,
+    inline_block_builder,
+    insert_disclosures,
+)
 from deepagents.middleware.filesystem import FilesystemPermission, FilesystemState, FsToolName
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
@@ -33,7 +45,8 @@ from deepagents.middleware.skills import (
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT, CompiledSubAgent, SubAgent
 from deepagents.middleware.summarization import (
     SUMMARIZATION_EVENT_KEY,
-    create_summarization_middleware,
+    SummarizationMiddleware,
+    compute_summarization_defaults,
 )
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -52,7 +65,7 @@ from langchain.agents.middleware.types import PrivateStateAttr
 from langchain.tools import ToolRuntime
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
@@ -207,6 +220,11 @@ class _ChildSupplementDeliveryMiddleware(AgentMiddleware[Any, Any, Any]):
         return None
 
 
+_DISCOVERY_MSG_MAP_CTX: contextvars.ContextVar[
+    tuple[list[AnyMessage], list[AnyMessage]] | None
+] = contextvars.ContextVar("agentos_discovery_msg_map", default=None)
+
+
 class OperationDiscovery(SkillsMiddleware[Any]):
     """Keep disclosed MCP tools bound across all turns (including reused `tool_call_id`s and summarization)."""
 
@@ -252,15 +270,85 @@ class OperationDiscovery(SkillsMiddleware[Any]):
                 )
         return await super().awrap_tool_call(request, handler)
 
+    def _disclose_skill_tools(
+        self,
+        request: ModelRequest[Any],
+        reads: list[Any],
+        resolved: Mapping[str, Sequence[BaseTool]],
+    ) -> tuple[ModelRequest[Any], dict[str, str]]:
+        plan_fn: Any = _da_skills._plan_disclosure  # type: ignore[attr-defined]
+        msg_ctx = _DISCOVERY_MSG_MAP_CTX.get()
+        orig_messages = msg_ctx[0] if msg_ctx is not None else list(request.messages)
+        raw_state_messages = msg_ctx[1] if msg_ctx is not None else orig_messages
+        build = inline_block_builder(request.model)
+
+        if build is not None:
+            if len(raw_state_messages) != len(orig_messages) and orig_messages:
+                pos_by_id = {
+                    m.id: i for i, m in enumerate(orig_messages) if getattr(m, "id", None)
+                }
+                effective_reads = [
+                    (
+                        pos_by_id[st_id]
+                        if (
+                            (st_id := getattr(raw_state_messages[st_idx], "id", None))
+                            and st_id in pos_by_id
+                        )
+                        else 0,
+                        sk_meta,
+                    )
+                    for st_idx, sk_meta in reads
+                ]
+            else:
+                effective_reads = reads
+            disclosure = plan_fn(effective_reads, request.tools, resolved)
+            discard_rejected_schemas(disclosure, request.model)
+            out_msgs = (
+                insert_disclosures(orig_messages, disclosure, build)
+                if disclosure.anchors
+                else orig_messages
+            )
+            return request.override(messages=out_msgs), dict(disclosure.record())
+
+        disclosure = plan_fn(reads, request.tools, resolved)
+        discard_rejected_schemas(disclosure, request.model)
+        if not disclosure.anchors:
+            return request.override(messages=orig_messages), dict(disclosure.record())
+        tools_out: list[BaseTool | dict[str, Any]] = []
+        for tool_item in request.tools:
+            if (
+                isinstance(tool_item, BaseTool)
+                and disclosure.deferred.get(tool_item.name) is tool_item
+            ):
+                extras = {
+                    k: v for k, v in (tool_item.extras or {}).items() if k != DEFER_LOADING
+                }
+                tools_out.append(tool_item.model_copy(update={"extras": extras}))
+            else:
+                tools_out.append(tool_item)
+        ordered_added = [
+            disclosure.added[name]
+            for name in sorted(
+                disclosure.added,
+                key=lambda n: (disclosure.anchors.get(n, 0), n),
+            )
+        ]
+        return (
+            request.override(
+                messages=orig_messages,
+                tools=[*tools_out, *ordered_added],
+            ),
+            dict(disclosure.record()),
+        )
+
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
-        async def send(view: ModelRequest[Any]) -> ModelResponse[Any]:
-            return await handler(view.override(messages=request.messages))
-
-        transcript = list(request.state.get("messages", request.messages))
+        orig_messages = list(request.messages)
+        raw_state_messages = list(request.state.get("messages", orig_messages))
+        transcript = list(raw_state_messages)
         turn = 0
         for index, msg in enumerate(transcript):
             if isinstance(msg, AIMessage) and msg.tool_calls:
@@ -274,7 +362,14 @@ class OperationDiscovery(SkillsMiddleware[Any]):
                 transcript[index] = msg.model_copy(
                     update={"tool_call_id": f"{turn}:{msg.tool_call_id}"}
                 )
-        return await super().awrap_model_call(request.override(messages=transcript), send)
+        tok = _DISCOVERY_MSG_MAP_CTX.set((orig_messages, raw_state_messages))
+        try:
+            return await super().awrap_model_call(
+                request.override(messages=transcript),
+                handler,
+            )
+        finally:
+            _DISCOVERY_MSG_MAP_CTX.reset(tok)
 
 
 class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -521,6 +616,308 @@ class AgentOSRubricMiddleware(RubricMiddleware):
             for ev in to_flush:
                 await self._async_on_evaluation(ev)
         return out
+
+
+_COMPACTION_MUTATING_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "delete",
+        "apply_patch",
+        "generate_image",
+        "execute",
+        "export_file",
+    }
+)
+_CONSTRAINT_HINT_RE = re.compile(
+    r"\b(?:must|never|always|do\s+not|don't|cannot|can't|only|keep|preserve|avoid|forbid|prohibit)\b"
+    r"|(?:必须|禁止|不要|不能|切勿|务必|仅|只允许|保持)",
+    re.IGNORECASE,
+)
+_PATCH_FILE_HEADER_RE = re.compile(
+    r"^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+(.+)$", re.MULTILINE
+)
+_AGED_TOOL_RESULT_OFFLOAD_CHARS = 4000
+
+
+def _extract_candidate_constraint_sentences(messages: Sequence[AnyMessage]) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, HumanMessage):
+            continue
+        mid = str(getattr(msg, "id", "") or "")
+        if mid == "dm6-receipt-guard":
+            continue
+        raw_text = msg.text.strip()
+        if not raw_text or raw_text.startswith(("[Preserved Working State]", "Here is a summary")):
+            continue
+        for line in re.split(r"[\n。！？!?]+|(?<=[.;])\s+", raw_text):
+            cleaned = " ".join(line.split()).strip()
+            if 10 <= len(cleaned) <= 280 and cleaned not in seen:
+                seen.add(cleaned)
+                candidates.append(cleaned)
+    return candidates
+
+
+def _format_preserved_working_state(
+    messages: Sequence[AnyMessage],
+    *,
+    completed_mutations: Sequence[str] = (),
+    anchored_constraints: Sequence[str] = (),
+) -> str:
+    touched_paths: list[str] = []
+    seen_paths: set[str] = set()
+    pending_todos: list[str] = []
+    inferred_mutations: list[str] = []
+    seen_muts: set[str] = set()
+    failed_call_ids: set[str] = {
+        str(m.tool_call_id)
+        for m in messages
+        if isinstance(m, ToolMessage)
+        and m.tool_call_id
+        and (
+            getattr(m, "status", None) == "error"
+            or str(m.text).lstrip().startswith(('{"error":', "Error:"))
+        )
+    }
+    completed_call_ids: set[str] = {
+        str(m.tool_call_id)
+        for m in messages
+        if isinstance(m, ToolMessage)
+        and m.tool_call_id
+        and str(m.tool_call_id) not in failed_call_ids
+    }
+
+    def _add_path(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        p = val.strip()
+        if p and not p.startswith("/mcp-tools/") and p not in seen_paths:
+            seen_paths.add(p)
+            touched_paths.append(p)
+
+    for msg in messages:
+        if not isinstance(msg, AIMessage) or not msg.tool_calls:
+            continue
+        for tc in msg.tool_calls:
+            t_name = str(tc.get("name") or "")
+            t_id = str(tc.get("id") or "")
+            args = tc.get("args")
+            if isinstance(args, Mapping):
+                for p_key in ("file_path", "path", "source_path", "target_path"):
+                    _add_path(args.get(p_key))
+                if t_name == "apply_patch" and isinstance(args.get("patch"), str):
+                    for m_hdr in _PATCH_FILE_HEADER_RE.finditer(args["patch"]):
+                        _add_path(m_hdr.group(1))
+                if t_name == "write_todos" and isinstance(args.get("todos"), Sequence):
+                    cur_pending: list[str] = []
+                    for item in args["todos"]:
+                        if isinstance(item, Mapping):
+                            st = str(item.get("status") or "pending").strip()
+                            ct = str(item.get("content") or "").strip()
+                            if ct and st != "completed":
+                                cur_pending.append(f"[{st}] {ct}")
+                    pending_todos = cur_pending
+            if (
+                t_name in _COMPACTION_MUTATING_TOOLS
+                and (not t_id or t_id in completed_call_ids)
+                and t_name not in seen_muts
+            ):
+                seen_muts.add(t_name)
+                inferred_mutations.append(t_name)
+
+    final_mutations: list[str] = []
+    for m_name in [*completed_mutations, *inferred_mutations]:
+        clean_m = str(m_name).strip()
+        if clean_m and clean_m not in final_mutations:
+            final_mutations.append(clean_m)
+
+    constraints: list[str] = [
+        str(c).strip() for c in anchored_constraints if str(c).strip()
+    ]
+    if not constraints:
+        for sent in _extract_candidate_constraint_sentences(messages):
+            if _CONSTRAINT_HINT_RE.search(sent):
+                constraints.append(sent)
+                if len(constraints) >= 5:
+                    break
+
+    lines = ["[Preserved Working State]"]
+    if touched_paths:
+        lines.append("- Touched paths: " + ", ".join(touched_paths[:16]))
+    if pending_todos:
+        lines.append("- Pending checklist items: " + "; ".join(pending_todos[:10]))
+    if final_mutations:
+        lines.append("- Completed mutating operations: " + ", ".join(final_mutations[:16]))
+    if constraints:
+        lines.append("- Key user constraints: " + " | ".join(constraints[:5]))
+    if len(lines) == 1:
+        lines.append("- Active context: compacted prior turns with no pending mutations")
+    return "\n".join(lines)
+
+
+class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
+    """Two-stage context compaction with 60% arg/result offload and `[Preserved Working State]` (`DM-4`)."""
+
+    @property
+    def name(self) -> str:
+        return "SummarizationMiddleware"
+
+    def __init__(
+        self,
+        *args: Any,
+        store: Store | None = None,
+        run: Row | None = None,
+        http: httpx.AsyncClient | None = None,
+        budget: RunBudget | None = None,
+        telemetry: RunTelemetry | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._agentos_store = store
+        self._agentos_run = run
+        self._agentos_http = http
+        self._agentos_budget = budget
+        self._agentos_telemetry = telemetry
+
+    async def _aoffload_aged_large_tool_messages(
+        self,
+        messages: list[AnyMessage],
+        total_tokens: int,
+    ) -> tuple[list[AnyMessage], list[AnyMessage]]:
+        if not self._should_truncate_args(messages, total_tokens):
+            return messages, []
+        cutoff = self._determine_truncate_cutoff_index(messages)
+        if cutoff <= 0:
+            return messages, []
+        call_paths: dict[str, str] = {}
+        for msg in messages[:cutoff]:
+            if isinstance(msg, AIMessage) and msg.tool_calls:
+                for tc in msg.tool_calls:
+                    cid = str(tc.get("id") or "")
+                    args = tc.get("args")
+                    if cid and isinstance(args, Mapping):
+                        fp = str(args.get("file_path") or args.get("path") or "")
+                        if fp:
+                            call_paths[cid] = fp
+
+        updated = list(messages)
+        replacements: list[AnyMessage] = []
+        for idx in range(min(cutoff, len(messages))):
+            msg = messages[idx]
+            if not isinstance(msg, ToolMessage):
+                continue
+            read_path = call_paths.get(str(msg.tool_call_id or ""), "")
+            if read_path.startswith(("/mcp-tools/", "/skills/")):
+                continue
+            content_str = _extract_text_from_message(msg)
+            if (
+                len(content_str) <= _AGED_TOOL_RESULT_OFFLOAD_CHARS
+                or content_str.startswith("Tool result too large,")
+            ):
+                continue
+            evicted = await _aoffload_tool_message_content(
+                msg,
+                content_str,
+                self._backend,
+                self._large_tool_results_prefix,
+            )
+            if evicted is not None:
+                updated[idx] = evicted
+                if getattr(evicted, "id", None):
+                    replacements.append(evicted)
+        return updated, replacements
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
+        effective = self._get_effective_messages(request)
+        total_tokens = self._count_tokens(effective, request.system_message, request.tools)
+        aged_messages, aged_replacements = await self._aoffload_aged_large_tool_messages(
+            effective, total_tokens
+        )
+        if not aged_replacements:
+            return await super().awrap_model_call(request, handler)
+        # Apply aged offloads to request.messages when state and request align, and persist replacements
+        out = await super().awrap_model_call(
+            request.override(messages=aged_messages), handler
+        )
+        if isinstance(out, ExtendedModelResponse):
+            cmd = out.command
+            upd = dict(cmd.update) if (cmd is not None and isinstance(cmd.update, Mapping)) else {}
+            existing_msgs = list(upd.get("messages") or ())
+            seen_ids = {getattr(m, "id", None) for m in existing_msgs if getattr(m, "id", None)}
+            merged_msgs = [
+                *[m for m in aged_replacements if getattr(m, "id", None) not in seen_ids],
+                *existing_msgs,
+            ]
+            if merged_msgs:
+                upd["messages"] = merged_msgs
+            return ExtendedModelResponse(
+                model_response=out.model_response,
+                command=Command(update=upd),
+            )
+        return self._with_replacements(out, aged_replacements)
+
+    async def _acreate_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
+        base_summary = await super()._acreate_summary(messages_to_summarize)
+        completed_muts: list[str] = []
+        anchored_constraints: list[str] = []
+
+        if self._agentos_store is not None and self._agentos_run is not None:
+            with suppress(Exception):
+                receipts = await asyncio.to_thread(
+                    self._agentos_store.task_business_receipts,
+                    self._agentos_run["task"],
+                    self._agentos_run["id"],
+                )
+                for rec in receipts:
+                    if rec.get("status") == "completed" and rec.get("tool"):
+                        completed_muts.append(str(rec["tool"]))
+
+            if self._agentos_http is not None:
+                candidates = _extract_candidate_constraint_sentences(messages_to_summarize)[:8]
+                if candidates:
+                    questions = {
+                        f"constraint_{i}": {
+                            "type": "noul",
+                            "instructions": (
+                                f"Is the user statement {sent!r} a durable constraint, "
+                                "prohibition, architectural boundary, or requirement that "
+                                "must be preserved across context compaction?"
+                            ),
+                        }
+                        for i, sent in enumerate(candidates)
+                    }
+                    dec_batch = await decision_model.evaluate_workspace_decisions(
+                        self._agentos_store,
+                        self._agentos_http,
+                        ws=str(self._agentos_run["ws"]),
+                        input_text="\n".join(f"- {s}" for s in candidates)[:3000],
+                        questions=questions,
+                        run=self._agentos_run,
+                        budget=self._agentos_budget,
+                        telemetry=self._agentos_telemetry,
+                        purpose="compaction_anchors",
+                    )
+                    if dec_batch is not None:
+                        scored: list[tuple[float, str]] = []
+                        for i, sent in enumerate(candidates):
+                            n_ans = dec_batch.nouls.get(f"constraint_{i}")
+                            if n_ans is not None and n_ans.noul >= 0.60:
+                                scored.append((n_ans.noul, sent))
+                        scored.sort(key=lambda item: -item[0])
+                        anchored_constraints = [s for _sc, s in scored[:5]]
+
+        anchor_block = _format_preserved_working_state(
+            messages_to_summarize,
+            completed_mutations=completed_muts,
+            anchored_constraints=anchored_constraints,
+        )
+        return f"{anchor_block}\n\n{base_summary}"
 
 
 async def _handle_tool_error_async(
@@ -3147,10 +3544,29 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             return count_tokens_approximately(messages, tools=active_tools)
 
         raw_model = cfg.model.native_model if isinstance(cfg.model, ScopeModel) else cfg.model
-        summ = create_summarization_middleware(
-            raw_model,
-            cfg.backend,
+        summ_defaults = compute_summarization_defaults(raw_model)
+        trunc_settings = (
+            {
+                "trigger": ("fraction", 0.60),
+                "keep": ("fraction", 0.15),
+                "max_length": 2000,
+            }
+            if has_profile
+            else summ_defaults["truncate_args_settings"]
+        )
+        summ = _AgentOSSummarizationMiddleware(
+            model=raw_model,
+            backend=cfg.backend,
+            trigger=summ_defaults["trigger"],
+            keep=summ_defaults["keep"],
             token_counter=_filtered_token_counter,
+            trim_tokens_to_summarize=None,
+            truncate_args_settings=cast("Any", trunc_settings),
+            store=cfg.store,
+            run=cfg.run,
+            http=cfg.model.http if isinstance(cfg.model, ScopeModel) else None,
+            budget=cfg.budget,
+            telemetry=cfg.telemetry,
         )
         summ._lc_helper._summary_model = cast(
             "Any",

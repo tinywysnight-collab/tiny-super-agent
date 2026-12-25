@@ -1418,3 +1418,72 @@ async def test_dm08_decision_bounds_budget_cooldown_dm6_lineage_multiturn_and_ui
     assert "context_window.disabled = locksGemini" in ws_js
     assert "effortAuto" in ws_js and "effortAuto" in str_js
     assert "traceStageDecision" in obs_js and "traceStageDecision" in str_js
+
+
+@pytest.mark.asyncio
+async def test_dm09_turn0_bound_skill_pre_hinting_dm8(
+    dm_workspace: Any,
+) -> None:
+    from agentos import deep_execution
+    from agentos.telemetry import RunTelemetry
+
+    store, owner_api = dm_workspace
+    owner_api.post(
+        "/api/model-connections",
+        json={
+            "name": "Gemini Decision",
+            "kind": "decision",
+            "protocol": "gemini",
+            "base_url": "http://127.0.0.1:18198",
+            "model": "gemini-decision-2",
+            "api_key": "AIzaSyDecisionKey123",
+            "default": True,
+        },
+    ).raise_for_status()
+
+    task_info = store.enqueue(
+        {"id": "owner", "ws": "workspace"}, "Generate a 3-slide PPT deck", "req-dm09-1"
+    )
+    assert task_info["id"]
+    claimed = store.claim()
+    assert claimed is not None
+
+    bound_skills = [
+        {"name": "pptx", "version": 1, "description": "Create and validate PowerPoint (.pptx) decks"},
+        {"name": "sql-audit", "version": 1, "description": "Audit PostgreSQL migration locks"},
+    ]
+    pf_calls = 0
+
+    def _dm8_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal pf_calls
+        pf_calls += 1
+        body = json.loads(req.content.decode("utf-8"))
+        assert "skill_0" in body["questions"] and "skill_1" in body["questions"]
+        return _decision_json_response(
+            {
+                "skill_0": {"type": "noul", "noul": 0.93, "confidence": 0.95},
+                "skill_1": {"type": "noul", "noul": 0.12, "confidence": 0.90},
+            }
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_dm8_handler)) as dm8_http:
+        run_row = {
+            **dict(claimed),
+            "input": "Generate a 3-slide PPT deck",
+            "engine_inputs": [{"text": "Generate a 3-slide PPT deck"}],
+        }
+        telem = RunTelemetry.from_run(store, run_row)
+        await deep_execution._run_turn0_decision_preflight(
+            store,
+            ChatModel(dm8_http),
+            run=run_row,
+            telemetry=telem,
+            branch_tid="tid:general",
+            enabled=[],
+            plugins={},
+            main_read_ok=True,
+            is_checkpoint_resume=False,
+            bound_skills=bound_skills,
+        )
+        assert pf_calls == 1
+        assert run_row.get("pre_selected_skills") == ["/skills/main/pptx/SKILL.md"]
