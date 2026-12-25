@@ -8,7 +8,7 @@ No active changes published yet.
 
 ## Living manual casebooks by product domain
 
-Each domain matches the automated test classification (`workspace`, `models`, `tools`, `multi_agent`, `mcp_channels`, `sandbox`, `observability`, `k8s`). Run deterministic automated tests first so human QA focuses on real external providers, browser visual ergonomics, and cluster/container faults.
+Each domain matches the automated test classification (`workspace`, `models`, `tools`, `multi_agent`, `mcp_channels`, `sandbox`, `observability`, `k8s`). Run `uv run python scripts/qa.py affected` after code edits or `uv run python scripts/qa.py smoke --trace` for all eight deterministic full-stack Chrome E2E smoke journeys (inspecting the visual HTML report and Playwright traces at `dist/test-reports/latest/index.html`) so human QA focuses on real external providers, browser visual ergonomics, and cluster/container faults.
 
 ### 1. Workspace, Auth, Branding & Thread Sharing (`workspace`)
 
@@ -80,6 +80,7 @@ Each domain matches the automated test classification (`workspace`, `models`, `t
 | [Kubernetes release](deploy-agentos-to-kubernetes.md) | `K8-01`..`K8-11` | `tests/test_kubernetes.py` | Real minikube image build/load, Helm install/upgrade/rollback, Worker scaling, gVisor RuntimeClass probes, and `test-1`..`test-10` slot isolation |
 | [Persistent test ingress](enable-persistent-test-ingress.md) | `PI-01`..`PI-03` | `tests/test_kubernetes.py` | Live Traefik dynamic ingress discovery across reusable minikube test slots while `dev.agentos.test` remains undisturbed |
 | [Manual casebook hygiene and domain index](reorganize-domain-testcases.md) | `RDT-01`..`RDT-03` | `tests/test_image_generation.py -k testcases` | Archive preservation, retired-command hygiene scan, and 8-domain Markdown link integrity |
+| [Visual tiered QA runner and full-stack browser E2E suite](add-visual-tiered-qa-runner.md) | `VQA-01`..`VQA-04` | `tests/test_qa_runner.py`, `tests/test_e2e_browser.py`, `scripts/qa.py` | 8-Domain × 4-Tier pytest taxonomy, module-scoped Chrome E2E smoke with Playwright traces/screenshots, `git diff` impact runner, and self-contained HTML report |
 
 > **Historical archives**: Superseded early casebooks (such as the initial SQLite MVP, retired `github_readme`/`weather_lookup` demo tools, configurable workspace specialists, `import-sqlite` cutover, and one-off spec audits) remain intact under `openspec/changes/archive/YYYY-MM-DD-<change>/testcases.md`.
 

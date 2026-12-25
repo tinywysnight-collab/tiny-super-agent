@@ -712,6 +712,12 @@ def _build_anthropic_response(
     tool_calls = spec.get("tool_calls")
     if tool_calls is None and forced is not None:
         tool_calls = [forced]
+    if isinstance(tool_calls, list) and tool_calls:
+        gen_paths = re.findall(
+            r"(/generated/[A-Za-z0-9._/-]+\.(?:png|jpg|jpeg))", json.dumps(body)
+        )
+        if gen_paths:
+            tool_calls = _substitute_placeholders(tool_calls, gen_paths)
     has_text_key = "text" in spec
     text = str(spec.get("text", "" if tool_calls else "Stub Anthropic response"))
     thinking = spec.get("thinking")
@@ -1033,6 +1039,12 @@ def _build_gemini_response(
     tool_calls = spec.get("tool_calls")
     if tool_calls is None and forced is not None:
         tool_calls = [forced]
+    if isinstance(tool_calls, list) and tool_calls:
+        gen_paths = re.findall(
+            r"(/generated/[A-Za-z0-9._/-]+\.(?:png|jpg|jpeg))", json.dumps(body)
+        )
+        if gen_paths:
+            tool_calls = _substitute_placeholders(tool_calls, gen_paths)
     has_text_key = "text" in spec
     text = str(spec.get("text", "" if tool_calls else "Stub Gemini response"))
     thinking = spec.get("thinking")

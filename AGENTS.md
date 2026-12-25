@@ -43,11 +43,11 @@ Write all OpenSpec artifacts in English, including main specs, active and archiv
 
 For new behavior or a bug fix, write a failing test, confirm it fails for the intended reason, implement the smallest passing change, then refactor. Use pytest and pytest-asyncio. Keep each test's mutable workspace in an isolated disposable schema inside PostgreSQL `agentos_test` (`AGENTOS_TEST_DB_URL`), keeping `agentos_dev` and `agentos_uat` untouched. Use controlled model responses and HTTP transports for deterministic tests. Retain the 80% coverage target for core business logic.
 
-Run the following from the project root for implementation changes:
+Run the following from the project root for implementation changes (or use `uv run python scripts/qa.py affected` / `smoke` / `full` to run parallel domain-classified regression + browser E2E smoke and emit the visual HTML dashboard at `dist/test-reports/latest/index.html`):
 
 ```sh
 uv sync --locked
-uv run ruff check src/ tests/
+uv run ruff check src/ tests/ scripts/
 uv run mypy --strict src/
 uv run pytest tests/ --cov=src/agentos --cov-report=term-missing
 uv build

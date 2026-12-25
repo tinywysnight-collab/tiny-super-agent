@@ -236,12 +236,24 @@ If you deploy behind a reverse proxy, forward WebSocket upgrades on `/api/events
 
 ## Verification
 
-Use the [manual end-to-end test cases](testcases/README.md) to exercise a change in an isolated workspace. Automated tests run inside disposable per-test schemas in `agentos_test` (`AGENTOS_TEST_DB_URL`, defaulting to `postgresql:///agentos_test`). Each guide includes setup, concrete inputs, expected results and the evidence to record.
+Use the [manual end-to-end test cases](testcases/README.md) to exercise a change in an isolated workspace. Automated tests run inside disposable per-test schemas in `agentos_test` (`AGENTOS_TEST_DB_URL`, defaulting to `postgresql:///agentos_test`) and are classified across eight product domains (`workspace`, `models`, `tools`, `multi_agent`, `mcp_channels`, `sandbox`, `observability`, `k8s`) and four execution tiers (`unit`, `integration`, `e2e`, `live`).
+
+Use `scripts/qa.py` for fast post-change regression, 8-domain full-stack browser E2E smoke runs, and visual HTML dashboards (`dist/test-reports/latest/index.html`, including inline Chrome screenshots and copyable `uv run playwright show-trace` commands):
+
+```sh
+uv run python scripts/qa.py matrix
+uv run python scripts/qa.py affected
+uv run python scripts/qa.py smoke --trace
+uv run python scripts/qa.py domain models
+uv run python scripts/qa.py full
+```
+
+Standard static, type, coverage, and package checks:
 
 ```sh
 uv run pytest tests/ --cov=src/agentos --cov-report=term-missing
 uv run mypy --strict src/
-uv run ruff check src/ tests/
+uv run ruff check src/ tests/ scripts/
 uv build
 ```
 

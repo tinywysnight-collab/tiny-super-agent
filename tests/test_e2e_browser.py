@@ -1,0 +1,670 @@
+"""Deterministic 8-domain full-stack browser E2E smoke suite.
+
+Exercises real Chrome (Playwright) -> Uvicorn FastAPI -> PostgreSQL `agentos_test`
+disposable schema -> live stateless Worker -> loopback `tests.protocol_stub` & `tests/mcp_fixture`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import mcp_fixture
+import pytest
+import uvicorn
+from conftest import launch_module_playwright_browser, managed_browser_test_contexts
+from cryptography.fernet import Fernet
+from playwright.sync_api import Page, expect
+from protocol_stub import ProtocolStub, create_stub_app
+
+from agentos.api import create_app
+from agentos.runtime import Adapter, ChatModel, Worker, WorkerHeartbeatDaemon
+from agentos.sandbox_projects import ProfileInput, profile_change
+from agentos.store import Settings, Store
+
+pytestmark = [pytest.mark.e2e, pytest.mark.smoke]
+
+
+@dataclass
+class FullStackEnv:
+    base_url: str
+    stub_url: str
+    mcp_url: str
+    store: Store
+    stub: ProtocolStub
+    artifacts_dir: Path | None
+
+
+@contextmanager
+def _ephemeral_uvicorn(asgi_app: Any) -> Iterator[str]:
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(asgi_app, access_log=False, log_level="error"))
+        running = pool.submit(server.run, sockets=[listener])
+        try:
+            while not server.started:
+                if running.done():
+                    running.result()
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            running.result(timeout=10)
+
+
+@contextmanager
+def _background_worker(store: Store) -> Iterator[None]:
+    ready = threading.Event()
+    holder: dict[str, Any] = {}
+
+    def _runner() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_ev = asyncio.Event()
+        holder["loop"] = loop
+        holder["stop"] = stop_ev
+
+        async def _main() -> None:
+            hb = WorkerHeartbeatDaemon(
+                store,
+                worker_id="",
+                instance="",
+                managed=False,
+                watchdog_mode="enforce",
+                interval_seconds=5,
+            )
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                adapter = Adapter(http, None)
+                worker = Worker(store, ChatModel(http), adapter.call)
+                hb_task = asyncio.create_task(hb.serve(stop_ev))
+                ready.set()
+                try:
+                    while not stop_ev.is_set():
+                        if await worker.once(None, heartbeat=hb):
+                            continue
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(stop_ev.wait(), timeout=0.04)
+                finally:
+                    stop_ev.set()
+                    hb_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await hb_task
+
+        try:
+            loop.run_until_complete(_main())
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=_runner, name="e2e-worker", daemon=True)
+    thread.start()
+    ready.wait(timeout=5.0)
+    try:
+        yield
+    finally:
+        loop = holder.get("loop")
+        stop_ev = holder.get("stop")
+        if loop is not None and stop_ev is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(stop_ev.set)
+        thread.join(timeout=5.0)
+
+
+@pytest.fixture(scope="module")
+def _module_browser(pytestconfig: pytest.Config) -> Iterator[Any]:
+    with launch_module_playwright_browser(pytestconfig) as shared_browser:
+        yield shared_browser
+
+
+@pytest.fixture
+def browser(_module_browser: Any, request: pytest.FixtureRequest) -> Iterator[Any]:
+    with managed_browser_test_contexts(_module_browser, request):
+        yield _module_browser
+
+
+@pytest.fixture
+def stack_env(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> Iterator[FullStackEnv]:
+    with ExitStack() as es:
+        stub = ProtocolStub()
+        stub_url = es.enter_context(_ephemeral_uvicorn(create_stub_app(stub)))
+        mcp_fixture.reset()
+        mcp_url = es.enter_context(_ephemeral_uvicorn(mcp_fixture.app))
+
+        cred_key = Fernet.generate_key().decode()
+        monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", cred_key)
+        monkeypatch.setenv("AGENTOS_PLUGIN_ADMIN", "owner")
+        monkeypatch.setenv("AGENTOS_MODEL_URL", f"{stub_url}/openai/v1")
+        monkeypatch.setenv("AGENTOS_MODEL", "gpt-5.4")
+        monkeypatch.setenv("AGENTOS_MODEL_KEY", "e2e-local-stub")
+        monkeypatch.setenv("AGENTOS_METRICS_TOKEN", "e2e-metrics-secret")
+        monkeypatch.setenv("AGENTOS_SANDBOX_ENABLED", "1")
+        monkeypatch.setenv("AGENTOS_SANDBOX_IMAGE", "fixture@sha256:" + "a" * 64)
+        monkeypatch.setenv("AGENTOS_SANDBOX_CACHE_IP", "10.96.1.2")
+        monkeypatch.setenv("AGENTOS_SANDBOX_CERT_SHA256", "b" * 64)
+        monkeypatch.setenv("AGENTOS_SANDBOX_HTTPS_PROXY", "http://proxy.invalid:3128")
+        monkeypatch.delenv("AGENTOS_DEPLOYMENT_MODE", raising=False)
+
+        store = Store(
+            Settings(
+                database=pg_dsn,
+                password="test-only",
+                default_model="gpt-5.4",
+            )
+        )
+        store.initialize()
+        base_url = es.enter_context(_ephemeral_uvicorn(create_app(store)))
+        es.enter_context(_background_worker(store))
+
+        raw_dir = str(
+            request.config.getoption("--qa-artifacts-dir")
+            or ""
+        )
+        artifacts_dir = Path(raw_dir).resolve() if raw_dir else None
+        if artifacts_dir is not None:
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+        yield FullStackEnv(
+            base_url=base_url,
+            stub_url=stub_url,
+            mcp_url=mcp_url,
+            store=store,
+            stub=stub,
+            artifacts_dir=artifacts_dir,
+        )
+
+
+def _login(page: Page, destination: str = "router", username: str = "owner") -> None:
+    page.goto(f"/#{destination}")
+    page.locator("[name=username]").fill(username)
+    page.locator("[name=password]").fill("test-only")
+    page.locator("#login-submit").click()
+    expect(page.locator("#logout")).to_be_attached()
+
+
+def _capture(page: Page, env: FullStackEnv, request: pytest.FixtureRequest, label: str) -> None:
+    if env.artifacts_dir is None:
+        return
+    shot = env.artifacts_dir / f"{label}.png"
+    page.screenshot(path=str(shot), full_page=False)
+    if shot.exists():
+        request.node.user_properties.append(("screenshot", shot.name))
+
+
+@pytest.mark.workspace
+def test_e2e_workspace_auth_sharing_and_bilingual_roundtrip(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    stack_env.store.add_member("teammate", "test-only")
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "WORKSPACE-E2E-OK: shared session ready.",
+        }
+    )
+
+    owner_page = browser.new_page(base_url=stack_env.base_url)
+    _login(owner_page, "agent/general", "owner")
+    owner_page.locator("#start-agent").click()
+    owner_page.locator("#composer").fill("Verify workspace live worker roundtrip")
+    owner_page.locator("#send").click()
+    expect(owner_page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+    expect(owner_page.locator("#messages")).to_contain_text("WORKSPACE-E2E-OK")
+    thread_hash = owner_page.url.split("#", 1)[1]
+
+    owner_page.locator("#invite-thread").click()
+    owner_page.locator("#invite-member [name=username]").fill("teammate")
+    owner_page.locator("#invite-member [name=username]").press("Enter")
+    expect(owner_page.locator("#invite-dialog")).to_be_hidden()
+
+    mate_page = browser.new_context(base_url=stack_env.base_url).new_page()
+    _login(mate_page, thread_hash, "teammate")
+    expect(mate_page.locator("#messages")).to_contain_text("WORKSPACE-E2E-OK")
+    mate_page.locator("#composer").fill("保留未发送草稿")
+    mate_page.locator("#account-toggle").click()
+    mate_page.locator("#locale").select_option("zh-CN")
+    expect(mate_page.locator("#composer")).to_have_value("保留未发送草稿")
+    _capture(mate_page, stack_env, request, "e2e_01_workspace_shared_zh")
+
+
+@pytest.mark.models
+def test_e2e_models_gemini_protocol_and_image_generation(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "models", "owner")
+
+    # Create Gemini chat connection and Gemini image connection via authenticated browser session
+    chat_conn = page.request.post(
+        f"{stack_env.base_url}/api/model-connections",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Gemini Chat Stub",
+            "protocol": "gemini",
+            "kind": "chat",
+            "base_url": f"{stack_env.stub_url}/gemini",
+            "model": "gemini-2.5-pro",
+            "api_key": "gem-e2e-chat-key",
+            "input_media": ["image"],
+        },
+    )
+    assert chat_conn.ok, chat_conn.text()
+    img_conn = page.request.post(
+        f"{stack_env.base_url}/api/model-connections",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Nano Banana Stub",
+            "protocol": "gemini",
+            "kind": "image",
+            "base_url": f"{stack_env.stub_url}/gemini-img",
+            "model": "gemini-2.5-flash-image",
+            "api_key": "gem-e2e-img-key",
+            "input_media": ["image"],
+        },
+    )
+    assert img_conn.ok, img_conn.text()
+
+    page.reload()
+    expect(page.locator("details.model-card > summary").filter(has_text="Nano Banana Stub")).to_be_visible()
+
+    agent_resp = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Visual Designer E2E",
+            "instructions": "Generate and export requested images.",
+            "model_connection": chat_conn.json()["id"],
+            "image_model_connection": img_conn.json()["id"],
+            "max_image_calls": 4,
+            "capability_groups": ["files_read", "files_write", "conversation"],
+        },
+    )
+    assert agent_resp.ok, agent_resp.text()
+    agent_id = agent_resp.json()["id"]
+
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/gemini-img",
+            "kind": "gemini_image",
+            "image_preset": "1K",
+            "count": 1,
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/gemini",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "gcall_img_1",
+                    "name": "generate_image",
+                    "args": {"prompt": "Minimal geometric architecture poster", "aspect_ratio": "1:1"},
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/gemini",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "gcall_exp_1",
+                    "name": "export_file",
+                    "args": {"path": "__LAST_GENERATED_PATH__"},
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/gemini",
+            "kind": "response",
+            "count": 1,
+            "text": "MODELS-E2E-OK: Generated and exported PNG via Gemini.",
+        }
+    )
+
+    page.goto(f"/#agent/{agent_id}")
+    page.locator("#start-agent").click()
+    expect(page.locator("#composer")).to_contain_text("@")
+    page.locator("#composer").press_sequentially("Create and export poster")
+    page.locator("#send").click()
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=20_000
+    )
+    expect(page.locator("#messages")).to_contain_text("MODELS-E2E-OK")
+    expect(page.locator("[data-zoom-export]")).to_be_visible()
+    page.locator("[data-zoom-export]").first.click()
+    expect(page.locator("#image-zoom-dialog")).to_be_visible()
+    _capture(page, stack_env, request, "e2e_02_models_gemini_image")
+
+
+@pytest.mark.tools
+def test_e2e_tools_capability_groups_patch_and_file_export(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "new", "owner")
+
+    page.locator("#definition [name=name]").fill("File Patcher E2E")
+    page.locator("#definition [name=instructions]").fill("Patch and export Markdown deliverables.")
+    web_box = page.locator('#definition input[name="capability_groups"][value="web"]')
+    if web_box.is_checked():
+        web_box.uncheck()
+    page.locator("#save-agent").click()
+    expect(page.locator("#start-agent")).to_be_visible()
+
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "call_patch_1",
+                    "name": "apply_patch",
+                    "args": {
+                        "operations": [
+                            {
+                                "op": "add",
+                                "path": "/qa-summary.md",
+                                "content": "# QA Deliverable\n\nStatus: verified\n",
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "call_exp_md",
+                    "name": "export_file",
+                    "args": {"path": "/qa-summary.md"},
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "TOOLS-E2E-OK: Patched and exported qa-summary.md.",
+        }
+    )
+
+    page.locator("#start-agent").click()
+    expect(page.locator("#composer")).to_contain_text("@")
+    page.locator("#composer").press_sequentially("Create and export qa-summary.md")
+    page.locator("#send").click()
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+    expect(page.locator("#messages")).to_contain_text("TOOLS-E2E-OK")
+    expect(page.locator("body")).to_contain_text("qa-summary.md")
+    _capture(page, stack_env, request, "e2e_03_tools_patch_export")
+
+
+@pytest.mark.multi_agent
+def test_e2e_multi_agent_war_room_parallel_mentions(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "router", "owner")
+
+    arch = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Architect", "instructions": "Design APIs."},
+    ).json()
+    sec = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={"name": "Security Reviewer", "instructions": "Audit auth boundaries."},
+    ).json()
+
+    created = page.request.post(
+        f"{stack_env.base_url}/api/tasks",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "text": "@architect @security-reviewer Review token fencing",
+            "agent_ids": [arch["id"], sec["id"]],
+            "request_id": "e2e-mat-1",
+        },
+    )
+    assert created.ok, created.text()
+    tid = created.json()["thread_id"]
+
+    page.goto(f"/#thread/{tid}")
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=20_000
+    )
+    expect(page.locator("#messages")).to_contain_text("Architect")
+    expect(page.locator("#messages")).to_contain_text("Security Reviewer")
+    _capture(page, stack_env, request, "e2e_04_multi_agent_war_room")
+
+
+@pytest.mark.mcp_channels
+def test_e2e_mcp_discovery_and_live_tool_call(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "connections", "owner")
+
+    page.get_by_role("button", name="Add server").click()
+    page.locator("#register-mcp [name=name]").fill("Loopback PR Catalog")
+    page.locator("#register-mcp [name=url]").fill(f"{stack_env.mcp_url}/anonymous")
+    page.locator("#register-mcp [name=auth]").select_option("anonymous")
+    with page.expect_response(
+        lambda r: "/api/mcp/servers" in r.url and r.request.method == "POST"
+    ) as reg_resp:
+        page.locator("#register-mcp button[type=submit]").click()
+    assert reg_resp.value.ok, reg_resp.value.text()
+
+    page.locator("[data-mcp-action=refresh]").first.click()
+    expect(page.locator("[data-discovery-status]").first).to_contain_text("added", timeout=15_000)
+
+    tools_resp = page.request.get(f"{stack_env.base_url}/api/tools").json()
+    read_pr_tool = next(t for t in tools_resp["definitions"] if t.get("name") == "read_pr")
+
+    pr_agent = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "PR Inspector E2E",
+            "instructions": "Read pull requests from MCP.",
+            "capability_groups": ["conversation"],
+            "tools": [read_pr_tool["id"]],
+        },
+    )
+    assert pr_agent.ok, pr_agent.text()
+
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "call_mcp_pr",
+                    "name": read_pr_tool["id"],
+                    "args": {"repo": "demo/billing", "number": 17},
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "MCP-E2E-OK: Read demo/billing PR #17 (Fix checkout totals).",
+        }
+    )
+
+    page.goto(f"/#agent/{pr_agent.json()['id']}")
+    page.locator("#start-agent").click()
+    expect(page.locator("#composer")).to_contain_text("@")
+    page.locator("#composer").press_sequentially("Inspect demo/billing PR 17")
+    page.locator("#send").click()
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+    expect(page.locator("#messages")).to_contain_text("Fix checkout totals")
+    _capture(page, stack_env, request, "e2e_05_mcp_channels_pr_read")
+
+
+@pytest.mark.sandbox
+def test_e2e_sandbox_single_switch_grant_and_shared_confirmation(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    admin = {"id": "owner", "ws": "workspace", "username": "owner"}
+    with stack_env.store.connection(True) as db:
+        prof = profile_change(db, admin, ProfileInput(expected_revision=0, network="packages"))
+
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "new", "owner")
+
+    # Verify single-switch sandbox toggle and files_write dependency gate in Agent editor
+    expect(page.locator("#sb-grant-toggle")).to_be_visible()
+    fw = page.locator('input[name="capability_groups"][value="files_write"]')
+    fw.uncheck()
+    expect(page.locator("#sb-grant-toggle")).to_be_disabled()
+    fw.check()
+    expect(page.locator("#sb-grant-toggle")).to_be_enabled()
+
+    dev = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Sandbox Dev",
+            "instructions": "Build artifacts.",
+            "sandbox_profile": prof["id"],
+        },
+    ).json()
+    tester = page.request.post(
+        f"{stack_env.base_url}/api/agents",
+        headers={"X-Workspace-Request": "1"},
+        data={
+            "name": "Sandbox Tester",
+            "instructions": "Verify artifacts.",
+            "sandbox_profile": prof["id"],
+        },
+    ).json()
+
+    page.goto("/#router")
+    composer = page.locator("#composer")
+    composer.click()
+    composer.press_sequentially(" @sandbox")
+    page.locator(f'#suggestions [data-mention="{dev["id"]}"]').click()
+    composer.press_sequentially(" @sandbox")
+    page.locator(f'#suggestions [data-mention="{tester["id"]}"]').click()
+    composer.press_sequentially(" Run project checks")
+    expect(page.locator("#sb-picker")).to_contain_text("Dedicated sandbox")
+    page.locator("[data-sb-toggle-settings]").click()
+    boxes = page.locator("#sb-picker [data-sb-agent]")
+    boxes.first.select_option("shared")
+    boxes.nth(1).select_option("shared")
+    page.locator("#send").click()
+    expect(page.locator("[data-sb-confirm-box]")).to_be_visible()
+    _capture(page, stack_env, request, "e2e_06_sandbox_controls")
+
+
+@pytest.mark.observability
+def test_e2e_observability_live_worker_traces_and_metrics(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "thinking": "Checking offline Asia/Shanghai clock before answering.",
+            "tool_calls": [
+                {
+                    "id": "call_clock_1",
+                    "name": "current_time",
+                    "args": {"zone": "Asia/Shanghai"},
+                }
+            ],
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "OBS-E2E-OK: Verified Shanghai local clock and recorded spans.",
+        }
+    )
+
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "agent/general", "owner")
+    page.locator("#start-agent").click()
+    page.locator("#composer").fill("Check Shanghai clock for observability smoke")
+    page.locator("#send").click()
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+
+    page.goto("/#observability")
+    expect(page.locator("body")).to_contain_text("enforce", timeout=10_000)
+    obs_json = page.request.get(f"{stack_env.base_url}/api/observability").json()
+    assert len(obs_json["workers"]) >= 1
+    traces_json = page.request.get(f"{stack_env.base_url}/api/observability/traces").json()
+    assert len(traces_json["items"]) >= 1
+    metrics_resp = page.request.get(
+        f"{stack_env.base_url}/metrics",
+        headers={"Authorization": "Bearer e2e-metrics-secret"},
+    )
+    assert metrics_resp.status == 200
+    assert "agentos_workers" in metrics_resp.text()
+    _capture(page, stack_env, request, "e2e_07_observability_dashboard")
+
+
+@pytest.mark.k8s
+def test_e2e_k8s_health_probes_and_static_asset_fingerprints(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    anon_ctx = browser.new_context(base_url=stack_env.base_url)
+    page = anon_ctx.new_page()
+
+    live_resp = page.request.get(f"{stack_env.base_url}/health/live")
+    ready_resp = page.request.get(f"{stack_env.base_url}/health/ready")
+    me_resp = page.request.get(f"{stack_env.base_url}/api/me")
+    assert live_resp.status == 200 and live_resp.json()["status"] == "ok"
+    assert ready_resp.status == 200 and ready_resp.json()["status"] == "ok"
+    assert me_resp.status == 401
+
+    page.goto("/")
+    expect(page.locator("#login [name=username]")).to_be_visible()
+    css_href = page.locator('link[rel="stylesheet"]').first.get_attribute("href")
+    assert css_href is not None and re.search(r"\?v=[0-9a-f]{12}$", css_href)
+    asset_resp = page.request.get(f"{stack_env.base_url}{css_href}")
+    assert asset_resp.status == 200
+    assert "text/css" in (asset_resp.headers.get("content-type") or "")
+    _capture(page, stack_env, request, "e2e_08_k8s_probes_and_assets")

@@ -27,7 +27,7 @@ dependencies = [
 agentos = "agentos.main:main"
 
 [dependency-groups]
-dev = ["pytest", "pytest-asyncio", "pytest-cov", "mypy", "ruff", "playwright"]
+dev = ["pytest", "pytest-asyncio", "pytest-cov", "pytest-xdist", "mypy", "ruff", "playwright"]
 
 [build-system]
 requires = ["hatchling"]
@@ -39,6 +39,25 @@ packages = ["src/agentos"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+python_files = ["test_*.py", "acceptance_ui.py"]
+norecursedirs = [".venv", ".agentos", "dist", "prototype", "openspec"]
+junit_family = "xunit1"
+addopts = "--strict-markers"
+markers = [
+    "workspace: Workspace, authentication, RBAC, branding, and shared thread UI",
+    "models: Model connections, native OpenAI/Anthropic/Gemini protocols, pricing, reasoning, and image generation",
+    "tools: Five capability groups, 22 system tools, thread files/PDF/patches, skills, and Python wheels",
+    "multi_agent: Router, built-in subagents, multi-Agent threads, peer waits, and lease-fenced checkpoints",
+    "mcp_channels: Streamable HTTP MCP servers, resources/images, GitHub Review MCP, and inbound polling Channels",
+    "sandbox: OpenSandbox/gVisor execution, persistent project controls, approved HTTPS, and Worker DNS modes",
+    "observability: OpenTelemetry GenAI traces, live Turn Trace Inspector, Trace Explorer, metrics, and Watchdog",
+    "k8s: Kubernetes Helm deployment, schema generations, persistent test ingress, and QA runner verification",
+    "unit: Fast hermetic unit and contract checks requiring no PostgreSQL server or browser",
+    "integration: Disposable-schema PostgreSQL, API, Worker, and local stub integration checks",
+    "e2e: Real Chrome browser (Playwright) end-to-end workspace and full-stack journeys",
+    "live: Opt-in checks requiring live external model/web credentials or a minikube cluster",
+    "smoke: Fast golden full-stack browser E2E regression journeys across all 8 product domains",
+]
 [tool.mypy]
 strict = true
 [tool.ruff]

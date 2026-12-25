@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 import pytest
 import uvicorn
-from playwright.sync_api import expect, sync_playwright
+from conftest import launch_module_playwright_browser, managed_browser_test_contexts
+from playwright.sync_api import expect
 
 from agentos.api import create_app
 from agentos.rollouts import Rollouts
@@ -44,12 +45,16 @@ def base(store, monkeypatch):
             running.result(timeout=10)
 
 
+@pytest.fixture(scope="module")
+def _module_browser(pytestconfig):
+    with launch_module_playwright_browser(pytestconfig) as shared_browser:
+        yield shared_browser
+
+
 @pytest.fixture
-def browser():
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel=os.getenv("AGENTOS_BROWSER", "chrome"))
-        yield browser
-        browser.close()
+def browser(_module_browser, request):
+    with managed_browser_test_contexts(_module_browser, request):
+        yield _module_browser
 
 
 @pytest.fixture
@@ -948,7 +953,7 @@ def test_builtin_search_localized_selection(page, store):
     expect(files_read_field).to_be_checked()
     expect(files_read_field).to_be_disabled()
     expect(page.get_by_role("checkbox", name="Public web access", exact=True)).to_be_visible()
-    expect(page.locator("#cap-group-help-web")).to_contain_text("public web search")
+    expect(page.locator("#cap-group-help-web")).to_contain_text("Search the web and read public pages and JSON")
     expect(page.locator("#cap-group-help-web")).to_contain_text("web_search, web_fetch")
     expect(page.locator("#cap-group-help-collaboration")).to_contain_text("general-purpose")
     expect(page.locator("#cap-group-help-collaboration")).to_contain_text("multi-Agent")
@@ -1739,11 +1744,11 @@ def test_skill_preview_publish_and_choose_bound_release(page, store):
     page.goto("/#skills")
     picker.set_input_files({"name":"bad.zip","mimeType":"application/zip","buffer":package(extra="code.py")})
     page.get_by_role("button", name="Preview skill").click()
-    expect(page.locator("#notice")).to_contain_text("Only non-executable Markdown")
+    expect(page.locator("#notice")).to_contain_text("Python or JavaScript under scripts/")
     expect(page.get_by_role("button", name="Publish skill")).to_have_count(0)
     page.locator("#account-toggle").click(timeout=3000)
     page.locator("#locale").select_option("zh-CN")
-    expect(page.locator("#skill-upload [role=alert]")).to_contain_text("无执行权限")
+    expect(page.locator("#skill-upload [role=alert]")).to_contain_text("请移除执行权限")
 
 
 def test_pr_thread_reload_renders_external_github_card(page, store):
