@@ -27,8 +27,8 @@ from .web_fetch import (
 )
 
 DEFAULT_CONTEXT_WINDOW = 128000
-ConnectionKind = Literal["chat", "image", "decision"]
-VALID_KINDS: tuple[str, ...] = ("chat", "image", "decision")
+ConnectionKind = Literal["chat", "image", "decision", "embedding"]
+VALID_KINDS: tuple[str, ...] = ("chat", "image", "decision", "embedding")
 ModelProtocol = Literal["openai", "anthropic", "gemini"]
 VALID_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 InputModality = Literal["image", "pdf", "pdf_text"]
@@ -190,6 +190,8 @@ def normalize_kind(raw: Any) -> ConnectionKind:
         return "image"
     if val == "decision":
         return "decision"
+    if val == "embedding":
+        return "embedding"
     return "chat"
 
 
@@ -259,7 +261,11 @@ def catalog(db: TxConn, ws: str) -> list[Row]:
                EXISTS(
                    SELECT 1 FROM workspace_decision_defaults dd
                    WHERE dd.ws = c.ws AND dd.connection = c.id
-               ) AS is_decision_default
+               ) AS is_decision_default,
+               EXISTS(
+                   SELECT 1 FROM workspace_embedding_defaults ed
+                   WHERE ed.ws = c.ws AND ed.connection = c.id
+               ) AS is_embedding_default
         FROM model_connections c
         JOIN model_connection_revisions v ON v.revision = c.current_revision
         LEFT JOIN model_revision_prices p ON p.revision = v.revision
@@ -407,6 +413,131 @@ def resolve_decision(db: TxConn, ws: str) -> Row | None:
     }
 
 
+def resolve_embedding(db: TxConn, ws: str) -> Row | None:
+    """Resolve the active workspace embedding connection, falling back to auto-reused Gemini or official OpenAI."""
+    explicit = db.execute(
+        """SELECT c.id AS connection_id, v.revision, v.name AS connection_name,
+                  v.base_url, v.model, v.secret IS NOT NULL AS configured,
+                  COALESCE(v.kind, 'chat') AS kind,
+                  COALESCE(v.protocol, 'openai') AS protocol
+           FROM workspace_embedding_defaults ed
+           JOIN model_connections c ON c.id = ed.connection AND c.ws = ed.ws
+           JOIN model_connection_revisions v ON v.revision = c.current_revision
+           WHERE ed.ws = %s""",
+        (ws,),
+    ).fetchone()
+    if explicit is not None:
+        e_kind = normalize_kind(explicit.get("kind"))
+        e_proto = normalize_protocol(explicit.get("protocol"))
+        if e_kind == "embedding" and e_proto in ("gemini", "openai"):
+            raw_m = str(explicit["model"]).strip()
+            clean_m = raw_m.removeprefix("models/") if e_proto == "gemini" else raw_m
+            return {
+                "connection_id": str(explicit["connection_id"]),
+                "connection_name": str(explicit["connection_name"]),
+                "revision": int(explicit["revision"]),
+                "base_url": str(explicit["base_url"]),
+                "model": clean_m,
+                "kind": "embedding",
+                "protocol": e_proto,
+                "configured": bool(explicit["configured"]),
+                "source": "explicit",
+            }
+
+    candidates = db.execute(
+        """SELECT c.id AS connection_id, v.revision, v.name AS connection_name,
+                  v.base_url, v.model, v.secret IS NOT NULL AS configured,
+                  COALESCE(v.kind, 'chat') AS kind,
+                  COALESCE(v.protocol, 'openai') AS protocol,
+                  EXISTS(
+                      SELECT 1 FROM workspace_model_defaults d
+                      WHERE d.ws = c.ws AND d.connection = c.id
+                  ) AS is_chat_def,
+                  EXISTS(
+                      SELECT 1 FROM workspace_decision_defaults dd
+                      WHERE dd.ws = c.ws AND dd.connection = c.id
+                  ) AS is_dec_def
+           FROM model_connections c
+           JOIN model_connection_revisions v ON v.revision = c.current_revision
+           WHERE c.ws = %s
+           ORDER BY v.revision ASC""",
+        (ws,),
+    ).fetchall()
+
+    # 1. Explicit non-default kind="embedding" if exactly configured
+    for cand in candidates:
+        c_kind = normalize_kind(cand.get("kind"))
+        c_proto = normalize_protocol(cand.get("protocol"))
+        if c_kind == "embedding" and c_proto in ("gemini", "openai") and cand["configured"]:
+            raw_m = str(cand["model"]).strip()
+            return {
+                "connection_id": str(cand["connection_id"]),
+                "connection_name": str(cand["connection_name"]),
+                "revision": int(cand["revision"]),
+                "base_url": str(cand["base_url"]),
+                "model": raw_m.removeprefix("models/") if c_proto == "gemini" else raw_m,
+                "kind": "embedding",
+                "protocol": c_proto,
+                "configured": True,
+                "source": "explicit",
+            }
+
+    # 2. Zero-config auto-reuse of an active configured official Gemini connection -> gemini-embedding-001
+    gemini_cands = [
+        c
+        for c in candidates
+        if normalize_protocol(c.get("protocol")) == "gemini"
+        and bool(c["configured"])
+        and _normalize_model_host(urlsplit(str(c["base_url"])).hostname or "")
+        == "generativelanguage.googleapis.com"
+    ]
+    if gemini_cands:
+        gemini_cands.sort(
+            key=lambda r: (
+                0
+                if r["is_chat_def"]
+                else (1 if r["is_dec_def"] else (2 if normalize_kind(r.get("kind")) != "image" else 3)),
+                int(r["revision"]),
+            )
+        )
+        chosen = gemini_cands[0]
+        return {
+            "connection_id": str(chosen["connection_id"]),
+            "connection_name": str(chosen["connection_name"]),
+            "revision": int(chosen["revision"]),
+            "base_url": str(chosen["base_url"]),
+            "model": "gemini-embedding-001",
+            "kind": "embedding",
+            "protocol": "gemini",
+            "configured": bool(chosen["configured"]),
+            "source": "auto_reuse",
+        }
+
+    # 3. Zero-config auto-reuse of an official OpenAI connection -> text-embedding-3-small
+    openai_cands = [
+        c
+        for c in candidates
+        if normalize_protocol(c.get("protocol")) == "openai"
+        and bool(c["configured"])
+        and _normalize_model_host(urlsplit(str(c["base_url"])).hostname or "") == "api.openai.com"
+    ]
+    if openai_cands:
+        openai_cands.sort(key=lambda r: (0 if r["is_chat_def"] else 1, int(r["revision"])))
+        chosen = openai_cands[0]
+        return {
+            "connection_id": str(chosen["connection_id"]),
+            "connection_name": str(chosen["connection_name"]),
+            "revision": int(chosen["revision"]),
+            "base_url": str(chosen["base_url"]),
+            "model": "text-embedding-3-small",
+            "kind": "embedding",
+            "protocol": "openai",
+            "configured": True,
+            "source": "auto_reuse",
+        }
+    return None
+
+
 def bind(
     db: TxConn,
     run: str,
@@ -437,6 +568,9 @@ def bind(
                 raise Problem(422, "invalid_model_connection_kind")
         elif stage == "decision":
             if rev_kind != "decision" or rev_proto != "gemini":
+                raise Problem(422, "invalid_model_connection_kind")
+        elif stage == "embedding":
+            if rev_kind != "embedding" or rev_proto not in ("gemini", "openai"):
                 raise Problem(422, "invalid_model_connection_kind")
         elif rev_kind != "chat":
             raise Problem(422, "invalid_model_connection_kind")
@@ -542,7 +676,9 @@ def binding(db: TxConn, run: str, stage: str) -> Row:
         return {}
     out = dict(row)
     default_kind: ConnectionKind = (
-        "image" if stage == "image_gen" else ("decision" if stage == "decision" else "chat")
+        "image"
+        if stage == "image_gen"
+        else ("decision" if stage == "decision" else ("embedding" if stage == "embedding" else "chat"))
     )
     out["kind"] = (
         normalize_kind(out.get("kind")) if out.get("revision") is not None else default_kind
@@ -629,6 +765,11 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                         raise Problem(422, "decision_protocol_unsupported")
                     if media_list:
                         raise Problem(422, "invalid_input")
+                elif kind == "embedding":
+                    if protocol not in ("gemini", "openai"):
+                        raise Problem(422, "embedding_protocol_unsupported")
+                    if media_list:
+                        raise Problem(422, "invalid_input")
                 if protocol == "gemini":
                     model_name = validate_gemini_model_name(body.model)
                 cid = uuid4().hex
@@ -700,11 +841,22 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     ).fetchone()
                     is not None
                 )
+                in_embedding_use = (
+                    db.execute(
+                        """SELECT 1 FROM workspace_embedding_defaults ed
+                           WHERE ed.ws = %s AND ed.connection = %s
+                           LIMIT 1""",
+                        (ws, cid),
+                    ).fetchone()
+                    is not None
+                )
                 if kind == "image":
                     if in_chat_use:
                         raise Problem(422, "connection_in_use_for_chat")
                     if in_decision_use:
                         raise Problem(422, "connection_in_use_for_decision")
+                    if in_embedding_use:
+                        raise Problem(422, "connection_in_use_for_embedding")
                     if protocol != "gemini":
                         raise Problem(422, "image_protocol_unsupported")
                     if body.default:
@@ -716,8 +868,21 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                         raise Problem(422, "connection_in_use_for_chat")
                     if in_image_use:
                         raise Problem(422, "connection_in_use_for_image")
+                    if in_embedding_use:
+                        raise Problem(422, "connection_in_use_for_embedding")
                     if protocol != "gemini":
                         raise Problem(422, "decision_protocol_unsupported")
+                    if media_list:
+                        raise Problem(422, "invalid_input")
+                elif kind == "embedding":
+                    if in_chat_use:
+                        raise Problem(422, "connection_in_use_for_chat")
+                    if in_image_use:
+                        raise Problem(422, "connection_in_use_for_image")
+                    if in_decision_use:
+                        raise Problem(422, "connection_in_use_for_decision")
+                    if protocol not in ("gemini", "openai"):
+                        raise Problem(422, "embedding_protocol_unsupported")
                     if media_list:
                         raise Problem(422, "invalid_input")
                 else:
@@ -725,6 +890,8 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                         raise Problem(422, "connection_in_use_for_image")
                     if in_decision_use:
                         raise Problem(422, "connection_in_use_for_decision")
+                    if in_embedding_use:
+                        raise Problem(422, "connection_in_use_for_embedding")
                 if protocol == "gemini":
                     model_name = validate_gemini_model_name(body.model)
                 for name in rates.keys() - body.model_fields_set:
@@ -769,6 +936,20 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                             "DELETE FROM workspace_decision_defaults WHERE ws = %s AND connection = %s",
                             (ws, cid),
                         )
+            elif kind == "embedding":
+                if "default" in body.model_fields_set or is_new:
+                    if body.default:
+                        db.execute(
+                            """INSERT INTO workspace_embedding_defaults (ws, connection)
+                               VALUES (%s, %s)
+                               ON CONFLICT (ws) DO UPDATE SET connection = EXCLUDED.connection""",
+                            (ws, cid),
+                        )
+                    else:
+                        db.execute(
+                            "DELETE FROM workspace_embedding_defaults WHERE ws = %s AND connection = %s",
+                            (ws, cid),
+                        )
             elif body.default:
                 db.execute(
                     """INSERT INTO workspace_model_defaults (ws, connection)
@@ -785,9 +966,11 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             return next(r for r in catalog(db, ws) if r["id"] == cid)
 
     @app.post("/api/model-connections")
+    @app.post("/api/models")
     def create(body: ConnectionInput, user: Annotated[Row, Depends(admin)]) -> Row:
         return save(user, body, None)
 
     @app.put("/api/model-connections/{cid}")
+    @app.put("/api/models/{cid}")
     def edit(cid: str, body: ConnectionInput, user: Annotated[Row, Depends(admin)]) -> Row:
         return save(user, body, cid)

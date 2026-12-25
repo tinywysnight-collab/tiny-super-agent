@@ -942,3 +942,87 @@ def test_e2e_model_error_diagnostics_in_trace_and_failed_turn_shortcut(
     expect(page.locator("#composer")).to_have_value("Shrink prompt and retry")
     _capture(page, stack_env, request, "e2e_10_model_error_diagnostics_trace")
 
+
+@pytest.mark.tools
+def test_e2e_long_term_memory_and_embedding_bilingual_governance(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "models", "owner")
+
+    # 1. Open Add model connection, select Purpose=Embedding, verify UI constraints & unsaved draft across EN <-> zh-CN
+    add_card = page.locator("details.model-card").last
+    if add_card.get_attribute("open") is None:
+        add_card.locator("summary").click()
+    add_form = add_card.locator("form.model-connection")
+    add_form.locator('[name="kind"]').select_option("embedding")
+    expect(add_form.locator("[data-embedding-kind-note]")).to_be_visible()
+    expect(add_form.locator("[data-context-window-row]")).to_be_hidden()
+    expect(add_form.locator("[data-media-fieldset]")).to_be_hidden()
+    assert add_form.locator('[name="protocol"] option[value="anthropic"]').is_disabled()
+
+    add_form.locator('[name="name"]').fill("Corp Embed")
+    add_form.locator('[name="base_url"]').fill(f"{stack_env.stub_url}/openai/v1")
+    add_form.locator('[name="model"]').fill("text-embedding-3-small")
+    add_form.locator('[name="api_key"]').fill("e2e-embed-key")
+    add_form.locator('[name="default"]').check()
+
+    # Toggle EN -> zh-CN -> EN while #models form is unsaved
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    add_form_zh = page.locator("details.model-card").last.locator("form.model-connection")
+    expect(add_form_zh.locator("[data-default-model-label]")).to_contain_text("工作区默认向量模型")
+    expect(add_form_zh.locator('[name="name"]')).to_have_value("Corp Embed")
+    expect(add_form_zh.locator('[name="model"]')).to_have_value("text-embedding-3-small")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    add_form_en = page.locator("details.model-card").last.locator("form.model-connection")
+    expect(add_form_en.locator("[data-default-model-label]")).to_contain_text("Workspace embedding default")
+    add_form_en.locator("button.primary-action").click()
+
+    saved_card = page.locator('details.model-card[data-connection-kind="embedding"]')
+    expect(saved_card).to_be_visible()
+    expect(saved_card.locator(".model-default")).to_contain_text("Workspace embedding default")
+
+    # 2. Navigate to #memory from sidebar, edit unsaved Markdown & search query, and switch EN -> zh-CN
+    page.locator("#memory-link").click()
+    expect(page.locator("[data-memory-page]")).to_be_visible()
+    expect(page.locator("[data-memory-mode-badge]")).to_contain_text("Hybrid 768d + GIN")
+    expect(page.locator('[data-memory-scope-tab="user"]')).to_contain_text("My Memory")
+    expect(page.locator('[data-memory-scope-tab="agent"]')).to_contain_text("Agent Memory")
+    expect(page.locator('[data-memory-scope-tab="workspace"]')).to_contain_text("Workspace Memory")
+
+    draft_md = (
+        "# Personal Preferences\n"
+        "- Concise Chinese summaries\n"
+        "- Shared file writes enforce CAS revision and ABA conflict fencing\n"
+    )
+    page.locator("#memory-editor-textarea").fill(draft_md)
+    page.locator("#memory-search-input").fill("同时写同一个文件互相覆盖")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator('[data-memory-scope-tab="user"]')).to_contain_text("我的记忆")
+    expect(page.locator('[data-memory-scope-tab="agent"]')).to_contain_text("Agent 记忆")
+    expect(page.locator('[data-memory-scope-tab="workspace"]')).to_contain_text("工作区记忆")
+    expect(page.locator("[data-memory-mode-badge]")).to_contain_text("768维向量 + GIN 混合检索")
+    expect(page.locator("[data-memory-unsaved]")).to_contain_text("未保存草稿")
+    expect(page.locator("#memory-editor-textarea")).to_have_value(draft_md)
+    expect(page.locator("#memory-search-input")).to_have_value("同时写同一个文件互相覆盖")
+
+    # 3. Save /memory/user/AGENTS.md, run cross-lingual hybrid 768d search, and test deletion
+    page.locator("#memory-save-btn").click()
+    expect(page.locator("[data-memory-unsaved]")).to_have_count(0)
+    expect(page.locator("#memory-delete-btn")).to_be_visible()
+
+    page.locator("#memory-search-btn").click()
+    match_card = page.locator('[data-memory-match="/memory/user/AGENTS.md"]')
+    expect(match_card).to_be_visible()
+    expect(match_card).to_contain_text("RRF 得分")
+    expect(match_card).to_contain_text("语义余弦相似度")
+    _capture(page, stack_env, request, "e2e_11_long_term_memory_zh")
+
+    page.locator("#memory-delete-btn").click()
+    expect(page.locator("#memory-editor-textarea")).to_have_value("")
+

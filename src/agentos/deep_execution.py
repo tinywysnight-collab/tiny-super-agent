@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import httpx
+from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.rubric import RubricEvaluation
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -35,6 +36,7 @@ from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from . import mcp_connections as mcp
+from . import memory as agentos_memory
 from . import skills, web_fetch, web_search
 from .apply_patch_tool import (
     ScopeFileCoordinator,
@@ -1178,12 +1180,15 @@ def _compute_scope_virtual_roots(
     generated_root: str,
     shared_root: str = "/shared",
     main_gen_scope: str = "main",
+    has_memory_mount: bool = False,
 ) -> list[str]:
     roots = ["/", "/large_tool_results/", "/conversation_history/"]
     allowed_set = set(allowed_system_tools)
     if allowed_set & {"read_file", "ls", "glob", "grep"}:
         shared_clean = shared_root.rstrip("/") or "/shared"
         roots.append(f"{shared_clean}/")
+        if has_memory_mount:
+            roots.append("/memory/")
     if "read_file" in allowed_set:
         att_clean = attachments_root.rstrip("/") or "/attachments"
         gen_clean = generated_root.rstrip("/") or "/generated"
@@ -1237,6 +1242,8 @@ class ScopeExtraToolsConfig:
     image_binding: Mapping[str, Any] | None = None
     max_image_calls: int = 8
     effective_agent_id: str = ""
+    memory_backend: agentos_memory.MemoryMountBackend | None = None
+    telemetry: RunTelemetry | None = None
 
 
 def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]:
@@ -1263,6 +1270,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
         generated_root=cfg.generated_root,
         shared_root=cfg.shared_root,
         main_gen_scope=cfg.main_gen_scope,
+        has_memory_mount=(cfg.memory_backend is not None),
     )
     built: list[BaseTool] = []
     sandbox = cfg.run.get("sandbox_context", {})
@@ -1293,6 +1301,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
                 generated_root=cfg.generated_root,
                 shared_backend=cfg.shared_backend,
                 shared_root=cfg.shared_root,
+                memory_backend=cfg.memory_backend,
                 get_active_checkpoint_ref=cfg.get_active_checkpoint_ref,
             )
         )
@@ -1395,7 +1404,12 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
         if "search_history" in chosen:
             built.append(
                 build_search_history_tool(
-                    store=cfg.store, run=cfg.run, read_file_enabled="read_file" in chosen
+                    store=cfg.store,
+                    run=cfg.run,
+                    read_file_enabled="read_file" in chosen,
+                    http=cfg.http,
+                    budget=cfg.budget,
+                    telemetry=cfg.telemetry,
                 )
             )
         if "send_update" in chosen:
@@ -2129,6 +2143,89 @@ async def execute_graph(
             ]
 
             effective_agent_id = str(run.get("agent_id") or run.get("task_agent_id") or "")
+            eff_mem_user = str(run.get("initiating_user") or run.get("author") or "")
+            eff_mem_agent = effective_agent_id or "general"
+
+            def _resolve_memory_context() -> tuple[bool, bool, bool, bool]:
+                ws_id = str(run.get("ws") or "workspace")
+                with store.connection() as db:
+                    allow_u = agentos_memory.is_private_single_user_thread(
+                        db, str(run["task"]), eff_mem_user
+                    )
+                    owner_r = db.execute(
+                        "SELECT id FROM users WHERE ws = %s ORDER BY seq ASC LIMIT 1",
+                        (ws_id,),
+                    ).fetchone()
+                    is_adm = bool(owner_r and str(owner_r["id"]) == eff_mem_user)
+                    can_w_ag = agentos_memory.can_user_write_memory_scope(
+                        db,
+                        ws=ws_id,
+                        user_id=eff_mem_user,
+                        is_admin=is_adm,
+                        scope="agent",
+                        scope_id=eff_mem_agent,
+                    )
+                    prefixes = [
+                        agentos_memory.memory_store_prefix(ws_id, "workspace", "*"),
+                        agentos_memory.memory_store_prefix(ws_id, "agent", eff_mem_agent),
+                    ]
+                    if allow_u and eff_mem_user:
+                        prefixes.append(
+                            agentos_memory.memory_store_prefix(ws_id, "user", eff_mem_user)
+                        )
+                    has_files = (
+                        db.execute(
+                            """SELECT 1 FROM store
+                               WHERE prefix = ANY(%s)
+                                 AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
+                               LIMIT 1""",
+                            (prefixes,),
+                        ).fetchone()
+                        is not None
+                    )
+                return allow_u, can_w_ag, is_adm, has_files
+
+            allow_user_memory, can_write_agent_mem, can_write_ws_mem, has_existing_mem_files = (
+                await asyncio.to_thread(_resolve_memory_context)
+            )
+            run["allow_user_memory"] = allow_user_memory
+            has_memory_collision = any(
+                p == "/memory" or p.startswith("/memory/") for p in existing_state_paths
+            )
+            memory_backend: agentos_memory.MemoryMountBackend | None = (
+                None
+                if has_memory_collision
+                else agentos_memory.MemoryMountBackend(
+                    store=store,
+                    http=chat.http,
+                    ws=str(run.get("ws") or "workspace"),
+                    agent_id=eff_mem_agent,
+                    user_id=eff_mem_user,
+                    allow_user_memory=allow_user_memory,
+                    can_write_agent=can_write_agent_mem,
+                    can_write_workspace=can_write_ws_mem,
+                    execution_mode=str(run.get("execution_mode") or "act"),
+                    run=run,
+                    budget=budget,
+                    telemetry=telemetry,
+                )
+            )
+            eff_ctx_win = int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW)
+            enable_mem_middleware = (
+                memory_backend is not None
+                and bool(set(main_system_tools) & {"read_file", "ls", "glob", "grep", "write_file", "edit_file"})
+                and (has_existing_mem_files or eff_ctx_win >= 8192)
+            )
+            memory_sources: list[str] | None = (
+                [
+                    "/memory/workspace/AGENTS.md",
+                    "/memory/agent/AGENTS.md",
+                    *(["/memory/user/AGENTS.md"] if allow_user_memory else []),
+                ]
+                if enable_mem_middleware
+                else None
+            )
+
             image_binding_map: Mapping[str, Any] | None = (
                 dict(run["image_binding"])
                 if isinstance(run.get("image_binding"), Mapping)
@@ -2178,6 +2275,8 @@ async def execute_graph(
                     image_binding=image_binding_map,
                     max_image_calls=max_image_calls_cfg,
                     effective_agent_id=effective_agent_id,
+                    memory_backend=memory_backend,
+                    telemetry=telemetry,
                 )
             )
             gp_extra_sys: list[BaseTool] | None = (
@@ -2221,12 +2320,14 @@ async def execute_graph(
                         image_binding=image_binding_map,
                         max_image_calls=max_image_calls_cfg,
                         effective_agent_id=effective_agent_id,
+                        memory_backend=memory_backend,
+                        telemetry=telemetry,
                     )
                 )
                 if task_enabled
                 else None
             )
-            extra_routes = {
+            extra_routes: dict[str, BackendProtocol] = {
                 f"{attachments_root}/": ThreadAttachmentsBackend(
                     store, str(run["task"]), attachments_root
                 ),
@@ -2238,6 +2339,8 @@ async def execute_graph(
                 ),
                 f"{shared_root}/": shared_backend,
             }
+            if memory_backend is not None:
+                extra_routes["/memory/"] = memory_backend
             graph = build_graph(
                 model,
                 instructions,
@@ -2284,6 +2387,7 @@ async def execute_graph(
                 pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
                 approval_policy=str(run.get("approval_policy") or "none"),
                 execution_mode=str(run.get("execution_mode") or "act"),
+                memory_sources=memory_sources,
             )
             prior_state = await graph.aget_state(config, subgraphs=is_checkpoint_resume)
             last_prior_ai_id: str | None = None
@@ -2614,6 +2718,15 @@ async def execute_graph(
             cancel_checkpoint=cancel_ref,
             staged_handoffs=staged_handoffs if state == "completed" else None,
         )
+        if state == "completed" and run.get("ws") and run.get("task"):
+            with suppress(Exception):
+                await agentos_memory.index_thread_messages(
+                    store,
+                    chat.http,
+                    ws=str(run["ws"]),
+                    task_id=str(run["task"]),
+                    max_rows=16,
+                )
     except Exception as exc:
         if isinstance(exc, BusinessToolError):
             code = str(exc)

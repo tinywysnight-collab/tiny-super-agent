@@ -30,6 +30,7 @@ from deepagents.middleware._tool_disclosure import (
     insert_disclosures,
 )
 from deepagents.middleware.filesystem import FilesystemPermission, FilesystemState, FsToolName
+from deepagents.middleware.memory import MemoryMiddleware, MemoryState, MemoryStateUpdate
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
     GraderResponse,
@@ -69,7 +70,7 @@ from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
-from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphBubbleUp
@@ -78,6 +79,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from . import decision_model
+from . import memory as agentos_memory
 from .apply_patch_tool import ScopeFileCoordinator
 from .context_tools import (
     AgentOSCompactMiddleware,
@@ -764,6 +766,44 @@ def _format_preserved_working_state(
     return "\n".join(lines)
 
 
+class _AgentOSMemoryMiddleware(MemoryMiddleware):
+    """Refresh authorized `AGENTS.md` sources at the start of each Run while preserving intra-run prompt cache."""
+
+    @property
+    def name(self) -> str:
+        return "MemoryMiddleware"
+
+    def before_agent(  # type: ignore[override]
+        self, state: MemoryState, runtime: Runtime[Any], config: RunnableConfig
+    ) -> MemoryStateUpdate | None:
+        del state, runtime, config
+        contents: dict[str, str] = {}
+        results = self._backend.download_files(list(self.sources))
+        for path, response in zip(self.sources, results, strict=True):
+            if response.error is not None:
+                if response.error == "file_not_found":
+                    continue
+                raise ValueError(f"Failed to download {path}: {response.error}")
+            if response.content is not None:
+                contents[path] = response.content.decode("utf-8")
+        return MemoryStateUpdate(memory_contents=contents)
+
+    async def abefore_agent(  # type: ignore[override]
+        self, state: MemoryState, runtime: Runtime[Any], config: RunnableConfig
+    ) -> MemoryStateUpdate | None:
+        del state, runtime, config
+        contents: dict[str, str] = {}
+        results = await self._backend.adownload_files(list(self.sources))
+        for path, response in zip(self.sources, results, strict=True):
+            if response.error is not None:
+                if response.error == "file_not_found":
+                    continue
+                raise ValueError(f"Failed to download {path}: {response.error}")
+            if response.content is not None:
+                contents[path] = response.content.decode("utf-8")
+        return MemoryStateUpdate(memory_contents=contents)
+
+
 class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
     """Two-stage context compaction with 60% arg/result offload and `[Preserved Working State]` (`DM-4`)."""
 
@@ -996,6 +1036,34 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
                                 scored.append((n_ans.noul, sent))
                         scored.sort(key=lambda item: -item[0])
                         anchored_constraints = [s for _sc, s in scored[:5]]
+
+                # DM-9: Non-blocking consolidation of durable personal preferences in single-user private Act threads
+                eff_user_id = str(
+                    self._agentos_run.get("initiating_user")
+                    or self._agentos_run.get("author")
+                    or ""
+                )
+                if (
+                    bool(self._agentos_run.get("allow_user_memory"))
+                    and eff_user_id
+                    and str(self._agentos_run.get("execution_mode") or "act") != "plan"
+                ):
+                    human_texts = [
+                        _extract_text_from_message(m)
+                        for m in messages_to_summarize
+                        if isinstance(m, HumanMessage)
+                    ]
+                    with suppress(Exception):
+                        await agentos_memory.consolidate_compacted_memories(
+                            self._agentos_store,
+                            self._agentos_http,
+                            ws=str(self._agentos_run["ws"]),
+                            user_id=eff_user_id,
+                            human_texts=human_texts,
+                            run=self._agentos_run,
+                            budget=self._agentos_budget,
+                            telemetry=self._agentos_telemetry,
+                        )
 
         anchor_block = _format_preserved_working_state(
             messages_to_summarize,
@@ -2595,6 +2663,7 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                     self._large_tool_results_prefix + "/",
                     "/skills/",
                     "/mcp-tools/",
+                    "/memory/",
                     self.attachments_root + "/",
                     self.generated_root + "/",
                 )
@@ -3529,9 +3598,60 @@ def configure_agent_scope(
                 )
             )
 
+    memory_rules: list[FilesystemPermission] = []
+    if "/memory/" in routes:
+        mem_write_ok = shared_write_ok and execution_mode != "plan"
+        if shared_read_ok and mem_write_ok:
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["read", "write"],
+                    paths=["/memory", "/memory/**"],
+                    mode="allow",
+                )
+            )
+        elif shared_read_ok:
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["read"],
+                    paths=["/memory", "/memory/**"],
+                    mode="allow",
+                )
+            )
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["write"],
+                    paths=["/memory", "/memory/**"],
+                    mode="deny",
+                )
+            )
+        elif mem_write_ok:
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["write"],
+                    paths=["/memory", "/memory/**"],
+                    mode="allow",
+                )
+            )
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["read"],
+                    paths=["/memory", "/memory/**"],
+                    mode="deny",
+                )
+            )
+        else:
+            memory_rules.append(
+                FilesystemPermission(
+                    operations=["read", "write"],
+                    paths=["/memory", "/memory/**"],
+                    mode="deny",
+                )
+            )
+
     permissions: list[FilesystemPermission] = [
         *allow_rules,
         *shared_rules,
+        *memory_rules,
         *media_rules,
         FilesystemPermission(
             operations=["read", "write"],
@@ -4006,6 +4126,7 @@ def build_graph(
     pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
     approval_policy: str | None = None,
     execution_mode: str | None = None,
+    memory_sources: Sequence[str] | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     if budget is None and isinstance(model, ScopeModel):
         budget = model.budget
@@ -4131,6 +4252,8 @@ def build_graph(
                 continue
             if ek == f"{shared_clean}/" and not shared_read_ok:
                 continue
+            if ek == "/memory/" and not shared_read_ok:
+                continue
             mounts.add(ek)
         ro_logical: set[str] = {s for s in scope_sys if read_only_wires.get(s, False)}
         for tid in scope_enabled:
@@ -4142,6 +4265,8 @@ def build_graph(
             denied.append(f"{att_clean}/**")
         if f"{shared_clean}/" in (extra_routes or ()) and not shared_read_ok:
             denied.append(f"{shared_clean}/**")
+        if "/memory/" in (extra_routes or ()) and not shared_read_ok:
+            denied.append("/memory/**")
         return mounts, denied, ro_logical, sorted(ro_logical)[:4]
 
     main_mounts, main_denied, main_ro_set, main_alts = _scope_mounts_and_alts(
@@ -4209,6 +4334,16 @@ def build_graph(
             execution_mode=eff_execution_mode,
         )
     )
+
+    eff_memory_sources = list(memory_sources) if memory_sources else None
+    if eff_memory_sources:
+        middleware.append(
+            _AgentOSMemoryMiddleware(
+                backend=backend,
+                sources=eff_memory_sources,
+                add_cache_control=True,
+            )
+        )
 
     all_subagents: list[SubAgent | CompiledSubAgent] = []
     if task_enabled:
@@ -4307,6 +4442,7 @@ def build_graph(
         system_prompt=instructions,
         tools=tools,
         subagents=all_subagents,
+        memory=eff_memory_sources,
         permissions=permissions,
         checkpointer=checkpointer,
         backend=backend,

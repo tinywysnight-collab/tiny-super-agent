@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import deployment, mcp_connections, model_connections
+from . import deployment, mcp_connections, memory, model_connections
 from .channel_api import mount_channel_routes
 from .general_tools import (
     CAPABILITY_GROUP_DEFINITIONS,
@@ -301,6 +301,20 @@ class Invitation(Payload):
     username: Id
 
 
+class MemoryFileUpdate(Payload):
+    scope: Literal["user", "agent", "workspace"]
+    agent_id: str | None = Field(default=None, max_length=180)
+    file_name: str = Field(min_length=1, max_length=99)
+    content: str = Field(default="", max_length=200_000)
+
+
+class MemorySearchInput(Payload):
+    query: str = Field(min_length=1, max_length=1000)
+    scope: Literal["all", "user", "agent", "workspace"] = "all"
+    agent_id: str | None = Field(default=None, max_length=180)
+    limit: int = Field(default=10, ge=1, le=25)
+
+
 def create_app(store: Store) -> FastAPI:
     events = WorkspaceEvents(store)
     app = FastAPI(title="Super Agent", docs_url=None, redoc_url=None, lifespan=events.lifespan)
@@ -577,6 +591,238 @@ def create_app(store: Store) -> FastAPI:
     @app.get("/api/usage")
     def usage(user: Annotated[Row, Depends(auth)]) -> Usage:
         return store.workspace_usage(user)
+
+    def _resolve_memory_scope_target_sync(
+        user: Row,
+        scope: memory.MemoryScope,
+        agent_id: str | None,
+        *,
+        require_write: bool,
+    ) -> str:
+        ws = str(user["ws"])
+        uid_str = str(user["id"])
+        is_admin = bool(user["admin"])
+        with store.connection() as db:
+            if scope == "user":
+                scope_id = uid_str
+            elif scope == "workspace":
+                scope_id = "*"
+            else:
+                aid = (agent_id or "").strip()
+                if aid:
+                    found = db.execute(
+                        "SELECT id FROM agents WHERE id = %s AND ws = %s",
+                        (aid, ws),
+                    ).fetchone()
+                    if found is None:
+                        raise Problem(404, "not_found")
+                    scope_id = str(found["id"])
+                else:
+                    first_ag = db.execute(
+                        "SELECT id FROM agents WHERE ws = %s ORDER BY seq ASC, id ASC LIMIT 1",
+                        (ws,),
+                    ).fetchone()
+                    scope_id = str(first_ag["id"]) if first_ag is not None else "general"
+            if require_write and not memory.can_user_write_memory_scope(
+                db,
+                ws=ws,
+                user_id=uid_str,
+                is_admin=is_admin,
+                scope=scope,
+                scope_id=scope_id,
+            ):
+                raise Problem(403, "access_denied")
+            return scope_id
+
+    @app.get("/api/memory")
+    def get_memory_state(
+        user: Annotated[Row, Depends(auth)],
+        agent_id: str | None = None,
+    ) -> Row:
+        ws = str(user["ws"])
+        uid_str = str(user["id"])
+        is_admin = bool(user["admin"])
+        with store.connection() as db:
+            agent_rows = db.execute(
+                "SELECT id, display_name AS name, owner FROM agents WHERE ws = %s ORDER BY seq ASC, id ASC",
+                (ws,),
+            ).fetchall()
+            agents_list: list[dict[str, Any]] = [
+                {
+                    "id": str(r["id"]),
+                    "name": str(r["name"]),
+                    "can_write": bool(is_admin or str(r["owner"]) == uid_str),
+                }
+                for r in agent_rows
+            ]
+            req_aid = (agent_id or "").strip()
+            if req_aid:
+                if not any(a["id"] == req_aid for a in agents_list):
+                    raise Problem(404, "not_found")
+                selected_agent_id = req_aid
+            else:
+                selected_agent_id = agents_list[0]["id"] if agents_list else "general"
+            can_write_agent = memory.can_user_write_memory_scope(
+                db,
+                ws=ws,
+                user_id=uid_str,
+                is_admin=is_admin,
+                scope="agent",
+                scope_id=selected_agent_id,
+            )
+            can_write_workspace = memory.can_user_write_memory_scope(
+                db,
+                ws=ws,
+                user_id=uid_str,
+                is_admin=is_admin,
+                scope="workspace",
+                scope_id="*",
+            )
+            emb_status = memory.describe_workspace_embedding_status(db, ws)
+            user_files = memory.list_memory_scope_files_sync(
+                db, ws=ws, scope="user", scope_id=uid_str
+            )
+            agent_files = memory.list_memory_scope_files_sync(
+                db, ws=ws, scope="agent", scope_id=selected_agent_id
+            )
+            workspace_files = memory.list_memory_scope_files_sync(
+                db, ws=ws, scope="workspace", scope_id="*"
+            )
+        return {
+            "embedding_status": emb_status,
+            "selected_agent_id": selected_agent_id,
+            "can_write_user": True,
+            "can_write_agent": can_write_agent,
+            "can_write_workspace": can_write_workspace,
+            "agents": agents_list,
+            "files": {
+                "user": user_files,
+                "agent": agent_files,
+                "workspace": workspace_files,
+            },
+        }
+
+    @app.put("/api/memory/file")
+    async def save_memory_file(
+        body: MemoryFileUpdate,
+        user: Annotated[Row, Depends(auth)],
+    ) -> Row:
+        clean_fname = body.file_name.strip()
+        scope_id = await asyncio.to_thread(
+            _resolve_memory_scope_target_sync,
+            user,
+            body.scope,
+            body.agent_id,
+            require_write=True,
+        )
+        try:
+            scrubbed = await memory.write_and_index_memory_file(
+                store,
+                None,
+                ws=str(user["ws"]),
+                scope=body.scope,
+                scope_id=scope_id,
+                file_name=clean_fname,
+                raw_content=body.content,
+                author_user=str(user["id"]),
+            )
+        except ValueError as exc:
+            raise Problem(422, "invalid_memory_file") from exc
+        return {
+            "ok": True,
+            "scope": body.scope,
+            "scope_id": scope_id,
+            "file_name": clean_fname,
+            "path": f"/memory/{body.scope}/{clean_fname}",
+            "content": scrubbed,
+            "size_bytes": len(scrubbed.encode("utf-8")),
+        }
+
+    @app.delete("/api/memory/file")
+    def remove_memory_file(
+        scope: Literal["user", "agent", "workspace"],
+        file_name: str,
+        user: Annotated[Row, Depends(auth)],
+        agent_id: str | None = None,
+    ) -> Row:
+        clean_fname = file_name.strip()
+        if not memory._SAFE_MEMORY_SLUG_RE.fullmatch(clean_fname):
+            raise Problem(422, "invalid_memory_file")
+        scope_id = _resolve_memory_scope_target_sync(
+            user, scope, agent_id, require_write=True
+        )
+        deleted = memory.delete_memory_file_sync(
+            store,
+            ws=str(user["ws"]),
+            scope=scope,
+            scope_id=scope_id,
+            file_name=clean_fname,
+        )
+        return {"ok": True, "deleted": deleted}
+
+    @app.delete("/api/memory/clear")
+    def clear_memory_scope(
+        user: Annotated[Row, Depends(auth)],
+        scope: Literal["user", "agent", "workspace"] = "user",
+        agent_id: str | None = None,
+    ) -> Row:
+        scope_id = _resolve_memory_scope_target_sync(
+            user, scope, agent_id, require_write=True
+        )
+        removed = memory.clear_memory_scope_sync(
+            store,
+            ws=str(user["ws"]),
+            scope=scope,
+            scope_id=scope_id,
+        )
+        return {"ok": True, "scope": scope, "removed_files": removed}
+
+    @app.post("/api/memory/search")
+    async def search_memory_entries(
+        body: MemorySearchInput,
+        user: Annotated[Row, Depends(auth)],
+    ) -> Row:
+        ws = str(user["ws"])
+        uid_str = str(user["id"])
+
+        def _build_allowed_scopes() -> list[tuple[memory.MemoryScope, str]]:
+            allowed: list[tuple[memory.MemoryScope, str]] = []
+            if body.scope in ("all", "user"):
+                allowed.append(("user", uid_str))
+            with store.connection() as db:
+                if body.scope in ("all", "agent"):
+                    req_aid = (body.agent_id or "").strip()
+                    if req_aid:
+                        found = db.execute(
+                            "SELECT id FROM agents WHERE id = %s AND ws = %s",
+                            (req_aid, ws),
+                        ).fetchone()
+                        if found is None:
+                            raise Problem(404, "not_found")
+                        allowed.append(("agent", str(found["id"])))
+                    else:
+                        rows = db.execute(
+                            "SELECT id FROM agents WHERE ws = %s ORDER BY seq ASC, id ASC",
+                            (ws,),
+                        ).fetchall()
+                        if rows:
+                            for r in rows:
+                                allowed.append(("agent", str(r["id"])))
+                        else:
+                            allowed.append(("agent", "general"))
+            if body.scope in ("all", "workspace"):
+                allowed.append(("workspace", "*"))
+            return allowed
+
+        allowed_scopes = await asyncio.to_thread(_build_allowed_scopes)
+        return await memory.search_memories_hybrid(
+            store,
+            None,
+            ws=ws,
+            query=body.query,
+            allowed_scopes=allowed_scopes,
+            limit=body.limit,
+        )
 
     @app.get("/api/tasks")
     def tasks(user: Annotated[Row, Depends(auth)]) -> list[Row]:

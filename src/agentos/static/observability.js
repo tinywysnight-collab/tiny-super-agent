@@ -189,6 +189,7 @@ function stageLabel(span, t) {
   if (op === "execute_tool") return t("traceStageTool");
   if (st === "router") return t("traceStageRouter");
   if (st === "decision") return t("traceStageDecision");
+  if (st === "embedding") return t("traceStageEmbedding");
   if (st === "grader") return t("traceStageGrader");
   if (st === "fallback") return t("traceStageFallback");
   if (st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
@@ -278,7 +279,7 @@ function spanMetricsLine(span, t, esc, fmt) {
   const chips = [];
   chips.push(`<span>${esc(t("traceDuration"))} <b>${esc(formatMs(span.duration_ms))}</b></span>`);
 
-  if (span.operation === "chat" || span.operation === "decision") {
+  if (span.operation === "chat" || span.operation === "decision" || span.operation === "embeddings") {
     if (attrs["agentos.timing.first_data_ms"] != null) {
       chips.push(`<span>${esc(t("traceTtft"))} <b>${esc(formatMs(attrs["agentos.timing.first_data_ms"]))}</b></span>`);
     }

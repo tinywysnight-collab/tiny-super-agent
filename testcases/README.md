@@ -45,6 +45,7 @@ Each domain matches the automated test classification (`workspace`, `models`, `t
 | [Wheel distribution](distribute-tool-wheels.md) | `WHEEL-01`..`WHEEL-07` | `tests/test_plugin_api.py`, `tests/test_worker_plugins.py`, `tests/test_rollouts.py`, `tests/acceptance_tool_wheels.py` | Multi-terminal `SIGSTOP`/`SIGCONT` managed Worker rollout, offline catch-up, and open-editor live catalog updates |
 | [Scoped execution instructions](scope-github-tool-instructions.md) | `INS-01`..`INS-05` | `tests/test_scoped_instructions.py` | Live model adherence to combined Agent instructions, bound Skill procedures, and per-server MCP guidance |
 | [60ms streaming, HITL tool approval, and read-only Plan mode](add-tool-approval-plan-mode-and-fast-streaming.md) | `SHP-01`..`SHP-05` | `tests/test_hitl_and_plan_mode.py`, `tests/test_prompt_cache_and_streaming.py`, `tests/test_e2e_browser.py` | Live `60ms` tool pills & Markdown deltas, batched `Approve / Edit JSON / Reject` review cards, and `Plan` -> **Approve & Execute Plan** EN/ZH UX |
+| [Long-term memory and hybrid semantic retrieval](add-long-term-memory-and-semantic-retrieval.md) | `LTM-01`..`LTM-06` | `tests/test_long_term_memory.py`, `tests/test_e2e_browser.py` | Live Google AI Studio `gemini-embedding-001` & OpenAI `text-embedding-3-small` `768d` vectors, cross-thread `/memory/` & `search_history` `RRF`, `DM-9` compaction consolidation, and bilingual `#memory` governance |
 
 ### 4. Router, Subagents, Multi-Agent Threads, Peer Waits & Checkpoints (`multi_agent`)
 

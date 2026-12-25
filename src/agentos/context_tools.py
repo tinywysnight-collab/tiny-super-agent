@@ -79,7 +79,7 @@ SYSTEM_TOOL_DESCRIPTIONS: dict[str, str] = {
     "tool_search": "Find permitted tools, plugins, skills, the built-in helper and thread peers for this Agent.",
     "context_info": "Check the active model, accessible folders, built-in helper, thread peers and remaining budget.",
     "compact_conversation": "Summarize older context using model budget. The visible conversation stays intact.",
-    "search_history": "Search published messages in this thread only.",
+    "search_history": "Search thread messages or memories.",
     "send_update": "Post progress or an optional question here while work continues.",
     "sleep": "Wait up to five seconds while the current run's time limit continues.",
     "rename_thread": "Change this conversation's title after its creator confirms.",
@@ -571,6 +571,26 @@ def build_context_info_tool(
             budget_info["remaining_image_calls"] = rem_img_calls
             budget_info["max_image_calls"] = img_info["max_image_calls"]
 
+        from . import memory as agentos_memory
+
+        def _load_mem_status() -> dict[str, Any]:
+            ws_id = str(run.get("ws") or "workspace")
+            with store.connection() as db:
+                return agentos_memory.describe_workspace_embedding_status(db, ws_id)
+
+        emb_meta = await asyncio.to_thread(_load_mem_status)
+        allow_user_mem = bool(run.get("allow_user_memory"))
+        mem_root_visible = "/memory/" in set(virtual_roots)
+        memory_info: dict[str, Any] = {
+            "root": "/memory/" if mem_root_visible else None,
+            "scopes": ["user", "agent", "workspace"] if allow_user_mem else ["agent", "workspace"],
+            "user_memory_isolated": not allow_user_mem,
+            "retrieval_mode": emb_meta["retrieval_mode"],
+            "embedding_active": emb_meta["embedding_active"],
+            "embedding_source": emb_meta["source"],
+            "embedding_model": emb_meta["model"],
+        }
+
         payload: dict[str, Any] = {
             "agent": {
                 "id": agent_id,
@@ -587,6 +607,7 @@ def build_context_info_tool(
                 "input_media": list(input_media),
             },
             "image_generation": img_info,
+            "memory": memory_info,
             "virtual_roots": sorted(set(virtual_roots)),
             "delegates": visible_delegates,
             "thread_peers": visible_peers,
@@ -649,7 +670,13 @@ def _build_history_excerpt(text: str, needle_lower: str) -> str:
 
 
 def build_search_history_tool(
-    *, store: Store, run: Row, read_file_enabled: bool = False
+    *,
+    store: Store,
+    run: Row,
+    read_file_enabled: bool = False,
+    http: Any = None,
+    budget: RunBudget | None = None,
+    telemetry: Any = None,
 ) -> BaseTool:
     cursor_seed = f"search_history:{run['task']}"
     schema: dict[str, Any] = {
@@ -657,11 +684,15 @@ def build_search_history_tool(
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Literal search phrase (1–256 characters) to match in this thread's published messages.",
+                "description": "Search phrase (1–256 chars).",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["thread", "memories", "my_threads", "all"],
             },
             "cursor": {
                 "type": "string",
-                "description": "Opaque pagination cursor returned by a previous search_history call in this thread.",
+                "description": "Pagination cursor.",
             },
         },
         "required": ["query"],
@@ -671,10 +702,14 @@ def build_search_history_tool(
     async def invoke_search_history(
         runtime: ToolRuntime[None, Any],
         query: str = "",
+        scope: str = "thread",
         cursor: str | None = None,
     ) -> str | ToolMessage:
         del runtime
+        eff_scope = str(scope or "thread").strip().lower()
         raw_args: dict[str, Any] = {"query": query}
+        if scope != "thread":
+            raw_args["scope"] = eff_scope
         if cursor is not None:
             raw_args["cursor"] = cursor
         set_tool_receipt_meta(args=raw_args)
@@ -685,6 +720,11 @@ def build_search_history_tool(
                 "invalid_query",
                 "query must be a non-empty string up to 256 characters.",
             )
+        if eff_scope not in ("thread", "memories", "my_threads", "all"):
+            raise ToolProblem(
+                "invalid_scope",
+                "scope must be one of: thread, memories, my_threads, all.",
+            )
 
         needle_low = trimmed.lower()
         snap_seq: int | None = (
@@ -693,6 +733,109 @@ def build_search_history_tool(
         eff_agent_id = str(run["agent_id"]) if run.get("agent_id") else None
         run_id_str = str(run["id"])
         batch_id_str = str(run["batch_id"]) if run.get("batch_id") else None
+
+        if eff_scope != "thread":
+            from . import memory as agentos_memory
+
+            offset_h = 0
+            if cursor:
+                try:
+                    offset_h = decode_cursor(
+                        cursor_seed,
+                        cursor,
+                        expected={
+                            "task": str(run["task"]),
+                            "q": needle_low,
+                            "scope": eff_scope,
+                            "snap": snap_seq,
+                        },
+                    )
+                except Problem as exc:
+                    raise ToolProblem(exc.code, "Invalid or foreign pagination cursor.") from exc
+
+            ws_id = str(run.get("ws") or "workspace")
+            eff_user_id = str(run.get("initiating_user") or run.get("author") or "")
+            allow_user_mem = bool(run.get("allow_user_memory"))
+            allowed_mem_scopes: list[tuple[agentos_memory.MemoryScope, str]] = []
+            if allow_user_mem and eff_user_id:
+                allowed_mem_scopes.append(("user", eff_user_id))
+            allowed_mem_scopes.append(("agent", eff_agent_id or "general"))
+            allowed_mem_scopes.append(("workspace", "*"))
+
+            fetch_limit = min(40, offset_h + MAX_SEARCH_PAGE_SIZE + 1)
+            combined_matches: list[dict[str, Any]] = []
+            retrieval_mode = "lexical"
+
+            if eff_scope in ("memories", "all"):
+                mem_res = await agentos_memory.search_memories_hybrid(
+                    store,
+                    http,
+                    ws=ws_id,
+                    query=trimmed,
+                    allowed_scopes=allowed_mem_scopes,
+                    limit=fetch_limit,
+                    run=run,
+                    budget=budget,
+                    telemetry=telemetry,
+                )
+                if mem_res.get("retrieval_mode") == "hybrid":
+                    retrieval_mode = "hybrid"
+                combined_matches.extend(mem_res.get("matches", ()))
+
+            if eff_scope in ("my_threads", "all"):
+                thr_res = await agentos_memory.search_accessible_threads_hybrid(
+                    store,
+                    http,
+                    ws=ws_id,
+                    user_id=eff_user_id,
+                    current_task_id=str(run["task"]),
+                    current_snapshot_seq=snap_seq,
+                    query=trimmed,
+                    limit=fetch_limit,
+                    run=run,
+                    budget=budget,
+                    telemetry=telemetry,
+                )
+                if thr_res.get("retrieval_mode") == "hybrid":
+                    retrieval_mode = "hybrid"
+                combined_matches.extend(thr_res.get("matches", ()))
+
+            if eff_scope == "all":
+                combined_matches.sort(key=lambda it: -float(it.get("score") or 0.0))
+
+            page_slice = combined_matches[offset_h : offset_h + MAX_SEARCH_PAGE_SIZE]
+            has_more_h = len(combined_matches) > offset_h + MAX_SEARCH_PAGE_SIZE
+            next_cur_h: str | None = None
+            if has_more_h:
+                next_cur_h = encode_cursor(
+                    cursor_seed,
+                    {
+                        "task": str(run["task"]),
+                        "q": needle_low,
+                        "scope": eff_scope,
+                        "snap": snap_seq,
+                        "offset": offset_h + MAX_SEARCH_PAGE_SIZE,
+                    },
+                )
+            out_h: dict[str, Any] = {
+                "query": trimmed,
+                "scope": eff_scope,
+                "retrieval_mode": retrieval_mode,
+                "match_count": len(page_slice),
+                "has_more": has_more_h,
+                "next_cursor": next_cur_h,
+                "matches": page_slice,
+            }
+            set_tool_receipt_meta(
+                result={
+                    "scope": eff_scope,
+                    "retrieval_mode": retrieval_mode,
+                    "match_count": len(page_slice),
+                    "has_more": has_more_h,
+                }
+            )
+            return json.dumps(out_h, ensure_ascii=False)
+
         offset = 0
         if cursor:
             try:

@@ -318,14 +318,23 @@ class AgentOSPostgresBaseStore(BaseStore):
                         ).fetchall()
                     matched_items: list[SearchItem] = []
                     q_norm = op.query.strip().lower() if isinstance(op.query, str) and op.query.strip() else ""
+                    q_tokens = [tok for tok in q_norm.split() if tok] if q_norm else []
                     for r in rows:
                         it = _row_to_item(r)
                         if op.filter and not _matches_store_filter(it.value, op.filter):
                             continue
+                        item_score: float | None = None
                         if q_norm:
                             haystack = f"{it.key} {json.dumps(it.value, ensure_ascii=False, default=str)}".lower()
-                            if q_norm not in haystack:
+                            exact_hit = q_norm in haystack
+                            tok_hits = sum(1 for tok in q_tokens if tok in haystack) if q_tokens else 0
+                            if not exact_hit and tok_hits == 0:
                                 continue
+                            denom = max(1, len(q_tokens))
+                            item_score = round(
+                                (1.0 if exact_hit else 0.0) + (0.5 * tok_hits / denom),
+                                6,
+                            )
                         matched_items.append(
                             SearchItem(
                                 namespace=it.namespace,
@@ -333,8 +342,12 @@ class AgentOSPostgresBaseStore(BaseStore):
                                 value=it.value,
                                 created_at=it.created_at,
                                 updated_at=it.updated_at,
-                                score=None,
+                                score=item_score,
                             )
+                        )
+                    if q_norm:
+                        matched_items.sort(
+                            key=lambda s: (-(s.score or 0.0), s.key)
                         )
                     off = max(0, int(op.offset))
                     lim = max(1, int(op.limit))

@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from deepagents.backends.utils import create_file_data
+from deepagents.backends.protocol import FileData
+from deepagents.backends.utils import create_file_data, file_data_to_string
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -17,6 +18,7 @@ from langgraph.types import Command
 
 from .db import TxConn
 from .deep_model import BusinessToolError, RunBudget
+from .memory import MemoryMountBackend
 from .shared_store import SharedThreadBackend, apply_exact_hunks, normalize_shared_key
 from .store import Problem, Row, Store, uid
 from .thread_files import MAX_GENERATED_IMAGE_BYTES, MAX_UPLOAD_BYTES, validate_file_bytes
@@ -350,6 +352,7 @@ def build_apply_patch_tool(
     generated_root: str = "/generated",
     shared_backend: SharedThreadBackend | None = None,
     shared_root: str = "/shared",
+    memory_backend: MemoryMountBackend | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
 ) -> BaseTool:
     allowed = frozenset(allowed_system_tools)
@@ -358,6 +361,11 @@ def build_apply_patch_tool(
     def _is_shared_path(norm_p: str) -> bool:
         return shared_backend is not None and (
             norm_p == shared_clean or norm_p.startswith(shared_clean + "/")
+        )
+
+    def _is_memory_path(norm_p: str) -> bool:
+        return memory_backend is not None and (
+            norm_p == "/memory" or norm_p.startswith("/memory/")
         )
 
     def _shared_rel(norm_p: str) -> str:
@@ -515,6 +523,8 @@ def build_apply_patch_tool(
                 )
                 delta: dict[str, Any] = {}
                 shared_batch_ops: list[dict[str, Any]] = []
+                memory_writes: list[tuple[str, str]] = []
+                memory_deletes: list[str] = []
                 added_cnt = 0
                 updated_cnt = 0
                 moved_cnt = 0
@@ -524,10 +534,31 @@ def build_apply_patch_tool(
                     pref = candidate_path.rstrip("/") + "/"
                     return any(existing_p.startswith(pref) for existing_p in current_files)
 
+                def _load_memory_existing(mem_path: str) -> str | None:
+                    from typing import cast as _cast
+
+                    assert memory_backend is not None
+                    try:
+                        sc, sc_id, fn = memory_backend._resolve_subpath(mem_path, for_write=True)
+                    except PermissionError as exc:
+                        raise Problem(403, str(exc)) from exc
+                    except ValueError as exc:
+                        raise Problem(422, str(exc)) from exc
+                    fd = memory_backend._load_file_data_sync(sc, sc_id, fn)
+                    if fd is None:
+                        return None
+                    return file_data_to_string(_cast(FileData, fd))
+
                 for op in parsed_ops:
                     kind = op["op"]
                     if kind == "add":
                         p = op["path"]
+                        if _is_memory_path(p):
+                            if _load_memory_existing(p) is not None:
+                                raise Problem(409, "destination_already_exists")
+                            memory_writes.append((p, op["content"]))
+                            added_cnt += 1
+                            continue
                         if _is_shared_path(p):
                             shared_batch_ops.append(
                                 {"op": "add", "rel_path": _shared_rel(p), "content": op["content"]}
@@ -544,6 +575,14 @@ def build_apply_patch_tool(
 
                     elif kind == "update":
                         p = op["path"]
+                        if _is_memory_path(p):
+                            orig_mem = _load_memory_existing(p)
+                            if orig_mem is None:
+                                raise Problem(404, "file_not_found")
+                            patched_mem = _apply_exact_hunks(orig_mem, op["hunks"])
+                            memory_writes.append((p, patched_mem))
+                            updated_cnt += 1
+                            continue
                         if _is_shared_path(p):
                             shared_batch_ops.append(
                                 {"op": "update", "rel_path": _shared_rel(p), "hunks": op["hunks"]}
@@ -568,8 +607,25 @@ def build_apply_patch_tool(
                         dst = op["destination"]
                         src_shared = _is_shared_path(src)
                         dst_shared = _is_shared_path(dst)
-                        if src_shared != dst_shared:
+                        src_mem = _is_memory_path(src)
+                        dst_mem = _is_memory_path(dst)
+                        if src_shared != dst_shared or src_mem != dst_mem:
                             raise Problem(422, "cross_mount_move_not_supported")
+                        if src_mem:
+                            orig_mem = _load_memory_existing(src)
+                            if orig_mem is None:
+                                raise Problem(404, "file_not_found")
+                            if _load_memory_existing(dst) is not None:
+                                raise Problem(409, "destination_already_exists")
+                            final_mem = (
+                                _apply_exact_hunks(orig_mem, op["hunks"])
+                                if op["hunks"]
+                                else orig_mem
+                            )
+                            memory_writes.append((dst, final_mem))
+                            memory_deletes.append(src)
+                            moved_cnt += 1
+                            continue
                         if src_shared:
                             shared_batch_ops.append(
                                 {
@@ -606,6 +662,12 @@ def build_apply_patch_tool(
 
                     elif kind == "delete":
                         p = op["path"]
+                        if _is_memory_path(p):
+                            if _load_memory_existing(p) is None:
+                                raise Problem(404, "file_not_found")
+                            memory_deletes.append(p)
+                            deleted_cnt += 1
+                            continue
                         if _is_shared_path(p):
                             shared_batch_ops.append({"op": "delete", "rel_path": _shared_rel(p)})
                             deleted_cnt += 1
@@ -617,6 +679,16 @@ def build_apply_patch_tool(
                         _ = _extract_file_data_text(current_files[p])
                         delta[p] = None
                         deleted_cnt += 1
+
+                if (memory_writes or memory_deletes) and memory_backend is not None:
+                    for mp, mc in memory_writes:
+                        wres = await memory_backend.awrite(mp, mc)
+                        if wres.error:
+                            raise Problem(422, wres.error)
+                    for dp in memory_deletes:
+                        dres = await memory_backend.adelete(dp)
+                        if dres.error:
+                            raise Problem(422, dres.error)
 
                 if shared_batch_ops and shared_backend is not None:
                     from .context_tools import current_parent_task_call

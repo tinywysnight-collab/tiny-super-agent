@@ -25,6 +25,29 @@ from PIL import Image
 _SYNTH_IMAGE_CACHE: dict[tuple[str, str, int | None], bytes] = {}
 
 
+def _deterministic_stub_embedding(text: str, dim: int = 768) -> list[float]:
+    """Produce a deterministic L2-normalized 768d vector with cross-lingual concept buckets for E2E tests."""
+    vec = [0.0] * dim
+    low = text.lower()
+    if any(k in low for k in ("cas", "aba", "tombstone", "concurrency", "覆盖", "同时写")):
+        vec[7] += 1.0
+        vec[8] += 0.6
+    if any(k in low for k in ("198.18.0.107", "google_doh", "proxy", "出网代理", "排障")):
+        vec[19] += 1.0
+        vec[20] += 0.6
+    for tok in re.findall(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]", low)[:64]:
+        digest = hashlib.sha256(tok.encode("utf-8")).digest()
+        axis = int.from_bytes(digest[:2], "big") % dim
+        sign = 1.0 if (digest[2] & 1) == 0 else -1.0
+        vec[axis] += sign * 0.25
+    norm_sq = sum(v * v for v in vec)
+    if norm_sq <= 1e-18:
+        vec[0] = 1.0
+        norm_sq = 1.0
+    inv = 1.0 / (norm_sq**0.5)
+    return [round(v * inv, 6) for v in vec]
+
+
 def synthesize_stub_image(
     preset: str = "1K",
     *,
@@ -1298,6 +1321,83 @@ def create_stub_app(stub: ProtocolStub | None = None) -> FastAPI:
         subpath = path
         gemini_model = "gemini-2.5-pro"
         gemini_stream = False
+
+        if path.endswith("/embeddings"):
+            idx = path.rfind("/embeddings")
+            prefix = path[:idx] or "/"
+            subpath = "/embeddings"
+            entry = state.record(
+                prefix=f"{prefix.rstrip('/')}/embeddings",
+                subpath=subpath,
+                request=request,
+                raw_body=raw_body,
+            )
+            body = entry["json"] if isinstance(entry["json"], dict) else {}
+            raw_in = body.get("input")
+            inputs = (
+                [str(x) for x in raw_in]
+                if isinstance(raw_in, list)
+                else [str(raw_in or "")]
+            )
+            emb_fault = state.pop_fault(f"{prefix.rstrip('/')}/embeddings", " ".join(inputs)) or {}
+            if emb_fault.get("kind") == "http_error":
+                st_code = int(emb_fault.get("status", 500))
+                return JSONResponse(
+                    emb_fault.get("body") or {"error": {"message": f"Stub HTTP {st_code}"}},
+                    status_code=st_code,
+                )
+            data_out = [
+                {"object": "embedding", "index": i, "embedding": _deterministic_stub_embedding(txt)}
+                for i, txt in enumerate(inputs)
+            ]
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": data_out,
+                    "model": str(body.get("model") or "text-embedding-3-small"),
+                    "usage": {"prompt_tokens": max(1, len(inputs) * 4), "total_tokens": max(1, len(inputs) * 4)},
+                }
+            )
+
+        if "/v1beta/models/" in path and path.endswith((":embedContent", ":batchEmbedContents")):
+            idx = path.index("/v1beta/models/")
+            prefix = path[:idx] or "/"
+            subpath = path[idx:]
+            entry = state.record(
+                prefix=f"{prefix.rstrip('/')}/embeddings",
+                subpath=subpath,
+                request=request,
+                raw_body=raw_body,
+            )
+            body = entry["json"] if isinstance(entry["json"], dict) else {}
+            is_batch = path.endswith(":batchEmbedContents")
+            texts_in: list[str] = []
+            if is_batch and isinstance(body.get("requests"), list):
+                for req_item in body["requests"]:
+                    if isinstance(req_item, dict):
+                        parts = (req_item.get("content") or {}).get("parts") or []
+                        texts_in.append(
+                            " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                        )
+            else:
+                parts = (body.get("content") or {}).get("parts") or []
+                texts_in.append(
+                    " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+                )
+            emb_fault = state.pop_fault(f"{prefix.rstrip('/')}/embeddings", " ".join(texts_in)) or {}
+            if emb_fault.get("kind") == "http_error":
+                st_code = int(emb_fault.get("status", 500))
+                return JSONResponse(
+                    emb_fault.get("body") or {"error": {"code": st_code, "message": f"Stub HTTP {st_code}"}},
+                    status_code=st_code,
+                )
+            if is_batch:
+                return JSONResponse(
+                    {"embeddings": [{"values": _deterministic_stub_embedding(t)} for t in texts_in]}
+                )
+            return JSONResponse(
+                {"embedding": {"values": _deterministic_stub_embedding(texts_in[0] if texts_in else "")}}
+            )
 
         if path.endswith("/chat/completions"):
             protocol = "openai"

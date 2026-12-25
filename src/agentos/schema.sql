@@ -318,6 +318,7 @@ BEGIN
                AND (
                    c.conname != 'model_connection_revisions_kind_check'
                    OR pg_get_constraintdef(c.oid) NOT LIKE '%decision%'
+                   OR pg_get_constraintdef(c.oid) NOT LIKE '%embedding%'
                )
         LOOP
             EXECUTE format(
@@ -333,7 +334,7 @@ BEGIN
         ) THEN
             ALTER TABLE model_connection_revisions
                 ADD CONSTRAINT model_connection_revisions_kind_check
-                CHECK (kind IN ('chat', 'image', 'decision'));
+                CHECK (kind IN ('chat', 'image', 'decision', 'embedding'));
         END IF;
     END IF;
 END $$;
@@ -344,6 +345,11 @@ CREATE TABLE IF NOT EXISTS workspace_model_defaults (
 );
 
 CREATE TABLE IF NOT EXISTS workspace_decision_defaults (
+    ws TEXT PRIMARY KEY REFERENCES workspaces(id),
+    connection TEXT NOT NULL REFERENCES model_connections(id)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_embedding_defaults (
     ws TEXT PRIMARY KEY REFERENCES workspaces(id),
     connection TEXT NOT NULL REFERENCES model_connections(id)
 );
@@ -1240,6 +1246,45 @@ CREATE TABLE IF NOT EXISTS login_throttles (
     window_started DOUBLE PRECISION NOT NULL,
     locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK (scope IN ('user', 'agent', 'workspace')),
+    scope_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL DEFAULT 0,
+    topic TEXT NOT NULL DEFAULT 'general',
+    content TEXT NOT NULL,
+    search_tsv TSVECTOR NOT NULL,
+    embedding REAL[],
+    embedding_model TEXT,
+    source_task TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    source_run TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    author_user TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created DOUBLE PRECISION NOT NULL,
+    updated DOUBLE PRECISION NOT NULL,
+    UNIQUE (ws, scope, scope_id, file_path, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_scope_updated
+    ON memory_entries (ws, scope, scope_id, updated DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_tsv
+    ON memory_entries USING GIN (search_tsv);
+
+CREATE TABLE IF NOT EXISTS message_search_index (
+    task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    search_tsv TSVECTOR NOT NULL,
+    embedding REAL[],
+    embedding_model TEXT,
+    updated DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (task, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_message_search_index_ws_task
+    ON message_search_index (ws, task, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_message_search_index_tsv
+    ON message_search_index USING GIN (search_tsv);
 
 CREATE TABLE IF NOT EXISTS agentos_schema_migrations (
     id INTEGER PRIMARY KEY CHECK (id = 1),

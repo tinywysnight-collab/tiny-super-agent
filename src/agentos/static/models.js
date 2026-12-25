@@ -16,9 +16,15 @@ export function protocolLabel(protocol, t) {
   return t("protocolOpenai");
 }
 
+function normalizeModelKind(kind) {
+  if (kind === "image" || kind === "decision" || kind === "embedding") return kind;
+  return "chat";
+}
+
 export function kindLabel(kind, t) {
   if (kind === "image") return t("kindImage");
   if (kind === "decision") return t("kindDecision");
+  if (kind === "embedding") return t("kindEmbedding");
   return t("kindChat");
 }
 
@@ -75,7 +81,7 @@ export function modelPage(catalog, admin, t, esc, icon) {
   const pdfMode = media => media.includes("pdf_text") ? "pdf_text" : media.includes("pdf") ? "pdf" : "";
   const pdfLabels = { "": "pdfDisabled", pdf_text: "pdfExtract", pdf: "pdfOriginal" };
   const mediaSummary = (media = [], kind = "chat") =>
-    kind === "decision"
+    kind === "decision" || kind === "embedding"
       ? t("imagesDisabled")
       : kind === "image"
       ? (media.includes("image") ? t("inputMediaImage") : t("imagesDisabled"))
@@ -84,6 +90,7 @@ export function modelPage(catalog, admin, t, esc, icon) {
     ["chat", "kindChat"],
     ["image", "kindImage"],
     ["decision", "kindDecision"],
+    ["embedding", "kindEmbedding"],
   ];
   const protoChoices = [
     ["openai", "protocolOpenai"],
@@ -92,7 +99,7 @@ export function modelPage(catalog, admin, t, esc, icon) {
   ];
   if (!admin) {
     const cards = connections.map(c => {
-      const kind = c.kind === "image" ? "image" : (c.kind === "decision" ? "decision" : "chat");
+      const kind = normalizeModelKind(c.kind);
       const rates = [
         c.input_rate != null ? t("ordinaryRate") + ": " + c.input_rate : "",
         c.cached_rate != null ? t("cacheRate") + ": " + c.cached_rate : "",
@@ -103,7 +110,11 @@ export function modelPage(catalog, admin, t, esc, icon) {
       const kindText = kindLabel(kind, t);
       const defBadge = c.is_default
         ? '<span class="model-default">' + t("defaultModel") + '</span>'
-        : (c.is_decision_default ? '<span class="model-default">' + t("defaultDecisionModel") + '</span>' : '');
+        : c.is_decision_default
+          ? '<span class="model-default">' + t("defaultDecisionModel") + '</span>'
+          : c.is_embedding_default
+            ? '<span class="model-default">' + t("defaultEmbeddingModel") + '</span>'
+            : '';
       return '<article class="panel model-card model-readonly" data-connection-kind="' + esc(kind) + '"><div class="model-readonly-head">' +
         '<span class="model-symbol">' + icon("model") + '</span><span class="model-card-info"><strong>' +
         esc(c.name) + '</strong><small>' + esc(c.model) + '</small></span>' +
@@ -128,16 +139,31 @@ export function modelPage(catalog, admin, t, esc, icon) {
     (required ? ' required' : '') + (type === 'password' ? ' autocomplete="new-password"' : '') +
     ' value="' + esc(value) + '"></label>';
   const form = (c = {}) => {
-    const kind = c.kind === "image" ? "image" : (c.kind === "decision" ? "decision" : "chat");
+    const kind = normalizeModelKind(c.kind);
     const isImage = kind === "image";
     const isDecision = kind === "decision";
+    const isEmbedding = kind === "embedding";
     const locksGemini = isImage || isDecision;
+    const noContext = locksGemini || isEmbedding;
+    const noMedia = isDecision || isEmbedding;
     const media = Array.isArray(c.input_media) ? c.input_media : [];
-    const proto = locksGemini ? "gemini" : (c.protocol || "openai");
+    const proto = locksGemini
+      ? "gemini"
+      : isEmbedding
+        ? (c.protocol === "gemini" ? "gemini" : "openai")
+        : (c.protocol || "openai");
     const defaultUrl = PROTOCOL_DEFAULTS[proto] || PROTOCOL_DEFAULTS.openai;
     const hintKey = PROTOCOL_HINT_KEYS[proto] || "protocolUrlHintOpenai";
-    const isDefChecked = isDecision ? Boolean(c.is_decision_default) : (!isImage && Boolean(c.is_default));
-    const defLabelKey = isDecision ? "defaultDecisionModel" : "defaultModel";
+    const isDefChecked = isDecision
+      ? Boolean(c.is_decision_default)
+      : isEmbedding
+        ? Boolean(c.is_embedding_default)
+        : (!isImage && Boolean(c.is_default));
+    const defLabelKey = isDecision
+      ? "defaultDecisionModel"
+      : isEmbedding
+        ? "defaultEmbeddingModel"
+        : "defaultModel";
     return '<form class="model-connection" data-id="' + esc(c.id || "") +
       '" data-orig-kind="' + esc(kind) +
       '" data-orig-protocol="' + esc(proto) +
@@ -148,10 +174,11 @@ export function modelPage(catalog, admin, t, esc, icon) {
       kindChoices.map(([val, key]) => '<option value="' + val + '"' + (kind === val ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
       '</select><small class="field-hint" data-image-kind-note' + (isImage ? '' : ' hidden') + '>' +
       esc(t("imageProtocolLockedNote")) + '</small><small class="field-hint" data-decision-kind-note' + (isDecision ? '' : ' hidden') + '>' +
-      esc(t("decisionProtocolLockedNote")) + '</small></label>' +
+      esc(t("decisionProtocolLockedNote")) + '</small><small class="field-hint" data-embedding-kind-note' + (isEmbedding ? '' : ' hidden') + '>' +
+      esc(t("embeddingProtocolNote")) + '</small></label>' +
       '<label>' + t("modelProtocol") + '<select name="protocol">' +
       protoChoices.map(([val, key]) => '<option value="' + val + '"' + (proto === val ? ' selected' : '') +
-        (locksGemini && val !== "gemini" ? ' disabled' : '') + '>' + t(key) + '</option>').join("") +
+        ((locksGemini && val !== "gemini") || (isEmbedding && val === "anthropic") ? ' disabled' : '') + '>' + t(key) + '</option>').join("") +
       '</select></label>' +
       '<label>' + t("modelUrl") + '<input type="url" name="base_url" required placeholder="' + esc(defaultUrl) +
       '" value="' + esc(c.base_url || "") + '"><small class="field-hint" data-protocol-url-hint>' +
@@ -159,13 +186,13 @@ export function modelPage(catalog, admin, t, esc, icon) {
       field("model", "model", c.model || "") +
       '<label><span data-api-key-label>' + t(c.configured ? "replaceModelKey" : "modelKey") +
       '</span><input type="password" name="api_key" autocomplete="new-password" value=""></label>' +
-      '<label data-context-window-row' + (locksGemini ? ' hidden' : '') + '>' + t("contextWindow") +
-      '<input type="number" min="128" step="1" required name="context_window" value="' +
+      '<label data-context-window-row' + (noContext ? ' hidden' : '') + '>' + t("contextWindow") +
+      '<input type="number" min="128" step="1" required name="context_window"' + (noContext ? ' disabled' : '') + ' value="' +
       esc(c.context_window ?? 128000) + '"></label>' +
-      '<fieldset class="model-media-fieldset" data-media-fieldset' + (isDecision ? ' hidden' : '') + '><legend>' + t("inputMediaHeading") + '</legend>' +
-      '<label class="check"><input type="checkbox" name="input_media" value="image"' + (!isDecision && media.includes("image") ? ' checked' : '') + (isDecision ? ' disabled' : '') + '>' + t("inputMediaImage") + '</label>' +
+      '<fieldset class="model-media-fieldset" data-media-fieldset' + (noMedia ? ' hidden' : '') + '><legend>' + t("inputMediaHeading") + '</legend>' +
+      '<label class="check"><input type="checkbox" name="input_media" value="image"' + (!noMedia && media.includes("image") ? ' checked' : '') + (noMedia ? ' disabled' : '') + '>' + t("inputMediaImage") + '</label>' +
       '<small class="field-hint" data-image-media-note' + (isImage ? '' : ' hidden') + '>' + esc(t("imageInputMediaNote")) + '</small>' +
-      '<div data-pdf-media-row' + (locksGemini ? ' hidden' : '') + '><label>' + t("inputMediaPdf") + '<select name="pdf_mode"' + (locksGemini ? ' disabled' : '') + '>' +
+      '<div data-pdf-media-row' + (noContext ? ' hidden' : '') + '><label>' + t("inputMediaPdf") + '<select name="pdf_mode"' + (noContext ? ' disabled' : '') + '>' +
       Object.entries(pdfLabels).map(([value, key]) => '<option value="' + value + '"' +
         (pdfMode(media) === value ? ' selected' : '') + '>' + t(key) + '</option>').join("") +
       '</select></label><small class="field-hint">' + t("pdfModeHelp") + '</small></div>' +
@@ -179,10 +206,14 @@ export function modelPage(catalog, admin, t, esc, icon) {
       t(defLabelKey) + '</span></label><button class="primary-action">' + icon("check") + t("save") + '</button></form>';
   };
   const cards = connections.map(c => {
-    const kind = c.kind === "image" ? "image" : (c.kind === "decision" ? "decision" : "chat");
+    const kind = normalizeModelKind(c.kind);
     const defBadge = c.is_default
       ? '<span class="model-default">' + t("defaultModel") + '</span>'
-      : (c.is_decision_default ? '<span class="model-default">' + t("defaultDecisionModel") + '</span>' : '');
+      : c.is_decision_default
+        ? '<span class="model-default">' + t("defaultDecisionModel") + '</span>'
+        : c.is_embedding_default
+          ? '<span class="model-default">' + t("defaultEmbeddingModel") + '</span>'
+          : '';
     return '<details class="panel model-card" data-connection-kind="' + esc(kind) + '"><summary><span class="model-symbol">' + icon("model") +
       '</span><span class="model-card-info"><strong>' + esc(c.name) + '</strong><small>' +
       esc(kindLabel(kind, t) + " · " + protocolLabel(c.protocol, t) + " · " + c.model + " · " + mediaSummary(c.input_media, kind)) +

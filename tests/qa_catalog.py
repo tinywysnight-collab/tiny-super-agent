@@ -79,6 +79,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_rubric_verification.py": ("tools", "integration"),
     "test_slim_review_regressions.py": ("tools", "integration"),
     "test_hitl_and_plan_mode.py": ("tools", "integration"),
+    "test_long_term_memory.py": ("tools", "integration"),
     # 4. multi_agent
     "test_multi_agent_threads.py": ("multi_agent", "integration"),
     "test_peer_scenarios.py": ("multi_agent", "integration"),
@@ -139,6 +140,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Wheel distribution", "testcases/distribute-tool-wheels.md"),
         ("Scoped instructions", "testcases/scope-github-tool-instructions.md"),
         ("60ms streaming, HITL tool approval & Plan mode", "testcases/add-tool-approval-plan-mode-and-fast-streaming.md"),
+        ("Long-term memory & hybrid semantic retrieval", "testcases/add-long-term-memory-and-semantic-retrieval.md"),
     ),
     "multi_agent": (
         ("Multi-Agent threads", "testcases/add-multi-agent-threads.md"),
@@ -176,6 +178,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
 # Ordered glob rules mapping repository paths to impacted domains (`"*"` = cross-cutting core).
 SOURCE_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src/agentos/decision_model.py", ("models", "multi_agent", "tools", "mcp_channels", "observability")),
+    ("src/agentos/memory.py", ("tools", "models", "workspace", "observability")),
     ("src/agentos/image_generation.py", ("models",)),
     ("src/agentos/model_*.py", ("models",)),
     ("src/agentos/deep_model.py", ("models",)),
