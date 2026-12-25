@@ -125,7 +125,8 @@ def build_execute(
 ) -> BaseTool:
     async def invoke(runtime: ToolRuntime[None, Any], **kwargs: Any) -> str:
         slot = slot_for(child, dict(runtime.config), run=run)
-        set_tool_receipt_meta(args={"scope": slot.scope})
+        req_meta = {"scope": slot.scope}
+        set_tool_receipt_meta(args=req_meta)
         try:
             args = Execution.model_validate(kwargs)
             if any(v is None for v in kwargs.values()):
@@ -137,17 +138,74 @@ def build_execute(
                 budget=lambda: budget.deadline - time.monotonic(),
             )
         except ValidationError:
+            err_rec = {"error": "sandbox_invalid_command"}
+            if not await asyncio.to_thread(
+                store.tool_call,
+                run,
+                "execute",
+                req_meta,
+                err_rec,
+                "failed",
+                slot.turn,
+                slot.call,
+                framework=True,
+            ):
+                raise FatalRunError("superseded") from None
+            set_tool_receipt_meta(already_receipted=True)
             raise ToolProblem("sandbox_invalid_command") from None
+        except ToolProblem as tp:
+            err_rec = {"error": tp.code}
+            if not await asyncio.to_thread(
+                store.tool_call,
+                run,
+                "execute",
+                req_meta,
+                err_rec,
+                "failed",
+                slot.turn,
+                slot.call,
+                framework=True,
+            ):
+                raise FatalRunError("superseded") from tp
+            set_tool_receipt_meta(already_receipted=True)
+            raise
         except Problem as e:
             if e.code in {"superseded", "channel_access_revoked"}:
                 raise FatalRunError(e.code) from e
+            err_rec = {"error": e.code}
+            if not await asyncio.to_thread(
+                store.tool_call,
+                run,
+                "execute",
+                req_meta,
+                err_rec,
+                "failed",
+                slot.turn,
+                slot.call,
+                framework=True,
+            ):
+                raise FatalRunError("superseded") from e
+            set_tool_receipt_meta(already_receipted=True)
             raise ToolProblem(e.code) from None
         safe = {
             k: result[k]
             for k in ("generation", "truncated", "elapsed_ms", "exit_code", "background")
             if k in result
         }
-        set_tool_receipt_meta(result=safe | {"sandbox": True, "scope": slot.scope})
+        ok_rec = safe | {"sandbox": True, "scope": slot.scope}
+        if not await asyncio.to_thread(
+            store.tool_call,
+            run,
+            "execute",
+            req_meta,
+            ok_rec,
+            "completed",
+            slot.turn,
+            slot.call,
+            framework=True,
+        ):
+            raise FatalRunError("superseded")
+        set_tool_receipt_meta(result=ok_rec, already_receipted=True)
         return json.dumps(result, ensure_ascii=False)
 
     return StructuredTool.from_function(
@@ -176,6 +234,7 @@ async def route_file(
     from .sandbox_files import file_call, routed
 
     kwargs: Row = {}
+    slot: Slot | None = None
     try:
         ctx = run["sandbox_context"]
         if not routed(ctx["root"], name, args, baseline=bool(ctx.get("read_only_baseline"))):
@@ -210,11 +269,14 @@ async def route_file(
         content = json.dumps(receipt)
         status = "failed"
     st = current_tool_lifecycle()
+    rec_turn = slot.turn if slot is not None else (st.owning_ai_id if st else "")
+    rec_call = slot.call if slot is not None else call_id
     if not st or not await asyncio.to_thread(
-        store.tool_call, run, name, {}, receipt, status, st.owning_ai_id, call_id, framework=True
+        store.tool_call, run, name, {}, receipt, status, rec_turn, rec_call, framework=True
     ):
         raise FatalRunError("superseded")
     set_tool_receipt_meta(already_receipted=True)
+    kwargs["_agentos_already_receipted"] = True
     return ToolMessage(
         content=content,
         tool_call_id=call_id,

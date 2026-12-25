@@ -13,6 +13,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, Field, SecretStr
 
+from . import deployment
 from .db import TxConn, jsonb
 from .store import Problem, Row, Store
 from .web_fetch import (
@@ -112,12 +113,18 @@ def validate_model_base_url(raw_url: str, *, allow_query_path: bool = False) -> 
             idna = norm_host.encode("idna").decode("ascii").lower()
         except UnicodeError:
             raise Problem(422, "invalid_model_url") from None
+        blocked_suffixes = (
+            (*_BLOCKED_HOST_SUFFIXES, ".svc", ".cluster.local")
+            if deployment.deployed()
+            else (".internal", ".svc", ".cluster.local")
+        )
         if (
             not idna
             or len(idna) > 253
             or "." not in idna
             or idna in _BLOCKED_HOST_EXACT
-            or idna.endswith(_BLOCKED_HOST_SUFFIXES)
+            or idna in ("svc", "cluster.local")
+            or idna.endswith(blocked_suffixes)
         ):
             raise Problem(422, "invalid_model_url")
     else:

@@ -2057,9 +2057,16 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                     name="read_file",
                     additional_kwargs={"_agentos_media_ref": marker},
                 )
+        already_done = bool(
+            isinstance(result, ToolMessage)
+            and result.additional_kwargs.pop("_agentos_already_receipted", False)
+        )
         failed = isinstance(result, ToolMessage) and (result.status == "error" or name == "task")
         set_tool_receipt_meta(already_receipted=True)
-        await self.receipt(name, "failed" if failed else "completed", message.id, call_id, evidence)
+        if not already_done:
+            await self.receipt(
+                name, "failed" if failed else "completed", message.id, call_id, evidence
+            )
         return result
 
 

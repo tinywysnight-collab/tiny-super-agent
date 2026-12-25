@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import fcntl
 import hashlib
 import json
 import logging
@@ -16,10 +15,13 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import Fernet, InvalidToken
+from opentelemetry.attributes import BoundedAttributes
+from opentelemetry.sdk.resources import Resource
 
 from .general_tools import (
     MCP_RESOURCE_TOOL_NAMES,
@@ -420,26 +422,72 @@ def _to_otlp_any_value(val: Any) -> dict[str, Any]:
     return {"stringValue": str(val)}
 
 
-def _to_otlp_attributes(attrs: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def _normalize_sdk_attributes(attrs: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not attrs:
         return []
     scrubbed = redact_value(dict(attrs))
-    assert isinstance(scrubbed, dict)
-    result: list[dict[str, Any]] = []
-    for key, val in scrubbed.items():
+    if not isinstance(scrubbed, Mapping):
+        return []
+    sdk_ready: dict[str, Any] = {}
+    complex_extras: dict[str, Any] = {}
+    for raw_k, val in scrubbed.items():
         if val is None:
             continue
-        result.append({"key": str(key), "value": _to_otlp_any_value(val)})
-    return result
+        key = str(raw_k)
+        if isinstance(val, (bool, int, float, str)):
+            sdk_ready[key] = val
+        elif (
+            isinstance(val, Sequence)
+            and not isinstance(val, (str, bytes, bytearray))
+            and all(isinstance(x, (bool, int, float, str)) for x in val)
+        ):
+            sdk_ready[key] = list(val)
+        else:
+            complex_extras[key] = val
+    bounded = BoundedAttributes(attributes=sdk_ready, immutable=False)
+    out = [{"key": str(k), "value": _to_otlp_any_value(v)} for k, v in bounded.items()]
+    for k, v in complex_extras.items():
+        out.append({"key": k, "value": _to_otlp_any_value(v)})
+    return out
+
+
+_RESOURCE_CACHE_LOCK = threading.Lock()
+_CACHED_OTEL_RESOURCE: tuple[int, str, list[dict[str, Any]]] | None = None
+_JSONL_HANDLER_LOCK = threading.Lock()
+
+
+class _FaultSafeJsonlRotatingHandler(RotatingFileHandler):
+    """`RotatingFileHandler` that swallows filesystem faults so telemetry never aborts a Run."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        LOG.debug("OTLP JSONL export skipped due to filesystem error on %s", self.baseFilename)
 
 
 def _resource_attributes() -> list[dict[str, Any]]:
-    return [
-        {"key": "service.name", "value": {"stringValue": "agentos"}},
-        {"key": "service.version", "value": {"stringValue": SERVICE_VERSION}},
-        {"key": "host.name", "value": {"stringValue": socket.gethostname()}},
-        {"key": "process.pid", "value": {"intValue": str(os.getpid())}},
-    ]
+    global _CACHED_OTEL_RESOURCE
+    pid = os.getpid()
+    env_sig = f"{os.getenv('OTEL_SERVICE_NAME', '')}|{os.getenv('OTEL_RESOURCE_ATTRIBUTES', '')}"
+    with _RESOURCE_CACHE_LOCK:
+        if (
+            _CACHED_OTEL_RESOURCE is not None
+            and _CACHED_OTEL_RESOURCE[0] == pid
+            and _CACHED_OTEL_RESOURCE[1] == env_sig
+        ):
+            return _CACHED_OTEL_RESOURCE[2]
+        res = Resource.create(
+            {
+                "service.name": "agentos",
+                "service.version": SERVICE_VERSION,
+                "host.name": socket.gethostname(),
+                "process.pid": pid,
+            }
+        )
+        encoded = [
+            {"key": str(k), "value": _to_otlp_any_value(redact_value(v))}
+            for k, v in res.attributes.items()
+        ]
+        _CACHED_OTEL_RESOURCE = (pid, env_sig, encoded)
+        return encoded
 
 
 def _append_rotated_jsonl(filename: str, record_obj: dict[str, Any]) -> None:
@@ -461,45 +509,36 @@ def _append_rotated_jsonl(filename: str, record_obj: dict[str, Any]) -> None:
     except ValueError:
         backups = DEFAULT_OTEL_LOG_BACKUPS
 
-    try:
-        log_dir = Path(raw_dir)
-        log_dir.mkdir(parents=True, exist_ok=True)
-        target = log_dir / filename
-        lock_path = log_dir / f".{filename}.lock"
-        line = (json.dumps(record_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-            "utf-8"
-        )
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    line = json.dumps(record_obj, ensure_ascii=False, separators=(",", ":"))
+    with _JSONL_HANDLER_LOCK:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            log_dir = Path(raw_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            target = log_dir / filename
+            handler = _FaultSafeJsonlRotatingHandler(
+                str(target),
+                mode="a",
+                maxBytes=max_bytes,
+                backupCount=backups,
+                encoding="utf-8",
+                delay=True,
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
             try:
-                cur_size = target.stat().st_size if target.exists() else 0
-            except OSError:
-                cur_size = 0
-            if cur_size > 0 and (cur_size + len(line) > max_bytes):
-                if backups == 0:
-                    target.unlink(missing_ok=True)
-                else:
-                    oldest = log_dir / f"{filename}.{backups}"
-                    oldest.unlink(missing_ok=True)
-                    for idx in range(backups - 1, 0, -1):
-                        src = log_dir / f"{filename}.{idx}"
-                        if src.exists():
-                            src.replace(log_dir / f"{filename}.{idx + 1}")
-                    if target.exists():
-                        target.replace(log_dir / f"{filename}.1")
-            data_fd = os.open(str(target), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-            try:
-                os.write(data_fd, line)
+                rec = logging.LogRecord(
+                    name="agentos.otlp",
+                    level=logging.INFO,
+                    pathname="",
+                    lineno=0,
+                    msg=line,
+                    args=(),
+                    exc_info=None,
+                )
+                handler.emit(rec)
             finally:
-                os.close(data_fd)
-        finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
-    except OSError as exc:
-        LOG.debug("OTLP JSONL export skipped due to filesystem error: %s", exc)
+                handler.close()
+        except OSError as exc:
+            LOG.debug("OTLP JSONL export skipped due to filesystem error: %s", exc)
 
 
 def emit_otlp_span(
@@ -538,7 +577,7 @@ def emit_otlp_span(
                                 "kind": kind,
                                 "startTimeUnixNano": start_ns,
                                 "endTimeUnixNano": end_ns,
-                                "attributes": _to_otlp_attributes(attributes),
+                                "attributes": _normalize_sdk_attributes(attributes),
                                 "status": {"code": status_code, "message": status_msg},
                             }
                         ],
@@ -582,7 +621,7 @@ def emit_otlp_log(
                                 "severityText": sev_text,
                                 "eventName": redact_text(event_name),
                                 "body": _to_otlp_any_value(scrubbed_body),
-                                "attributes": _to_otlp_attributes(attributes),
+                                "attributes": _normalize_sdk_attributes(attributes),
                                 "traceId": trace_id or "",
                                 "spanId": span_id or "",
                             }

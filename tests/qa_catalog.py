@@ -50,6 +50,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_e2e_browser.py": ("workspace", "e2e"),
     # 2. models
     "test_protocol_units.py": ("models", "unit"),
+    "test_wheel_replacements.py": ("models", "unit"),
     "test_model_connections.py": ("models", "integration"),
     "test_multi_protocol_runtime.py": ("models", "integration"),
     "test_reasoning_policy.py": ("models", "integration"),
@@ -118,6 +119,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Native model protocols", "testcases/add-native-model-protocols.md"),
         ("Model pricing & cache usage", "testcases/configure-model-pricing-and-cache-usage.md"),
         ("Gemini image generation", "testcases/add-image-generation.md"),
+        ("SDK wrapper consolidation & protocol fixes", "testcases/replace-reinvented-runtime-wrappers.md"),
     ),
     "tools": (
         ("Native DeepAgents & capability groups", "testcases/refactor-native-deepagent-runtime.md"),

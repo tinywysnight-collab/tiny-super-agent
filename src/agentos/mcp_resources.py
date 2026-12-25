@@ -1,24 +1,25 @@
 """Endpoint-identity-bound MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`)."""
 
 import asyncio
-import base64
 import hashlib
-import hmac
 import json
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
 from pydantic import AnyUrl
+from uritemplate import URITemplate
 
 from . import mcp_connections as mcp
+from .cursor import decode_cursor as _decode_cursor
+from .cursor import encode_cursor as _encode_cursor
 from .deep_model import BusinessToolError, RunBudget
 from .general_tools import parse_mcp_resource_grant
 from .store import Problem, Row, Store, mcp_execution_member
@@ -41,8 +42,9 @@ _FATAL_SHARED_CODES: frozenset[str] = frozenset(
     }
 )
 
-_TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SCALAR_VALUE_RE = re.compile(r"^[A-Za-z0-9._~-]{1,256}$")
+_VALID_RFC6570_OPERATORS: frozenset[str] = frozenset({"", "+", "#", ".", "/", ";", "?", "&"})
+_VALID_VARNAME_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 
 
 @dataclass
@@ -62,42 +64,6 @@ def _principal_tag(
 ) -> str:
     raw = f"{task_id}:{scope_name}:{server_id}:{identity_gen}:{principal}".encode()
     return hashlib.sha256(raw).hexdigest()[:16]
-
-
-def _encode_cursor(secret_seed: str, payload: Mapping[str, Any]) -> str:
-    raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
-    sig = hmac.new(secret_seed.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:20]
-    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return f"{b64}.{sig}"
-
-
-def _decode_cursor(
-    secret_seed: str,
-    cursor: str,
-    *,
-    expected: Mapping[str, Any],
-) -> int:
-    if not isinstance(cursor, str) or "." not in cursor or len(cursor) > 512:
-        raise Problem(422, "invalid_cursor")
-    b64_part, sig_part = cursor.rsplit(".", 1)
-    pad = "=" * ((4 - (len(b64_part) % 4)) % 4)
-    try:
-        raw = base64.urlsafe_b64decode((b64_part + pad).encode("ascii"))
-        exp_sig = hmac.new(secret_seed.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:20]
-        if not hmac.compare_digest(sig_part, exp_sig):
-            raise Problem(422, "invalid_cursor")
-        parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise Problem(422, "invalid_cursor") from exc
-    if not isinstance(parsed, Mapping):
-        raise Problem(422, "invalid_cursor")
-    for k, exp_v in expected.items():
-        if parsed.get(k) != exp_v:
-            raise Problem(422, "invalid_cursor")
-    offset = parsed.get("offset")
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise Problem(422, "invalid_cursor")
-    return offset
 
 
 def _hydrate_discovered_from_state(
@@ -133,10 +99,21 @@ def _hydrate_discovered_from_state(
                     cache.templates.add(item["uri_template"])
 
 
-def _validate_and_expand_rfc6570_scalar(
-    template: str,
-    arguments: Mapping[str, Any],
-) -> str:
+def _validate_scalar_template_value(raw_val: Any) -> str:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int)):
+        raise Problem(422, "invalid_resource_template_args")
+    s_val = str(raw_val)
+    if (
+        not s_val
+        or s_val in (".", "..")
+        or ".." in s_val
+        or not _SCALAR_VALUE_RE.fullmatch(s_val)
+    ):
+        raise Problem(422, "invalid_resource_template_args")
+    return s_val
+
+
+def _parse_safe_rfc6570_template(template: str) -> tuple[URITemplate, str, str]:
     if not template or any(ord(ch) < 32 or ord(ch) == 127 for ch in template):
         raise Problem(422, "invalid_resource_template")
     scheme_sep = template.find("://")
@@ -146,42 +123,60 @@ def _validate_and_expand_rfc6570_scalar(
     if "{" in scheme_part or "}" in scheme_part or scheme_part.lower() == "file":
         raise Problem(422, "invalid_resource_template")
     after_scheme = template[scheme_sep + 3 :]
-    slash_idx = after_scheme.find("/")
-    authority_part = after_scheme if slash_idx < 0 else after_scheme[:slash_idx]
+    boundary_candidates = [
+        idx for idx in (after_scheme.find("/"), after_scheme.find("?"), after_scheme.find("#")) if idx >= 0
+    ]
+    cut_idx = min(boundary_candidates) if boundary_candidates else -1
+    authority_part = after_scheme if cut_idx < 0 else after_scheme[:cut_idx]
     if "{" in authority_part or "}" in authority_part:
         raise Problem(422, "invalid_resource_template")
 
-    stripped = _TEMPLATE_VAR_RE.sub("", template)
-    if "{" in stripped or "}" in stripped:
+    tpl_obj = URITemplate(template)
+    if not tpl_obj.variables:
         raise Problem(422, "invalid_resource_template")
-
-    var_names = _TEMPLATE_VAR_RE.findall(template)
-    if not var_names:
-        raise Problem(422, "invalid_resource_template")
-
-    def _replace(match: re.Match[str]) -> str:
-        vname = match.group(1)
-        if vname not in arguments or arguments[vname] is None:
-            raise Problem(422, "invalid_resource_template_args")
-        raw_val = arguments[vname]
-        if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int)):
-            raise Problem(422, "invalid_resource_template_args")
-        s_val = str(raw_val)
+    remainder = template
+    for var in tpl_obj.variables:
+        token = "{" + var.original + "}"
+        op_val = str(var.operator.value)
         if (
-            not s_val
-            or s_val in (".", "..")
-            or ".." in s_val
-            or not _SCALAR_VALUE_RE.fullmatch(s_val)
+            op_val not in _VALID_RFC6570_OPERATORS
+            or not var.variable_names
+            or any(not _VALID_VARNAME_RE.fullmatch(vn) for vn in var.variable_names)
+            or any(t.get("explode") or t.get("prefix") for _, t in var.variables)
         ):
-            raise Problem(422, "invalid_resource_template_args")
-        return quote(s_val, safe="-._~")
+            raise Problem(422, "invalid_resource_template")
+        remainder = remainder.replace(token, "", 1)
+    if "{" in remainder or "}" in remainder:
+        raise Problem(422, "invalid_resource_template")
+    return tpl_obj, scheme_part, authority_part
 
-    expanded = _TEMPLATE_VAR_RE.sub(_replace, template)
+
+def _validate_and_expand_rfc6570_scalar(
+    template: str,
+    arguments: Mapping[str, Any],
+) -> str:
+    tpl_obj, scheme_part, authority_part = _parse_safe_rfc6570_template(template)
+    known_names = set(tpl_obj.variable_names)
+    if any(k not in known_names for k in arguments):
+        raise Problem(422, "invalid_resource_template_args")
+
+    clean_args: dict[str, Any] = {}
+    for var in tpl_obj.variables:
+        is_optional_query = str(var.operator.value) in ("?", "&", "#")
+        for vname in var.variable_names:
+            if vname not in arguments or arguments[vname] is None:
+                if is_optional_query:
+                    continue
+                raise Problem(422, "invalid_resource_template_args")
+            clean_args[vname] = _validate_scalar_template_value(arguments[vname])
+
+    expanded = tpl_obj.expand(clean_args)
     parsed_exp = urlsplit(expanded)
     if (
         parsed_exp.scheme.lower() != scheme_part.lower()
         or parsed_exp.netloc != authority_part
         or parsed_exp.scheme.lower() == "file"
+        or ".." in parsed_exp.path.split("/")
     ):
         raise Problem(422, "invalid_resource_template_args")
     return expanded
@@ -195,28 +190,78 @@ def _uri_matches_advertised_template(uri: str, templates: Collection[str]) -> bo
         return False
     if ".." in parsed_u.path.split("/"):
         return False
+    uri_base = urlunsplit((parsed_u.scheme, parsed_u.netloc, parsed_u.path, "", ""))
+    query_pairs = parse_qsl(parsed_u.query, keep_blank_values=True, strict_parsing=False)
+    if parsed_u.query and not query_pairs:
+        return False
+
     for tpl in templates:
-        scheme_sep = tpl.find("://")
-        if scheme_sep <= 0:
+        try:
+            tpl_obj, scheme_part, authority_part = _parse_safe_rfc6570_template(tpl)
+        except Problem:
             continue
-        after_scheme = tpl[scheme_sep + 3 :]
-        slash_idx = after_scheme.find("/")
-        authority_part = after_scheme if slash_idx < 0 else after_scheme[:slash_idx]
-        if "{" in tpl[:scheme_sep] or "{" in authority_part:
+        if parsed_u.scheme.lower() != scheme_part.lower() or parsed_u.netloc != authority_part:
             continue
-        stripped = _TEMPLATE_VAR_RE.sub("", tpl)
-        if "{" in stripped or "}" in stripped:
-            continue
-        parts = _TEMPLATE_VAR_RE.split(tpl)
+
+        # Build anchored regex over non-query expressions and extract candidate scalar values
+        path_tpl = tpl
+        query_vars: set[str] = set()
+        for var in tpl_obj.variables:
+            if str(var.operator.value) in ("?", "&"):
+                path_tpl = path_tpl.replace("{" + var.original + "}", "", 1)
+                query_vars.update(var.variable_names)
+
+        cursor_pos = 0
         regex_pieces: list[str] = ["^"]
-        for idx, piece in enumerate(parts):
-            if idx % 2 == 0:
-                regex_pieces.append(re.escape(piece))
+        seen_groups: set[str] = set()
+        for var in tpl_obj.variables:
+            op_val = str(var.operator.value)
+            if op_val in ("?", "&"):
+                continue
+            token = "{" + var.original + "}"
+            idx = path_tpl.find(token, cursor_pos)
+            if idx < 0:
+                break
+            regex_pieces.append(re.escape(path_tpl[cursor_pos:idx]))
+            cursor_pos = idx + len(token)
+            if op_val == "/" and len(var.variable_names) == 1:
+                vn = var.variable_names[0]
+                grp = f"(?P<{vn}>(?!\\.\\.?$)[A-Za-z0-9._~-]{{1,256}})" if vn not in seen_groups else f"(?P={vn})"
+                seen_groups.add(vn)
+                regex_pieces.append(f"(?:/{grp})?")
+            elif len(var.variable_names) == 1 and op_val in ("", "+", ".", ";", "#"):
+                vn = var.variable_names[0]
+                prefix = {"": "", "+": "", ".": r"\.", ";": f";{re.escape(vn)}=", "#": "#"}[op_val]
+                grp = f"(?P<{vn}>(?!\\.\\.?$)[A-Za-z0-9._~-]{{1,256}})" if vn not in seen_groups else f"(?P={vn})"
+                seen_groups.add(vn)
+                regex_pieces.append(f"{prefix}{grp}")
             else:
-                regex_pieces.append(r"(?!\.\.?$)[A-Za-z0-9._~-]{1,256}")
+                regex_pieces = []
+                break
+        if not regex_pieces:
+            continue
+        regex_pieces.append(re.escape(path_tpl[cursor_pos:]))
         regex_pieces.append("$")
-        if re.fullmatch("".join(regex_pieces), uri):
-            return True
+        target_for_path = uri if "#" in path_tpl else uri_base
+        m = re.fullmatch("".join(regex_pieces), target_for_path)
+        if m is None:
+            continue
+        candidate_args: dict[str, str] = {
+            k: v for k, v in m.groupdict().items() if isinstance(v, str) and v
+        }
+        valid_q = True
+        for qk, qv in query_pairs:
+            if qk not in query_vars or qk in candidate_args:
+                valid_q = False
+                break
+            candidate_args[qk] = qv
+        if not valid_q:
+            continue
+        try:
+            if _validate_and_expand_rfc6570_scalar(tpl, candidate_args) == uri:
+                return True
+        except Problem:
+            continue
     return False
 
 

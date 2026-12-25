@@ -15,12 +15,12 @@ import time
 import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
-from html.parser import HTMLParser
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpcore
 import httpx
+from bs4 import BeautifulSoup, Comment
 
 from .general_tools import strip_url_for_diagnostics
 from .store import Problem
@@ -928,71 +928,47 @@ _BLOCK_BREAK_TAGS: frozenset[str] = frozenset(
 )
 
 
-class _VisibleHTMLTextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._ignored_stack: list[str] = []
-        self._in_head = False
-        self._in_title = False
-        self._title_parts: list[str] = []
-        self._text_parts: list[str] = []
+def extract_visible_html(decoded_text: str) -> tuple[str | None, str]:
+    """Parse HTML via BeautifulSoup and extract `<title>` plus boilerplate-trimmed visible text."""
+    soup = BeautifulSoup(decoded_text, "html.parser")
+    for comment in soup.find_all(string=lambda node: isinstance(node, Comment)):
+        comment.extract()
+    for ignored in soup.find_all(_IGNORED_HTML_CONTAINERS):
+        ignored.decompose()
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lower = tag.lower()
-        if lower == "head":
-            self._in_head = True
-            return
-        if lower == "title":
-            self._in_title = True
-            return
-        if lower in _IGNORED_HTML_CONTAINERS:
-            self._ignored_stack.append(lower)
-            return
-        if not self._ignored_stack and lower in _BLOCK_BREAK_TAGS:
-            self._text_parts.append("\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        lower = tag.lower()
-        if lower == "head":
-            self._in_head = False
-            self._in_title = False
-            return
-        if lower == "title":
-            self._in_title = False
-            return
-        if self._ignored_stack and lower in self._ignored_stack:
-            while self._ignored_stack:
-                popped = self._ignored_stack.pop()
-                if popped == lower:
-                    break
-            return
-        if not self._ignored_stack and lower in _BLOCK_BREAK_TAGS:
-            self._text_parts.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._in_title and not self._ignored_stack:
-            self._title_parts.append(data)
-            return
-        if self._ignored_stack or self._in_head:
-            return
-        self._text_parts.append(data)
-
-    def extracted(self) -> tuple[str | None, str]:
-        raw_title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+    title: str | None = None
+    title_tag = soup.find("title")
+    if title_tag is not None:
+        raw_title = re.sub(r"\s+", " ", title_tag.get_text(" ")).strip()
         title = raw_title[:300] if raw_title else None
-        raw_body = "".join(self._text_parts)
-        lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in raw_body.splitlines()]
-        collapsed: list[str] = []
-        prev_blank = True
-        for line in lines:
-            if not line:
-                if not prev_blank:
-                    collapsed.append("")
-                prev_blank = True
-            else:
-                collapsed.append(line)
-                prev_blank = False
-        return title, "\n".join(collapsed).strip()
+
+    for head_tag in soup.find_all("head"):
+        head_tag.decompose()
+
+    # Strip ancillary navigation/footer boilerplate when primary <main> or <article> content exists
+    primary_roots = soup.find_all(("main", "article"))
+    if primary_roots:
+        for boilerplate in soup.find_all(("nav", "footer")):
+            if not any(root in boilerplate.parents for root in primary_roots):
+                boilerplate.decompose()
+
+    for blk in soup.find_all(_BLOCK_BREAK_TAGS):
+        blk.insert_before("\n")
+        blk.insert_after("\n")
+
+    raw_body = soup.get_text()
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in raw_body.splitlines()]
+    collapsed: list[str] = []
+    prev_blank = True
+    for line in lines:
+        if not line:
+            if not prev_blank:
+                collapsed.append("")
+            prev_blank = True
+        else:
+            collapsed.append(line)
+            prev_blank = False
+    return title, "\n".join(collapsed).strip()
 
 
 def _parse_headers(raw_headers: Sequence[tuple[bytes, bytes]]) -> dict[str, str]:
@@ -1223,10 +1199,7 @@ async def fetch_public_page(
                             raise Problem(415, "fetch_unsupported_content_type") from None
                     elif media_type in ("text/html", "application/xhtml+xml"):
                         decoded_text = raw_bytes.decode(charset, errors="replace")
-                        parser = _VisibleHTMLTextExtractor()
-                        parser.feed(decoded_text)
-                        parser.close()
-                        title, visible_text = parser.extracted()
+                        title, visible_text = extract_visible_html(decoded_text)
                     else:
                         decoded_text = raw_bytes.decode(charset, errors="replace")
                         norm_lines = [line.rstrip() for line in decoded_text.splitlines()]

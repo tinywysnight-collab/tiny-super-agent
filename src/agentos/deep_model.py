@@ -11,16 +11,17 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Literal, cast
 
 import anthropic
 import httpx
 import httpx2
 import openai
+import tiktoken
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai.types import HttpOptions, HttpRetryOptions
-from langchain.agents.factory import _chain_async_model_call_handlers
 from langchain.agents.middleware import (
     AgentMiddleware,
     ExtendedModelResponse,
@@ -243,14 +244,16 @@ def _extract_visible_and_replay(
                     continue
                 btype = blk.get("type")
                 if btype == "thinking":
-                    has_signed = True
-                    b_entry: dict[str, Any] = {
-                        "type": "thinking",
-                        "thinking": str(blk.get("thinking") or ""),
-                    }
-                    if blk.get("signature"):
-                        b_entry["signature"] = str(blk["signature"])
-                    ant_blocks.append(b_entry)
+                    sig = blk.get("signature")
+                    if isinstance(sig, str) and sig:
+                        has_signed = True
+                        ant_blocks.append(
+                            {
+                                "type": "thinking",
+                                "thinking": str(blk.get("thinking") or ""),
+                                "signature": sig,
+                            }
+                        )
                 elif btype == "redacted_thinking" and blk.get("data"):
                     has_signed = True
                     ant_blocks.append({"type": "redacted_thinking", "data": str(blk["data"])})
@@ -570,8 +573,14 @@ class RouterTurnEvaluation:
 RouterTurnEvaluator = Callable[[Any, str], RouterTurnEvaluation]
 
 
+@lru_cache(maxsize=1)
+def _bpe_encoding() -> tiktoken.Encoding:
+    return tiktoken.get_encoding("cl100k_base")
+
+
 def wire_tokens(payload: object) -> int:
-    return max(1, len(json.dumps(payload, ensure_ascii=False, default=str).encode()) // 4 + 32)
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    return max(1, len(_bpe_encoding().encode(serialized, disallowed_special=())) + 16)
 
 
 @dataclass
@@ -1238,12 +1247,16 @@ def _observe_gemini_chunk_dict(ctx: AttemptStreamContext, doc: Mapping[str, Any]
             fr_str = str(fr)
             ctx.finish_reason = fr_str
             ctx.saw_stream_done = True
-            ctx.replayable = False
             fr_up = fr_str.upper()
             if fr_up in _GEMINI_REFUSAL_REASONS:
                 ctx.saw_refusal = True
+                ctx.replayable = False
             elif fr_up in {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}:
                 ctx.malformed_calls = True
+                if ctx.timing.get("received_output"):
+                    ctx.replayable = False
+            else:
+                ctx.replayable = False
         content = c0.get("content")
         parts = content.get("parts") if isinstance(content, Mapping) else None
         if isinstance(parts, list):
@@ -1811,6 +1824,25 @@ class _Httpx2StreamBridge(httpx2.AsyncByteStream):
             self._inner.close()
 
 
+class _Httpx1RequestStreamBridge(httpx.AsyncByteStream):
+    def __init__(self, inner: httpx2.SyncByteStream | httpx2.AsyncByteStream) -> None:
+        self._inner = inner
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if isinstance(self._inner, httpx2.AsyncByteStream):
+            async for chunk in self._inner:
+                yield chunk
+        else:
+            for chunk in self._inner:
+                yield chunk
+
+    async def aclose(self) -> None:
+        if isinstance(self._inner, httpx2.AsyncByteStream):
+            await self._inner.aclose()
+        else:
+            self._inner.close()
+
+
 class _Httpx2CompatTransportBridge(httpx2.AsyncBaseTransport):
     """Bridge `httpx2.AsyncClient` (required by `anthropic>=2`) onto AgentOS `httpx.AsyncBaseTransport`."""
 
@@ -1818,13 +1850,29 @@ class _Httpx2CompatTransportBridge(httpx2.AsyncBaseTransport):
         self._compat = compat
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        raw_body = await request.aread()
-        h1_req = httpx.Request(
-            method=request.method,
-            url=str(request.url),
-            headers=request.headers.raw,
-            content=raw_body,
-        )
+        existing_bytes = getattr(request, "_content", None)
+        if isinstance(existing_bytes, bytes):
+            h1_req = httpx.Request(
+                method=request.method,
+                url=str(request.url),
+                headers=request.headers.raw,
+                content=existing_bytes,
+            )
+        elif request.url.path.endswith(("/chat/completions", "/v1/messages")):
+            raw_body = await request.aread()
+            h1_req = httpx.Request(
+                method=request.method,
+                url=str(request.url),
+                headers=request.headers.raw,
+                content=raw_body,
+            )
+        else:
+            h1_req = httpx.Request(
+                method=request.method,
+                url=str(request.url),
+                headers=request.headers.raw,
+                stream=_Httpx1RequestStreamBridge(request.stream),
+            )
         try:
             h1_resp = await self._compat.handle_async_request(h1_req)
         except httpx.HTTPStatusError as exc:
@@ -2376,7 +2424,7 @@ class AgentOSChatAnthropic(ChatAnthropic):
         return params
 
     def get_num_tokens(self, text: str) -> int:
-        return max(1, len(text.encode("utf-8")) // 4)
+        return max(1, len(_bpe_encoding().encode(text, disallowed_special=())))
 
     def get_num_tokens_from_messages(
         self,
@@ -2467,6 +2515,46 @@ class AgentOSChatAnthropic(ChatAnthropic):
         tc_val = payload.get("tool_choice")
         if isinstance(tc_val, Mapping) and tc_val.get("type") in ("any", "tool"):
             payload.pop("thinking", None)
+        # Guard unsigned tool-continuation or assistant-prefill turns so Anthropic never rejects with HTTP 400
+        thk_cfg = payload.get("thinking")
+        if isinstance(thk_cfg, Mapping) and thk_cfg.get("type") == "enabled":
+            wire_msgs = payload.get("messages")
+            if isinstance(wire_msgs, Sequence):
+                for wm in reversed(wire_msgs):
+                    if not isinstance(wm, Mapping):
+                        continue
+                    w_role = wm.get("role")
+                    w_content = wm.get("content")
+                    if w_role == "user":
+                        has_tool_result = (
+                            isinstance(w_content, Sequence)
+                            and not isinstance(w_content, (str, bytes))
+                            and any(
+                                isinstance(b, Mapping) and b.get("type") == "tool_result"
+                                for b in w_content
+                            )
+                        )
+                        if has_tool_result:
+                            continue
+                        break
+                    if w_role == "assistant":
+                        first_blk = (
+                            w_content[0]
+                            if isinstance(w_content, Sequence)
+                            and not isinstance(w_content, (str, bytes))
+                            and len(w_content) > 0
+                            else None
+                        )
+                        first_type = (
+                            first_blk.get("type") if isinstance(first_blk, Mapping) else None
+                        )
+                        has_valid_lead = isinstance(first_blk, Mapping) and (
+                            (first_type == "thinking" and bool(first_blk.get("signature")))
+                            or (first_type == "redacted_thinking" and bool(first_blk.get("data")))
+                        )
+                        if not has_valid_lead:
+                            payload.pop("thinking", None)
+                            break
         return payload
 
     async def _agenerate(
@@ -2480,9 +2568,12 @@ class AgentOSChatAnthropic(ChatAnthropic):
             return await agenerate_from_stream(
                 self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
             )
-        res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
-        ctx = _ACTIVE_ATTEMPT_CTX.get()
-        if ctx is not None and ctx.saw_refusal:
+        outer_ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx = outer_ctx if outer_ctx is not None else AttemptStreamContext()
+        ctx_mgr = nullcontext(ctx) if outer_ctx is not None else bind_attempt_stream_context(ctx)
+        with ctx_mgr:
+            res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        if ctx.saw_refusal:
             raise StreamFailure("model_content_rejected", retryable=False)
         return res
 
@@ -2707,7 +2798,7 @@ class AgentOSChatGemini(ChatGoogleGenerativeAI):
         return params
 
     def get_num_tokens(self, text: str) -> int:
-        return max(1, len(text.encode("utf-8")) // 4)
+        return max(1, len(_bpe_encoding().encode(text, disallowed_special=())))
 
     def get_num_tokens_from_messages(
         self,
@@ -2826,10 +2917,23 @@ class AgentOSChatGemini(ChatGoogleGenerativeAI):
             return await agenerate_from_stream(
                 self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
             )
-        res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
-        ctx = _ACTIVE_ATTEMPT_CTX.get()
-        if ctx is not None and ctx.saw_refusal:
+        outer_ctx = _ACTIVE_ATTEMPT_CTX.get()
+        ctx = outer_ctx if outer_ctx is not None else AttemptStreamContext()
+        if outer_ctx is None:
+            ctx.started_monotonic = time.monotonic()
+            ctx.replayable = True
+        ctx_mgr = nullcontext(ctx) if outer_ctx is not None else bind_attempt_stream_context(ctx)
+        with ctx_mgr:
+            res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        if ctx.saw_refusal:
             raise StreamFailure("model_content_rejected", retryable=False)
+        if ctx.malformed_calls:
+            code_inc = (
+                "model_stream_interrupted"
+                if ctx.timing.get("received_output")
+                else "model_stream_incomplete"
+            )
+            raise StreamFailure(code_inc, retryable=ctx.replayable)
         return res
 
     async def _astream(
@@ -4322,12 +4426,29 @@ async def _run_model_middleware_pipeline(
         out = await req.model.ainvoke(msgs, **settings)
         return ModelResponse(result=[out])
 
-    # Router and compact calls run outside create_agent. Reuse the pinned factory's
-    # response normalization and retry-safe composition for these standalone calls.
-    chain = _chain_async_model_call_handlers([mw.awrap_model_call for mw in middlewares])
-    assert chain is not None
-    response = await chain(request, _terminal)
-    first = response.model_response.result[0]
+    def _unwrap_response(
+        result: ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any],
+    ) -> ModelResponse[Any]:
+        if isinstance(result, ExtendedModelResponse):
+            return result.model_response
+        if isinstance(result, AIMessage):
+            return ModelResponse(result=[result])
+        return result
+
+    call: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]] = _terminal
+    for mw in reversed(middlewares):
+        def _bind_layer(
+            layer: AgentMiddleware[Any, Any],
+            next_handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+        ) -> Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]]:
+            async def _wrapped(req: ModelRequest[Any]) -> ModelResponse[Any]:
+                return _unwrap_response(await layer.awrap_model_call(req, next_handler))
+
+            return _wrapped
+
+        call = _bind_layer(mw, call)
+    response = await call(request)
+    first = response.result[0]
     assert isinstance(first, AIMessage)
     return first
 

@@ -1,10 +1,7 @@
 """Context discovery, plan/history inspection, manual compaction, progress updates, bounded sleep, and confirmed thread rename."""
 
 import asyncio
-import base64
 import contextvars
-import hashlib
-import hmac
 import json
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
@@ -18,6 +15,7 @@ from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import Command, interrupt
 
+from .cursor import decode_cursor, encode_cursor
 from .db import TxConn
 from .deep_model import BusinessToolError, FatalRunError, RunBudget, wire_tokens
 from .general_tools import (
@@ -86,42 +84,6 @@ SYSTEM_TOOL_DESCRIPTIONS: dict[str, str] = {
     "sleep": "Wait up to five seconds while the current run's time limit continues.",
     "rename_thread": "Change this conversation's title after its creator confirms.",
 }
-
-
-def _encode_scoped_cursor(secret_seed: str, payload: Mapping[str, Any]) -> str:
-    raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
-    sig = hmac.new(secret_seed.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:20]
-    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return f"{b64}.{sig}"
-
-
-def _decode_scoped_cursor(
-    secret_seed: str,
-    cursor: str,
-    *,
-    expected_fields: Mapping[str, Any],
-) -> int:
-    if not isinstance(cursor, str) or "." not in cursor or len(cursor) > 512:
-        raise Problem(422, "invalid_cursor")
-    b64_part, sig_part = cursor.rsplit(".", 1)
-    pad = "=" * ((4 - (len(b64_part) % 4)) % 4)
-    try:
-        raw = base64.urlsafe_b64decode((b64_part + pad).encode("ascii"))
-        expected_sig = hmac.new(secret_seed.encode("utf-8"), raw, hashlib.sha256).hexdigest()[:20]
-        if not hmac.compare_digest(sig_part, expected_sig):
-            raise Problem(422, "invalid_cursor")
-        parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise Problem(422, "invalid_cursor") from exc
-    if not isinstance(parsed, Mapping):
-        raise Problem(422, "invalid_cursor")
-    for k, exp_v in expected_fields.items():
-        if parsed.get(k) != exp_v:
-            raise Problem(422, "invalid_cursor")
-    offset = parsed.get("offset")
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise Problem(422, "invalid_cursor")
-    return offset
 
 
 def build_tool_search_tool(
@@ -205,10 +167,10 @@ def build_tool_search_tool(
         offset = 0
         if cursor:
             try:
-                offset = _decode_scoped_cursor(
+                offset = decode_cursor(
                     cursor_seed,
                     cursor,
-                    expected_fields={
+                    expected={
                         "task": str(run["task"]),
                         "scope": eff_scope,
                         "q": norm_q,
@@ -464,7 +426,7 @@ def build_tool_search_tool(
         page = matched[offset : offset + MAX_SEARCH_PAGE_SIZE]
         next_cur: str | None = None
         if offset + MAX_SEARCH_PAGE_SIZE < total:
-            next_cur = _encode_scoped_cursor(
+            next_cur = encode_cursor(
                 cursor_seed,
                 {
                     "task": str(run["task"]),
@@ -725,10 +687,10 @@ def build_search_history_tool(
         offset = 0
         if cursor:
             try:
-                offset = _decode_scoped_cursor(
+                offset = decode_cursor(
                     cursor_seed,
                     cursor,
-                    expected_fields={
+                    expected={
                         "task": str(run["task"]),
                         "q": needle_low,
                         "snap": snap_seq,
@@ -837,7 +799,7 @@ def build_search_history_tool(
         matches, has_more = await asyncio.to_thread(_query_db)
         next_cur: str | None = None
         if has_more:
-            next_cur = _encode_scoped_cursor(
+            next_cur = encode_cursor(
                 cursor_seed,
                 {
                     "task": str(run["task"]),

@@ -13,7 +13,11 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import PurePosixPath
+from typing import cast
 from urllib.parse import unquote
+
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 
 from .db import TxConn
 from .sandbox_engine import Engine, safe_relative
@@ -26,6 +30,39 @@ PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentatio
 MEDIA = {".pdf", ".png", ".jpg", ".jpeg"}
 
 
+_MAX_ARCHIVE_ENTRY_BYTES = 10 * 1024 * 1024
+_MAX_PRINTER_SETTINGS_BYTES = 65_536
+_DISALLOWED_BINARY_MAGIC: tuple[bytes, ...] = (
+    b"MZ",
+    b"\x7fELF",
+    b"\xca\xfe\xba\xbe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"#!",
+    b"PK\x03\x04",
+)
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    part: zipfile.ZipInfo,
+    budget: list[int],
+) -> bytes:
+    """Stream-read an archive entry enforcing actual decompressed byte caps regardless of `ZipInfo.file_size`."""
+    buf = bytearray()
+    with zf.open(part, "r") as member_fp:
+        while True:
+            chunk = member_fp.read(65_536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            budget[1] -= len(chunk)
+            if len(buf) > _MAX_ARCHIVE_ENTRY_BYTES or budget[1] < 0:
+                raise ValueError("Archive decompressed byte limit exceeded")
+    return bytes(buf)
+
+
 def check_archive(data: bytes, budget: list[int], *, workbook: bool = False) -> None:
     if not data.startswith(b"PK\x03\x04"):
         raise ValueError
@@ -36,16 +73,15 @@ def check_archive(data: bytes, budget: list[int], *, workbook: bool = False) -> 
             name = part.filename
             normalized = unquote(name[:-1] if part.is_dir() else name).casefold()
             budget[0] -= 1
-            budget[1] -= part.file_size
             if (
-                min(budget) < 0
+                budget[0] < 0
                 or normalized in names
                 or not safe_relative(normalized)
                 or part.flag_bits & 1
                 or stat.S_ISLNK(part.external_attr >> 16)
                 or part.orig_filename != name
                 or ":" in normalized
-                or part.file_size > 10 * 1024 * 1024
+                or part.file_size > _MAX_ARCHIVE_ENTRY_BYTES
                 or any(
                     s in normalized
                     for s in ("vbaproject", "activex", "oleobject", "externallinks", "macrosheets")
@@ -53,16 +89,24 @@ def check_archive(data: bytes, budget: list[int], *, workbook: bool = False) -> 
             ):
                 raise ValueError
             names.add(normalized)
-            raw = z.read(part)
+            raw = _read_zip_member_bounded(z, part, budget)
             if part.is_dir():
                 if part.file_size or raw:
                     raise ValueError
                 continue
             if normalized.endswith((".rels", ".xml")):
                 text = raw.decode("utf-8-sig")
-                if re.search(r"<!\s*(?:DOCTYPE|ENTITY)|\x00", text, re.IGNORECASE):
+                if "\x00" in text:
                     raise ValueError
-                root = ET.fromstring(text)
+                root = cast(
+                    "ET.Element",
+                    DefusedET.fromstring(
+                        text,
+                        forbid_dtd=True,
+                        forbid_entities=True,
+                        forbid_external=True,
+                    ),
+                )
                 xml[name] = root
                 for node in root.iter():
                     ctype = node.get("ContentType", "").lower()
@@ -88,11 +132,14 @@ def check_archive(data: bytes, budget: list[int], *, workbook: bool = False) -> 
                 and not workbook
             ):
                 check_archive(raw, budget, workbook=True)
-            elif normalized == "ppt/printersettings/printersettings1.bin" and not workbook:
-                # Only the fixed printer settings from the bundled python-pptx template.
+            elif (
+                re.fullmatch(r"ppt/printersettings/printersettings[0-9]+\.bin", normalized)
+                and not workbook
+            ):
                 if (
-                    hashlib.sha256(raw).hexdigest()
-                    != "d7768f87e07d29634782e448ece1cddd05a52b9499254222b1190bc8f6dc579e"
+                    not (1 <= len(raw) <= _MAX_PRINTER_SETTINGS_BYTES)
+                    or raw.startswith(_DISALLOWED_BINARY_MAGIC)
+                    or b"<script" in raw[:512].lower()
                 ):
                     raise ValueError
             elif not (
@@ -146,6 +193,7 @@ def verified_output(name: str, data: bytes) -> Row:
         RuntimeError,
         zipfile.BadZipFile,
         ET.ParseError,
+        DefusedXmlException,
         EOFError,
         OSError,
     ) as exc:

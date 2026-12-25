@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import contextlib
 import hashlib
 import json
@@ -17,9 +15,13 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import httpx
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
+from pydantic import ValidationError
 
 from . import model_connections, model_recovery, model_stream
 from .context_tools import current_parent_task_call
@@ -303,56 +305,110 @@ class _PreSendCancelledError(Exception):
     """Internal signal rolling back an unsent request reservation when its awaiting coroutine is cancelled."""
 
 
-def _extract_gemini_image_and_note(
-    payload: Mapping[str, Any],
-) -> tuple[bytes | None, str | None, str | None, bool]:
-    """Return `(raw_bytes, mime_type, text_note, safety_blocked)` from a Gemini `generateContent` JSON dict."""
-    prompt_fb = payload.get("promptFeedback")
-    if isinstance(prompt_fb, Mapping):
-        block_reason = str(prompt_fb.get("blockReason") or "").strip().upper()
-        if block_reason:
-            return None, None, None, True
+_KEYLESS_SDK_PLACEHOLDER = "agentos-keyless-placeholder"
 
-    candidates = payload.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        return None, None, None, False
+
+class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
+    """Route `google.genai` async calls over the workspace's pinned transport without closing shared pools."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        *,
+        strip_placeholder_auth: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._strip_placeholder_auth = strip_placeholder_auth
+        self.last_ok_body: bytes | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.last_ok_body = None
+        if self._strip_placeholder_auth:
+            clean_headers = [
+                (k, v)
+                for k, v in request.headers.raw
+                if k.lower() != b"x-goog-api-key"
+            ]
+            request = httpx.Request(
+                method=request.method,
+                url=request.url,
+                headers=clean_headers,
+                stream=request.stream,
+                extensions=request.extensions,
+            )
+        response = await self._inner.handle_async_request(request)
+        if 300 <= response.status_code < 400:
+            redir_status = response.status_code
+            safe_headers = [
+                (k, v)
+                for k, v in response.headers.raw
+                if k.lower() not in (b"location", b"set-cookie")
+            ]
+            await response.aclose()
+            closed_redir = httpx.Response(
+                status_code=redir_status,
+                headers=safe_headers,
+                content=b"",
+                request=request,
+            )
+            raise httpx.HTTPStatusError(
+                "Redirects are not allowed",
+                request=request,
+                response=closed_redir,
+            )
+        if response.status_code == 200:
+            raw_body = await response.aread()
+            self.last_ok_body = raw_body
+            return httpx.Response(
+                status_code=200,
+                headers=response.headers.raw,
+                content=raw_body,
+                extensions=response.extensions,
+                request=request,
+            )
+        return response
+
+    async def aclose(self) -> None:
+        # Caller owns `http._transport`; keep shared pool open across runs.
+        return None
+
+
+def _extract_sdk_gemini_image(
+    response: genai_types.GenerateContentResponse,
+) -> tuple[bytes | None, str | None, bool]:
+    """Return `(raw_bytes, mime_type, safety_blocked)` from a typed `google.genai` `GenerateContentResponse`."""
+    prompt_fb = response.prompt_feedback
+    if prompt_fb is not None and prompt_fb.block_reason is not None:
+        br = prompt_fb.block_reason
+        block_reason = str(getattr(br, "value", br) or "").strip().upper()
+        if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+            return None, None, True
+
+    candidates = response.candidates
+    if not candidates:
+        return None, None, False
 
     for cand in candidates:
-        if not isinstance(cand, Mapping):
-            continue
-        fin = str(cand.get("finishReason") or "").strip().upper()
+        fr = cand.finish_reason
+        fin = str(getattr(fr, "value", fr) or "").strip().upper()
         if fin in _SAFETY_REASONS or "SAFETY" in fin or "PROHIBITED" in fin:
-            return None, None, None, True
+            return None, None, True
 
     selected_bytes: bytes | None = None
     selected_mime: str | None = None
     for cand in candidates:
-        if not isinstance(cand, Mapping):
-            continue
-        content = cand.get("content")
-        parts = content.get("parts") if isinstance(content, Mapping) else None
-        if not isinstance(parts, list):
-            continue
+        parts = cand.content.parts if cand.content is not None and cand.content.parts else ()
         for part in parts:
-            if not isinstance(part, Mapping) or bool(part.get("thought")):
+            if bool(part.thought):
                 continue
-            inline = part.get("inlineData") or part.get("inline_data")
-            if isinstance(inline, Mapping):
-                raw_b64 = inline.get("data")
-                raw_mime = str(
-                    inline.get("mimeType") or inline.get("mime_type") or ""
-                ).strip().lower()
-                if isinstance(raw_b64, str) and raw_b64:
-                    try:
-                        decoded = base64.b64decode(raw_b64, validate=True)
-                    except (binascii.Error, ValueError):
-                        return b"", raw_mime or "application/octet-stream", None, False
-                    selected_bytes = decoded
-                    selected_mime = raw_mime
+            inline = part.inline_data
+            if inline is not None and inline.data is not None:
+                selected_bytes = bytes(inline.data)
+                selected_mime = str(inline.mime_type or "").strip().lower()
         if selected_bytes is not None:
-            return selected_bytes, selected_mime, None, False
+            return selected_bytes, selected_mime, False
 
-    return None, None, None, False
+    return None, None, False
 
 
 def build_generate_image_tool(
@@ -987,40 +1043,69 @@ def build_generate_image_tool(
                     "invalid_model_url",
                     "Bound Gemini image model endpoint is not a permitted address.",
                 ) from url_exc
-            clean_base = base_url.rstrip("/")
-            if clean_base.endswith("/v1beta"):
-                endpoint = f"{clean_base}/models/{pinned_model}:generateContent"
-            else:
-                endpoint = f"{clean_base}/v1beta/models/{pinned_model}:generateContent"
+            clean_base = base_url.rstrip("/").removesuffix("/v1beta")
+            is_keyless = not bool(api_key)
+            sdk_transport = _GeminiImageSdkTransport(
+                model_connections.wrap_model_transport(http._transport),
+                strip_placeholder_auth=is_keyless,
+            )
+            sdk_http = httpx.AsyncClient(
+                transport=sdk_transport,
+                timeout=GEMINI_IMAGE_TIMEOUT,
+                follow_redirects=False,
+                trust_env=False,
+            )
+            sdk_client = genai.Client(
+                vertexai=False,
+                api_key=_KEYLESS_SDK_PLACEHOLDER if is_keyless else str(api_key),
+                http_options=genai_types.HttpOptions(
+                    base_url=clean_base,
+                    api_version="v1beta",
+                    httpx_async_client=sdk_http,
+                    retry_options=genai_types.HttpRetryOptions(attempts=0),
+                ),
+            )
 
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-            if api_key:
-                headers["x-goog-api-key"] = api_key
-
-            parts: list[dict[str, Any]] = [
-                {
-                    "inlineData": {
-                        "mimeType": src_mime,
-                        "data": base64.b64encode(src_bytes).decode("ascii"),
-                    }
-                }
+            sdk_parts: list[genai_types.Part] = [
+                genai_types.Part.from_bytes(data=src_bytes, mime_type=src_mime)
                 for src_mime, src_bytes in resolved_sources
             ]
-            parts.append({"text": trimmed_prompt})
+            sdk_parts.append(genai_types.Part.from_text(text=trimmed_prompt))
+            sdk_contents = [genai_types.Content(role="user", parts=sdk_parts)]
 
-            def _build_body(include_size: bool) -> dict[str, Any]:
-                img_cfg: dict[str, Any] = {}
-                if norm_ratio is not None:
-                    img_cfg["aspectRatio"] = norm_ratio
-                if include_size and norm_size is not None:
-                    img_cfg["imageSize"] = norm_size
-                gen_cfg: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
-                if img_cfg:
-                    gen_cfg["imageConfig"] = img_cfg
-                return {
-                    "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": gen_cfg,
-                }
+            def _build_config(include_size: bool) -> genai_types.GenerateContentConfig:
+                has_img_cfg = norm_ratio is not None or (
+                    include_size and norm_size is not None
+                )
+                img_cfg = (
+                    genai_types.ImageConfig(
+                        aspect_ratio=norm_ratio,
+                        image_size=norm_size if include_size else None,
+                    )
+                    if has_img_cfg
+                    else None
+                )
+                return genai_types.GenerateContentConfig(
+                    response_modalities=["TEXT", "IMAGE"],
+                    image_config=img_cfg,
+                )
+
+            async def _dispatch_sdk(include_size: bool) -> genai_types.GenerateContentResponse:
+                try:
+                    return await sdk_client.aio.models.generate_content(
+                        model=pinned_model,
+                        contents=sdk_contents,
+                        config=_build_config(include_size),
+                    )
+                except genai_errors.APIError as api_exc:
+                    raw_resp = getattr(api_exc, "response", None)
+                    if isinstance(raw_resp, httpx.Response):
+                        raise httpx.HTTPStatusError(
+                            str(api_exc),
+                            request=raw_resp.request,
+                            response=raw_resp,
+                        ) from api_exc
+                    raise httpx.TransportError(str(api_exc)) from api_exc
 
             stop_renew = asyncio.Event()
 
@@ -1037,24 +1122,12 @@ def build_generate_image_tool(
                     await asyncio.to_thread(store.renew, run)
 
             renew_task = asyncio.create_task(_renew_loop())
-            resp: httpx.Response | None = None
+            sdk_resp: genai_types.GenerateContentResponse | None = None
+            sdk_validation_err = False
             attempt_no = 1
             try:
                 try:
-                    resp = await http.post(
-                        endpoint,
-                        headers=headers,
-                        json=_build_body(include_size=True),
-                        follow_redirects=False,
-                        timeout=GEMINI_IMAGE_TIMEOUT,
-                    )
-                    if 300 <= resp.status_code < 400:
-                        raise httpx.HTTPStatusError(
-                            "Redirects are not allowed",
-                            request=resp.request,
-                            response=resp,
-                        )
-                    resp.raise_for_status()
+                    sdk_resp = await _dispatch_sdk(include_size=True)
                 except httpx.HTTPStatusError as exc_1:
                     if norm_size is not None and _is_image_size_400(exc_1):
                         # Targeted one-time imageSize strip retry
@@ -1114,22 +1187,32 @@ def build_generate_image_tool(
                                 raise FatalRunError("superseded") from exc_2
                             raise
                         attempt_dispatched = True
-                        resp = await http.post(
-                            endpoint,
-                            headers=headers,
-                            json=_build_body(include_size=False),
-                            follow_redirects=False,
-                            timeout=GEMINI_IMAGE_TIMEOUT,
-                        )
-                        if 300 <= resp.status_code < 400:
-                            raise httpx.HTTPStatusError(
-                                "Redirects are not allowed",
-                                request=resp.request,
-                                response=resp,
-                            ) from exc_1
-                        resp.raise_for_status()
+                        sdk_resp = await _dispatch_sdk(include_size=False)
                     else:
                         raise
+                except ValidationError:
+                    sdk_validation_err = True
+                except ValueError as val_exc:
+                    await asyncio.to_thread(
+                        store.trace,
+                        image_run_meta,
+                        "model_attempt_failed",
+                        {
+                            "request_id": req_id,
+                            "stage": "image_gen",
+                            "model": pinned_model,
+                            "error": "invalid_json_response",
+                            "attempt": attempt_no,
+                        },
+                    )
+                    budget.settle(
+                        reserved_est, None, dispatched=True, retain_estimate=False
+                    )
+                    attempt_settled = True
+                    raise _err(
+                        "invalid_generated_image",
+                        "Image model returned a malformed non-JSON payload.",
+                    ) from val_exc
             except httpx.HTTPError as http_exc:
                 kind, cls_code, _ = model_recovery.classify(http_exc, False)
                 await asyncio.to_thread(
@@ -1195,56 +1278,66 @@ def build_generate_image_tool(
                 stop_renew.set()
                 with contextlib.suppress(BaseException):
                     await renew_task
+                await sdk_http.aclose()
 
-            assert resp is not None
-            try:
-                raw_json = resp.json()
-            except ValueError as exc:
-                await asyncio.to_thread(
-                    store.trace,
-                    image_run_meta,
-                    "model_attempt_failed",
-                    {
-                        "request_id": req_id,
-                        "stage": "image_gen",
-                        "model": pinned_model,
-                        "error": "invalid_json_response",
-                        "attempt": attempt_no,
-                    },
-                )
-                budget.settle(
-                    reserved_est, None, dispatched=True, retain_estimate=False
-                )
-                attempt_settled = True
-                raise _err(
-                    "invalid_generated_image",
-                    "Image model returned a malformed non-JSON payload.",
-                ) from exc
+            raw_ok = sdk_transport.last_ok_body
+            parsed_ok: object = None
+            if raw_ok is not None:
+                try:
+                    parsed_ok = json.loads(raw_ok)
+                except ValueError as exc:
+                    await asyncio.to_thread(
+                        store.trace,
+                        image_run_meta,
+                        "model_attempt_failed",
+                        {
+                            "request_id": req_id,
+                            "stage": "image_gen",
+                            "model": pinned_model,
+                            "error": "invalid_json_response",
+                            "attempt": attempt_no,
+                        },
+                    )
+                    budget.settle(
+                        reserved_est, None, dispatched=True, retain_estimate=False
+                    )
+                    attempt_settled = True
+                    raise _err(
+                        "invalid_generated_image",
+                        "Image model returned a malformed non-JSON payload.",
+                    ) from exc
+                if not isinstance(parsed_ok, Mapping):
+                    await asyncio.to_thread(
+                        store.trace,
+                        image_run_meta,
+                        "model_attempt_failed",
+                        {
+                            "request_id": req_id,
+                            "stage": "image_gen",
+                            "model": pinned_model,
+                            "error": "invalid_json_structure",
+                            "attempt": attempt_no,
+                        },
+                    )
+                    budget.settle(
+                        reserved_est, None, dispatched=True, retain_estimate=False
+                    )
+                    attempt_settled = True
+                    raise _err(
+                        "invalid_generated_image",
+                        "Image model returned an unexpected response structure.",
+                    )
 
-            if not isinstance(raw_json, Mapping):
-                await asyncio.to_thread(
-                    store.trace,
-                    image_run_meta,
-                    "model_attempt_failed",
-                    {
-                        "request_id": req_id,
-                        "stage": "image_gen",
-                        "model": pinned_model,
-                        "error": "invalid_json_structure",
-                        "attempt": attempt_no,
-                    },
+            usage_meta: Mapping[str, Any] | None = None
+            if sdk_resp is not None and sdk_resp.usage_metadata is not None:
+                usage_meta = sdk_resp.usage_metadata.model_dump(
+                    by_alias=True, exclude_none=True
                 )
-                budget.settle(
-                    reserved_est, None, dispatched=True, retain_estimate=False
-                )
-                attempt_settled = True
-                raise _err(
-                    "invalid_generated_image",
-                    "Image model returned an unexpected response structure.",
-                )
-
-            usage_meta = raw_json.get("usageMetadata")
-            has_usage = isinstance(usage_meta, Mapping)
+            elif isinstance(parsed_ok, Mapping) and isinstance(
+                parsed_ok.get("usageMetadata"), Mapping
+            ):
+                usage_meta = parsed_ok["usageMetadata"]
+            has_usage = isinstance(usage_meta, Mapping) and bool(usage_meta)
             inp: int | None = None
             out: int | None = None
             cached: int | None = None
@@ -1260,9 +1353,13 @@ def build_generate_image_tool(
             )
             attempt_settled = True
 
-            img_bytes, raw_mime, _unused_note, safety_blocked = (
-                _extract_gemini_image_and_note(raw_json)
-            )
+            if sdk_validation_err:
+                img_bytes: bytes | None = b""
+                raw_mime: str | None = "image/png"
+                safety_blocked = False
+            else:
+                assert sdk_resp is not None
+                img_bytes, raw_mime, safety_blocked = _extract_sdk_gemini_image(sdk_resp)
 
             async def _bill_failure_if_needed(err_code: str) -> None:
                 if not has_usage:

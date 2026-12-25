@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +41,66 @@ from .telemetry import (
     encrypt_live_frame,
     live_notify_channel,
 )
+
+
+@dataclass(frozen=True)
+class _CompiledDdlBundle:
+    schema_sql: str
+    sandbox_sql: str
+    ddl_digest: str
+    schema_tables: frozenset[str]
+    schema_columns: frozenset[tuple[str, str]]
+    sandbox_tables: frozenset[str]
+    sandbox_columns: frozenset[tuple[str, str]]
+
+
+def _extract_ddl_entities(sql_text: str) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
+    clean = re.sub(r"--[^\n]*", "", sql_text)
+    tables = frozenset(
+        m.lower()
+        for m in re.findall(
+            r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
+            clean,
+            re.IGNORECASE,
+        )
+    )
+    cols: set[tuple[str, str]] = set()
+    for stmt in clean.split(";"):
+        m_tbl = re.search(
+            r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+            stmt,
+            re.IGNORECASE,
+        )
+        if m_tbl is not None:
+            tbl = m_tbl.group(1).lower()
+            for col in re.findall(
+                r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
+                stmt,
+                re.IGNORECASE,
+            ):
+                cols.add((tbl, col.lower()))
+    return tables, frozenset(cols)
+
+
+@lru_cache(maxsize=1)
+def _compiled_ddl_bundle() -> _CompiledDdlBundle:
+    here = Path(__file__)
+    schema_sql = here.with_name("schema.sql").read_text(encoding="utf-8")
+    sandbox_sql = here.with_name("sandbox.sql").read_text(encoding="utf-8")
+    digest = hashlib.sha256(
+        f"{schema_sql}\n--AGENTOS-SANDBOX-DDL--\n{sandbox_sql}".encode()
+    ).hexdigest()
+    sc_tables, sc_cols = _extract_ddl_entities(schema_sql)
+    sb_tables, sb_cols = _extract_ddl_entities(sandbox_sql)
+    return _CompiledDdlBundle(
+        schema_sql=schema_sql,
+        sandbox_sql=sandbox_sql,
+        ddl_digest=digest,
+        schema_tables=sc_tables,
+        schema_columns=sc_cols,
+        sandbox_tables=sb_tables,
+        sandbox_columns=sb_cols,
+    )
 
 
 class _StoreBootstrapMixin:
@@ -132,93 +196,10 @@ class _StoreBootstrapMixin:
                 conn.execute("UPDATE agentos_schema_version SET generation=2 WHERE generation=1")
 
     def _initialize_schema_locked(self, lock_conn: Any) -> None:
-        ddl = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-        required_tables = (
-            "pending_tool_writes",
-            "observability_secrets",
-            "worker_heartbeats",
-            "trace_spans",
-            "trace_payloads",
-            "mcp_server_resources",
-            "thread_files",
-            "tool_effects",
-            "task_agents",
-            "task_work_items",
-            "peer_barriers",
-            "barrier_requests",
-            "peer_batches",
-            "store",
-            "checkpoint_write_journal",
-            "login_throttles",
-        )
-        required_columns = (
-            ("versions", "system_tools"),
-            ("tasks", "title_revision"),
-            ("tasks", "attachments_mount_prefix"),
-            ("tasks", "generated_mount_prefix"),
-            ("tasks", "shared_mount_prefix"),
-            ("tasks", "human_turn_epoch"),
-            ("channel_threads", "github_state"),
-            ("channel_threads", "github_updated_at"),
-            ("channel_threads", "github_refresh_after"),
-            ("runs", "trace_id"),
-            ("runs", "committed_lease"),
-            ("runs", "queued_at"),
-            ("runs", "watchdog_summary"),
-            ("runs", "attachment_ids"),
-            ("runs", "included_in_run"),
-            ("runs", "active_checkpoint_ref"),
-            ("runs", "sleep_seconds_reserved"),
-            ("runs", "image_calls_reserved"),
-            ("runs", "resume_payload"),
-            ("runs", "agent_id"),
-            ("runs", "version"),
-            ("runs", "initiating_user"),
-            ("runs", "trigger_kind"),
-            ("runs", "triggered_by_agent"),
-            ("runs", "parent_run"),
-            ("runs", "hop_index"),
-            ("runs", "human_turn_epoch"),
-            ("runs", "batch_id"),
-            ("runs", "stage_index"),
-            ("runs", "work_item_id"),
-            ("runs", "snapshot_msg_seq"),
-            ("runs", "target_agents"),
-            ("runs", "origin_run_id"),
-            ("runs", "budget_owner"),
-            ("runs", "peer_resume"),
-            ("runs", "cancel_checkpoint"),
-            ("runs", "active_seconds"),
-            ("runs", "active_since"),
-            ("task_work_items", "peer_outcome"),
-            ("peer_barriers", "call_order"),
-            ("messages", "kind"),
-            ("messages", "consumed_by_run"),
-            ("messages", "speaker_agent"),
-            ("messages", "speaker_user"),
-            ("messages", "visibility_scope"),
-            ("messages", "recipient_agent"),
-            ("messages", "handoff_targets"),
-            ("thread_checkpoints", "agent_id"),
-            ("task_delegate_versions", "parent_agent"),
-            ("pending_routes", "route_scope"),
-            ("pending_routes", "message_seq"),
-            ("mcp_waits", "agent_id"),
-            ("mcp_waits", "run"),
-            ("model_connection_revisions", "input_media"),
-            ("model_connection_revisions", "protocol"),
-            ("model_connection_revisions", "kind"),
-            ("mcp_servers", "supports_resources"),
-            ("mcp_servers", "resource_identity_gen"),
-            ("version_reasoning_policy", "watchdog_mode"),
-            ("version_reasoning_policy", "image_connection"),
-            ("version_reasoning_policy", "max_image_calls"),
-            ("worker_heartbeats", "watchdog_mode"),
-            ("model_cooldowns", "ws"),
-            ("model_cooldowns", "revision"),
-            ("model_cooldowns", "connection_id"),
-            ("model_cooldowns", "connection_name"),
-            ("model_cooldowns", "model"),
+        bundle = _compiled_ddl_bundle()
+        all_expected_tables = list(bundle.schema_tables | bundle.sandbox_tables)
+        altered_tables = list(
+            {t for t, _ in bundle.schema_columns} | {t for t, _ in bundle.sandbox_columns}
         )
         with self.connection(write=True) as db:
             db.execute("SET LOCAL lock_timeout = '30s'")
@@ -230,25 +211,31 @@ class _StoreBootstrapMixin:
                        JOIN pg_namespace n ON n.oid = c.relnamespace
                        WHERE n.nspname = current_schema()
                          AND c.relname = ANY(%s)""",
-                    (list(required_tables),),
+                    (all_expected_tables,),
                 ).fetchall()
             }
             present_cols = {
                 (str(r["table_name"]), str(r["column_name"]))
                 for r in db.execute(
-                    """SELECT table_name, column_name
-                       FROM information_schema.columns
-                       WHERE table_schema = current_schema()
-                         AND table_name IN (
-                             'versions', 'tasks', 'runs', 'messages', 'task_work_items',
-                             'thread_checkpoints', 'task_delegate_versions',
-                             'pending_routes', 'mcp_waits', 'peer_barriers',
-                             'model_connection_revisions', 'mcp_servers',
-                             'model_cooldowns', 'channel_threads',
-                             'version_reasoning_policy', 'worker_heartbeats'
-                         )"""
+                    """SELECT c.relname AS table_name, a.attname AS column_name
+                       FROM pg_class c
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                       JOIN pg_attribute a ON a.attrelid = c.oid
+                       WHERE n.nspname = current_schema()
+                         AND c.relname = ANY(%s)
+                         AND a.attnum > 0
+                         AND NOT a.attisdropped""",
+                    (altered_tables,),
                 ).fetchall()
             }
+            stamped_digest: str | None = None
+            if "agentos_schema_migrations" in present_tables:
+                mig_row = db.execute(
+                    "SELECT ddl_digest FROM agentos_schema_migrations WHERE id = 1"
+                ).fetchone()
+                if mig_row is not None:
+                    stamped_digest = str(mig_row["ddl_digest"])
+
             has_role_size_check = (
                 db.execute(
                     """SELECT 1
@@ -260,12 +247,21 @@ class _StoreBootstrapMixin:
                 if "thread_files" in present_tables
                 else False
             )
-            if (
-                not set(required_tables).issubset(present_tables)
-                or not set(required_columns).issubset(present_cols)
+
+            need_core_ddl = (
+                stamped_digest != bundle.ddl_digest
+                or not bundle.schema_tables.issubset(present_tables)
+                or not bundle.schema_columns.issubset(present_cols)
                 or not has_role_size_check
-            ):
-                db.execute(ddl)
+            )
+            need_sandbox_ddl = (
+                stamped_digest != bundle.ddl_digest
+                or not bundle.sandbox_tables.issubset(present_tables)
+                or not bundle.sandbox_columns.issubset(present_cols)
+            )
+
+            if need_core_ddl:
+                db.execute(bundle.schema_sql)
                 db.execute(
                     """UPDATE runs
                        SET trace_id = substr(encode(sha256(('agentos-trace:' || id)::bytea), 'hex'), 1, 32)
@@ -281,8 +277,17 @@ class _StoreBootstrapMixin:
                        WHERE queued_at IS NULL"""
                 )
                 self._backfill_multi_agent_upgrade(db)
-            if not _table_exists_in_current_schema(db, "sandbox_workspaces"):
-                db.execute(Path(__file__).with_name("sandbox.sql").read_text())
+            if need_sandbox_ddl:
+                db.execute(bundle.sandbox_sql)
+            if need_core_ddl or need_sandbox_ddl:
+                db.execute(
+                    """INSERT INTO agentos_schema_migrations (id, ddl_digest, updated_at)
+                       VALUES (1, %s, %s)
+                       ON CONFLICT (id) DO UPDATE
+                       SET ddl_digest = EXCLUDED.ddl_digest,
+                           updated_at = EXCLUDED.updated_at""",
+                    (bundle.ddl_digest, time.time()),
+                )
             hb_def = db.execute(
                 """SELECT column_default
                    FROM information_schema.columns

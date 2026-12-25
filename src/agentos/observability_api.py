@@ -3,10 +3,17 @@
 import hmac
 import os
 import time
-from collections.abc import Callable
-from typing import Annotated, Any
+from collections.abc import Callable, Iterator
+from typing import Annotated, Any, cast
 
 from fastapi import Depends, FastAPI, Request, Response
+from prometheus_client import CollectorRegistry
+from prometheus_client.core import GaugeMetricFamily
+from prometheus_client.exposition import generate_latest as generate_prometheus_latest
+from prometheus_client.openmetrics.exposition import (
+    generate_latest as generate_openmetrics_latest,
+)
+from prometheus_client.registry import Collector
 
 from .redaction import redact_text
 from .store import Problem, Row, Store, _table_exists_in_current_schema
@@ -14,16 +21,6 @@ from .store import Problem, Row, Store, _table_exists_in_current_schema
 WORKER_STALE_SECONDS = 45.0
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
-
-
-def _escape_metric_label(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
-
-
-def _format_number(val: float) -> str:
-    if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
-        return str(int(val))
-    return f"{val:.3f}".rstrip("0").rstrip(".")
 
 
 def build_observability_snapshot(store: Store, user: Row, *, now: float | None = None) -> Row:
@@ -461,77 +458,17 @@ def render_metrics_exposition(
                ORDER BY ws ASC, name ASC"""
         ).fetchall()
 
-    lines: list[str] = []
-
-    def _emit_scalar(name: str, help_text: str, value: float) -> None:
-        lines.append(f"# HELP {name} {help_text}")
-        lines.append(f"# TYPE {name} gauge")
-        lines.append(f"{name} {_format_number(value)}")
-
-    _emit_scalar("agentos_runs_queued", "Number of queued runs waiting for a Worker.", state_counts["queued"])
-    _emit_scalar("agentos_runs_running", "Number of runs currently holding an active lease.", state_counts["running"])
-    _emit_scalar(
-        "agentos_runs_awaiting_children",
-        "Number of parent runs awaiting delegated child tasks.",
-        state_counts["awaiting_children"],
-    )
-    _emit_scalar("agentos_tasks_waiting", "Number of tasks currently waiting for user input or OAuth.", waiting_tasks)
-    _emit_scalar(
-        "agentos_watchdog_waiting_tasks",
-        "Number of tasks currently waiting on an active Watchdog pause.",
-        watchdog_waiting_tasks,
-    )
-    _emit_scalar(
-        "agentos_queue_oldest_age_seconds",
-        "Age in seconds of the oldest currently queued run (0 when empty).",
-        oldest_queued,
-    )
-    _emit_scalar(
-        "agentos_pending_writes_uncertain",
-        "Number of external write operations in uncertain recovery state.",
-        uncertain_writes,
-    )
-
-    lines.append("# HELP agentos_workers Number of registered Worker processes by state and mode.")
-    lines.append("# TYPE agentos_workers gauge")
-    for (st_label, mg_label), count_val in worker_buckets.items():
-        lines.append(f'agentos_workers{{state="{st_label}",managed="{mg_label}"}} {count_val}')
-
-    lines.append(
-        "# HELP agentos_watchdog_workers Number of live non-stale Worker processes by active Watchdog mode."
-    )
-    lines.append("# TYPE agentos_watchdog_workers gauge")
-    for mode_label in ("observe", "enforce"):
-        lines.append(f'agentos_watchdog_workers{{mode="{mode_label}"}} {watchdog_worker_modes[mode_label]}')
-
-    lines.append(
-        "# HELP agentos_watchdog_runs_24h Mutually exclusive 24-hour runs with Watchdog events by disposition."
-    )
-    lines.append("# TYPE agentos_watchdog_runs_24h gauge")
-    for disp_label in ("observed", "intervened", "paused"):
-        lines.append(f'agentos_watchdog_runs_24h{{disposition="{disp_label}"}} {wd_runs_24h[disp_label]}')
-
-    lines.append(
-        "# HELP agentos_model_cooldown_remaining_seconds Remaining quota cooldown seconds per model binding."
-    )
-    lines.append("# TYPE agentos_model_cooldown_remaining_seconds gauge")
     dedup_cd: dict[tuple[str, str, str, str], float] = {}
     for cr in cd_rows:
         rem = max(0.0, float(cr["until"]) - ts)
         key_cd = (
-            _escape_metric_label(str(cr["ws_label"])),
-            _escape_metric_label(str(cr["conn_label"])),
-            _escape_metric_label(str(cr["model_label"])),
-            _escape_metric_label(redact_text(str(cr["reason"]))),
+            str(cr["ws_label"]),
+            str(cr["conn_label"]),
+            str(cr["model_label"]),
+            redact_text(str(cr["reason"])),
         )
         dedup_cd[key_cd] = max(dedup_cd.get(key_cd, 0.0), rem)
-    for (ws_l, conn_l, mod_l, rsn_l), rem_val in dedup_cd.items():
-        lines.append(
-            f'agentos_model_cooldown_remaining_seconds{{workspace="{ws_l}",connection="{conn_l}",model="{mod_l}",reason="{rsn_l}"}} {_format_number(rem_val)}'
-        )
 
-    lines.append("# HELP agentos_channel_lag_seconds Seconds since last successful event Channel sync.")
-    lines.append("# TYPE agentos_channel_lag_seconds gauge")
     dedup_ch: dict[tuple[str, str, str, str], float] = {}
     for ch in ch_rows:
         enabled = bool(ch["enabled"])
@@ -539,20 +476,107 @@ def render_metrics_exposition(
         anchor = float(ch["last_sync"]) if ch["last_sync"] is not None else float(ch["created"])
         lag = max(0.0, ts - anchor)
         key_ch = (
-            _escape_metric_label(str(ch["ws"])),
-            _escape_metric_label(str(ch["provider"])),
-            _escape_metric_label(str(ch["name"])),
+            str(ch["ws"]),
+            str(ch["provider"]),
+            str(ch["name"]),
             ch_st,
         )
         dedup_ch[key_ch] = max(dedup_ch.get(key_ch, 0.0), lag)
-    for (ws_l, prv_l, nm_l, ch_st), lag_val in dedup_ch.items():
-        lines.append(
-            f'agentos_channel_lag_seconds{{workspace="{ws_l}",provider="{prv_l}",channel="{nm_l}",status="{ch_st}"}} {_format_number(lag_val)}'
-        )
 
-    if openmetrics:
-        lines.append("# EOF")
-    return "\n".join(lines) + "\n"
+    class _SnapshotCollector(Collector):
+        def collect(self) -> Iterator[GaugeMetricFamily]:
+            yield GaugeMetricFamily(
+                "agentos_runs_queued",
+                "Number of queued runs waiting for a Worker.",
+                value=state_counts["queued"],
+            )
+            yield GaugeMetricFamily(
+                "agentos_runs_running",
+                "Number of runs currently holding an active lease.",
+                value=state_counts["running"],
+            )
+            yield GaugeMetricFamily(
+                "agentos_runs_awaiting_children",
+                "Number of parent runs awaiting delegated child tasks.",
+                value=state_counts["awaiting_children"],
+            )
+            yield GaugeMetricFamily(
+                "agentos_tasks_waiting",
+                "Number of tasks currently waiting for user input or OAuth.",
+                value=waiting_tasks,
+            )
+            yield GaugeMetricFamily(
+                "agentos_watchdog_waiting_tasks",
+                "Number of tasks currently waiting on an active Watchdog pause.",
+                value=watchdog_waiting_tasks,
+            )
+            yield GaugeMetricFamily(
+                "agentos_queue_oldest_age_seconds",
+                "Age in seconds of the oldest currently queued run (0 when empty).",
+                value=round(oldest_queued, 3),
+            )
+            yield GaugeMetricFamily(
+                "agentos_pending_writes_uncertain",
+                "Number of external write operations in uncertain recovery state.",
+                value=uncertain_writes,
+            )
+
+            workers_g = GaugeMetricFamily(
+                "agentos_workers",
+                "Number of registered Worker processes by state and mode.",
+                labels=["state", "managed"],
+            )
+            for (st_label, mg_label), count_val in worker_buckets.items():
+                workers_g.add_metric([st_label, mg_label], count_val)
+            yield workers_g
+
+            wd_workers_g = GaugeMetricFamily(
+                "agentos_watchdog_workers",
+                "Number of live non-stale Worker processes by active Watchdog mode.",
+                labels=["mode"],
+            )
+            for mode_label in ("observe", "enforce"):
+                wd_workers_g.add_metric([mode_label], watchdog_worker_modes[mode_label])
+            yield wd_workers_g
+
+            wd_runs_g = GaugeMetricFamily(
+                "agentos_watchdog_runs_24h",
+                "Mutually exclusive 24-hour runs with Watchdog events by disposition.",
+                labels=["disposition"],
+            )
+            for disp_label in ("observed", "intervened", "paused"):
+                wd_runs_g.add_metric([disp_label], wd_runs_24h[disp_label])
+            yield wd_runs_g
+
+            cd_g = GaugeMetricFamily(
+                "agentos_model_cooldown_remaining_seconds",
+                "Remaining quota cooldown seconds per model binding.",
+                labels=["workspace", "connection", "model", "reason"],
+            )
+            for (ws_l, conn_l, mod_l, rsn_l), rem_val in dedup_cd.items():
+                cd_g.add_metric([ws_l, conn_l, mod_l, rsn_l], round(rem_val, 3))
+            yield cd_g
+
+            ch_g = GaugeMetricFamily(
+                "agentos_channel_lag_seconds",
+                "Seconds since last successful event Channel sync.",
+                labels=["workspace", "provider", "channel", "status"],
+            )
+            for (ws_l, prv_l, nm_l, ch_st), lag_val in dedup_ch.items():
+                ch_g.add_metric([ws_l, prv_l, nm_l, ch_st], round(lag_val, 3))
+            yield ch_g
+
+    registry = CollectorRegistry(auto_describe=True)
+    registry.register(_SnapshotCollector())
+    openmetrics_fn = cast(
+        "Callable[[CollectorRegistry], bytes]", generate_openmetrics_latest
+    )
+    raw_bytes = (
+        openmetrics_fn(registry)
+        if openmetrics
+        else generate_prometheus_latest(registry)
+    )
+    return raw_bytes.decode("utf-8")
 
 
 def mount_observability_routes(

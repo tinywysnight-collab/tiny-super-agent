@@ -1207,3 +1207,9 @@ CREATE TABLE IF NOT EXISTS login_throttles (
     window_started DOUBLE PRECISION NOT NULL,
     locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS agentos_schema_migrations (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ddl_digest TEXT NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
