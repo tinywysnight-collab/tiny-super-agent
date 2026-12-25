@@ -142,3 +142,12 @@ Workers SHALL treat client-side PostgreSQL connection interface errors as transi
 
 - **WHEN** a Worker experiences a transient connection interface drop or sustained heartbeat failure, finishes a peer-resumed run without an explicit checkpoint watermark override, confirms a thread rename while a peer barrier wait is active, reruns a failed interrupt or peer-resume continuation before its tool node advances, or searches shared namespace prefixes containing `_` or `%` with metadata filters
 - **THEN** transient interface drops retry cleanly while fatal heartbeat exit cancels foreground execution without crashing sibling Worker loops, `input_seq` watermarks never regress on finish, rename confirmation links `resumed_from_run` and clears stale `interrupt_id` values, rerun preserves continuation payloads without `checkpoint_answer_missing`, helper sandbox replays match parent ordinals, and shared store searches escape SQL wildcards while enforcing metadata filters.
+
+### Requirement: Push workspace revision wakeups via database notifications and reuse async checkpoint pools
+
+Workspace event subscriptions SHALL deliver an immediate initial revision snapshot upon connection, wake reactively via schema-scoped PostgreSQL commit notifications rather than sub-second idle polling, batch active sandbox-operation checks, verify live trace frame authorization in a consolidated query, and reuse loop-scoped asynchronous checkpoint connection pools across consecutive runs until database close.
+
+#### Scenario: Deliver cross-process Worker updates via push notification and reuse the Worker async pool
+
+- **WHEN** two browser windows subscribe to `/api/events`, an independent Worker commits a run transition in PostgreSQL, and the same Worker executes two consecutive runs before closing its store
+- **THEN** each window receives its initial revision immediately on connect and receives the Worker's committed revision wakeup without waiting for a sub-second polling timer, active sandbox operations resolve in a single batched query, live frame delivery enforces immediate logout revocation, and both runs share one open asynchronous checkpoint pool.

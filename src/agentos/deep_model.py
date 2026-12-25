@@ -2349,6 +2349,109 @@ class AgentOSChatOpenAI(ChatOpenAI):
             ctx.timing["duration_ms"] = round((time.monotonic() - ctx.started_monotonic) * 1000)
 
 
+def _count_anthropic_cache_breakpoints(payload: Mapping[str, Any]) -> int:
+    count = 0
+    tools = payload.get("tools")
+    if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
+        for t in tools:
+            if isinstance(t, Mapping) and "cache_control" in t:
+                count += 1
+    sys_val = payload.get("system")
+    if isinstance(sys_val, Sequence) and not isinstance(sys_val, (str, bytes)):
+        for b in sys_val:
+            if isinstance(b, Mapping) and "cache_control" in b:
+                count += 1
+    msgs = payload.get("messages")
+    if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+        for m in msgs:
+            if not isinstance(m, Mapping):
+                continue
+            mc = m.get("content")
+            if isinstance(mc, Sequence) and not isinstance(mc, (str, bytes)):
+                for b in mc:
+                    if isinstance(b, Mapping) and "cache_control" in b:
+                        count += 1
+    return count
+
+
+def _inject_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> None:
+    """Attach up to three ephemeral `cache_control` markers (`tools[-1]`, `system`, `messages[-2]`)."""
+    budget_left = max(0, 4 - _count_anthropic_cache_breakpoints(payload))
+    if budget_left <= 0:
+        return
+
+    tools = payload.get("tools")
+    if (
+        isinstance(tools, list)
+        and tools
+        and isinstance(tools[-1], Mapping)
+        and "cache_control" not in tools[-1]
+    ):
+        payload["tools"] = [
+            *tools[:-1],
+            {**tools[-1], "cache_control": {"type": "ephemeral"}},
+        ]
+        budget_left -= 1
+
+    if budget_left > 0 and "system" in payload:
+        sys_val = payload["system"]
+        if isinstance(sys_val, str) and sys_val.strip():
+            payload["system"] = [
+                {"type": "text", "text": sys_val, "cache_control": {"type": "ephemeral"}}
+            ]
+            budget_left -= 1
+        elif (
+            isinstance(sys_val, list)
+            and sys_val
+            and isinstance(sys_val[-1], Mapping)
+            and "cache_control" not in sys_val[-1]
+        ):
+            payload["system"] = [
+                *sys_val[:-1],
+                {**sys_val[-1], "cache_control": {"type": "ephemeral"}},
+            ]
+            budget_left -= 1
+
+    msgs = payload.get("messages")
+    if budget_left > 0 and isinstance(msgs, list) and len(msgs) >= 2:
+        prefix_msg = msgs[-2]
+        if isinstance(prefix_msg, Mapping):
+            p_content = prefix_msg.get("content")
+            if isinstance(p_content, str) and p_content:
+                updated_prefix = {
+                    **prefix_msg,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": p_content,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                }
+                payload["messages"] = [*msgs[:-2], updated_prefix, msgs[-1]]
+            elif isinstance(p_content, list) and p_content:
+                target_idx: int | None = None
+                for b_idx in range(len(p_content) - 1, -1, -1):
+                    blk = p_content[b_idx]
+                    if not isinstance(blk, Mapping):
+                        continue
+                    b_type = blk.get("type")
+                    if b_type in ("thinking", "redacted_thinking"):
+                        continue
+                    if b_type == "text" and not str(blk.get("text") or ""):
+                        continue
+                    target_idx = b_idx
+                    break
+                if target_idx is not None and "cache_control" not in p_content[target_idx]:
+                    new_blocks = list(p_content)
+                    new_blocks[target_idx] = {
+                        **p_content[target_idx],
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                    updated_prefix = {**prefix_msg, "content": new_blocks}
+                    payload["messages"] = [*msgs[:-2], updated_prefix, msgs[-1]]
+
+
 class AgentOSChatAnthropic(ChatAnthropic):
     """Native `ChatAnthropic` subclass with `max_retries=0`, isolated replay, and stream supervision."""
 
@@ -2555,6 +2658,7 @@ class AgentOSChatAnthropic(ChatAnthropic):
                         if not has_valid_lead:
                             payload.pop("thinking", None)
                             break
+        _inject_anthropic_prompt_cache_breakpoints(payload)
         return payload
 
     async def _agenerate(

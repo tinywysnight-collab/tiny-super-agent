@@ -65,3 +65,12 @@ The `execute` operation SHALL accept `inputs` as an ordered list of objects with
 - **THEN** the result lists both unique logical and shell destinations in input order and records a staging receipt without starting a shell. An invalid or duplicate destination fails the batch.
 - **WHEN** a shared text path is staged after a versioned read and a peer changes the text before write-back
 - **THEN** import and write-back use the reader's checkpointed revision. The stale write returns `shared_file_conflict` even after Worker replacement. An explicit reread enables a deliberate revised submission.
+
+### Requirement: Preserve head and tail diagnostics when truncating large command outputs
+
+When a sandbox command's standard output or standard error exceeds `32 KiB`, the runner SHALL mark the stream truncated and retain both the leading output context and the trailing diagnostic lines separated by an explicit middle-truncation marker, redacting credentials while keeping the returned UTF-8 payload at or below `32,768` bytes.
+
+#### Scenario: Capture both command startup header and final traceback from an oversized log
+
+- **WHEN** an authorized sandbox command emits a startup banner containing a configured credential, more than `64 KiB` of intermediate log lines, and a final failure traceback at the end of output
+- **THEN** the returned stream reports `truncated=true`, redacts the credential in the leading section, includes the middle-truncation marker and the final traceback lines at the tail, and stays within `32,768` UTF-8 bytes.

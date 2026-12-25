@@ -139,3 +139,35 @@ CREATE TABLE IF NOT EXISTS sandbox_seeds (
     baseline boolean NOT NULL, installed boolean NOT NULL DEFAULT false,
     manifest jsonb NOT NULL
 );
+
+CREATE OR REPLACE FUNCTION agentos_notify_workspace_commit() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify(
+        'agentos_rev_' || substr(encode(sha256(current_schema()::bytea), 'hex'), 1, 16),
+        TG_TABLE_NAME
+    );
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_profiles
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_profiles
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_workspaces
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_workspaces
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_assignments
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_assignments
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_operations
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_operations
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_volumes
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_volumes
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_seeds
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_seeds
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sandbox_captures
+    AFTER INSERT OR UPDATE OR DELETE ON sandbox_captures
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();

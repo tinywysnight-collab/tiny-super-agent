@@ -1631,6 +1631,53 @@ function summarizeActiveRun(d, run) {
   const runAgentName = run?.agent || agentName(d);
   return { runId: run?.run || "", agentId: runAgentId, agentName: runAgentName, label, since };
 }
+function renderLiveChatDraftItems(d) {
+  if (!d || !inFlight(d.status)) return "";
+  const liveRuns = liveTracesByTask.get(d.id);
+  if (!liveRuns || !liveRuns.size) return "";
+  const isMulti = activeThreadAgents(d).length >= 2;
+  const items = [];
+  for (const liveRun of liveRuns.values()) {
+    const mainTurns = [...liveRun.turns.values()].filter(
+      (turn) => (!turn.stage || turn.stage === "agent") && (turn.content || turn.reasoning),
+    );
+    const activeTurn = mainTurns.at(-1);
+    if (!activeTurn) continue;
+    const agId = liveRun.agent_id || d.agent_id;
+    const agName = liveRun.agent_name || agentName(d);
+    const handleHtml = isMulti && liveRun.handle
+      ? ' <span class="pill speaker-handle-pill">@' + esc(liveRun.handle) + "</span>"
+      : "";
+    const reasoningHtml = activeTurn.reasoning
+      ? '<details class="live-chat-reasoning" data-live-reasoning-run="' + esc(liveRun.run) + '"><summary>' +
+        esc(t("traceReasoningHeading")) +
+        '</summary><pre class="live-chat-reasoning-body">' +
+        esc(activeTurn.reasoning) +
+        "</pre></details>"
+      : "";
+    const contentHtml = activeTurn.content
+      ? '<div class="message-body markdown live-chat-content" data-live-chat-content>' +
+        markdown.render(String(activeTurn.content)).trimEnd() +
+        "</div>"
+      : "";
+    items.push(
+      '<div class="live-chat-draft" data-live-draft-run="' + esc(liveRun.run) + '">' +
+        '<div class="message-byline">' +
+        agentAvatar(agId, agName) +
+        '<strong class="message-sender">' + esc(agName) + "</strong>" +
+        handleHtml +
+        ' <span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>' +
+        reasoningHtml +
+        contentHtml +
+      "</div>",
+    );
+  }
+  return items.join("");
+}
+function renderLiveChatStream(d) {
+  if (!d || !inFlight(d.status)) return "";
+  return '<div id="live-chat-stream" class="live-chat-stream">' + renderLiveChatDraftItems(d) + "</div>";
+}
 function runProgress(d) {
   const activeRuns = (d.execution_log || []).filter((r) => inFlight(r.state));
   if (!activeRuns.length && !inFlight(d.status)) return "";
@@ -2574,7 +2621,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
+      renderLiveChatStream(d) + runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -2904,8 +2951,27 @@ function rememberTraceOpenState(threadId, elementId, isOpen) {
   else openSet.delete(elementId);
 }
 function refreshLiveTraceDom() {
+  if (!detail || path() !== "thread/" + detail.thread_id) return;
+  const chatStream = $("#live-chat-stream");
+  if (chatStream) {
+    const threadScroll = $(".thread-scroll");
+    const shouldFollow =
+      threadScroll &&
+      threadScroll.scrollHeight - threadScroll.scrollTop - threadScroll.clientHeight < 60;
+    const openReasoning = new Set(
+      [...chatStream.querySelectorAll("details[data-live-reasoning-run]")].filter((el) => el.open).map((el) => el.dataset.liveReasoningRun),
+    );
+    chatStream.innerHTML = renderLiveChatDraftItems(detail);
+    for (const runKey of openReasoning) {
+      const det = chatStream.querySelector('details[data-live-reasoning-run="' + CSS.escape(runKey) + '"]');
+      if (det) det.open = true;
+    }
+    if (shouldFollow && threadScroll) {
+      threadScroll.scrollTop = threadScroll.scrollHeight;
+    }
+  }
   const container = $("#live-trace-stream");
-  if (!container || !detail || path() !== "thread/" + detail.thread_id) return;
+  if (!container) return;
   container.innerHTML = renderLiveTraceBanner({
     detail,
     traceData: threadTraces,

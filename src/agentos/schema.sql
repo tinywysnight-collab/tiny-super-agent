@@ -1213,3 +1213,47 @@ CREATE TABLE IF NOT EXISTS agentos_schema_migrations (
     ddl_digest TEXT NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
 );
+
+CREATE OR REPLACE FUNCTION agentos_notify_workspace_commit() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify(
+        'agentos_rev_' || substr(encode(sha256(current_schema()::bytea), 'hex'), 1, 16),
+        TG_TABLE_NAME
+    );
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_agentos_rev_run_events
+    AFTER INSERT OR UPDATE OR DELETE ON run_events
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_sessions
+    AFTER INSERT OR UPDATE OR DELETE ON sessions
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_agent_catalog
+    AFTER INSERT OR UPDATE OR DELETE ON agent_catalog_revisions
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_event_channels
+    AFTER INSERT OR UPDATE OR DELETE ON event_channels
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_channel_threads
+    AFTER INSERT OR UPDATE OR DELETE ON channel_threads
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_tasks
+    AFTER INSERT OR UPDATE OR DELETE ON tasks
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_task_members
+    AFTER INSERT OR UPDATE OR DELETE ON task_members
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_task_agents
+    AFTER INSERT OR UPDATE OR DELETE ON task_agents
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_delegated_tasks
+    AFTER INSERT OR UPDATE OR DELETE ON delegated_tasks
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_plugin_wheels
+    AFTER INSERT OR UPDATE OR DELETE ON plugin_wheels
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_mcp_catalog
+    AFTER INSERT OR UPDATE OR DELETE ON mcp_catalog_revision
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();

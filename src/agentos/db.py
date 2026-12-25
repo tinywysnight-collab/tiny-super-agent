@@ -7,9 +7,11 @@ import calendar
 import os
 import random
 import re
+import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+import weakref
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -452,6 +454,16 @@ class Database:
         self._min_size = max(1, min(min_size, configured_max))
         self._max_size = max(self._min_size, configured_max)
         self._pool: ConnectionPool[psycopg.Connection[DictRow]] | None = None
+        self._async_ckpt_pools: dict[
+            int,
+            tuple[
+                weakref.ref[asyncio.AbstractEventLoop],
+                int,
+                AsyncConnectionPool[psycopg.AsyncConnection[DictRow]],
+                AsyncGenerator[None, None],
+            ],
+        ] = {}
+        self._async_ckpt_locks: dict[int, asyncio.Lock] = {}
         self.provisioned_table_months: dict[str, set[tuple[int, int]]] = {
             tbl: set() for tbl in PARTITIONED_TABLES
         }
@@ -511,25 +523,69 @@ class Database:
     async def async_checkpointer_pool(
         self,
     ) -> AsyncIterator[AsyncConnectionPool[psycopg.AsyncConnection[DictRow]]]:
-        """Yield a run-scoped autocommit AsyncConnectionPool compatible with AsyncPostgresSaver."""
-        pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]] = AsyncConnectionPool(
-            conninfo=self.dsn,
-            min_size=1,
-            max_size=max(2, min(8, self._max_size)),
-            kwargs={
-                "autocommit": True,
-                "prepare_threshold": None,
-                "row_factory": dict_row,
-            },
-            configure=_configure_async_conn,
-            open=False,
-            timeout=15.0,
-        )
-        await pool.open()
-        try:
-            yield pool
-        finally:
-            await pool.close()
+        """Yield a loop-reused autocommit AsyncConnectionPool compatible with AsyncPostgresSaver."""
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        for stale_id in [
+            lid
+            for lid, (lref, _tid, ap, _ag) in list(self._async_ckpt_pools.items())
+            if (live_l := lref()) is None or live_l.is_closed() or ap.closed
+        ]:
+            self._async_ckpt_pools.pop(stale_id, None)
+            self._async_ckpt_locks.pop(stale_id, None)
+
+        lock = self._async_ckpt_locks.setdefault(loop_id, asyncio.Lock())
+        async with lock:
+            entry = self._async_ckpt_pools.get(loop_id)
+            if entry is None or entry[0]() is not loop or entry[2].closed:
+                pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]] = AsyncConnectionPool(
+                    conninfo=self.dsn,
+                    min_size=1,
+                    max_size=max(2, min(8, self._max_size)),
+                    kwargs={
+                        "autocommit": True,
+                        "prepare_threshold": None,
+                        "row_factory": dict_row,
+                    },
+                    configure=_configure_async_conn,
+                    open=False,
+                    timeout=15.0,
+                )
+                await pool.open()
+
+                async def _loop_shutdown_guard(
+                    target_pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]],
+                    owner_dict: dict[int, Any],
+                    key: int,
+                ) -> AsyncGenerator[None, None]:
+                    try:
+                        yield
+                    finally:
+                        owner_dict.pop(key, None)
+                        if not target_pool.closed:
+                            with suppress(Exception):
+                                await target_pool.close()
+
+                guard = _loop_shutdown_guard(pool, self._async_ckpt_pools, loop_id)
+                await guard.__anext__()
+                orig_loop_close = loop.close
+
+                def _close_pool_before_loop() -> None:
+                    if not pool.closed and not loop.is_closed() and not loop.is_running():
+                        with suppress(Exception):
+                            loop.run_until_complete(guard.aclose())
+                    orig_loop_close()
+
+                loop.close = _close_pool_before_loop  # type: ignore[method-assign]
+                self._async_ckpt_pools[loop_id] = (
+                    weakref.ref(loop),
+                    threading.get_ident(),
+                    pool,
+                    guard,
+                )
+            else:
+                pool = entry[2]
+        yield pool
 
     @contextmanager
     def schema_init_lock(
@@ -759,6 +815,26 @@ class Database:
         }
 
     def close(self) -> None:
+        async_entries = list(self._async_ckpt_pools.values())
+        self._async_ckpt_pools.clear()
+        self._async_ckpt_locks.clear()
+        cur_tid = threading.get_ident()
+        for lref, owner_tid, apool, guard in async_entries:
+            if apool.closed:
+                continue
+            owner_loop = lref()
+            if owner_loop is not None and not owner_loop.is_closed():
+                if owner_loop.is_running():
+                    if cur_tid == owner_tid:
+                        owner_loop.create_task(guard.aclose())
+                    else:
+                        with suppress(Exception):
+                            asyncio.run_coroutine_threadsafe(guard.aclose(), owner_loop).result(
+                                timeout=3.0
+                            )
+                else:
+                    with suppress(Exception):
+                        owner_loop.run_until_complete(guard.aclose())
         if self._pool is not None:
             self._pool.close()
             self._pool = None

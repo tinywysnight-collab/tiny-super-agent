@@ -51,6 +51,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     # 2. models
     "test_protocol_units.py": ("models", "unit"),
     "test_wheel_replacements.py": ("models", "unit"),
+    "test_prompt_cache_and_streaming.py": ("models", "integration"),
     "test_model_connections.py": ("models", "integration"),
     "test_multi_protocol_runtime.py": ("models", "integration"),
     "test_reasoning_policy.py": ("models", "integration"),
@@ -120,6 +121,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Model pricing & cache usage", "testcases/configure-model-pricing-and-cache-usage.md"),
         ("Gemini image generation", "testcases/add-image-generation.md"),
         ("SDK wrapper consolidation & protocol fixes", "testcases/replace-reinvented-runtime-wrappers.md"),
+        ("Prompt caching, push wakeups & live chat streaming", "testcases/optimize-prompt-cache-and-live-streaming.md"),
     ),
     "tools": (
         ("Native DeepAgents & capability groups", "testcases/refactor-native-deepagent-runtime.md"),

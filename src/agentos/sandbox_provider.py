@@ -78,21 +78,66 @@ def labels(plan: Row) -> dict[str, str]:
     }
 
 
+_MAX_OUTPUT_BYTES = 32_768
+_HEAD_OUTPUT_BYTES = 12_288
+_TAIL_OUTPUT_BYTES = 20_480
+_OUTPUT_ELISION_MARKER = "\n...[truncated]...\n"
+
+
+def _trim_utf8_bytes(text: str, max_bytes: int, *, from_end: bool = False) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 0:
+        return ""
+    sliced = raw[-max_bytes:] if from_end else raw[:max_bytes]
+    return sliced.decode("utf-8", errors="ignore")
+
+
 class Output:
     def __init__(self) -> None:
-        self.data = bytearray()
+        self._head = bytearray()
+        self._tail = bytearray()
         self.truncated = False
 
     async def push(self, event: Any) -> None:
-        chunk = event.text.encode()
-        left = 32768 - len(self.data)
-        self.data.extend(chunk[:left])
-        self.truncated |= len(chunk) > left
+        chunk = event.text.encode("utf-8", errors="ignore")
+        if not chunk:
+            return
+        if not self.truncated:
+            if len(self._head) + len(chunk) <= _MAX_OUTPUT_BYTES:
+                self._head.extend(chunk)
+                return
+            self.truncated = True
+            combined = bytes(self._head) + chunk
+            self._head = bytearray(combined[:_HEAD_OUTPUT_BYTES])
+            tail_start = max(_HEAD_OUTPUT_BYTES, len(combined) - _TAIL_OUTPUT_BYTES)
+            self._tail = bytearray(combined[tail_start:])
+            return
+        if len(chunk) >= _TAIL_OUTPUT_BYTES:
+            self._tail = bytearray(chunk[-_TAIL_OUTPUT_BYTES:])
+        else:
+            overflow = len(self._tail) + len(chunk) - _TAIL_OUTPUT_BYTES
+            if overflow > 0:
+                del self._tail[:overflow]
+            self._tail.extend(chunk)
 
     def value(self) -> str:
-        return (
-            redact_text(self.data.decode(errors="ignore")).encode()[:32768].decode(errors="ignore")
+        if not self.truncated:
+            scrubbed = redact_text(self._head.decode("utf-8", errors="ignore"))
+            return _trim_utf8_bytes(scrubbed, _MAX_OUTPUT_BYTES)
+        head_str = _trim_utf8_bytes(
+            redact_text(self._head.decode("utf-8", errors="ignore")),
+            _HEAD_OUTPUT_BYTES,
         )
+        marker_len = len(_OUTPUT_ELISION_MARKER.encode("utf-8"))
+        tail_budget = max(0, _MAX_OUTPUT_BYTES - len(head_str.encode("utf-8")) - marker_len)
+        tail_str = _trim_utf8_bytes(
+            redact_text(self._tail.decode("utf-8", errors="ignore")),
+            tail_budget,
+            from_end=True,
+        )
+        return head_str + _OUTPUT_ELISION_MARKER + tail_str
 
 
 def mounts(plan: Row) -> list[Volume]:

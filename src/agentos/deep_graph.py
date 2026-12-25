@@ -2272,6 +2272,7 @@ def _business_tool(
     budget: RunBudget | None = None,
 ) -> StructuredTool:
     wire = wire_name(name)
+    is_read_only = bool(definition.get("read_only"))
 
     async def invoke(runtime: ToolRuntime[Any, Row], **kwargs: Any) -> str | ToolMessage:
         del kwargs
@@ -2290,7 +2291,7 @@ def _business_tool(
         if message is None or not message.id:
             raise ValueError("invalid_tool_call")
         cur_key = (message.id, runtime.tool_call_id)
-        if batch_events is not None and business_wires is not None:
+        if not is_read_only and batch_events is not None and business_wires is not None:
             done_ids = {
                 m.tool_call_id
                 for m in messages[msg_idx + 1 :]
@@ -2416,6 +2417,7 @@ def configure_agent_scope(
         wire_name(name)
         for name in enabled
         if not name.startswith(MCP_RESOURCE_GRANT_PREFIX)
+        and not bool(plugins.get(name, {}).get("read_only"))
     }
     mcp_defs: list[tuple[str, Row]] = []
     legacy_bare_wires: set[str] = set()

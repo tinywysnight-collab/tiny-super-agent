@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -64,11 +65,17 @@ def _clear_live_queue(queue: asyncio.Queue[tuple[dict[str, str], dict[str, Any]]
             break
 
 
+def rev_notify_channel(schema: str) -> str:
+    """Derive the PostgreSQL LISTEN/NOTIFY channel identifier for workspace commit wakeups."""
+    return "agentos_rev_" + hashlib.sha256(schema.encode("utf-8")).hexdigest()[:16]
+
+
 class WorkspaceEvents:
     def __init__(self, store: Store):
         self.store = store
         self.rollouts = Rollouts(store)
         self.clients: set[ClientSubscription] = set()
+        self._commit_wakeup = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
@@ -85,38 +92,52 @@ class WorkspaceEvents:
                 sampler.cancel()
                 listener.cancel()
 
+    async def _push_revisions_to_snapshot(self, snapshot: list[ClientSubscription]) -> None:
+        if not snapshot:
+            return
+        sessions = tuple({sub.token_digest for sub in snapshot})
+        revisions = await asyncio.to_thread(self.store.session_revisions, sessions)
+        catalog = await asyncio.to_thread(self.rollouts.revision)
+        for sub in snapshot:
+            if not sub.updates.empty():
+                with suppress(asyncio.QueueEmpty):
+                    sub.updates.get_nowait()
+            task_revision = revisions.get(sub.token_digest)
+            sub.updates.put_nowait(
+                None
+                if task_revision is None
+                else (task_revision, catalog if sub.ws == "workspace" else 0)
+            )
+
     async def poll_commits(self) -> None:
         while True:
-            await asyncio.sleep(0.4)
+            try:
+                await asyncio.wait_for(self._commit_wakeup.wait(), timeout=5.0)
+            except TimeoutError:
+                pass
+            self._commit_wakeup.clear()
             if not self.clients:
                 continue
+            await asyncio.sleep(0.01)
+            self._commit_wakeup.clear()
             snapshot = list(self.clients)
-            sessions = tuple({sub.token_digest for sub in snapshot})
+            if not snapshot:
+                continue
             try:
-                revisions = await asyncio.to_thread(self.store.session_revisions, sessions)
-                catalog = await asyncio.to_thread(self.rollouts.revision)
+                await self._push_revisions_to_snapshot(snapshot)
             except Exception as exc:
                 if not is_transient_db_error(exc):
                     raise
-                await asyncio.sleep(1)
-                continue
-            for sub in snapshot:
-                if not sub.updates.empty():
-                    with suppress(asyncio.QueueEmpty):
-                        sub.updates.get_nowait()
-                task_revision = revisions.get(sub.token_digest)
-                sub.updates.put_nowait(
-                    None
-                    if task_revision is None
-                    else (task_revision, catalog if sub.ws == "workspace" else 0)
-                )
+                await asyncio.sleep(0.5)
+                self._commit_wakeup.set()
 
     async def listen_live_traces(
         self,
         listen_ready: asyncio.Event | None = None,
     ) -> None:
-        """Maintain a dedicated autocommit LISTEN connection for schema-encrypted live trace frames."""
-        channel = validate_identifier(live_notify_channel(self.store.db.schema))
+        """Maintain a dedicated autocommit LISTEN connection for live trace frames and commit wakeups."""
+        live_channel = validate_identifier(live_notify_channel(self.store.db.schema))
+        rev_channel = validate_identifier(rev_notify_channel(self.store.db.schema))
         while True:
             try:
                 conn = await psycopg.AsyncConnection.connect(
@@ -127,12 +148,19 @@ class WorkspaceEvents:
                 async with conn:
                     await conn.execute("SET TIME ZONE 'UTC'", prepare=False)
                     await conn.execute(
-                        sql.SQL("LISTEN {ch}").format(ch=sql.Identifier(channel))
+                        sql.SQL("LISTEN {ch}").format(ch=sql.Identifier(live_channel))
                     )
+                    await conn.execute(
+                        sql.SQL("LISTEN {ch}").format(ch=sql.Identifier(rev_channel))
+                    )
+                    self._commit_wakeup.set()
                     if listen_ready is not None:
                         listen_ready.set()
                     async for notify in conn.notifies():
-                        await self.handle_raw_notification(notify.payload)
+                        if notify.channel == rev_channel:
+                            self._commit_wakeup.set()
+                        else:
+                            await self.handle_raw_notification(notify.payload)
             except asyncio.CancelledError:
                 raise
             except (psycopg.Error, OSError) as exc:
@@ -143,7 +171,9 @@ class WorkspaceEvents:
 
     async def handle_raw_notification(self, raw_payload: str) -> None:
         """Authenticate and decrypt a schema-scoped `pg_notify` payload and enqueue onto workspace subscribers."""
-        fernet_key = await asyncio.to_thread(self.store.observability_fernet_key)
+        fernet_key = self.store._obs_fernet_key
+        if fernet_key is None:
+            fernet_key = await asyncio.to_thread(self.store.observability_fernet_key)
         if fernet_key is None:
             return
         frame = decrypt_live_frame(fernet_key, self.store.db.schema, raw_payload)
@@ -269,6 +299,8 @@ class WorkspaceEvents:
             live_thread_id=init_tid if want_live else None,
         )
         self.clients.add(sub)
+        with suppress(Exception):
+            await self._push_revisions_to_snapshot([sub])
         send_lock = asyncio.Lock()
         live_enabled = asyncio.Event()
         if want_live:

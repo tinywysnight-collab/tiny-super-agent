@@ -126,48 +126,63 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
 
         now = time.time()
         with self.connection() as db:
-            sess = db.execute(
-                """SELECT u.id, u.ws, u.username
+            joined = db.execute(
+                """SELECT u.id, u.ws, u.username,
+                          t.id AS task_found, t.ws AS task_ws, t.owner AS task_owner,
+                          EXISTS (
+                              SELECT 1 FROM effective_task_members m
+                              WHERE m.task = t.id AND m.member = u.id
+                          ) AS is_eff_member,
+                          EXISTS (
+                              SELECT 1 FROM channel_threads ct WHERE ct.task = t.id
+                              UNION ALL
+                              SELECT 1 FROM delegation_links dl
+                              JOIN channel_threads ct2 ON ct2.task = dl.parent_task
+                              WHERE dl.child_task = t.id
+                          ) AS is_channel_task,
+                          r.id AS run_found, r.state AS run_state, r.lease AS run_lease,
+                          r.lease_until AS run_lease_until, r.committed_lease AS run_committed_lease
                    FROM sessions s
                    JOIN users u ON u.id = s."user"
+                   LEFT JOIN tasks t ON t.id = %s AND t.ws = %s
+                   LEFT JOIN runs r ON r.id = %s AND r.task = t.id
                    WHERE s.token = %s AND s.expires > %s""",
-                (token_digest, now),
+                (task_id, ws, run_id, token_digest, now),
             ).fetchone()
-            if sess is None or str(sess["ws"]) != ws:
+            if joined is None or str(joined["ws"]) != ws:
                 return "session_invalid"
-            task_row = db.execute(
-                "SELECT id, ws, owner FROM tasks WHERE id = %s AND ws = %s",
-                (task_id, ws),
-            ).fetchone()
-            if task_row is None:
+            if joined["task_found"] is None:
                 return "task_denied"
-            user_obj: Row = dict(sess)
-            user_obj["admin"] = is_workspace_admin(user_obj)
-            if not self._can_access_task_row(
-                db,
-                user_obj,
-                str(task_row["id"]),
-                str(task_row["ws"]),
-                str(task_row["owner"]),
-            ):
+            if joined["is_channel_task"]:
+                user_obj: Row = {
+                    "id": joined["id"],
+                    "ws": joined["ws"],
+                    "username": joined["username"],
+                }
+                user_obj["admin"] = is_workspace_admin(user_obj)
+                if not self._can_access_task_row(
+                    db,
+                    user_obj,
+                    str(joined["task_found"]),
+                    str(joined["task_ws"]),
+                    str(joined["task_owner"]),
+                ):
+                    return "task_denied"
+            elif not bool(joined["is_eff_member"]):
                 return "task_denied"
-            run_row = db.execute(
-                "SELECT state, lease, lease_until, committed_lease FROM runs WHERE id = %s AND task = %s",
-                (run_id, task_id),
-            ).fetchone()
-            if run_row is None:
+            if joined["run_found"] is None:
                 return "lease_superseded"
             active_ok = (
-                run_row["state"] == "running"
+                joined["run_state"] == "running"
                 and bool(lease)
-                and run_row["lease"] == lease
-                and run_row["lease_until"] is not None
-                and float(run_row["lease_until"]) > now
+                and joined["run_lease"] == lease
+                and joined["run_lease_until"] is not None
+                and float(joined["run_lease_until"]) > now
             )
             committed_ok = (
                 bool(lease)
-                and run_row["committed_lease"] is not None
-                and str(run_row["committed_lease"]) == lease
+                and joined["run_committed_lease"] is not None
+                and str(joined["run_committed_lease"]) == lease
             )
             if active_ok or committed_ok:
                 return "ok"
@@ -192,7 +207,6 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
     def session_revisions(self, token_hashes: tuple[str, ...]) -> dict[str, int]:
         from .channels import load_channel_map
         from .deployment import sandbox_enabled
-        from .sandbox_projects import _active_operation_for
 
         if not token_hashes:
             return {}
@@ -385,9 +399,52 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                             (ws, auth_ids),
                         ).fetchall()
                         proj_ids = [str(p["id"]) for p in proj_rows]
+                        candidate_holders = [
+                            str(p["holder"])
+                            for p in proj_rows
+                            if p.get("holder")
+                            and p["state"] in ("creating", "live")
+                            and float(p.get("deadline") or 0) > now
+                        ]
+                        ops_by_project: dict[str, Row] = {}
+                        if candidate_holders:
+                            for op_row in db.execute(
+                                """SELECT o.id, o.project, o.ws, o.task, o.run, o.attempt,
+                                          o.generation, o.fence
+                                   FROM sandbox_operations o
+                                   JOIN runs r ON r.id = o.run AND r.ws = o.ws AND r.task = o.task
+                                   WHERE o.id = ANY(%s)
+                                     AND o.ws = %s
+                                     AND o.project = ANY(%s)
+                                     AND o.state IN ('reserved', 'dispatched')
+                                     AND r.state = 'running'
+                                     AND o.attempt = r.attempts
+                                     AND r.lease_until > %s""",
+                                (candidate_holders, ws, proj_ids, now),
+                            ).fetchall():
+                                ops_by_project[str(op_row["project"])] = op_row
                         projects_fp: list[list[object]] = []
                         for p in proj_rows:
-                            active_op = _active_operation_for(db, p, now)
+                            cand_op = (
+                                ops_by_project.get(str(p["id"]))
+                                if (
+                                    p.get("holder")
+                                    and p["state"] in ("creating", "live")
+                                    and float(p.get("deadline") or 0) > now
+                                )
+                                else None
+                            )
+                            active_op = (
+                                cand_op
+                                if (
+                                    cand_op is not None
+                                    and cand_op["id"] == p["holder"]
+                                    and cand_op["task"] == p["task"]
+                                    and cand_op["generation"] == p["generation"]
+                                    and cand_op["fence"] == p["fence"]
+                                )
+                                else None
+                            )
                             projects_fp.append(
                                 [
                                     str(p["id"]),
