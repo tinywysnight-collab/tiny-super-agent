@@ -10,7 +10,7 @@ import posixpath
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -321,6 +321,43 @@ class _PreSendCancelledError(Exception):
 _KEYLESS_SDK_PLACEHOLDER = "agentos-keyless-placeholder"
 
 
+class _LeadingByteStream(httpx.AsyncByteStream):
+    """Inspect only the first non-whitespace byte of an HTTP 200 stream in O(1) memory."""
+
+    def __init__(
+        self,
+        inner: httpx.SyncByteStream | httpx.AsyncByteStream,
+        on_first_byte: Callable[[int], None],
+    ) -> None:
+        self._inner = inner
+        self._on_first_byte = on_first_byte
+        self._seen = False
+
+    def _observe(self, chunk: bytes) -> None:
+        if self._seen or not chunk:
+            return
+        stripped = chunk.lstrip()
+        if stripped:
+            self._seen = True
+            self._on_first_byte(stripped[0])
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if isinstance(self._inner, httpx.AsyncByteStream):
+            async for chunk in self._inner:
+                self._observe(chunk)
+                yield chunk
+        else:
+            for chunk in self._inner:
+                self._observe(chunk)
+                yield chunk
+
+    async def aclose(self) -> None:
+        if isinstance(self._inner, httpx.AsyncByteStream):
+            await self._inner.aclose()
+        else:
+            self._inner.close()
+
+
 class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
     """Route `google.genai` async calls over the workspace's pinned transport without closing shared pools."""
 
@@ -332,8 +369,13 @@ class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
     ) -> None:
         self._inner = inner
         self._strip_placeholder_auth = strip_placeholder_auth
+        self.first_ok_non_ws_byte: int | None = None
+
+    def _record_first_byte(self, b_val: int) -> None:
+        self.first_ok_non_ws_byte = b_val
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.first_ok_non_ws_byte = None
         if self._strip_placeholder_auth:
             clean_headers = [
                 (k, v)
@@ -366,6 +408,14 @@ class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
                 "Redirects are not allowed",
                 request=request,
                 response=closed_redir,
+            )
+        if response.status_code == 200:
+            return httpx.Response(
+                status_code=200,
+                headers=response.headers.raw,
+                stream=_LeadingByteStream(response.stream, self._record_first_byte),
+                extensions=response.extensions,
+                request=request,
             )
         return response
 
@@ -1093,7 +1143,7 @@ def build_generate_image_tool(
 
             async def _dispatch_sdk(
                 include_size: bool, *, cur_attempt: int
-            ) -> tuple[genai_types.GenerateContentResponse | None, bool]:
+            ) -> genai_types.GenerateContentResponse:
                 nonlocal attempt_settled
                 try:
                     resp_obj = await sdk_client.aio.models.generate_content(
@@ -1101,9 +1151,60 @@ def build_generate_image_tool(
                         contents=sdk_contents,
                         config=_build_config(include_size),
                     )
-                    return resp_obj, False
-                except ValidationError:
-                    return None, True
+                    if sdk_transport.first_ok_non_ws_byte is None:
+                        raise ValueError("Empty HTTP 200 response body")
+                    if sdk_transport.first_ok_non_ws_byte != ord("{"):
+                        await asyncio.to_thread(
+                            store.trace,
+                            image_run_meta,
+                            "model_attempt_failed",
+                            {
+                                "request_id": req_id,
+                                "stage": "image_gen",
+                                "model": pinned_model,
+                                "error": "invalid_json_structure",
+                                "attempt": cur_attempt,
+                            },
+                        )
+                        budget.settle(
+                            reserved_est, None, dispatched=True, retain_estimate=False
+                        )
+                        attempt_settled = True
+                        raise _err(
+                            "invalid_generated_image",
+                            "Image model returned an unexpected response structure.",
+                        )
+                    return resp_obj
+                except ValidationError as val_err:
+                    is_root_struct = any(not err.get("loc") for err in val_err.errors())
+                    await asyncio.to_thread(
+                        store.trace,
+                        image_run_meta,
+                        "model_attempt_failed",
+                        {
+                            "request_id": req_id,
+                            "stage": "image_gen",
+                            "model": pinned_model,
+                            "error": (
+                                "invalid_json_structure"
+                                if is_root_struct
+                                else "invalid_generated_image"
+                            ),
+                            "attempt": cur_attempt,
+                        },
+                    )
+                    budget.settle(
+                        reserved_est, None, dispatched=True, retain_estimate=False
+                    )
+                    attempt_settled = True
+                    raise _err(
+                        "invalid_generated_image",
+                        (
+                            "Image model returned an unexpected response structure."
+                            if is_root_struct
+                            else "Generated image failed validation (invalid_generated_image)."
+                        ),
+                    ) from val_err
                 except ValueError as val_exc:
                     await asyncio.to_thread(
                         store.trace,
@@ -1142,11 +1243,10 @@ def build_generate_image_tool(
 
             renew_task = asyncio.create_task(_renew_loop())
             sdk_resp: genai_types.GenerateContentResponse | None = None
-            sdk_validation_err = False
             attempt_no = 1
             try:
                 try:
-                    sdk_resp, sdk_validation_err = await _dispatch_sdk(
+                    sdk_resp = await _dispatch_sdk(
                         include_size=True, cur_attempt=1
                     )
                 except (genai_errors.APIError, httpx.HTTPStatusError) as exc_1:
@@ -1208,7 +1308,7 @@ def build_generate_image_tool(
                                 raise FatalRunError("superseded") from exc_2
                             raise
                         attempt_dispatched = True
-                        sdk_resp, sdk_validation_err = await _dispatch_sdk(
+                        sdk_resp = await _dispatch_sdk(
                             include_size=False, cur_attempt=2
                         )
                     else:
@@ -1297,13 +1397,8 @@ def build_generate_image_tool(
             )
             attempt_settled = True
 
-            if sdk_validation_err:
-                img_bytes: bytes | None = b""
-                raw_mime: str | None = "image/png"
-                safety_blocked = False
-            else:
-                assert sdk_resp is not None
-                img_bytes, raw_mime, safety_blocked = _extract_sdk_gemini_image(sdk_resp)
+            assert sdk_resp is not None
+            img_bytes, raw_mime, safety_blocked = _extract_sdk_gemini_image(sdk_resp)
 
             async def _bill_failure_if_needed(err_code: str) -> None:
                 if not has_usage:
