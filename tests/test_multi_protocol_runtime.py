@@ -2658,3 +2658,203 @@ async def test_round2_review_regressions_overflow_live_frames_sse_tools_cache_pa
         assert prep_contents[4].parts[0].function_response.response["iso"] == "SHA_TURN2"
         assert prep_contents[4].parts[1].function_response.id == "t2"
         assert prep_contents[4].parts[1].function_response.response["iso"] == "UTC_TURN2"
+
+
+async def test_med_group2_middleware_error_diagnostics_downgrades_live_retries_and_validation(
+    mp_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, api, stub, stub_app = mp_env
+    live_frames: list[dict[str, Any]] = []
+    orig_notify = store.notify_live_trace
+
+    def _capture_live(frame: dict[str, Any]) -> None:
+        live_frames.append(frame)
+        orig_notify(frame)
+
+    monkeypatch.setattr(store, "notify_live_trace", _capture_live)
+
+    c_gem = api.post(
+        "/api/model-connections",
+        json={
+            "name": "Gemini MED",
+            "protocol": "gemini",
+            "base_url": "http://127.0.0.1:18980/gem-med",
+            "api_key": "AIzaSyGemMedSecretKey0123456789",
+            "model": "gemini-2.5-pro",
+        },
+    ).raise_for_status().json()
+    c_ant = api.post(
+        "/api/model-connections",
+        json={
+            "name": "Claude MED",
+            "protocol": "anthropic",
+            "base_url": "http://127.0.0.1:18980/ant-med",
+            "api_key": "sk-ant-med-secret-123456",
+            "model": "claude-sonnet-4-6",
+        },
+    ).raise_for_status().json()
+    ag_gem = api.post(
+        "/api/agents",
+        json={
+            "name": "GemMedAgent",
+            "instructions": "Help.",
+            "tools": [],
+            "model_connection": c_gem["id"],
+            "reasoning_enabled": True,
+            "reasoning_effort": "high",
+        },
+    ).raise_for_status().json()
+    ag_ant = api.post(
+        "/api/agents",
+        json={
+            "name": "AntMedAgent",
+            "instructions": "Help.",
+            "tools": [],
+            "model_connection": c_ant["id"],
+        },
+    ).raise_for_status().json()
+
+    # 1) Downgrade (HTTP 400 thinkingConfig) -> Retry (HTTP 503) -> Terminal HTTP 400
+    stub.reset()
+    live_frames.clear()
+    stub.add_fault(
+        {
+            "prefix": "/gem-med",
+            "count": 1,
+            "kind": "http_error",
+            "status": 400,
+            "headers": {"x-goog-request-id": "req_med_dg_1"},
+            "body": {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Unknown name \"thinkingConfig\" at 'generation_config'",
+                }
+            },
+        }
+    )
+    stub.add_fault(
+        {
+            "prefix": "/gem-med",
+            "count": 1,
+            "kind": "http_error",
+            "status": 503,
+            "headers": {"x-goog-request-id": "req_med_503_2"},
+            "body": {
+                "error": {
+                    "code": 503,
+                    "status": "UNAVAILABLE",
+                    "message": "Backend unavailable at http://127.0.0.1:18980/gem-med?key=AIzaSyLeakRetry12345678901234",
+                }
+            },
+        }
+    )
+    stub.add_fault(
+        {
+            "prefix": "/gem-med",
+            "count": 1,
+            "kind": "http_error",
+            "status": 400,
+            "headers": {"x-goog-request-id": "req_med_400_3"},
+            "body": {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Context exceeded 128000 tokens on http://127.0.0.1:18980/gem-med?key=AIzaSyLeakFinal12345678901234",
+                }
+            },
+        }
+    )
+    t1 = api.post(
+        "/api/tasks",
+        json={"text": "Diagnose failure", "request_id": "med-g2-1", "agent_id": ag_gem["id"]},
+    ).raise_for_status().json()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=stub_app)) as http:
+        assert await Worker(store, ChatModel(http), _noop_tool).once()
+
+    tr1 = api.get(f"/api/threads/{t1['thread_id']}/traces").raise_for_status().json()
+    chat1 = next(
+        s for s in tr1["runs"][0]["current_attempt"]["spans"] if s["operation"] == "chat"
+    )
+    assert chat1["status"] == "error"
+    assert chat1["error_code"] == "model_http_400"
+    assert chat1["attributes"]["http.response.status_code"] == 400
+    err1 = chat1["attributes"]["agentos.error"]
+    assert err1["provider_code"] == "INVALID_ARGUMENT"
+    assert err1["request_id"] == "req_med_400_3"
+    assert "128000 tokens" in err1["summary"]
+    assert chat1["attributes"]["agentos.retry_count"] == 2
+    assert [r["will_retry"] for r in chat1["attributes"]["agentos.retries"]] == [True, False]
+    rec_evs = chat1["attributes"]["agentos.recovery_events"]
+    assert [e["recovery_action"] for e in rec_evs if e.get("recovery_action")] == [
+        "downgrade:reasoning",
+        "retry",
+    ]
+    assert len(rec_evs) == 3 and rec_evs[-1]["will_retry"] is False
+    assert chat1["payload"]["error_detail"]["error"]["status"] == "INVALID_ARGUMENT"
+
+    retry_frames = [f for f in live_frames if f.get("will_retry") is True and f.get("retry")]
+    assert len(retry_frames) >= 2
+    combined_dump = json.dumps([tr1, retry_frames], ensure_ascii=False)
+    for forbidden in (
+        "127.0.0.1:18980",
+        "AIzaSyLeakRetry12345678901234",
+        "AIzaSyLeakFinal12345678901234",
+        "AIzaSyGemMedSecretKey0123456789",
+    ):
+        assert forbidden not in combined_dump
+
+    # 2) invalid_tool & model_output_truncated diagnostics
+    stub.reset()
+    stub.add_fault(
+        {
+            "prefix": "/ant-med",
+            "count": 1,
+            "kind": "response",
+            "mode": "sse",
+            "text": "",
+            "tool_calls": [
+                {"id": "toolu_bad_json", "name": "current_time", "raw_partial_json": '{"zone": "UTC"'}
+            ],
+        }
+    )
+    t_inv = api.post(
+        "/api/tasks",
+        json={"text": "Broken tool", "request_id": "med-g2-inv", "agent_id": ag_ant["id"]},
+    ).raise_for_status().json()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=stub_app)) as http:
+        assert await Worker(store, ChatModel(http), _noop_tool).once()
+    tr_inv = api.get(f"/api/threads/{t_inv['thread_id']}/traces").raise_for_status().json()
+    chat_inv = next(
+        s for s in tr_inv["runs"][0]["current_attempt"]["spans"] if s["operation"] == "chat"
+    )
+    assert chat_inv["error_code"] == "invalid_tool"
+    assert chat_inv["attributes"]["agentos.error"]["provider_code"] == "invalid_arguments"
+    assert "current_time" in chat_inv["attributes"]["agentos.error"]["summary"]
+    assert chat_inv["payload"]["error_detail"]["invalid_calls"][0]["issue"] == "invalid_arguments"
+
+    stub.reset()
+    stub.add_fault(
+        {
+            "prefix": "/ant-med",
+            "count": 1,
+            "kind": "response",
+            "mode": "json",
+            "text": "Partial cutoff text",
+            "stop_reason": "max_tokens",
+        }
+    )
+    t_cut = api.post(
+        "/api/tasks",
+        json={"text": "Truncated output", "request_id": "med-g2-cut", "agent_id": ag_ant["id"]},
+    ).raise_for_status().json()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=stub_app)) as http:
+        assert await Worker(store, ChatModel(http), _noop_tool).once()
+    tr_cut = api.get(f"/api/threads/{t_cut['thread_id']}/traces").raise_for_status().json()
+    chat_cut = next(
+        s for s in tr_cut["runs"][0]["current_attempt"]["spans"] if s["operation"] == "chat"
+    )
+    assert chat_cut["error_code"] == "model_output_truncated"
+    assert chat_cut["attributes"]["agentos.error"]["finish_reason"] == "max_tokens"
+

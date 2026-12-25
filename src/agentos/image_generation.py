@@ -34,6 +34,7 @@ from .general_tools import (
 )
 from .store import Problem, Row, Store, uid
 from .store_types import DEFAULT_MAX_IMAGE_CALLS, _ExpiredRunLeaseError
+from .telemetry import set_tool_span_diagnostic
 from .thread_files import MAX_GENERATED_IMAGE_BYTES, validate_file_bytes
 from .tool_lifecycle import (
     ToolProblem,
@@ -424,6 +425,23 @@ class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
         return None
 
 
+def _extract_sdk_gemini_safety_reason(
+    response: genai_types.GenerateContentResponse,
+) -> str | None:
+    prompt_fb = response.prompt_feedback
+    if prompt_fb is not None and prompt_fb.block_reason is not None:
+        br = prompt_fb.block_reason
+        block_reason = str(getattr(br, "value", br) or "").strip().upper()
+        if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+            return block_reason
+    for cand in response.candidates or ():
+        fr = cand.finish_reason
+        fin = str(getattr(fr, "value", fr) or "").strip().upper()
+        if fin in _SAFETY_REASONS or "SAFETY" in fin or "PROHIBITED" in fin:
+            return fin
+    return None
+
+
 def _extract_sdk_gemini_image(
     response: genai_types.GenerateContentResponse,
 ) -> tuple[bytes | None, str | None, bool]:
@@ -504,13 +522,25 @@ def build_generate_image_tool(
         code: str,
         msg: str,
         extra: Mapping[str, Any] | None = None,
+        *,
+        span_error: Mapping[str, Any] | None = None,
+        error_detail: Mapping[str, Any] | None = None,
+        recovery_events: Sequence[Mapping[str, Any]] | None = None,
     ) -> ToolProblem:
         detail: dict[str, Any] = {
             "error": code,
             "message": msg,
             **(dict(extra) if extra else {}),
         }
-        return ToolProblem(code, msg, payload=detail, receipt=detail)
+        return ToolProblem(
+            code,
+            msg,
+            payload=detail,
+            receipt=detail,
+            span_error=span_error,
+            error_detail=error_detail,
+            recovery_events=recovery_events,
+        )
 
     def _check_existing_effect(effect_key: str) -> dict[str, Any] | None:
         with store.connection() as db:
@@ -1244,6 +1274,10 @@ def build_generate_image_tool(
             renew_task = asyncio.create_task(_renew_loop())
             sdk_resp: genai_types.GenerateContentResponse | None = None
             attempt_no = 1
+            img_endpoints = tuple(
+                dict.fromkeys(u for u in (clean_base, base_url) if u)
+            )
+            img_recovery_events: list[dict[str, Any]] = []
             try:
                 try:
                     sdk_resp = await _dispatch_sdk(
@@ -1252,6 +1286,21 @@ def build_generate_image_tool(
                 except (genai_errors.APIError, httpx.HTTPStatusError) as exc_1:
                     if norm_size is not None and _is_image_size_400(exc_1):
                         # Targeted one-time imageSize strip retry
+                        diag_sz = model_recovery.extract_error_diagnostic(
+                            exc_1,
+                            received_output=False,
+                            endpoint_urls=img_endpoints,
+                            override_code="image_size_unsupported",
+                            override_class="capability",
+                        )
+                        img_recovery_events.append(
+                            diag_sz.to_retry_entry(
+                                attempt=1,
+                                model=pinned_model,
+                                will_retry=True,
+                                recovery_action="downgrade:image_size",
+                            )
+                        )
                         await asyncio.to_thread(
                             store.trace,
                             image_run_meta,
@@ -1262,6 +1311,8 @@ def build_generate_image_tool(
                                 "model": pinned_model,
                                 "error": "image_size_unsupported",
                                 "attempt": 1,
+                                "summary": diag_sz.summary,
+                                "recovery_action": "downgrade:image_size",
                             },
                         )
                         budget.settle(
@@ -1315,6 +1366,11 @@ def build_generate_image_tool(
                         raise
             except (genai_errors.APIError, httpx.HTTPError) as provider_exc:
                 kind, cls_code, _ = model_recovery.classify(provider_exc, False)
+                prov_diag = model_recovery.extract_error_diagnostic(
+                    provider_exc,
+                    received_output=False,
+                    endpoint_urls=img_endpoints,
+                )
                 await asyncio.to_thread(
                     store.trace,
                     image_run_meta,
@@ -1325,6 +1381,13 @@ def build_generate_image_tool(
                         "model": pinned_model,
                         "error": cls_code,
                         "attempt": attempt_no,
+                        "exception_type": prov_diag.exception_type,
+                        "summary": prov_diag.summary,
+                        **(
+                            {"http_status": prov_diag.http_status}
+                            if prov_diag.http_status is not None
+                            else {}
+                        ),
                     },
                 )
                 budget.settle(
@@ -1341,34 +1404,87 @@ def build_generate_image_tool(
                         provider_exc,
                         run=image_run_meta,
                     )
+                    mapped_q = (
+                        "image_model_quota_exceeded"
+                        if opened is not None
+                        else "image_model_rate_limited"
+                    )
+                    q_diag = model_recovery.extract_error_diagnostic(
+                        provider_exc,
+                        received_output=False,
+                        endpoint_urls=img_endpoints,
+                        override_code=mapped_q,
+                    )
                     if opened is not None:
                         raise _err(
                             "image_model_quota_exceeded",
                             "Image generation quota is exhausted on the bound Gemini connection.",
+                            span_error=q_diag.to_span_error_attr(),
+                            error_detail=q_diag.detail,
+                            recovery_events=img_recovery_events,
                         ) from provider_exc
                     raise _err(
                         "image_model_rate_limited",
                         "Image generation rate limit reached; retry shortly.",
+                        span_error=q_diag.to_span_error_attr(),
+                        error_detail=q_diag.detail,
+                        recovery_events=img_recovery_events,
                     ) from provider_exc
                 if status_code in (401, 403):
+                    a_diag = model_recovery.extract_error_diagnostic(
+                        provider_exc,
+                        received_output=False,
+                        endpoint_urls=img_endpoints,
+                        override_code="image_model_auth_failed",
+                    )
                     raise _err(
                         "image_model_auth_failed",
                         "Image generation authentication failed on the bound Gemini connection.",
+                        span_error=a_diag.to_span_error_attr(),
+                        error_detail=a_diag.detail,
+                        recovery_events=img_recovery_events,
                     ) from provider_exc
                 if status_code is not None and 400 <= status_code < 500:
+                    r_diag = model_recovery.extract_error_diagnostic(
+                        provider_exc,
+                        received_output=False,
+                        endpoint_urls=img_endpoints,
+                        override_code="image_request_rejected",
+                    )
                     raise _err(
                         "image_request_rejected",
                         "Image generation request was rejected by the upstream Gemini model.",
                         {"status_code": status_code},
+                        span_error=r_diag.to_span_error_attr(),
+                        error_detail=r_diag.detail,
+                        recovery_events=img_recovery_events,
                     ) from provider_exc
                 if kind == "timeout":
+                    t_diag = model_recovery.extract_error_diagnostic(
+                        provider_exc,
+                        received_output=False,
+                        endpoint_urls=img_endpoints,
+                        override_code="image_model_timeout",
+                    )
                     raise _err(
                         "image_model_timeout",
                         "Image generation timed out waiting for the upstream Gemini model.",
+                        span_error=t_diag.to_span_error_attr(),
+                        error_detail=t_diag.detail,
+                        recovery_events=img_recovery_events,
                     ) from provider_exc
+                u_diag = model_recovery.extract_error_diagnostic(
+                    provider_exc,
+                    received_output=False,
+                    endpoint_urls=img_endpoints,
+                    override_code="image_model_unavailable",
+                )
                 raise _err(
                     "image_model_unavailable",
                     "Image generation service failed or is temporarily unavailable.",
+                    span_error=u_diag.to_span_error_attr(),
+                    error_detail=u_diag.detail,
+                    recovery_events=img_recovery_events,
                 ) from provider_exc
             finally:
                 stop_renew.set()
@@ -1398,7 +1514,12 @@ def build_generate_image_tool(
             attempt_settled = True
 
             assert sdk_resp is not None
+            if img_recovery_events:
+                set_tool_span_diagnostic(recovery_events=img_recovery_events)
             img_bytes, raw_mime, safety_blocked = _extract_sdk_gemini_image(sdk_resp)
+            safety_reason = (
+                _extract_sdk_gemini_safety_reason(sdk_resp) if safety_blocked else None
+            )
 
             async def _bill_failure_if_needed(err_code: str) -> None:
                 if not has_usage:
@@ -1425,13 +1546,48 @@ def build_generate_image_tool(
                 )
                 await _bill_failure_if_needed(err_c)
                 if safety_blocked:
+                    safe_summary = (
+                        f"Image generation blocked by Gemini safety filter ({safety_reason})."
+                        if safety_reason
+                        else "Image generation blocked by Gemini safety filters."
+                    )
                     raise _err(
                         "image_safety_blocked",
                         "Image generation was blocked by safety filters. Revise the prompt and try again.",
+                        span_error={
+                            "failure_class": "safety",
+                            "error_code": "image_safety_blocked",
+                            "exception_type": "SafetyBlocked",
+                            "phase": "validation",
+                            **(
+                                {"finish_reason": safety_reason}
+                                if safety_reason
+                                else {}
+                            ),
+                            "summary": safe_summary,
+                        },
+                        error_detail={
+                            "error_code": "image_safety_blocked",
+                            "safety_reason": safety_reason or "SAFETY",
+                            "model": pinned_model,
+                        },
+                        recovery_events=img_recovery_events,
                     )
                 raise _err(
                     "image_generation_empty",
                     "Image model returned no image output.",
+                    span_error={
+                        "failure_class": "protocol",
+                        "error_code": "image_generation_empty",
+                        "exception_type": "EmptyImageResponse",
+                        "phase": "validation",
+                        "summary": "Upstream Gemini image model returned no inline image bytes.",
+                    },
+                    error_detail={
+                        "error_code": "image_generation_empty",
+                        "model": pinned_model,
+                    },
+                    recovery_events=img_recovery_events,
                 )
 
             clean_mime = (raw_mime or "").split(";", 1)[0].strip().lower()

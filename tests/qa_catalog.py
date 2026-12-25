@@ -161,6 +161,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Observability & OTLP", "testcases/add-observability.md"),
         ("Trace Explorer", "testcases/add-trace-explorer.md"),
         ("Active Watchdog", "testcases/add-watchdog.md"),
+        ("Model error diagnostics in traces", "testcases/surface-model-error-diagnostics-in-traces.md"),
     ),
     "k8s": (
         ("Kubernetes release", "testcases/deploy-agentos-to-kubernetes.md"),

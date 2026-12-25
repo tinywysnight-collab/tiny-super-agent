@@ -5577,3 +5577,121 @@ def test_round2_fix_i11_zoom_modal_escape_restores_focus_after_locale_redraw() -
     ws_js = (static_dir / "workspace.js").read_text(encoding="utf-8")
     assert 'zoomDialog.addEventListener("cancel"' in ws_js
     assert 'prev && path() === "thread/" + prev.threadId' in ws_js
+
+
+async def test_med_generate_image_span_records_safety_and_upstream_http_diagnostics(
+    ig_workspace,
+) -> None:
+    import json
+
+    import httpx
+
+    from agentos.runtime import ChatModel, Worker
+
+    store, api, _master = ig_workspace
+    local_chat = api.post(
+        "/api/model-connections",
+        json={
+            "name": "Chat MED",
+            "kind": "chat",
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:18980/openai/v1",
+            "model": "gpt-5.4",
+            "default": True,
+        },
+    ).raise_for_status().json()
+    nano = api.post(
+        "/api/model-connections",
+        json={
+            "name": "Image MED",
+            "kind": "image",
+            "protocol": "gemini",
+            "base_url": "http://127.0.0.1:18980/gemini-img-med",
+            "model": "gemini-2.5-flash-image",
+            "api_key": "AIzaSyImgMedSecret1234567890",
+        },
+    ).raise_for_status().json()
+    ag = api.post(
+        "/api/agents",
+        json={
+            "name": "ImageMedAgent",
+            "instructions": "Generate images.",
+            "model_connection": local_chat["id"],
+            "image_model_connection": nano["id"],
+            "max_image_calls": 8,
+        },
+    ).raise_for_status().json()
+
+    t_img = api.post(
+        "/api/tasks",
+        json={"text": "Try safety and 400", "request_id": "req-med-img-1", "agent_id": ag["id"]},
+    ).raise_for_status().json()
+
+    chat_turn = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_turn
+        if request.url.path.startswith("/gemini-img-med/"):
+            g_body = json.loads(request.content)
+            p_txt = g_body["contents"][0]["parts"][-1]["text"]
+            if "safety" in p_txt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{"finishReason": "IMAGE_SAFETY", "content": {"parts": []}}],
+                        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 0},
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                400,
+                headers={"x-goog-request-id": "req_img_med_400"},
+                json={
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Unsupported aspect ratio on http://127.0.0.1:18980/gemini-img-med?key=AIzaSyImgLeak12345678901234",
+                    }
+                },
+                request=request,
+            )
+        chat_turn += 1
+        if chat_turn == 1:
+            return httpx.Response(
+                200,
+                json=_openai_chat_reply(
+                    "",
+                    [
+                        {"id": "img_safe", "name": "generate_image", "args": {"prompt": "safety trigger"}},
+                        {"id": "img_400", "name": "generate_image", "args": {"prompt": "400 trigger"}},
+                    ],
+                ),
+                request=request,
+            )
+        return httpx.Response(200, json=_openai_chat_reply("Handled image errors."), request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        assert await Worker(store, ChatModel(http), lambda *_a: {}).once()
+
+    traces = api.get(f"/api/threads/{t_img['thread_id']}/traces").raise_for_status().json()
+    img_spans = [
+        s
+        for s in traces["runs"][0]["current_attempt"]["spans"]
+        if s["operation"] == "execute_tool" and s["name"] == "generate_image"
+    ]
+    assert len(img_spans) == 2
+    by_code = {s["error_code"]: s for s in img_spans}
+    sp_safe = by_code["image_safety_blocked"]
+    assert sp_safe["attributes"]["agentos.error"]["finish_reason"] == "IMAGE_SAFETY"
+    assert sp_safe["payload"]["error_detail"]["safety_reason"] == "IMAGE_SAFETY"
+
+    sp_400 = by_code["image_request_rejected"]
+    assert sp_400["attributes"]["agentos.error"]["http_status"] == 400
+    assert sp_400["attributes"]["agentos.error"]["provider_code"] == "INVALID_ARGUMENT"
+    assert sp_400["attributes"]["agentos.error"]["request_id"] == "req_img_med_400"
+    assert "Unsupported aspect ratio" in sp_400["attributes"]["agentos.error"]["summary"]
+
+    dumped = json.dumps(img_spans, ensure_ascii=False)
+    assert "127.0.0.1:18980" not in dumped
+    assert "AIzaSyImgLeak12345678901234" not in dumped
+

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -947,3 +947,219 @@ def slice_utf8_frames(text: str, max_bytes: int = 3200) -> list[str]:
         frames.append(encoded[pos:end].decode("utf-8"))
         pos = end
     return frames
+
+
+_ECHOED_PAYLOAD_CUTOFF_RE = re.compile(
+    r"(?:\b(?:received|echoed|original|raw|sent|input)\s+(?:request|payload|body)\b"
+    r"|\brequest\s*(?:body|payload)\s*[:=]"
+    r"|\bpayload\s*(?:received|sent)\s*[:=])",
+    re.IGNORECASE,
+)
+_URL_QUERY_RE = re.compile(
+    r"""(\b(?:https?|wss?)://[^\s'"<>?#)]+|\b\[endpoint\][^\s'"<>?#)]*)(\?[^#\s'"<>)\]}]+)""",
+    re.IGNORECASE,
+)
+_BARE_SENSITIVE_QUERY_RE = re.compile(
+    r"""(?i)([?&])(?:api_key|apikey|key|token|access_token|secret|password|sig|signature)=[^&\s'"<>)\]}]+"""
+)
+_ECHOED_DICT_CONTAINER_KEYS: frozenset[str] = frozenset(
+    {
+        "request",
+        "request_body",
+        "original_request",
+        "sent_payload",
+        "messages",
+        "prompt",
+        "contents",
+    }
+)
+ENDPOINT_PLACEHOLDER = "[endpoint]"
+
+
+def _compile_endpoint_patterns(endpoint_urls: Sequence[str]) -> list[re.Pattern[str]]:
+    authorities: set[str] = set()
+    hosts: set[str] = set()
+    for raw in endpoint_urls:
+        if not raw or not raw.strip():
+            continue
+        candidate = raw.strip()
+        try:
+            parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+        except ValueError:
+            continue
+        if parsed.netloc:
+            if parsed.scheme and "://" in candidate:
+                authorities.add(f"{parsed.scheme}://{parsed.netloc}")
+            hosts.add(parsed.netloc)
+        host = parsed.hostname
+        if host and (
+            "." in host or ":" in host or "-" in host or host.lower() == "localhost"
+        ):
+            hosts.add(host)
+    patterns: list[re.Pattern[str]] = [
+        re.compile(re.escape(auth), re.IGNORECASE)
+        for auth in sorted(authorities, key=len, reverse=True)
+    ]
+    patterns.extend(
+        re.compile(rf"(?i)(?<![A-Za-z0-9._-]){re.escape(tok)}(?![A-Za-z0-9._-])")
+        for tok in sorted(hosts, key=len, reverse=True)
+    )
+    return patterns
+
+
+def _trim_preserving_placeholders(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    cut = max(1, limit - 1) if limit >= 2 else limit
+    for marker in (REDACTED, ENDPOINT_PLACEHOLDER):
+        start = max(0, cut - len(marker) + 1)
+        idx = text.find(marker, start, cut + len(marker))
+        if idx != -1 and idx < cut < idx + len(marker):
+            cut = idx
+    prefix = text[:cut].rstrip()
+    return f"{prefix}…" if limit >= 2 else prefix[:limit]
+
+
+def scrub_diagnostic_text(
+    text: str,
+    *,
+    endpoint_urls: Sequence[str] = (),
+    max_chars: int = 512,
+    extra_secrets: tuple[str, ...] | None = None,
+) -> str:
+    """Scrub echoed payloads, URL query strings, endpoint hosts, and credentials from diagnostic prose."""
+    if not text:
+        return ""
+    working = text
+    m_echo = _ECHOED_PAYLOAD_CUTOFF_RE.search(working)
+    if m_echo is not None:
+        working = (
+            working[: m_echo.start()].rstrip(" :;,-—.\r\n\t")
+            if m_echo.start() > 0
+            else "[echoed request omitted]"
+        )
+    working = _URL_QUERY_RE.sub(rf"\1?{REDACTED}", working)
+    for pat in _compile_endpoint_patterns(endpoint_urls):
+        working = pat.sub(ENDPOINT_PLACEHOLDER, working)
+    working = _URL_QUERY_RE.sub(rf"\1?{REDACTED}", working)
+    working = _BARE_SENSITIVE_QUERY_RE.sub(rf"\1{REDACTED}", working)
+    secrets = extra_secrets if extra_secrets is not None else runtime_env_secrets()
+    working = redact_text(working, extra_secrets=secrets)
+    working = working.replace("\r\n", "\n").replace("\r", "\n")
+    working = re.sub(r"[ \t]{2,}", " ", working)
+    working = re.sub(r"\n{3,}", "\n\n", working).strip()
+    return _trim_preserving_placeholders(working, max_chars)
+
+
+def _scrub_diagnostic_node(
+    value: Any,
+    *,
+    endpoint_patterns: Sequence[re.Pattern[str]],
+    endpoint_urls: Sequence[str],
+    secrets: tuple[str, ...],
+    depth: int,
+) -> Any:
+    if depth >= 10:
+        return "[truncated]"
+    if isinstance(value, str):
+        return scrub_diagnostic_text(
+            value,
+            endpoint_urls=endpoint_urls,
+            max_chars=2048,
+            extra_secrets=secrets,
+        )
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw_b = bytes(value)
+        if not raw_b:
+            return ""
+        try:
+            dec = raw_b.decode("utf-8")
+        except UnicodeDecodeError:
+            return REDACTED
+        return scrub_diagnostic_text(
+            dec,
+            endpoint_urls=endpoint_urls,
+            max_chars=2048,
+            extra_secrets=secrets,
+        )
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key_str = str(raw_k)
+            key_norm = key_str.strip().lower()
+            if key_norm in _SENSITIVE_DICT_KEYS:
+                cleaned[key_str] = REDACTED
+            elif key_norm in _ECHOED_DICT_CONTAINER_KEYS and isinstance(
+                raw_v, (Mapping, list, tuple)
+            ):
+                cleaned[key_str] = "[omitted]"
+            else:
+                cleaned[key_str] = _scrub_diagnostic_node(
+                    raw_v,
+                    endpoint_patterns=endpoint_patterns,
+                    endpoint_urls=endpoint_urls,
+                    secrets=secrets,
+                    depth=depth + 1,
+                )
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [
+            _scrub_diagnostic_node(
+                item,
+                endpoint_patterns=endpoint_patterns,
+                endpoint_urls=endpoint_urls,
+                secrets=secrets,
+                depth=depth + 1,
+            )
+            for item in list(value)[:32]
+        ]
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return scrub_diagnostic_text(
+        str(value),
+        endpoint_urls=endpoint_urls,
+        max_chars=512,
+        extra_secrets=secrets,
+    )
+
+
+def scrub_diagnostic_detail(
+    value: Any,
+    *,
+    endpoint_urls: Sequence[str] = (),
+    max_bytes: int = 4096,
+    extra_secrets: tuple[str, ...] | None = None,
+) -> dict[str, Any] | None:
+    """Recursively scrub and cap a structured error detail object to `max_bytes` UTF-8 JSON."""
+    if value is None:
+        return None
+    secrets = extra_secrets if extra_secrets is not None else runtime_env_secrets()
+    patterns = _compile_endpoint_patterns(endpoint_urls)
+    cleaned = _scrub_diagnostic_node(
+        value,
+        endpoint_patterns=patterns,
+        endpoint_urls=endpoint_urls,
+        secrets=secrets,
+        depth=0,
+    )
+    out_dict: dict[str, Any] = (
+        cleaned if isinstance(cleaned, dict) else {"detail": cleaned}
+    )
+    serialized = json.dumps(out_dict, ensure_ascii=False, default=str)
+    if len(serialized.encode("utf-8")) <= max_bytes:
+        return out_dict
+    budget = max(64, max_bytes - 64)
+    slices = slice_utf8_frames(serialized, max_bytes=budget)
+    preview = _trim_preserving_placeholders(slices[0] if slices else "", budget)
+    while preview and (
+        len(
+            json.dumps(
+                {"_preview": preview, "_truncated": True}, ensure_ascii=False
+            ).encode("utf-8")
+        )
+        > max_bytes
+    ):
+        preview = _trim_preserving_placeholders(preview[:-16], max(16, len(preview) - 16))
+    return {"_preview": preview, "_truncated": True}

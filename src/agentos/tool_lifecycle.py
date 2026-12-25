@@ -52,6 +52,9 @@ class ToolProblem(Exception):
         receipt: Mapping[str, Any] | None = None,
         server_name: str | None = None,
         remote_name: str | None = None,
+        span_error: Mapping[str, Any] | None = None,
+        error_detail: Mapping[str, Any] | None = None,
+        recovery_events: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         super().__init__(message or code)
         self.code = code
@@ -60,6 +63,11 @@ class ToolProblem(Exception):
         self.receipt = dict(receipt) if receipt is not None else {"error": code}
         self.server_name = server_name
         self.remote_name = remote_name
+        self.span_error = dict(span_error) if span_error is not None else None
+        self.error_detail = dict(error_detail) if error_detail is not None else None
+        self.recovery_events = (
+            [dict(item) for item in recovery_events] if recovery_events else None
+        )
 
     def render_json(self) -> str:
         if self.extra_payload is not None:

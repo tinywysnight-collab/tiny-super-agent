@@ -90,6 +90,39 @@ def bind_span_context(ctx: SpanContext | None) -> Iterator[SpanContext | None]:
         _ACTIVE_SPAN_CTX.reset(token)
 
 
+_ACTIVE_TOOL_SPAN_DIAG: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "agentos_active_tool_span_diag",
+    default=None,
+)
+
+
+@contextmanager
+def bind_tool_span_diagnostic() -> Iterator[dict[str, Any]]:
+    box: dict[str, Any] = {}
+    token = _ACTIVE_TOOL_SPAN_DIAG.set(box)
+    try:
+        yield box
+    finally:
+        _ACTIVE_TOOL_SPAN_DIAG.reset(token)
+
+
+def set_tool_span_diagnostic(
+    *,
+    span_error: Mapping[str, Any] | None = None,
+    error_detail: Mapping[str, Any] | None = None,
+    recovery_events: Sequence[Mapping[str, Any]] | None = None,
+) -> None:
+    box = _ACTIVE_TOOL_SPAN_DIAG.get()
+    if box is None:
+        return
+    if span_error is not None:
+        box["span_error"] = dict(span_error)
+    if error_detail is not None:
+        box["error_detail"] = dict(error_detail)
+    if recovery_events:
+        box["recovery_events"] = [dict(item) for item in recovery_events]
+
+
 def run_trace_id(run_id: str) -> str:
     """Derive a stable deterministic 32-hex W3C traceId for a Run across retries and takeovers."""
     digest = hashlib.sha256(f"agentos-trace:{run_id}".encode()).hexdigest()[:32]
@@ -1088,7 +1121,36 @@ class TurnLiveBuffer:
         )
         await self.telemetry.flush_live()
 
-    async def abort_and_drain(self, *, error_code: str) -> None:
+    async def retry_and_drain(
+        self,
+        *,
+        error_code: str,
+        retry_entry: Mapping[str, Any],
+    ) -> None:
+        for ch in ("reasoning_content", "content"):
+            tail = self._redactors[ch].abort()
+            if tail:
+                self._buffers[ch] += tail
+            self._flush_channel(ch)
+        self._schedule_emit(
+            "turn_end",
+            span_id=self.span_id,
+            parent_span_id=self.parent_span_id,
+            stage=self.stage,
+            model=self.model,
+            status="error",
+            will_retry=True,
+            error_code=redact_text(error_code)[:120],
+            retry=redact_value(dict(retry_entry)),
+        )
+        await self.telemetry.flush_live()
+
+    async def abort_and_drain(
+        self,
+        *,
+        error_code: str,
+        error_diagnostic: Mapping[str, Any] | None = None,
+    ) -> None:
         for ch in ("reasoning_content", "content"):
             tail = self._redactors[ch].abort()
             if tail:
@@ -1101,5 +1163,10 @@ class TurnLiveBuffer:
             stage=self.stage,
             status="error",
             error_code=redact_text(error_code)[:120],
+            **(
+                {"error_diagnostic": redact_value(dict(error_diagnostic))}
+                if error_diagnostic
+                else {}
+            ),
         )
         await self.telemetry.flush_live()

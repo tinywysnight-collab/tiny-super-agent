@@ -2380,3 +2380,245 @@ async def test_code_review_regressions_obs_c1_through_c8(
         and 'model="glm-c5"' in ln
     ]
     assert len(matching_lines) == 1, f"OBS-C6 emitted duplicate metric series: {matching_lines}"
+
+
+def test_med_group1_diagnostic_redaction_extraction_and_error_detail_pruning(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    pg_dsn: str,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    import httpx
+    from google.genai import errors as genai_errors
+
+    from agentos import model_recovery
+    from agentos.model_stream import StreamFailure
+    from agentos.redaction import scrub_diagnostic_detail, scrub_diagnostic_text
+
+    log_dir = Path(str(tmp_path)) / "otel-med-g1"
+    monkeypatch.setenv("AGENTOS_OTEL_LOG_DIR", str(log_dir))
+    monkeypatch.setenv("AGENTOS_CREDENTIAL_KEY", Fernet.generate_key().decode())
+
+    endpoints = (
+        "http://10.24.1.8:8443/openai/v1",
+        "https://internal-llm-gw.corp.local:9443/anthropic",
+    )
+    raw_leak_msg = (
+        "Upstream POST https://internal-llm-gw.corp.local:9443/anthropic/v1/messages"
+        "?api_key=AIzaSyLeakTest1234567890123456&key=querysecret999 failed on 10.24.1.8:8443: "
+        "上游网关鉴权失败sk-liveleak9876543210987654请检查配置. "
+        'Request body: {"messages":[{"role":"user","content":"CONFIDENTIAL_PROMPT_ECHO_PAYLOAD"}]}'
+    )
+    scrubbed_msg = scrub_diagnostic_text(raw_leak_msg, endpoint_urls=endpoints, max_chars=512)
+    for forbidden in (
+        "internal-llm-gw.corp.local",
+        "10.24.1.8",
+        "AIzaSyLeakTest1234567890123456",
+        "querysecret999",
+        "sk-liveleak9876543210987654",
+        "CONFIDENTIAL_PROMPT_ECHO_PAYLOAD",
+    ):
+        assert forbidden not in scrubbed_msg, f"Leaked {forbidden!r} in {scrubbed_msg!r}"
+    assert "[endpoint]" in scrubbed_msg
+    assert "上游网关鉴权失败" in scrubbed_msg
+    assert "请检查配置" in scrubbed_msg
+    assert len(scrubbed_msg) <= 512
+
+    huge_detail = {
+        "error": {
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+            "message": raw_leak_msg,
+            "param": "messages",
+            "api_key": "sk-dictkeysecret1234567890",
+            "messages": [{"role": "user", "content": "ECHOED_MESSAGES_LIST_SECRET"}],
+            "details": [{"note": "x" * 6000}],
+        }
+    }
+    scrubbed_det = scrub_diagnostic_detail(huge_detail, endpoint_urls=endpoints, max_bytes=4096)
+    assert scrubbed_det is not None
+    det_bytes = json.dumps(scrubbed_det, ensure_ascii=False).encode("utf-8")
+    assert len(det_bytes) <= 4096
+    det_str = det_bytes.decode("utf-8")
+    for forbidden in (
+        "internal-llm-gw.corp.local",
+        "10.24.1.8",
+        "AIzaSyLeakTest1234567890123456",
+        "sk-liveleak9876543210987654",
+        "sk-dictkeysecret1234567890",
+        "CONFIDENTIAL_PROMPT_ECHO_PAYLOAD",
+        "ECHOED_MESSAGES_LIST_SECRET",
+    ):
+        assert forbidden not in det_str
+
+    # 1.2 Protocol & transport extraction across OpenAI, Anthropic, Gemini, ConnectError, and StreamFailure
+    oai_req = httpx.Request(
+        "POST",
+        "http://10.24.1.8:8443/openai/v1/chat/completions",
+        headers={"Authorization": "Bearer sk-request-header-must-not-leak-999999"},
+    )
+    oai_resp = httpx.Response(
+        400,
+        headers={
+            "x-request-id": "req_oai_med_01",
+            "set-cookie": " session=resp_cookie_secret_123",
+        },
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": "Maximum context length is 128000 tokens, requested 134210.",
+                "param": "messages",
+            }
+        },
+        request=oai_req,
+    )
+    oai_exc = httpx.HTTPStatusError("400 Bad Request", request=oai_req, response=oai_resp)
+    d_oai = model_recovery.extract_error_diagnostic(
+        oai_exc, received_output=False, endpoint_urls=endpoints
+    )
+    assert (d_oai.failure_class, d_oai.error_code, d_oai.retryable) == model_recovery.classify(
+        oai_exc, False
+    )
+    assert d_oai.http_status == 400
+    assert d_oai.provider_type == "invalid_request_error"
+    assert d_oai.provider_code == "context_length_exceeded"
+    assert d_oai.request_id == "req_oai_med_01"
+    assert d_oai.phase == "first_byte"
+    assert "128000 tokens" in d_oai.summary
+    assert "sk-request-header-must-not-leak-999999" not in json.dumps(d_oai.to_span_error_attr())
+    assert "resp_cookie_secret_123" not in json.dumps(d_oai.detail)
+
+    ant_req = httpx.Request("POST", "https://internal-llm-gw.corp.local:9443/anthropic/v1/messages")
+    ant_resp = httpx.Response(
+        400,
+        headers={"anthropic-request-id": "req_ant_med_02"},
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.1.content.0: thinking signature invalid",
+            },
+        },
+        request=ant_req,
+    )
+    ant_exc = httpx.HTTPStatusError("400", request=ant_req, response=ant_resp)
+    d_ant = model_recovery.extract_error_diagnostic(
+        ant_exc, received_output=False, endpoint_urls=endpoints
+    )
+    assert d_ant.http_status == 400
+    assert d_ant.provider_type == "invalid_request_error"
+    assert d_ant.request_id == "req_ant_med_02"
+    assert "thinking signature invalid" in d_ant.summary
+
+    gem_err = genai_errors.ClientError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded for metric rpm.",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "fieldViolations": [
+                            {"field": "generation_config.thinking_config", "description": "limit 0"}
+                        ]
+                    }
+                ],
+            }
+        },
+    )
+    d_gem = model_recovery.extract_error_diagnostic(
+        gem_err, received_output=False, endpoint_urls=endpoints
+    )
+    assert d_gem.http_status == 429
+    assert d_gem.provider_code == "RESOURCE_EXHAUSTED"
+    assert "Quota exceeded" in d_gem.summary
+
+    conn_exc = httpx.ConnectError("Destination address is not permitted", request=oai_req)
+    d_conn = model_recovery.extract_error_diagnostic(
+        conn_exc, received_output=False, endpoint_urls=endpoints
+    )
+    assert d_conn.phase == "connect"
+    assert d_conn.exception_type == "ConnectError"
+    assert "Destination address is not permitted" in d_conn.summary
+
+    proto_cause = httpx.RemoteProtocolError("peer closed connection without complete message body")
+    stream_exc = StreamFailure("model_stream_interrupted", retryable=False)
+    stream_exc.__cause__ = proto_cause
+    d_stream = model_recovery.extract_error_diagnostic(
+        stream_exc, received_output=True, endpoint_urls=endpoints
+    )
+    assert d_stream.phase == "mid_stream"
+    assert d_stream.exception_type == "RemoteProtocolError"
+    assert "peer closed connection" in d_stream.summary
+
+    # 1.3 Storage, OTLP JSONL export, and 30d error_detail pruning while 90d agentos.error survives
+    store = Store(Settings(database=pg_dsn, password="pw"))
+    store.initialize()
+    _tok, owner_raw = store.login("owner", "pw", None)
+    owner = owner_raw | {"admin": True, "plugin_admin": False}
+
+    ref_now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC).timestamp()
+    m3_ts = datetime(2026, 9, 15, 10, 0, tzinfo=UTC).timestamp()  # >30d and <90d before ref_now
+    task_m3 = store.enqueue(owner, "Error detail 30d pruning check", "req-med-prune-1")
+    run_m3 = store.claim()
+    assert run_m3 is not None
+    sid_m3 = new_span_id()
+    assert store.record_trace_span(
+        run_m3,
+        span_id=sid_m3,
+        parent_span_id=run_m3["root_span_id"],
+        operation="chat",
+        stage="agent",
+        name="chat glm-med",
+        status="error",
+        error_code=d_oai.error_code,
+        started_at=m3_ts,
+        ended_at=m3_ts + 0.4,
+        duration_ms=400,
+        attributes={
+            "error.type": d_oai.exception_type,
+            "http.response.status_code": d_oai.http_status,
+            "agentos.error": d_oai.to_span_error_attr(),
+            "agentos.retries": [
+                d_conn.to_retry_entry(
+                    attempt=1,
+                    model="glm-med",
+                    will_retry=True,
+                    wait_seconds=0.5,
+                    recovery_action="retry",
+                )
+            ],
+        },
+        payload={"error_detail": d_oai.detail},
+    )
+    store.finish(run_m3, "failed", d_oai.error_code)
+
+    before_prune = store.thread_traces(owner, task_m3["thread_id"])
+    sp_before = next(
+        s for s in before_prune["runs"][0]["current_attempt"]["spans"] if s["span_id"] == sid_m3
+    )
+    assert sp_before["has_payload"] is True
+    assert sp_before["payload_pruned"] is False
+    assert sp_before["payload"]["error_detail"]["error"]["code"] == "context_length_exceeded"
+    assert sp_before["attributes"]["agentos.error"]["request_id"] == "req_oai_med_01"
+
+    traces_jsonl = (log_dir / "traces.jsonl").read_text(encoding="utf-8")
+    logs_jsonl = (log_dir / "logs.jsonl").read_text(encoding="utf-8")
+    assert "req_oai_med_01" in traces_jsonl
+    assert "context_length_exceeded" in logs_jsonl
+
+    store.run_observability_housekeeping(now=ref_now)
+    after_prune = store.thread_traces(owner, task_m3["thread_id"])
+    sp_after = next(
+        s for s in after_prune["runs"][0]["current_attempt"]["spans"] if s["span_id"] == sid_m3
+    )
+    assert sp_after["payload_pruned"] is True
+    assert sp_after["payload"] is None
+    assert sp_after["attributes"]["agentos.error"]["provider_code"] == "context_length_exceeded"
+    assert "128000 tokens" in sp_after["attributes"]["agentos.error"]["summary"]
+

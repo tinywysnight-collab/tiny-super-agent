@@ -202,6 +202,23 @@ function formatMs(ms) {
   return num >= 1000 ? (num / 1000).toFixed(2) + "s" : Math.round(num) + "ms";
 }
 
+function conciseSpanErrorBadge(span, errorText) {
+  const attrs = span.attributes || {};
+  const errObj = attrs["agentos.error"];
+  const httpCode = errObj?.http_status ?? attrs["http.response.status_code"];
+  const provCode = errObj?.provider_code || errObj?.provider_type;
+  const excType = errObj?.exception_type || attrs["error.type"];
+  if (httpCode != null && provCode) return `HTTP ${httpCode} · ${provCode}`;
+  if (httpCode != null) return `HTTP ${httpCode}`;
+  if (span.error_code === "invalid_tool" && provCode) return `invalid_tool · ${provCode}`;
+  if (span.error_code === "model_output_truncated" && errObj?.finish_reason) {
+    return `truncated · ${errObj.finish_reason}`;
+  }
+  if (excType && span.error_code === "model_failed") return String(excType);
+  if (span.error_code) return errorText ? errorText(span.error_code) : span.error_code;
+  return excType ? String(excType) : "";
+}
+
 function spanAnomalies(span, t, esc, errorText) {
   const attrs = span.attributes || {};
   const badges = [];
@@ -210,13 +227,19 @@ function spanAnomalies(span, t, esc, errorText) {
       `<span class="obs-pill trace-anomaly-warn" data-trace-anomaly="empty_result">${esc(t("traceAnomalyEmptyResult"))}</span>`,
     );
   }
+  const downgrades = Number(attrs["agentos.downgrade_count"] || 0);
+  if (downgrades > 0) {
+    badges.push(
+      `<span class="obs-pill trace-anomaly-info" data-trace-anomaly="downgrade">${esc(t("traceAnomalyDowngrade").replace("{count}", String(downgrades)))}</span>`,
+    );
+  }
   const retries = Number(attrs["agentos.retry_count"] || 0);
   if (retries > 0) {
     badges.push(
       `<span class="obs-pill trace-anomaly-warn" data-trace-anomaly="retry">${esc(t("traceAnomalyRetry").replace("{count}", String(retries)))}</span>`,
     );
   }
-  if (attrs["agentos.fallback_used"] === true || span.stage === "fallback") {
+  if (attrs["agentos.fallback_used"] === true || attrs["agentos.fallback_from"] || span.stage === "fallback") {
     badges.push(
       `<span class="obs-pill trace-anomaly-info" data-trace-anomaly="fallback">${esc(t("traceAnomalyFallback"))}</span>`,
     );
@@ -232,9 +255,12 @@ function spanAnomalies(span, t, esc, errorText) {
       `<span class="wd-badge" data-wd-level="intervened" data-watchdog-action="${esc(wdSpanAct)}">${esc(t("wdAction_" + wdSpanAct))}</span>`,
     );
   }
-  if (span.status === "error" && span.error_code) {
+  if (span.status === "error" && (span.error_code || attrs["agentos.error"])) {
+    const label = span.error_code ? errorText(span.error_code) : conciseSpanErrorBadge(span, errorText);
+    const httpCode = attrs["agentos.error"]?.http_status ?? attrs["http.response.status_code"];
+    const prefix = httpCode != null ? `HTTP ${httpCode} · ` : "";
     badges.push(
-      `<span class="obs-pill obs-trace-error" data-trace-anomaly="error">${esc(errorText(span.error_code))}</span>`,
+      `<span class="obs-pill obs-trace-error" data-trace-anomaly="error">${esc(prefix + label)}</span>`,
     );
   }
   return badges.join("");
@@ -296,6 +322,126 @@ function formatPayloadJson(val) {
     return val._preview;
   }
   return typeof val === "string" ? val : JSON.stringify(val, null, 2);
+}
+
+function formatRecoveryActionLabel(ev, t) {
+  const act = String(ev?.recovery_action || "");
+  if (act.startsWith("downgrade:")) {
+    return t("traceRecoveryDowngrade").replace("{feature}", () => act.slice(10));
+  }
+  if (act.startsWith("fallback:")) {
+    return t("traceRecoveryFallback").replace("{model}", () => act.slice(9));
+  }
+  if (ev?.will_retry) {
+    const wait = Number(ev.wait_seconds || 0);
+    return wait > 0
+      ? t("traceRecoveryRetry").replace("{wait}", () => String(wait))
+      : t("traceRecoveryRetryImmediate");
+  }
+  return t("traceRecoveryTerminal");
+}
+
+function renderSpanDiagnostics(span, openSet, t, esc, errorText) {
+  const attrs = span.attributes || {};
+  const errObj = attrs["agentos.error"];
+  const rawRecovery =
+    Array.isArray(attrs["agentos.recovery_events"]) && attrs["agentos.recovery_events"].length
+      ? attrs["agentos.recovery_events"]
+      : Array.isArray(attrs["agentos.retries"])
+        ? attrs["agentos.retries"]
+        : [];
+  const hasError =
+    span.status === "error" &&
+    Boolean(errObj || span.error_code || span.payload?.error_detail);
+  if (!hasError && !rawRecovery.length) return "";
+
+  const diagId = "trace-diag-" + span.span_id;
+  const explicitlyClosed = openSet?.has("closed:" + diagId);
+  const isOpen = explicitlyClosed ? false : Boolean(openSet?.has(diagId) || hasError);
+  const openAttr = isOpen ? " open" : "";
+  const summaryLabel = hasError
+    ? t("traceErrorDiagnosticToggle")
+    : t("traceRecoveryToggle").replace("{count}", String(rawRecovery.length));
+
+  const sections = [];
+  if (hasError) {
+    const codeVal = errObj?.error_code || span.error_code || "";
+    const clsVal = errObj?.failure_class || "";
+    const httpVal = errObj?.http_status ?? attrs["http.response.status_code"];
+    const excVal = errObj?.exception_type || attrs["error.type"] || "";
+    const phaseKey = errObj?.phase ? "tracePhase_" + errObj.phase : "";
+    const phaseVal = phaseKey && t(phaseKey) !== phaseKey ? t(phaseKey) : (errObj?.phase || "");
+    const upstreamBits = [errObj?.provider_type, errObj?.provider_code]
+      .filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+    const reqId = errObj?.request_id || "";
+    const finReason = errObj?.finish_reason || "";
+    const summaryText =
+      errObj?.summary || (span.error_code ? errorText(span.error_code) : "");
+
+    const metaRows = [];
+    if (codeVal) metaRows.push(`<span><small>${esc(t("traceErrorCodeLabel"))}</small><code>${esc(codeVal)}</code></span>`);
+    if (clsVal) metaRows.push(`<span><small>${esc(t("traceErrorClassLabel"))}</small><code>${esc(clsVal)}</code></span>`);
+    if (httpVal != null) metaRows.push(`<span><small>${esc(t("traceErrorHttpLabel"))}</small><b>${esc(String(httpVal))}</b></span>`);
+    if (excVal) metaRows.push(`<span><small>${esc(t("traceErrorExceptionLabel"))}</small><code>${esc(excVal)}</code></span>`);
+    if (phaseVal) metaRows.push(`<span><small>${esc(t("traceErrorPhaseLabel"))}</small><span>${esc(phaseVal)}</span></span>`);
+    if (upstreamBits.length) metaRows.push(`<span><small>${esc(t("traceErrorUpstreamLabel"))}</small><code>${esc(upstreamBits.join(" / "))}</code></span>`);
+    if (reqId) metaRows.push(`<span><small>${esc(t("traceErrorRequestIdLabel"))}</small><code>${esc(reqId)}</code></span>`);
+    if (finReason) metaRows.push(`<span><small>${esc(t("traceErrorFinishReasonLabel"))}</small><code>${esc(finReason)}</code></span>`);
+
+    const rawId = "trace-errraw-" + span.span_id;
+    const rawOpen = openSet?.has(rawId) ? " open" : "";
+    const rawDetailHtml = span.payload?.error_detail
+      ? `<details class="trace-error-raw" id="${esc(rawId)}" data-error-raw${rawOpen}>
+          <summary>${esc(t("traceErrorRawToggle"))}</summary>
+          <pre>${esc(formatPayloadJson(span.payload.error_detail))}</pre>
+        </details>`
+      : span.payload_pruned
+        ? `<p class="trace-pruned-note" data-error-detail-pruned="true">${esc(t("traceErrorDetailPruned"))}</p>`
+        : "";
+
+    sections.push(`<div class="trace-error-card" data-error-diagnostic="${esc(span.span_id)}">
+      <strong>${esc(t("traceErrorHeading"))}</strong>
+      ${metaRows.length ? `<div class="trace-error-meta">${metaRows.join("")}</div>` : ""}
+      ${summaryText ? `<div class="trace-error-summary" data-error-summary><small>${esc(t("traceErrorMessageLabel"))}</small><p>${esc(summaryText)}</p></div>` : ""}
+      ${rawDetailHtml}
+    </div>`);
+  }
+
+  if (rawRecovery.length) {
+    const itemsHtml = rawRecovery
+      .map((ev, idx) => {
+        const attNum = ev.attempt ?? idx + 1;
+        const modelStr = ev.model ? `<code>${esc(ev.model)}</code>` : "";
+        const httpStr = ev.http_status != null ? `<span class="obs-pill trace-anomaly-warn">HTTP ${esc(String(ev.http_status))}</span>` : "";
+        const codeStr = ev.error ? `<code>${esc(ev.error)}</code>` : "";
+        const provStr = ev.provider_code ? `<code>${esc(ev.provider_code)}</code>` : "";
+        const excStr = ev.exception_type ? `<small>${esc(ev.exception_type)}</small>` : "";
+        const actionText = formatRecoveryActionLabel(ev, t);
+        const actionCls = ev.will_retry ? "trace-recovery-action is-retry" : "trace-recovery-action is-terminal";
+        return `<li class="trace-recovery-item" data-recovery-attempt="${esc(String(attNum))}">
+          <div class="trace-recovery-head">
+            <b>#${esc(String(attNum))}</b>
+            ${modelStr}
+            ${httpStr}
+            ${codeStr}
+            ${provStr}
+            ${excStr}
+            <span class="${actionCls}">${esc(actionText)}</span>
+          </div>
+          ${ev.summary ? `<p class="trace-recovery-summary">${esc(ev.summary)}</p>` : ""}
+        </li>`;
+      })
+      .join("");
+    sections.push(`<div class="trace-recovery-card" data-recovery-timeline="${esc(span.span_id)}">
+      <strong>${esc(t("traceRecoveryHeading"))}</strong>
+      <ol class="trace-recovery-list">${itemsHtml}</ol>
+    </div>`);
+  }
+
+  return `<details class="trace-span-diagnostic" id="${esc(diagId)}" data-span-diagnostic="${esc(span.span_id)}"${openAttr}>
+    <summary>${esc(summaryLabel)}</summary>
+    ${sections.join("")}
+  </details>`;
 }
 
 function renderSpanPayload(span, openSet, t, esc) {
@@ -410,6 +556,7 @@ function renderSpanWaterfall(spans, openSet, t, esc, fmt, errorText) {
           <div class="trace-bar-fill trace-bar-${esc(span.status)}" style="margin-inline-start:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
         </div>
         <div class="trace-span-metrics">${spanMetricsLine(span, t, esc, fmt)}</div>
+        ${renderSpanDiagnostics(span, openSet, t, esc, errorText)}
         ${renderSpanPayload(span, openSet, t, esc)}
       </li>`;
     })
@@ -442,14 +589,26 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
       .join(" ");
     const turnHtml = activeTurns
       .map(
-        (turn) => `<div class="trace-live-turn" data-live-span="${esc(turn.span_id)}">
+        (turn) => {
+          const retryBanner = Array.isArray(turn.retries) && turn.retries.length
+            ? `<div class="trace-live-retries" data-live-retries>${turn.retries
+                .map((rt, rIdx) => {
+                  const att = rt.attempt ?? rIdx + 1;
+                  const reason = rt.summary || rt.provider_code || (rt.http_status ? `HTTP ${rt.http_status}` : rt.error || "");
+                  return `<p class="trace-live-retry-line">${esc(t("traceLiveRetrying").replace("{attempt}", () => String(att)).replace("{reason}", () => String(reason)))}</p>`;
+                })
+                .join("")}</div>`
+            : "";
+          return `<div class="trace-live-turn" data-live-span="${esc(turn.span_id)}">
           <div class="trace-live-meta">
             <strong>${esc(turn.model || "")}</strong>
             <small>${esc(turn.stage || "agent")}</small>
           </div>
+          ${retryBanner}
           ${turn.reasoning ? `<pre class="trace-reasoning-box" data-live-reasoning>${esc(turn.reasoning)}</pre>` : ""}
           ${turn.content ? `<pre class="trace-live-content" data-live-content>${esc(turn.content)}</pre>` : ""}
-        </div>`,
+        </div>`;
+        },
       )
       .join("");
     blocks.push(`<div class="trace-live-card" data-live-run="${esc(live.run)}" data-live-agent="${esc(live.agent_id || "")}" data-live-attempt="${esc(live.attempt || 1)}">
@@ -466,7 +625,7 @@ export function renderLiveTraceBanner({ detail, traceData, liveRuns, t, esc, inF
   return blocks.join("");
 }
 
-function stepReport(spans, receipts, t, esc, fmt) {
+function stepReport(spans, receipts, t, esc, fmt, errorText) {
   const calls = spans.filter(s => s.operation === "chat" && s.status !== "superseded");
   const historical = !calls.length && receipts?.length;
   if (!calls.length && !historical) return "";
@@ -494,12 +653,16 @@ function stepReport(spans, receipts, t, esc, fmt) {
       }
     }
     return {
+      span_id: s.span_id,
       status: s.status, stage: s.stage, duration_ms: s.duration_ms,
       model: a["gen_ai.request.model"] || a["gen_ai.response.model"] || s.name.replace(/^chat\s*/, ""),
       input: a["gen_ai.usage.input_tokens"], output: a["gen_ai.usage.output_tokens"],
       cached_input: a["gen_ai.usage.cache_read_input_tokens"],
       action: a["agentos.action"], tools: tools.map(x => x.attributes?.["gen_ai.tool.name"] || x.name),
       failures: tools.filter(x => x.status === "error").length,
+      retries: Number(a["agentos.retry_count"] || 0),
+      downgrades: Number(a["agentos.downgrade_count"] || 0),
+      errBadge: s.status === "error" ? conciseSpanErrorBadge(s, errorText) : "",
       wdTags,
     };
   });
@@ -514,10 +677,22 @@ function stepReport(spans, receipts, t, esc, fmt) {
       const miss = row.input != null && row.cached_input != null ? Math.max(0, row.input - row.cached_input) : null;
       const total = row.input != null && row.output != null ? row.input + row.output : null;
       const status = historical ? esc(t("teReceipt")) : traceStatusPill(row.status, t, esc);
-      return `<tr><th scope="row">${fmt(i + 1)}</th>
+      const stepBadges = [];
+      if (row.downgrades > 0) {
+        stepBadges.push(`<span class="obs-pill trace-anomaly-info" data-step-downgrade="${esc(String(row.downgrades))}">${esc(t("traceAnomalyDowngrade").replace("{count}", String(row.downgrades)))}</span>`);
+      }
+      if (row.retries > 0) {
+        stepBadges.push(`<span class="obs-pill trace-anomaly-warn" data-step-retry="${esc(String(row.retries))}">${esc(t("traceAnomalyRetry").replace("{count}", String(row.retries)))}</span>`);
+      }
+      if (row.errBadge && row.span_id) {
+        stepBadges.push(`<button type="button" class="step-jump-btn obs-pill obs-trace-error" data-jump-span="${esc(row.span_id)}" title="${esc(t("traceStepJumpTitle"))}">${esc(row.errBadge)}</button>`);
+      } else if ((row.retries > 0 || row.downgrades > 0) && row.span_id) {
+        stepBadges.push(`<button type="button" class="step-jump-btn" data-jump-span="${esc(row.span_id)}" title="${esc(t("traceStepJumpTitle"))}">↗</button>`);
+      }
+      return `<tr data-step-row="${esc(String(i + 1))}"${row.span_id ? ` data-step-span="${esc(row.span_id)}"` : ""}><th scope="row">${fmt(i + 1)}</th>
         <td>${row.stage ? esc(stageLabel({stage:row.stage, operation:"chat"}, t)) : "—"}
           <small>${esc(row.model || "—")}</small></td>
-        <td>${status}</td><td>${esc(formatMs(row.duration_ms))}</td>
+        <td>${status}${stepBadges.length ? ` <div class="step-diag-badges">${stepBadges.join(" ")}</div>` : ""}</td><td>${esc(formatMs(row.duration_ms))}</td>
         ${[row.input, row.cached_input, miss, row.output, total].map(n => `<td>${esc(fmt(n))}</td>`).join("")}
         <td>${fmt(row.tools.length)} / ${fmt(row.failures)}</td>
         <td class="step-action">${esc(row.tools.length ? row.tools.join(", ") : action)}${
@@ -658,7 +833,7 @@ export function traceInspector({
               ${supToggle}
             </div>
             ${renderRunWatchdogTimeline(r, curSpans, linkedDecision, t, esc, fmt)}
-            ${stepReport(curSpans, r.receipt_steps, t, esc, fmt)}
+            ${stepReport(curSpans, r.receipt_steps, t, esc, fmt, errorText)}
             ${
               curSpans.length
                 ? renderSpanWaterfall(curSpans, openSet, t, esc, fmt, errorText)

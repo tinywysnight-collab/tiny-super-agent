@@ -468,6 +468,12 @@ async def evaluate_workspace_decisions(
                 if status_code is not None
                 else "decision_unavailable"
             )
+            diag = model_recovery.extract_error_diagnostic(
+                exc,
+                received_output=False,
+                endpoint_urls=(clean_base, str(cfg["base_url"])),
+                override_code=err_label,
+            )
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
                     store.trace,
@@ -479,6 +485,10 @@ async def evaluate_workspace_decisions(
                         "purpose": purpose,
                         "model": clean_model,
                         "error": err_label,
+                        "exception_type": diag.exception_type,
+                        "summary": diag.summary,
+                        **({"http_status": diag.http_status} if diag.http_status is not None else {}),
+                        **({"provider_code": diag.provider_code} if diag.provider_code else {}),
                         "non_fatal": True,
                     },
                 )
@@ -502,7 +512,15 @@ async def evaluate_workspace_decisions(
                         "agentos.decision.purpose": purpose,
                         "agentos.decision.question_count": len(questions),
                         "agentos.decision.fallback": True,
+                        "error.type": diag.exception_type,
+                        **(
+                            {"http.response.status_code": diag.http_status}
+                            if diag.http_status is not None
+                            else {}
+                        ),
+                        "agentos.error": diag.to_span_error_attr(),
                     },
+                    payload={"error_detail": diag.detail},
                 )
         LOG.debug("Decision evaluation (%s) unavailable, falling back: %s", purpose, type(exc).__name__)
         return None

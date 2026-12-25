@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import random
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 import anthropic
 import httpx
@@ -18,6 +21,7 @@ import openai
 from google.genai import errors as genai_errors
 
 from .model_stream import StreamFailure
+from .redaction import scrub_diagnostic_detail, scrub_diagnostic_text
 from .store import Row, Store
 from .telemetry import emit_otlp_log
 
@@ -307,3 +311,359 @@ def blocked(store: Store, run: Row | None, scope: str, stage: str) -> str | None
             {"stage": stage, "error": row["reason"], "retry_at": row["until"]},
         )
     return str(row["reason"])
+
+
+_ALLOWLISTED_DIAGNOSTIC_HEADERS: tuple[str, ...] = (
+    "x-request-id",
+    "anthropic-request-id",
+    "x-goog-request-id",
+    "x-amzn-requestid",
+    "cf-ray",
+)
+
+
+@dataclass(frozen=True)
+class ModelErrorDiagnostic:
+    failure_class: str
+    error_code: str
+    retryable: bool
+    exception_type: str
+    http_status: int | None
+    provider_code: str | None
+    provider_type: str | None
+    request_id: str | None
+    retry_after_seconds: float | None
+    phase: str
+    finish_reason: str | None
+    summary: str
+    detail: dict[str, Any] | None
+
+    def to_span_error_attr(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "failure_class": self.failure_class,
+            "error_code": self.error_code,
+            "exception_type": self.exception_type,
+            "phase": self.phase,
+            "summary": self.summary,
+        }
+        if self.http_status is not None:
+            out["http_status"] = self.http_status
+        if self.provider_code:
+            out["provider_code"] = self.provider_code
+        if self.provider_type:
+            out["provider_type"] = self.provider_type
+        if self.request_id:
+            out["request_id"] = self.request_id
+        if self.retry_after_seconds is not None and self.retry_after_seconds > 0:
+            out["retry_after_seconds"] = round(self.retry_after_seconds, 2)
+        if self.finish_reason:
+            out["finish_reason"] = self.finish_reason
+        return out
+
+    def to_retry_entry(
+        self,
+        *,
+        attempt: int,
+        model: str,
+        will_retry: bool,
+        wait_seconds: float = 0.0,
+        recovery_action: str | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "attempt": attempt,
+            "model": model,
+            "failure_class": self.failure_class,
+            "error": self.error_code,
+            "will_retry": will_retry,
+            "exception_type": self.exception_type,
+            "phase": self.phase,
+            "summary": self.summary,
+        }
+        if self.http_status is not None:
+            entry["http_status"] = self.http_status
+        if self.provider_code:
+            entry["provider_code"] = self.provider_code
+        if self.provider_type:
+            entry["provider_type"] = self.provider_type
+        if self.request_id:
+            entry["request_id"] = self.request_id
+        if wait_seconds > 0:
+            entry["wait_seconds"] = round(wait_seconds, 3)
+        if recovery_action:
+            entry["recovery_action"] = recovery_action
+        return entry
+
+
+def _extract_allowlisted_request_id(exc: BaseException) -> str | None:
+    response = extract_http_response(exc)
+    if response is not None:
+        for hdr in _ALLOWLISTED_DIAGNOSTIC_HEADERS:
+            val = response.headers.get(hdr)
+            if val and val.strip():
+                return scrub_diagnostic_text(val.strip(), max_chars=128)
+    for node in _iter_exception_chain(exc):
+        req_id = getattr(node, "request_id", None)
+        if isinstance(req_id, str) and req_id.strip():
+            return scrub_diagnostic_text(req_id.strip(), max_chars=128)
+        resp_obj = getattr(node, "response", None)
+        headers = getattr(resp_obj, "headers", None)
+        if isinstance(headers, Mapping):
+            lowered = {str(k).lower(): str(v) for k, v in headers.items() if v}
+            for hdr in _ALLOWLISTED_DIAGNOSTIC_HEADERS:
+                if hdr in lowered and lowered[hdr].strip():
+                    return scrub_diagnostic_text(lowered[hdr].strip(), max_chars=128)
+    return None
+
+
+def _parse_structured_provider_payload(
+    payload: Mapping[str, Any],
+) -> tuple[str | None, str | None, str]:
+    err_field = payload.get("error")
+    err_map: Mapping[str, Any] = (
+        err_field if isinstance(err_field, Mapping) else payload
+    )
+    raw_type = err_map.get("type") or payload.get("type")
+    provider_type = (
+        str(raw_type).strip()
+        if isinstance(raw_type, str) and str(raw_type).strip() != "error"
+        else None
+    )
+    raw_code = err_map.get("code")
+    raw_status = err_map.get("status")
+    provider_code: str | None = None
+    if isinstance(raw_status, str) and raw_status.strip():
+        provider_code = raw_status.strip()
+    elif isinstance(raw_code, str) and raw_code.strip():
+        provider_code = raw_code.strip()
+    elif isinstance(raw_code, int) and provider_type is None:
+        provider_code = str(raw_code)
+
+    msg_parts: list[str] = []
+    for key in ("message", "detail", "title"):
+        val = err_map.get(key)
+        if isinstance(val, str) and val.strip():
+            msg_parts.append(val.strip())
+            break
+    if not msg_parts and isinstance(err_field, str) and err_field.strip():
+        msg_parts.append(err_field.strip())
+    param_val = err_map.get("param")
+    if (
+        isinstance(param_val, str)
+        and param_val.strip()
+        and all(param_val.strip() not in p for p in msg_parts)
+    ):
+        msg_parts.append(f"(param: {param_val.strip()})")
+
+    details = err_map.get("details")
+    if isinstance(details, list):
+        fv_bits: list[str] = []
+        for det in details:
+            if not isinstance(det, Mapping):
+                continue
+            fvs = det.get("fieldViolations")
+            if isinstance(fvs, list):
+                for fv in fvs[:4]:
+                    if not isinstance(fv, Mapping):
+                        continue
+                    f_name = str(fv.get("field") or "").strip()
+                    f_desc = str(fv.get("description") or "").strip()
+                    if f_name and f_desc:
+                        fv_bits.append(f"{f_name}: {f_desc}")
+                    elif f_name or f_desc:
+                        fv_bits.append(f_name or f_desc)
+        if fv_bits:
+            msg_parts.append("; ".join(fv_bits))
+    return provider_type, provider_code, " ".join(msg_parts).strip()
+
+
+def extract_error_diagnostic(
+    exc: BaseException,
+    *,
+    received_output: bool = False,
+    phase_hint: str | None = None,
+    endpoint_urls: Sequence[str] = (),
+    finish_reason: str | None = None,
+    override_code: str | None = None,
+    override_class: str | None = None,
+) -> ModelErrorDiagnostic:
+    """Extract a redacted, bounded `ModelErrorDiagnostic` without changing `classify()` rules."""
+    if isinstance(exc, Exception):
+        base_class, base_code, retryable = classify(exc, received_output)
+        retry_after_val = _retry_after(exc)
+    elif isinstance(exc, asyncio.CancelledError):
+        base_class, base_code, retryable = "transport", "cancelled", False
+        retry_after_val = 0.0
+    else:
+        base_class, base_code, retryable = "transport", "model_failed", False
+        retry_after_val = 0.0
+
+    failure_class = override_class or base_class
+    error_code = override_code or base_code
+
+    chain = list(_iter_exception_chain(exc))
+    primary_exc: BaseException = exc
+    if isinstance(exc, StreamFailure) and len(chain) >= 2:
+        primary_exc = chain[1]
+    exception_type = primary_exc.__class__.__name__
+
+    http_status: int | None = None
+    provider_type: str | None = None
+    provider_code: str | None = None
+    raw_summary = ""
+    raw_detail: Any = None
+
+    response = extract_http_response(exc)
+    if response is not None and not response.is_success:
+        http_status = int(response.status_code)
+        if not (300 <= http_status < 400):
+            try:
+                parsed = response.json()
+                raw_detail = parsed
+                if isinstance(parsed, Mapping):
+                    provider_type, provider_code, raw_summary = (
+                        _parse_structured_provider_payload(parsed)
+                    )
+                else:
+                    raw_summary = str(parsed)
+            except (
+                ValueError,
+                UnicodeDecodeError,
+                AttributeError,
+                httpx.HTTPError,
+                httpx2.HTTPError,
+            ):
+                try:
+                    txt = response.text
+                except (
+                    UnicodeDecodeError,
+                    AttributeError,
+                    httpx.HTTPError,
+                    httpx2.HTTPError,
+                ):
+                    txt = ""
+                raw_summary = txt
+                if txt.strip():
+                    raw_detail = {"response_text": txt}
+
+    if http_status is None or not raw_summary:
+        for node in chain:
+            if isinstance(node, genai_errors.APIError):
+                if http_status is None and isinstance(node.code, int):
+                    http_status = node.code
+                if isinstance(node.details, Mapping):
+                    if raw_detail is None:
+                        raw_detail = dict(node.details)
+                    pt, pc, ps = _parse_structured_provider_payload(node.details)
+                    provider_type = provider_type or pt
+                    provider_code = provider_code or pc
+                    if not raw_summary and ps:
+                        raw_summary = ps
+                if not provider_code and isinstance(node.status, str) and node.status.strip():
+                    provider_code = node.status.strip()
+                if not raw_summary and node.message:
+                    raw_summary = str(node.message)
+                break
+            if isinstance(node, (anthropic.APIStatusError, openai.APIStatusError)):
+                if http_status is None:
+                    http_status = int(node.status_code)
+                body = getattr(node, "body", None)
+                if isinstance(body, Mapping):
+                    if raw_detail is None:
+                        raw_detail = dict(body)
+                    pt, pc, ps = _parse_structured_provider_payload(body)
+                    provider_type = provider_type or pt
+                    provider_code = provider_code or pc
+                    if not raw_summary and ps:
+                        raw_summary = ps
+                elif body is not None and not raw_summary:
+                    raw_summary = str(body)
+                if not raw_summary:
+                    raw_summary = str(node)
+                break
+
+    if not raw_summary:
+        pieces: list[str] = []
+        for node in chain:
+            msg = str(node).strip()
+            if msg and msg not in pieces:
+                pieces.append(msg)
+        raw_summary = " — ".join(pieces) if pieces else exception_type
+
+    connect_types = (
+        httpx.ConnectError,
+        httpx2.ConnectError,
+        httpx.ConnectTimeout,
+        httpx2.ConnectTimeout,
+    )
+    stream_protocol_types = (
+        httpx.RemoteProtocolError,
+        httpx2.RemoteProtocolError,
+        httpx.DecodingError,
+        httpx2.DecodingError,
+    )
+    if phase_hint:
+        phase = phase_hint
+    elif any(isinstance(n, connect_types) for n in chain):
+        phase = "connect"
+    elif (
+        received_output
+        or error_code in {"model_stream_stalled", "model_stream_interrupted"}
+        or (http_status is None and any(isinstance(n, stream_protocol_types) for n in chain))
+    ):
+        phase = "mid_stream"
+    else:
+        phase = "first_byte"
+
+    req_id = _extract_allowlisted_request_id(exc)
+    clean_summary = scrub_diagnostic_text(
+        raw_summary, endpoint_urls=endpoint_urls, max_chars=512
+    )
+    if not clean_summary:
+        clean_summary = (
+            f"HTTP {http_status} ({error_code})"
+            if http_status is not None
+            else f"{exception_type} ({error_code})"
+        )
+    if raw_detail is None:
+        raw_detail = {
+            "exception_type": exception_type,
+            "error_code": error_code,
+            "failure_class": failure_class,
+            "phase": phase,
+            "message": clean_summary,
+            **({"http_status": http_status} if http_status is not None else {}),
+            **({"provider_code": provider_code} if provider_code else {}),
+            **({"provider_type": provider_type} if provider_type else {}),
+            **({"request_id": req_id} if req_id else {}),
+        }
+    clean_detail = scrub_diagnostic_detail(
+        raw_detail, endpoint_urls=endpoint_urls, max_bytes=4096
+    )
+
+    return ModelErrorDiagnostic(
+        failure_class=failure_class,
+        error_code=error_code,
+        retryable=retryable,
+        exception_type=exception_type,
+        http_status=http_status,
+        provider_code=(
+            scrub_diagnostic_text(provider_code, endpoint_urls=endpoint_urls, max_chars=120)
+            if provider_code
+            else None
+        ),
+        provider_type=(
+            scrub_diagnostic_text(provider_type, endpoint_urls=endpoint_urls, max_chars=120)
+            if provider_type
+            else None
+        ),
+        request_id=req_id,
+        retry_after_seconds=retry_after_val if retry_after_val > 0 else None,
+        phase=phase,
+        finish_reason=(
+            scrub_diagnostic_text(finish_reason, endpoint_urls=endpoint_urls, max_chars=80)
+            if finish_reason
+            else None
+        ),
+        summary=clean_summary,
+        detail=clean_detail,
+    )

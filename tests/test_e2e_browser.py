@@ -788,3 +788,157 @@ def test_e2e_hitl_tool_approval_and_plan_mode(
     assert [c["name"] for c in detail_json["calls"]] == ["write_file", "read_file"]
     assert "reviewer-edited-v2" in json.dumps(stack_env.stub.requests[-1])
     _capture(page, stack_env, request, "e2e_09_hitl_and_plan_mode")
+
+
+@pytest.mark.observability
+def test_e2e_model_error_diagnostics_in_trace_and_failed_turn_shortcut(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    # Turn 1: Attempt 1 fails HTTP 400 rejecting reasoning_effort -> auto-downgrades & calls current_time
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "http_error",
+            "count": 1,
+            "status": 400,
+            "headers": {"x-request-id": "req_e2e_dg_01"},
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "unsupported_parameter",
+                    "message": "Unknown parameter: 'reasoning_effort' is not supported.",
+                }
+            },
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {"id": "call_e2e_med_ct", "name": "current_time", "args": {"zone": "UTC"}}
+            ],
+        }
+    )
+    # Turn 2: Attempt 1 fails HTTP 503 (with leaked gateway host & ?api_key= query string) -> retries -> Attempt 2 fails HTTP 400
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "http_error",
+            "count": 1,
+            "status": 503,
+            "headers": {"x-request-id": "req_e2e_503_02"},
+            "body": {
+                "error": {
+                    "type": "server_error",
+                    "code": "service_unavailable",
+                    "message": (
+                        f"Upstream overloaded at {stack_env.stub_url}/openai/v1/chat/completions"
+                        "?api_key=AIzaSyE2ELeakSecretKey1234567890"
+                    ),
+                }
+            },
+        }
+    )
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "http_error",
+            "count": 1,
+            "status": 400,
+            "headers": {"x-request-id": "req_e2e_400_03"},
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                    "message": (
+                        f"Maximum context length is 128000 tokens on {stack_env.stub_url}/openai/v1. "
+                        'Request body: {"messages":[{"role":"user","content":"CONFIDENTIAL_E2E_ECHO"}]}'
+                    ),
+                    "param": "messages",
+                }
+            },
+        }
+    )
+
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "new", "owner")
+    page.locator('#definition [name="name"]').fill("Trace Diag Agent")
+    page.locator('#definition [name="instructions"]').fill("Check clock and summarize.")
+    page.locator("#definition details.panel > summary").first.click()
+    page.locator('#definition [name="reasoning_enabled"]').check()
+    page.locator("#save-agent").click()
+
+    page.locator("#start-agent").click()
+    expect(page.locator("#composer")).to_contain_text("@")
+    page.locator("#composer").evaluate(
+        "el => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }"
+    )
+    page.locator("#composer").press_sequentially("Trigger diagnostic trace journey")
+    page.locator("#send").click()
+
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "failed", timeout=15_000
+    )
+    # Main chat bubble stays concise and offers one-click jump to failed span
+    expect(page.locator("#messages")).not_to_contain_text("context_length_exceeded")
+    jump_btn = page.locator("[data-open-failed-trace]")
+    expect(jump_btn).to_be_visible()
+    expect(jump_btn).to_contain_text("View error details in Trace")
+    jump_btn.click()
+
+    inspector = page.locator("#turn-trace-inspector")
+    expect(inspector).to_have_attribute("open", "")
+    err_card = inspector.locator(".trace-span-row[data-span-op='chat'] [data-error-diagnostic]")
+    expect(err_card).to_be_visible()
+    expect(err_card).to_contain_text("400")
+    expect(err_card).to_contain_text("context_length_exceeded")
+    expect(err_card).to_contain_text("req_e2e_400_03")
+    expect(err_card).to_contain_text("Maximum context length is 128000 tokens on [endpoint]")
+
+    rec_timeline = inspector.locator(
+        ".trace-span-row[data-span-op='chat'][data-span-id] [data-recovery-timeline]"
+    ).last
+    expect(rec_timeline).to_be_visible()
+    expect(rec_timeline).to_contain_text("HTTP 503")
+    expect(rec_timeline).to_contain_text("service_unavailable")
+
+    # Step report shows Step 1 downgrade chip and Step 2 HTTP 400 · context_length_exceeded jump chip
+    step_table = inspector.locator(".step-report")
+    expect(step_table.locator('[data-step-row="1"] [data-step-downgrade="1"]')).to_contain_text(
+        "Downgraded ×1"
+    )
+    expect(step_table.locator('[data-step-row="2"] [data-jump-span]')).to_contain_text(
+        "HTTP 400 · context_length_exceeded"
+    )
+    # Click Step 1 jump button -> expands Step 1 recovery timeline showing reasoning downgrade
+    step_table.locator('[data-step-row="1"] [data-jump-span]').click()
+    step1_timeline = inspector.locator(".trace-span-row[data-span-op='chat'] [data-recovery-timeline]").first
+    expect(step1_timeline).to_be_visible()
+    expect(step1_timeline).to_contain_text("Auto-downgraded reasoning and retried")
+
+    # Verify zero leaks of gateway host, query key, or echoed prompt anywhere in page HTML
+    full_html = page.content()
+    stub_host_port = stack_env.stub_url.split("://", 1)[-1]
+    for forbidden in (
+        stub_host_port,
+        "AIzaSyE2ELeakSecretKey1234567890",
+        "CONFIDENTIAL_E2E_ECHO",
+    ):
+        assert forbidden not in full_html, f"Leaked {forbidden!r} in browser DOM"
+
+    # Switch to zh-CN with an unsent composer draft -> labels localize in place & expanded state + draft survive
+    page.locator("#composer").fill("Shrink prompt and retry")
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("[data-open-failed-trace]")).to_contain_text("在追踪详情中查看报错原因")
+    expect(err_card).to_be_visible()
+    expect(err_card).to_contain_text("报错诊断")
+    expect(step_table.locator('[data-step-row="1"] [data-step-downgrade="1"]')).to_contain_text(
+        "自动降级 ×1"
+    )
+    expect(step1_timeline).to_contain_text("自动降级关闭 reasoning 后重试")
+    expect(page.locator("#composer")).to_have_value("Shrink prompt and retry")
+    _capture(page, stack_env, request, "e2e_10_model_error_diagnostics_trace")
+

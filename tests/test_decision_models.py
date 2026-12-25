@@ -1487,3 +1487,77 @@ async def test_dm09_turn0_bound_skill_pre_hinting_dm8(
         )
         assert pf_calls == 1
         assert run_row.get("pre_selected_skills") == ["/skills/main/pptx/SKILL.md"]
+
+
+@pytest.mark.asyncio
+async def test_med_decision_span_records_redacted_error_diagnostic(
+    dm_workspace: Any,
+) -> None:
+    from agentos import decision_model
+    from agentos.telemetry import RunTelemetry
+
+    store, owner_api = dm_workspace
+    owner_api.post(
+        "/api/model-connections",
+        json={
+            "name": "Gemini Decision MED",
+            "kind": "decision",
+            "protocol": "gemini",
+            "base_url": "http://127.0.0.1:18198",
+            "model": "gemini-decision-2",
+            "api_key": "AIzaSyDecisionMedSecret123456",
+            "default": True,
+        },
+    ).raise_for_status()
+
+    task_info = store.enqueue(
+        {"id": "owner", "ws": "workspace"}, "Decision diagnostic test", "req-med-dec-1"
+    )
+    claimed = store.claim()
+    assert claimed is not None
+    telem = RunTelemetry.from_run(store, claimed)
+
+    def _fail_503(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            headers={"x-goog-request-id": "req_dec_med_503"},
+            json={
+                "error": {
+                    "code": 503,
+                    "status": "UNAVAILABLE",
+                    "message": "Decision overloaded at http://127.0.0.1:18198/v1beta?key=AIzaSyDecisionLeak12345678901234",
+                }
+            },
+            request=req,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_fail_503)) as d_http:
+        res = await decision_model.evaluate_workspace_decisions(
+            store,
+            d_http,
+            ws="workspace",
+            input_text="Check decision failure span",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            run=claimed,
+            telemetry=telem,
+            purpose="med_test",
+        )
+        assert res is None
+
+    store.finish(claimed, "completed", "Done")
+    traces = owner_api.get(f"/api/threads/{task_info['thread_id']}/traces").raise_for_status().json()
+    dec_span = next(
+        s for s in traces["runs"][0]["current_attempt"]["spans"] if s["operation"] == "decision"
+    )
+    assert dec_span["status"] == "error"
+    assert dec_span["error_code"] == "decision_http_503"
+    err_attr = dec_span["attributes"]["agentos.error"]
+    assert err_attr["http_status"] == 503
+    assert err_attr["provider_code"] == "UNAVAILABLE"
+    assert err_attr["request_id"] == "req_dec_med_503"
+    assert "Decision overloaded" in err_attr["summary"]
+    assert dec_span["payload"]["error_detail"]["error"]["status"] == "UNAVAILABLE"
+    dumped = json.dumps(dec_span, ensure_ascii=False)
+    assert "127.0.0.1:18198" not in dumped
+    assert "AIzaSyDecisionLeak12345678901234" not in dumped
+

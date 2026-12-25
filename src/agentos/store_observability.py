@@ -19,7 +19,7 @@ from .general_tools import (
     sanitize_tool_diagnostic_result,
 )
 from .metering import Usage, measure
-from .redaction import redact_text, redact_value
+from .redaction import redact_text, redact_value, scrub_diagnostic_detail
 from .store_auth_agents import _StoreAuthAgentsMixin
 from .store_types import (
     Problem,
@@ -131,7 +131,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                               s.started_at, s.ended_at, s.duration_ms, s.has_payload, s.attributes,
                               (p.span_id IS NOT NULL) AS payload_present,
                               p.prior_message_count, p.input_delta, p.reasoning_content,
-                              p.content, p.tool_args, p.tool_result, p.truncated
+                              p.content, p.tool_args, p.tool_result, p.error_detail, p.truncated
                        FROM trace_spans s
                        LEFT JOIN trace_payloads p ON p.created = s.created AND p.span_id = s.span_id
                        WHERE s.task = %s
@@ -172,6 +172,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                         "content": sr["content"],
                         "tool_args": sr["tool_args"],
                         "tool_result": sr["tool_result"],
+                        "error_detail": sr["error_detail"],
                         "truncated": bool(sr["truncated"]),
                     }
                 )
@@ -430,7 +431,14 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
 
         has_payload = payload is not None and any(
             payload.get(k) is not None
-            for k in ("input_delta", "reasoning_content", "content", "tool_args", "tool_result")
+            for k in (
+                "input_delta",
+                "reasoning_content",
+                "content",
+                "tool_args",
+                "tool_result",
+                "error_detail",
+            )
         )
         prior_msg_cnt = 0
         in_delta_val: Any = None
@@ -438,6 +446,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
         content_val: str | None = None
         t_args_val: Any = None
         t_res_val: Any = None
+        err_det_val: dict[str, Any] | None = None
         truncated_flag = False
         if has_payload and payload is not None:
             prior_msg_cnt = max(0, int(payload.get("prior_message_count") or 0))
@@ -457,6 +466,11 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
             if payload.get("tool_result") is not None:
                 t_res_val, t5 = truncate_redacted_json(payload["tool_result"])
                 truncated_flag = truncated_flag or t5
+            if payload.get("error_detail") is not None:
+                err_det_val = scrub_diagnostic_detail(payload["error_detail"], max_bytes=4096)
+                truncated_flag = truncated_flag or bool(
+                    err_det_val and err_det_val.get("_truncated") is True
+                )
 
         end_ts = ended_at if ended_at is not None else time.time()
         dur_ms = (
@@ -526,14 +540,16 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                     db.execute(
                         """INSERT INTO trace_payloads (
                                created, span_id, run, attempt, lease, prior_message_count,
-                               input_delta, reasoning_content, content, tool_args, tool_result, truncated
-                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                               input_delta, reasoning_content, content, tool_args, tool_result,
+                               error_detail, truncated
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                            ON CONFLICT (created, span_id) DO UPDATE SET
                                input_delta = EXCLUDED.input_delta,
                                reasoning_content = EXCLUDED.reasoning_content,
                                content = EXCLUDED.content,
                                tool_args = EXCLUDED.tool_args,
                                tool_result = EXCLUDED.tool_result,
+                               error_detail = EXCLUDED.error_detail,
                                truncated = EXCLUDED.truncated""",
                         (
                             started_at,
@@ -547,6 +563,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                             content_val,
                             jsonb(t_args_val) if t_args_val is not None else None,
                             jsonb(t_res_val) if t_res_val is not None else None,
+                            jsonb(err_det_val) if err_det_val is not None else None,
                             truncated_flag,
                         ),
                     )
@@ -587,6 +604,8 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                 log_body["tool_args"] = t_args_val
             if t_res_val is not None:
                 log_body["tool_result"] = t_res_val
+            if err_det_val is not None:
+                log_body["error_detail"] = err_det_val
             emit_otlp_log(
                 event_name=f"gen_ai.{operation}",
                 severity="ERROR" if committed_status == "error" else "INFO",

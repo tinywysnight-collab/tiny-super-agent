@@ -993,9 +993,12 @@ CREATE TABLE IF NOT EXISTS trace_payloads (
     content TEXT,
     tool_args JSONB,
     tool_result JSONB,
+    error_detail JSONB,
     truncated BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (created, span_id)
 ) PARTITION BY RANGE (created);
+
+ALTER TABLE trace_payloads ADD COLUMN IF NOT EXISTS error_detail JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_trace_payloads_run ON trace_payloads (run);
 

@@ -596,3 +596,43 @@ def test_watchdog_readonly_replay_route_access_and_zero_mutation(workspace):
         f"/api/threads/{t_owner['thread_id']}/runs/{r_obs['id']}/watchdog-replay"
     )
     assert unauth.status_code == 404
+
+
+def test_med_trace_inspector_and_step_report_ui_contracts_and_localization() -> None:
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "agentos" / "static"
+    obs_js = (static_dir / "observability.js").read_text(encoding="utf-8")
+    ws_js = (static_dir / "workspace.js").read_text(encoding="utf-8")
+    str_js = (static_dir / "strings.js").read_text(encoding="utf-8")
+    css = (static_dir / "workspace.css").read_text(encoding="utf-8")
+
+    for selector in (
+        "data-error-diagnostic",
+        "data-recovery-timeline",
+        "data-error-detail-pruned",
+        "data-step-downgrade",
+        "data-step-retry",
+        "data-jump-span",
+        "data-live-retries",
+    ):
+        assert selector in obs_js, f"Missing {selector} in observability.js"
+    assert "data-open-failed-trace" in ws_js
+    assert "frame.will_retry" in ws_js
+    assert ".trace-span-diagnostic" in css
+    assert ".open-failed-trace-btn" in css
+
+    for i18n_key in (
+        "traceAnomalyDowngrade",
+        "traceErrorDiagnosticToggle",
+        "traceErrorHeading",
+        "traceErrorDetailPruned",
+        "traceRecoveryHeading",
+        "traceRecoveryDowngrade",
+        "traceRecoveryFallback",
+        "viewFailedTraceBtn",
+        "traceStepJumpTitle",
+        "traceLiveRetrying",
+    ):
+        assert str_js.count(f"{i18n_key}:") == 2, f"Expected EN + zh-CN entries for {i18n_key}"
+

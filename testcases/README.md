@@ -80,6 +80,7 @@ Each domain matches the automated test classification (`workspace`, `models`, `t
 | [Observability](add-observability.md) | `OBS-01`..`OBS-06` | `tests/test_observability.py` | Live `150ms` Turn Trace Inspector waterfall, `/metrics` Prometheus/OpenMetrics scraping, and `AGENTOS_OTEL_LOG_DIR` shipping |
 | [Trace explorer](add-trace-explorer.md) | `TE-01`..`TE-04` | `tests/test_trace_explorer.py`, `tests/acceptance_ui.py` | Cross-page 20-task **Compare tasks** / **Compare runs** inspection and trace ID deep-linking |
 | [Watchdog V1](add-watchdog.md) | `WD-01`..`WD-16` | `tests/test_watchdog.py`, `tests/test_watchdog_enforcement.py`, `tests/test_watchdog_runtime.py`, `tests/acceptance_watchdog.py` | Real 10-minute healthy PR review (`WD-02`), 195-second slow stream (`WD-03`), and interactive `acceptance_watchdog.py --serve` recovery |
+| [Model error diagnostics in traces](surface-model-error-diagnostics-in-traces.md) | `MED-01`..`MED-05` | `tests/test_observability.py`, `tests/test_multi_protocol_runtime.py`, `tests/test_decision_models.py`, `tests/test_image_generation.py`, `tests/test_trace_explorer.py`, `tests/test_e2e_browser.py` | Live upstream HTTP/transport/capability-downgrade/safety error cards in `#turn-trace-inspector`, gateway-host & `?key=` redaction, 30d/90d pruning, and EN/`zh-CN` failed-turn jump shortcut |
 
 ### 8. Kubernetes Release & Persistent Test Ingress (`k8s`)
 

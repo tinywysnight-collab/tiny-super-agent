@@ -79,6 +79,7 @@ from agentos.model_stream import (
     extract_usage,
     token_count,
 )
+from agentos.redaction import scrub_diagnostic_detail, scrub_diagnostic_text
 from agentos.store import (
     DEFAULT_MAX_INPUT_TOKENS,
     DEFAULT_MAX_MODEL_CALLS,
@@ -647,10 +648,19 @@ def _strip_budget_notice(
 class FatalRunError(Exception):
     """Platform-level stop condition that cancels sibling parallel tasks and aborts the run."""
 
-    def __init__(self, code: str, *, partial_text: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        partial_text: str | None = None,
+        diagnostic: Mapping[str, Any] | None = None,
+        error_detail: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.partial_text = partial_text
+        self.diagnostic = dict(diagnostic) if diagnostic is not None else None
+        self.error_detail = dict(error_detail) if error_detail is not None else None
 
 
 BusinessToolError = FatalRunError
@@ -3283,6 +3293,11 @@ class _TurnExecutionState:
     action_confirmed_for_turn: bool = False
     delivered_watchdog_action: str | None = None
     has_inline_tool_additions: bool = False
+    telemetry: RunTelemetry | None = None
+    endpoint_urls: tuple[str, ...] = ()
+    recovery_events: list[dict[str, Any]] = field(default_factory=list)
+    last_error_diagnostic: dict[str, Any] | None = None
+    last_error_detail: dict[str, Any] | None = None
 
 
 _TURN_STATE_CTX: contextvars.ContextVar[_TurnExecutionState | None] = contextvars.ContextVar(
@@ -3379,6 +3394,37 @@ def _is_capability_downgrade_candidate(
     return None
 
 
+async def _emit_live_turn_retry(
+    turn_state: _TurnExecutionState,
+    *,
+    stage: str,
+    model: str,
+    error_code: str,
+    retry_entry: Mapping[str, Any],
+) -> None:
+    if turn_state.active_live_buf is not None:
+        buf = turn_state.active_live_buf
+        turn_state.active_live_buf = None
+        await buf.retry_and_drain(error_code=error_code, retry_entry=retry_entry)
+        return
+    if turn_state.telemetry is not None:
+        eff_stage = (
+            "fallback" if (turn_state.use_fallback and stage == "agent") else stage
+        )
+        turn_state.telemetry.schedule_live(
+            "turn_end",
+            span_id=turn_state.turn_span_id,
+            parent_span_id=turn_state.parent_span_id,
+            stage=eff_stage,
+            model=model,
+            status="error",
+            will_retry=True,
+            error_code=error_code[:120],
+            retry=dict(retry_entry),
+        )
+        await turn_state.telemetry.flush_live()
+
+
 class ModelRetryMiddleware(_LCModelRetryMiddleware):
     """`Retry-After`-aware `ModelRetryMiddleware` enforcing quota cooldowns and `RunBudget` deadlines."""
 
@@ -3422,7 +3468,13 @@ class ModelRetryMiddleware(_LCModelRetryMiddleware):
                     raise
 
                 received_output = bool(turn_state.last_timing.get("received_output"))
-                kind, code, eligible = model_recovery.classify(exc, received_output)
+                diag = model_recovery.extract_error_diagnostic(
+                    exc,
+                    received_output=received_output,
+                    endpoint_urls=turn_state.endpoint_urls,
+                    finish_reason=turn_state.last_finish_reason,
+                )
+                kind, code, eligible = diag.failure_class, diag.error_code, diag.retryable
                 actual = turn_state.active_target.run_meta
                 scope = model_recovery.binding_scope(
                     actual,
@@ -3452,15 +3504,17 @@ class ModelRetryMiddleware(_LCModelRetryMiddleware):
                     )
                     and (time.monotonic() + delay < budget.deadline)
                 )
-                turn_state.retry_records.append(
-                    {
-                        "attempt": turn_state.attempt,
-                        "model": actual["model"],
-                        "failure_class": kind,
-                        "error": code,
-                        "will_retry": can_retry,
-                    }
+                retry_entry = diag.to_retry_entry(
+                    attempt=turn_state.attempt,
+                    model=str(actual["model"]),
+                    will_retry=can_retry,
+                    wait_seconds=round(delay, 3) if can_retry else 0.0,
+                    recovery_action="retry" if can_retry else None,
                 )
+                turn_state.retry_records.append(retry_entry)
+                turn_state.recovery_events.append(dict(retry_entry))
+                turn_state.last_error_diagnostic = diag.to_span_error_attr()
+                turn_state.last_error_detail = diag.detail
                 await asyncio.to_thread(
                     self._store.trace,
                     actual,
@@ -3474,14 +3528,26 @@ class ModelRetryMiddleware(_LCModelRetryMiddleware):
                         "attempt": turn_state.attempt,
                         "will_retry": can_retry,
                         "wait_seconds": round(delay, 3) if can_retry else 0,
+                        "exception_type": diag.exception_type,
+                        "phase": diag.phase,
+                        "summary": diag.summary,
+                        **(
+                            {"http_status": diag.http_status}
+                            if diag.http_status is not None
+                            else {}
+                        ),
+                        **({"provider_code": diag.provider_code} if diag.provider_code else {}),
                         **turn_state.last_timing,
                     },
                 )
                 if can_retry:
-                    if turn_state.active_live_buf is not None:
-                        buf_retry = turn_state.active_live_buf
-                        turn_state.active_live_buf = None
-                        await buf_retry.abort_and_drain(error_code=code)
+                    await _emit_live_turn_retry(
+                        turn_state,
+                        stage=self._stage,
+                        model=str(actual["model"]),
+                        error_code=code,
+                        retry_entry=retry_entry,
+                    )
                     await asyncio.sleep(delay)
                     if not await asyncio.to_thread(self._store.renew, actual):
                         raise FatalRunError("superseded") from exc
@@ -3524,6 +3590,16 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
         if turn_state is None:
             return await handler(request.override(model=self._primary.active_llm))
 
+        turn_state.endpoint_urls = tuple(
+            dict.fromkeys(
+                u
+                for u in (
+                    self._primary.base_url,
+                    self._fallback.base_url if self._fallback is not None else "",
+                )
+                if u
+            )
+        )
         turn_state.use_fallback = self.switched_fallback and (self._fallback is not None)
         fallback_reason: str | None = None
 
@@ -3572,9 +3648,42 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                 model_recovery.blocked, self._store, target.run_meta, scope, self._stage
             ):
                 if self._fallback is not None and not turn_state.use_fallback:
+                    cd_entry: dict[str, Any] = {
+                        "attempt": max(1, turn_state.attempt),
+                        "model": str(target.run_meta["model"]),
+                        "failure_class": "quota",
+                        "error": cooled,
+                        "will_retry": True,
+                        "exception_type": "ModelCooldown",
+                        "phase": "connect",
+                        "recovery_action": f"fallback:{self._fallback.run_meta['model']}",
+                        "summary": f"Model connection is in active quota cooldown ({cooled}); switching to fallback model.",
+                    }
+                    turn_state.recovery_events.append(cd_entry)
+                    await _emit_live_turn_retry(
+                        turn_state,
+                        stage=self._stage,
+                        model=str(target.run_meta["model"]),
+                        error_code=cooled,
+                        retry_entry=cd_entry,
+                    )
                     fallback_reason = cooled
                     continue
-                raise FatalRunError(cooled)
+                raise FatalRunError(
+                    cooled,
+                    diagnostic={
+                        "failure_class": "quota",
+                        "error_code": cooled,
+                        "exception_type": "ModelCooldown",
+                        "phase": "connect",
+                        "summary": f"Model connection is in active quota cooldown ({cooled}).",
+                    },
+                    error_detail={
+                        "error_code": cooled,
+                        "failure_class": "quota",
+                        "phase": "connect",
+                    },
+                )
 
             disable_for_call = (
                 self._stage in ("router", "compact")
@@ -3621,6 +3730,20 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                 downgrade = _is_capability_downgrade_candidate(exc, turn_state)
                 if downgrade is not None:
                     code = "media_format_rejected" if downgrade == "media" else f"{downgrade}_unsupported"
+                    diag_dg = model_recovery.extract_error_diagnostic(
+                        exc,
+                        received_output=False,
+                        endpoint_urls=turn_state.endpoint_urls,
+                        override_code=code,
+                        override_class="capability",
+                    )
+                    dg_entry = diag_dg.to_retry_entry(
+                        attempt=max(1, turn_state.attempt),
+                        model=str(target.run_meta["model"]),
+                        will_retry=True,
+                        recovery_action=f"downgrade:{downgrade}",
+                    )
+                    turn_state.recovery_events.append(dg_entry)
                     await asyncio.to_thread(
                         self._store.trace,
                         target.run_meta,
@@ -3632,14 +3755,26 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                             "failure_class": "capability",
                             "error": code,
                             "attempt": turn_state.attempt,
+                            "will_retry": True,
                             "wait_seconds": 0,
+                            "exception_type": diag_dg.exception_type,
+                            "summary": diag_dg.summary,
+                            "recovery_action": f"downgrade:{downgrade}",
+                            **(
+                                {"http_status": diag_dg.http_status}
+                                if diag_dg.http_status is not None
+                                else {}
+                            ),
                             **turn_state.last_timing,
                         },
                     )
-                    if turn_state.active_live_buf is not None:
-                        buf = turn_state.active_live_buf
-                        turn_state.active_live_buf = None
-                        await buf.abort_and_drain(error_code=code)
+                    await _emit_live_turn_retry(
+                        turn_state,
+                        stage=self._stage,
+                        model=str(target.run_meta["model"]),
+                        error_code=code,
+                        retry_entry=dg_entry,
+                    )
                     turn_state.attempt = max(0, turn_state.attempt - 1)
                 if downgrade == "media":
                     await asyncio.to_thread(
@@ -3681,8 +3816,16 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                     continue
 
                 received_output = bool(turn_state.last_timing.get("received_output"))
-                kind, code, eligible = model_recovery.classify(
-                    exc, received_output
+                diag_term = model_recovery.extract_error_diagnostic(
+                    exc,
+                    received_output=received_output,
+                    endpoint_urls=turn_state.endpoint_urls,
+                    finish_reason=turn_state.last_finish_reason,
+                )
+                kind, code, eligible = (
+                    diag_term.failure_class,
+                    diag_term.error_code,
+                    diag_term.retryable,
                 )
                 if (
                     self._fallback is not None
@@ -3692,13 +3835,39 @@ class ModelResilienceMiddleware(AgentMiddleware[Any, Any, Any]):
                         or (eligible and kind in {"rate_limit", "timeout", "transport"})
                     )
                 ):
-                    if turn_state.active_live_buf is not None:
-                        buf_fb = turn_state.active_live_buf
-                        turn_state.active_live_buf = None
-                        await buf_fb.abort_and_drain(error_code=code)
+                    fb_action = f"fallback:{self._fallback.run_meta['model']}"
+                    if turn_state.recovery_events and (
+                        turn_state.recovery_events[-1].get("model")
+                        == str(target.run_meta["model"])
+                        and not turn_state.recovery_events[-1].get("will_retry")
+                    ):
+                        turn_state.recovery_events[-1]["will_retry"] = True
+                        turn_state.recovery_events[-1]["recovery_action"] = fb_action
+                        fb_entry = turn_state.recovery_events[-1]
+                    else:
+                        fb_entry = diag_term.to_retry_entry(
+                            attempt=max(1, turn_state.attempt),
+                            model=str(target.run_meta["model"]),
+                            will_retry=True,
+                            recovery_action=fb_action,
+                        )
+                        turn_state.recovery_events.append(fb_entry)
+                    await _emit_live_turn_retry(
+                        turn_state,
+                        stage=self._stage,
+                        model=str(target.run_meta["model"]),
+                        error_code=code,
+                        retry_entry=fb_entry,
+                    )
                     fallback_reason = code
                     continue
-                raise FatalRunError(code) from exc
+                turn_state.last_error_diagnostic = diag_term.to_span_error_attr()
+                turn_state.last_error_detail = diag_term.detail
+                raise FatalRunError(
+                    code,
+                    diagnostic=turn_state.last_error_diagnostic,
+                    error_detail=turn_state.last_error_detail,
+                ) from exc
 
 
 class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -4250,6 +4419,8 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             call_options=call_options,
             active_target=self._initial_target,
             has_inline_tool_additions=bool(inline_tool_defs),
+            telemetry=tel,
+            endpoint_urls=(self._initial_target.base_url,) if self._initial_target.base_url else (),
         )
 
         async def _record_chat_span(
@@ -4264,6 +4435,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             error_code: str | None = None,
             include_full_timing: bool = False,
             extra_attributes: Mapping[str, Any] | None = None,
+            error_detail: Mapping[str, Any] | None = None,
         ) -> None:
             end_ts = time.time()
             actual = turn_state.active_target.run_meta
@@ -4283,6 +4455,11 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             if include_full_timing:
                 timing_attrs["agentos.timing.first_output_ms"] = t_map.get("first_output_ms")
                 timing_attrs["agentos.timing.last_reasoning_ms"] = t_map.get("last_reasoning_ms")
+            dg_cnt = sum(
+                1
+                for ev in turn_state.recovery_events
+                if str(ev.get("recovery_action") or "").startswith("downgrade:")
+            )
             await asyncio.to_thread(
                 self._store.record_trace_span,
                 actual,
@@ -4317,6 +4494,12 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                         else {}
                     ),
                     **(
+                        {"agentos.recovery_events": turn_state.recovery_events}
+                        if turn_state.recovery_events
+                        else {}
+                    ),
+                    **({"agentos.downgrade_count": dg_cnt} if dg_cnt > 0 else {}),
+                    **(
                         {"agentos.fallback_from": turn_state.switched_from_model}
                         if turn_state.switched_from_model
                         else {}
@@ -4334,6 +4517,7 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     "input_delta": turn_state.in_delta,
                     "reasoning_content": reasoning_val,
                     "content": content_val,
+                    "error_detail": error_detail,
                     "truncated": turn_state.delta_trunc,
                 },
             )
@@ -4347,12 +4531,26 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
             cur_out: int | None = None,
             cur_cached: int | None = None,
             extra_attributes: Mapping[str, Any] | None = None,
+            error_diagnostic: Mapping[str, Any] | None = None,
+            error_detail: Mapping[str, Any] | None = None,
         ) -> None:
             if turn_state.active_live_buf is not None:
                 buf_to_close = turn_state.active_live_buf
                 turn_state.active_live_buf = None
-                await buf_to_close.abort_and_drain(error_code=err_code)
+                await buf_to_close.abort_and_drain(
+                    error_code=err_code,
+                    error_diagnostic=error_diagnostic,
+                )
             span_status = "superseded" if err_code == "superseded" else "error"
+            merged_extra: dict[str, Any] = dict(extra_attributes) if extra_attributes else {}
+            if span_status != "superseded" and error_diagnostic:
+                merged_extra["agentos.error"] = dict(error_diagnostic)
+                exc_type_val = error_diagnostic.get("exception_type")
+                if isinstance(exc_type_val, str) and exc_type_val:
+                    merged_extra.setdefault("error.type", exc_type_val)
+                http_sc = error_diagnostic.get("http_status")
+                if isinstance(http_sc, int):
+                    merged_extra.setdefault("http.response.status_code", http_sc)
             await _record_chat_span(
                 status=span_status,
                 span_model=str(turn_state.active_target.run_meta["model"]),
@@ -4362,7 +4560,8 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 content_val=partial_content,
                 reasoning_val=partial_reasoning,
                 error_code=None if span_status == "superseded" else err_code,
-                extra_attributes=extra_attributes,
+                extra_attributes=merged_extra,
+                error_detail=None if span_status == "superseded" else error_detail,
             )
 
         token = _TURN_STATE_CTX.set(turn_state)
@@ -4379,11 +4578,36 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     else "cancelled" if isinstance(exc, asyncio.CancelledError)
                     else "model_failed"
                 )
+                err_diag: dict[str, Any] | None = None
+                err_det: dict[str, Any] | None = None
+                if error_code != "superseded":
+                    if isinstance(exc, FatalRunError) and exc.diagnostic is not None:
+                        err_diag = dict(exc.diagnostic)
+                        err_det = dict(exc.error_detail) if exc.error_detail is not None else None
+                    elif turn_state.last_error_diagnostic is not None:
+                        err_diag = dict(turn_state.last_error_diagnostic)
+                        err_det = (
+                            dict(turn_state.last_error_detail)
+                            if turn_state.last_error_detail is not None
+                            else None
+                        )
+                    else:
+                        extracted = model_recovery.extract_error_diagnostic(
+                            exc,
+                            received_output=bool(turn_state.last_timing.get("received_output")),
+                            endpoint_urls=turn_state.endpoint_urls,
+                            finish_reason=turn_state.last_finish_reason,
+                            override_code=error_code,
+                        )
+                        err_diag = extracted.to_span_error_attr()
+                        err_det = extracted.detail
                 await _record_failed_turn(
                     error_code,
                     cur_inp=p_in,
                     cur_out=p_out,
                     cur_cached=p_ca,
+                    error_diagnostic=err_diag,
+                    error_detail=err_det,
                 )
                 if isinstance(exc, FatalRunError) and self._stage == "grader" and exc.code not in {
                     "superseded",
@@ -4421,10 +4645,11 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
 
             if str(finish_reason or "") in ("length", "max_tokens", "MAX_TOKENS"):
                 partial_text = content_str_pre.strip() or None
+                fin_str = str(finish_reason)
                 meta_cut: Row = {
                     "stage": self._stage,
                     "action": "truncated",
-                    "finish_reason": str(finish_reason),
+                    "finish_reason": fin_str,
                     **timing,
                 }
                 if provider_id:
@@ -4439,6 +4664,27 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     cached,
                     meta_cut,
                 )
+                trunc_diag: dict[str, Any] = {
+                    "failure_class": "protocol",
+                    "error_code": "model_output_truncated",
+                    "exception_type": "OutputTruncated",
+                    "phase": "validation",
+                    "finish_reason": fin_str,
+                    **({"request_id": str(provider_id)} if provider_id else {}),
+                    "summary": (
+                        f"Model output hit output token limit (finish_reason={fin_str}"
+                        f"{f', output_tokens={out}' if out is not None else ''})."
+                    ),
+                }
+                trunc_detail = scrub_diagnostic_detail(
+                    {
+                        "error_code": "model_output_truncated",
+                        "finish_reason": fin_str,
+                        "input_tokens": inp,
+                        "output_tokens": out,
+                    },
+                    endpoint_urls=turn_state.endpoint_urls,
+                )
                 await _record_failed_turn(
                     "model_output_truncated",
                     partial_content=partial_text,
@@ -4446,10 +4692,17 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     cur_inp=inp,
                     cur_out=out,
                     cur_cached=cached,
+                    error_diagnostic=trunc_diag,
+                    error_detail=trunc_detail,
                 )
                 if self._stage == "grader":
                     raise RuntimeError("model_output_truncated")
-                raise FatalRunError("model_output_truncated", partial_text=partial_text)
+                raise FatalRunError(
+                    "model_output_truncated",
+                    partial_text=partial_text,
+                    diagnostic=trunc_diag,
+                    error_detail=trunc_detail,
+                )
 
             raw_calls = turn_state.last_raw_tool_calls
             if not raw_calls and (ai_out.tool_calls or ai_out.invalid_tool_calls):
@@ -4534,6 +4787,62 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                 meta,
             )
             if invalid:
+                invalid_calls: list[dict[str, Any]] = []
+                summary_bits: list[str] = []
+                first_issue = "invalid_arguments"
+                for idx_ev, ev in enumerate(events):
+                    issue_val = ev.get("issue")
+                    if not issue_val or issue_val == "tool_not_disclosed":
+                        continue
+                    if not invalid_calls:
+                        first_issue = str(issue_val)
+                    t_name = str(ev.get("name") or "<unnamed>")
+                    raw_c = raw_calls[idx_ev] if idx_ev < len(raw_calls) else {}
+                    raw_fn = raw_c.get("function") if isinstance(raw_c, Mapping) else {}
+                    raw_args_str = (
+                        str(raw_fn.get("arguments") or "")
+                        if isinstance(raw_fn, Mapping)
+                        else ""
+                    )
+                    args_prev = scrub_diagnostic_text(
+                        raw_args_str,
+                        endpoint_urls=turn_state.endpoint_urls,
+                        max_chars=240,
+                    )
+                    invalid_calls.append(
+                        {
+                            "tool": t_name,
+                            "call_id": ev.get("id"),
+                            "issue": str(issue_val),
+                            **({"arguments_preview": args_prev} if args_prev else {}),
+                        }
+                    )
+                    summary_bits.append(f"{t_name} ({issue_val})")
+                inv_summary = scrub_diagnostic_text(
+                    "Tool call validation failed: "
+                    + (", ".join(summary_bits[:4]) if summary_bits else first_issue)
+                    + (f" [finish_reason={finish_reason}]" if finish_reason else ""),
+                    endpoint_urls=turn_state.endpoint_urls,
+                    max_chars=512,
+                )
+                inv_diag: dict[str, Any] = {
+                    "failure_class": "protocol",
+                    "error_code": "invalid_tool",
+                    "exception_type": "ToolCallValidationError",
+                    "phase": "validation",
+                    "provider_code": first_issue,
+                    **({"finish_reason": str(finish_reason)} if finish_reason else {}),
+                    **({"request_id": str(provider_id)} if provider_id else {}),
+                    "summary": inv_summary,
+                }
+                inv_detail = scrub_diagnostic_detail(
+                    {
+                        "error_code": "invalid_tool",
+                        "finish_reason": finish_reason,
+                        "invalid_calls": invalid_calls,
+                    },
+                    endpoint_urls=turn_state.endpoint_urls,
+                )
                 await _record_failed_turn(
                     "invalid_tool",
                     partial_content=content_str or None,
@@ -4541,24 +4850,56 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
                     cur_inp=inp,
                     cur_out=out,
                     cur_cached=cached,
+                    error_diagnostic=inv_diag,
+                    error_detail=inv_detail,
                 )
                 if self._stage == "grader":
                     raise RuntimeError("invalid_tool")
-                raise FatalRunError("invalid_tool")
+                raise FatalRunError(
+                    "invalid_tool",
+                    diagnostic=inv_diag,
+                    error_detail=inv_detail,
+                )
             if router_eval is not None and router_eval.error_code is not None:
+                r_err = str(router_eval.error_code)
+                r_summary = scrub_diagnostic_text(
+                    f"Router response validation failed ({r_err}): {router_eval.span_content or content_str}",
+                    endpoint_urls=turn_state.endpoint_urls,
+                    max_chars=512,
+                )
+                r_diag: dict[str, Any] = {
+                    "failure_class": "protocol",
+                    "error_code": r_err,
+                    "exception_type": "RouterValidationError",
+                    "phase": "validation",
+                    **({"finish_reason": str(finish_reason)} if finish_reason else {}),
+                    "summary": r_summary,
+                }
+                r_det = scrub_diagnostic_detail(
+                    {
+                        "error_code": r_err,
+                        "decision": router_eval.decision,
+                        "raw_output": router_eval.span_content or content_str,
+                    },
+                    endpoint_urls=turn_state.endpoint_urls,
+                )
                 await _record_failed_turn(
-                    router_eval.error_code,
+                    r_err,
                     partial_content=router_eval.span_content or None,
                     partial_reasoning=reasoning_str,
                     cur_inp=inp,
                     cur_out=out,
                     cur_cached=cached,
                     extra_attributes=router_eval.span_attributes,
+                    error_diagnostic=r_diag,
+                    error_detail=r_det,
                 )
                 raise FatalRunError(
                     "model_failed"
-                    if router_eval.error_code == "invalid_router_choice"
-                    else router_eval.error_code
+                    if r_err == "invalid_router_choice"
+                    else r_err,
+                    diagnostic=r_diag,
+                    error_detail=r_det,
                 )
 
             if tel is not None:

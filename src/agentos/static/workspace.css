@@ -3501,6 +3501,172 @@ article.progress-note {
   display: flex;
   justify-content: flex-end;
 }
+
+/* Model error diagnostic cards, recovery timelines, step badges, and failed-turn shortcut */
+.failed-trace-shortcut {
+  margin-top: 8px;
+}
+.open-failed-trace-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 30px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid #f5b5b5;
+  background: #fff5f5;
+  color: #9b1c1c;
+  cursor: pointer;
+}
+.open-failed-trace-btn:hover:not(:disabled) {
+  background: #fde8e8;
+  border-color: #e58e8e;
+}
+.open-failed-trace-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.trace-span-diagnostic {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  font-size: 12.5px;
+}
+.trace-span-diagnostic:has(.trace-error-card) {
+  border-color: #f5b5b5;
+  background: #fffafa;
+}
+.trace-span-diagnostic > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-text);
+}
+.trace-error-card,
+.trace-recovery-card {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+.trace-error-card + .trace-recovery-card {
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-line);
+}
+.trace-error-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.trace-error-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.trace-error-meta small,
+.trace-error-summary small {
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+}
+.trace-error-summary {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #f5d0d0;
+  background: #fff;
+}
+.trace-error-summary p {
+  margin: 2px 0 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.trace-error-raw {
+  margin-top: 4px;
+}
+.trace-error-raw > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.trace-error-raw pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-canvas);
+  font-size: 11.5px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.trace-recovery-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+.trace-recovery-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-canvas);
+}
+.trace-recovery-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.trace-recovery-action {
+  margin-inline-start: auto;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.trace-recovery-action.is-retry {
+  color: #8a5300;
+}
+.trace-recovery-action.is-terminal {
+  color: #9b1c1c;
+}
+.trace-recovery-summary {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+.trace-live-retries {
+  margin: 4px 0 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #eccb8b;
+  background: #fff9ee;
+  color: #8a5300;
+  font-size: 12px;
+}
+.trace-live-retry-line {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+.step-diag-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+.step-jump-btn {
+  width: auto;
+  min-height: 22px;
+  padding: 1px 7px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
 .tool-approval-submit {
   display: inline-flex;
   align-items: center;

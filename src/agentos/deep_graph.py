@@ -108,9 +108,11 @@ from .telemetry import (
     RunTelemetry,
     SpanContext,
     bind_span_context,
+    bind_tool_span_diagnostic,
     current_span_context,
     extract_virtual_fs_attributes,
     new_span_id,
+    set_tool_span_diagnostic,
     truncate_redacted_text,
 )
 from .thread_files import MEDIA_MARKER_KEY
@@ -939,6 +941,12 @@ async def _handle_tool_error_async(
     if isinstance(exc, ToolProblem):
         if exc.code == "superseded":
             raise FatalRunError("superseded") from exc
+        if exc.span_error or exc.error_detail or exc.recovery_events:
+            set_tool_span_diagnostic(
+                span_error=exc.span_error,
+                error_detail=exc.error_detail,
+                recovery_events=exc.recovery_events,
+            )
         set_tool_receipt_meta(
             result=exc.receipt,
             server_name=exc.server_name,
@@ -2088,6 +2096,7 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
         err_code = None
         result_text: str | None = None
         tool_slow_call = False
+        tool_span_diag: dict[str, Any] = {}
         scope_miss = self.telemetry.pop_scope_miss(owning_msg_id, call_id)
         slow_mon: InFlightSlowCallMonitor | None = None
         if (
@@ -2125,14 +2134,16 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
             )
             slow_mon.start()
         try:
-            if scope_miss is not None and scope_miss[2] is not None:
-                result = ToolMessage(
-                    content=scope_miss[2],
-                    tool_call_id=call_id,
-                    name=raw_name,
-                )
-            else:
-                result = await handler(request)
+            with bind_tool_span_diagnostic() as bound_diag:
+                tool_span_diag = bound_diag
+                if scope_miss is not None and scope_miss[2] is not None:
+                    result = ToolMessage(
+                        content=scope_miss[2],
+                        tool_call_id=call_id,
+                        name=raw_name,
+                    )
+                else:
+                    result = await handler(request)
             if isinstance(result, ToolMessage):
                 result_text = str(result.content)
                 if result.status == "error":
@@ -2272,12 +2283,30 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
                             ),
                         )
             is_fw = bool(attrs.get("agentos.tool.framework"))
-            payload_dict = {
+            span_err_attr = tool_span_diag.get("span_error")
+            if isinstance(span_err_attr, Mapping) and status != "superseded":
+                attrs["agentos.error"] = dict(span_err_attr)
+                err_type_val = span_err_attr.get("exception_type")
+                if isinstance(err_type_val, str) and err_type_val:
+                    attrs["error.type"] = err_type_val
+                http_sc = span_err_attr.get("http_status")
+                if isinstance(http_sc, int):
+                    attrs["http.response.status_code"] = http_sc
+            rec_ev_list = tool_span_diag.get("recovery_events")
+            if isinstance(rec_ev_list, list) and rec_ev_list:
+                attrs["agentos.recovery_events"] = rec_ev_list
+            payload_dict: dict[str, Any] = {
                 "tool_args": sanitize_tool_diagnostic_args(
                     logical_name, args, framework=is_fw
                 ),
                 "tool_result": sanitize_tool_diagnostic_result(
                     logical_name, result_text, framework=is_fw
+                ),
+                **(
+                    {"error_detail": tool_span_diag["error_detail"]}
+                    if tool_span_diag.get("error_detail") is not None
+                    and status != "superseded"
+                    else {}
                 ),
             }
             await asyncio.to_thread(

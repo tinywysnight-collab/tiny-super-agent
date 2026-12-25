@@ -1,11 +1,11 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=ecf207f4984d";
+import { copy } from "./strings.js?v=ec92c422cf32";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=53765e232aae";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=0abc694bd52c";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=316c4dfbd4bd";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -780,7 +780,16 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
     ? '<aside class="unverified-banner" role="note"><span class="pill unverified-pill">' +
       esc(t("unverifiedBadge")) + '</span><span>' +
       esc(m.failure_error ? t("unverifiedFailedNote") + " · " + errorText(m.failure_error) : t("unverifiedRubricNote")) +
-      '</span></aside>'
+      '</span>' +
+      (m.failure_error && m.run
+        ? '<button type="button" class="open-failed-trace-btn" data-open-failed-trace="' + esc(m.run) + '">' +
+          icon("activity") + '<span>' + esc(t("viewFailedTraceBtn")) + "</span></button>"
+        : "") +
+      "</aside>"
+    : "";
+  const failedTraceShortcut = isErrorCode && m.run
+    ? '<aside class="failed-trace-shortcut"><button type="button" class="open-failed-trace-btn" data-open-failed-trace="' +
+      esc(m.run) + '">' + icon("activity") + '<span>' + esc(t("viewFailedTraceBtn")) + "</span></button></aside>"
     : "";
   const wdBanner = m === question && activePendingQ?.kind === "watchdog"
     ? watchdogWaitBanner(d, activePendingQ, m.run)
@@ -818,7 +827,7 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
     messageBody(text, "message-body-" + m.seq, assistant && !isProgress, m === d.messages.at(-1), assistant && !isErrorCode) +
     messageAttachmentsHtml(d, m.attachments) +
     (m.role === "user" ? mediaNotices(d, m.run) : "") +
-    handoffBar + unverifiedBanner + wdBanner + planActionHtml +
+    handoffBar + failedTraceShortcut + unverifiedBanner + wdBanner + planActionHtml +
     (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
 
@@ -3208,6 +3217,7 @@ function handleLiveTraceFrame(frame) {
     needsRefresh = true;
     refreshShared();
   } else if (kind === "turn_start" && spanId) {
+    const prevRetries = liveRun.turns.get(spanId)?.retries || [];
     liveRun.turns.set(spanId, {
       span_id: spanId,
       parent_span_id: frame.parent_span_id || null,
@@ -3216,7 +3226,28 @@ function handleLiveTraceFrame(frame) {
       reasoning: "",
       content: "",
       status: "running",
+      retries: prevRetries,
     });
+  } else if (kind === "turn_retry" && spanId) {
+    let turn = liveRun.turns.get(spanId);
+    if (!turn) {
+      turn = {
+        span_id: spanId,
+        parent_span_id: frame.parent_span_id || null,
+        stage: String(frame.stage || "agent"),
+        model: String(frame.model || ""),
+        reasoning: "",
+        content: "",
+        status: "running",
+        retries: [],
+      };
+      liveRun.turns.set(spanId, turn);
+    }
+    turn.reasoning = "";
+    turn.content = "";
+    if (frame.retry && typeof frame.retry === "object") {
+      turn.retries = [...(turn.retries || []), frame.retry];
+    }
   } else if ((kind === "reasoning_delta" || kind === "content_delta") && spanId) {
     let turn = liveRun.turns.get(spanId);
     if (!turn) {
@@ -3235,10 +3266,35 @@ function handleLiveTraceFrame(frame) {
     if (kind === "reasoning_delta") turn.reasoning += piece;
     else turn.content += piece;
   } else if (kind === "turn_end" && spanId) {
-    const turn = liveRun.turns.get(spanId);
-    if (turn) turn.status = String(frame.status || "ok");
-    needsRefresh = true;
-    refreshShared();
+    let turn = liveRun.turns.get(spanId);
+    if (frame.will_retry) {
+      if (!turn) {
+        turn = {
+          span_id: spanId,
+          parent_span_id: frame.parent_span_id || null,
+          stage: String(frame.stage || "agent"),
+          model: String(frame.model || ""),
+          reasoning: "",
+          content: "",
+          status: "running",
+          retries: [],
+        };
+        liveRun.turns.set(spanId, turn);
+      }
+      turn.reasoning = "";
+      turn.content = "";
+      turn.status = "running";
+      if (frame.retry && typeof frame.retry === "object") {
+        turn.retries = [...(turn.retries || []), frame.retry];
+      }
+    } else {
+      if (turn) {
+        turn.status = String(frame.status || "ok");
+        if (frame.error_diagnostic) turn.error_diagnostic = frame.error_diagnostic;
+      }
+      needsRefresh = true;
+      refreshShared();
+    }
   } else if (kind === "tool_start" && spanId) {
     liveRun.tools.set(spanId, {
       span_id: spanId,
@@ -3347,8 +3403,15 @@ root.addEventListener(
   "toggle",
   (e) => {
     if (!detail || path() !== "thread/" + detail.thread_id) return;
-    if (e.target.id === "turn-trace-inspector" || e.target.classList?.contains("trace-span-payload")) {
+    if (
+      e.target.id === "turn-trace-inspector" ||
+      e.target.classList?.contains("trace-span-payload") ||
+      e.target.classList?.contains("trace-error-raw")
+    ) {
       rememberTraceOpenState(detail.thread_id, e.target.id, e.target.open);
+    } else if (e.target.classList?.contains("trace-span-diagnostic")) {
+      rememberTraceOpenState(detail.thread_id, e.target.id, e.target.open);
+      rememberTraceOpenState(detail.thread_id, "closed:" + e.target.id, !e.target.open);
     }
   },
   true,
@@ -3897,6 +3960,62 @@ root.addEventListener("click", async (e) => {
     checkComposerFiles(route);
     syncReasoningPicker();
     suggestions();
+    return;
+  }
+  const openFailedTrace = e.target.closest("[data-open-failed-trace]");
+  if (openFailedTrace) {
+    const runId = openFailedTrace.dataset.openFailedTrace;
+    const inspectorEl = $("#turn-trace-inspector");
+    if (inspectorEl) {
+      inspectorEl.open = true;
+      if (detail) rememberTraceOpenState(detail.thread_id, "turn-trace-inspector", true);
+      const runCard = runId
+        ? inspectorEl.querySelector('[data-trace-run="' + CSS.escape(runId) + '"]')
+        : null;
+      const scopeEl = runCard || inspectorEl;
+      const diagDetails = [
+        ...scopeEl.querySelectorAll('.trace-span-row:not([data-span-op="invoke_agent"]) details.trace-span-diagnostic'),
+        ...scopeEl.querySelectorAll("details.trace-span-diagnostic"),
+      ];
+      const targetDiag =
+        diagDetails.findLast((el) => el.querySelector("[data-error-diagnostic]")) ||
+        diagDetails.at(-1) ||
+        null;
+      if (targetDiag) {
+        targetDiag.open = true;
+        if (detail && targetDiag.id) {
+          rememberTraceOpenState(detail.thread_id, targetDiag.id, true);
+          rememberTraceOpenState(detail.thread_id, "closed:" + targetDiag.id, false);
+        }
+        targetDiag.scrollIntoView({ block: "center" });
+        targetDiag.querySelector("summary")?.focus({ preventScroll: true });
+      } else {
+        (runCard || inspectorEl).scrollIntoView({ block: "start" });
+      }
+    }
+    return;
+  }
+  const jumpSpan = e.target.closest("[data-jump-span]");
+  if (jumpSpan) {
+    const spanId = jumpSpan.dataset.jumpSpan;
+    const inspectorEl = $("#turn-trace-inspector");
+    if (inspectorEl && spanId) {
+      inspectorEl.open = true;
+      if (detail) rememberTraceOpenState(detail.thread_id, "turn-trace-inspector", true);
+      const spanRow = inspectorEl.querySelector('[data-span-id="' + CSS.escape(spanId) + '"]');
+      if (spanRow) {
+        const diagEl = spanRow.querySelector("details.trace-span-diagnostic");
+        if (diagEl) {
+          diagEl.open = true;
+          if (detail && diagEl.id) {
+            rememberTraceOpenState(detail.thread_id, diagEl.id, true);
+            rememberTraceOpenState(detail.thread_id, "closed:" + diagEl.id, false);
+          }
+        }
+        spanRow.scrollIntoView({ block: "center" });
+        (diagEl?.querySelector("summary") || spanRow).focus?.({ preventScroll: true });
+      }
+    }
     return;
   }
   if (e.target.closest("#jump-trace")) {
