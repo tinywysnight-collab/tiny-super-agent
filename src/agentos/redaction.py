@@ -70,7 +70,7 @@ _SINGLE_HDR_ALT: str = "|".join(re.escape(h) for h in _SINGLE_VALUE_HEADERS)
 _AUTH_HDR_ALT: str = "|".join(re.escape(h) for h in _AUTH_HEADERS)
 _COOKIE_HDR_ALT: str = "|".join(re.escape(h) for h in _COOKIE_HEADERS)
 _URL_USERINFO_RE = re.compile(
-    r"""(?i)(\b(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]+:)([^@\s'"<>]+)(@)"""
+    r"""(?i)(\b(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@?#'"<>]+:)([^/@?#\s'"<>]+)(@)"""
 )
 
 # Printable ASCII (0x21..0x7E) character classes that stop cleanly before CJK (> 0x7E) and quotes/braces:
@@ -147,10 +147,10 @@ _URL_SCHEME_PREFIXES: tuple[str, ...] = (
     "amqp://",
 )
 _OPEN_URL_PRE_COLON_RE = re.compile(
-    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]{0,96}$"""
+    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@?#'"<>]{0,96}$"""
 )
 _OPEN_URL_USERINFO_RE = re.compile(
-    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]+:[^@\s'"<>]*$"""
+    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@?#'"<>]+:[^/@?#\s'"<>]*$"""
 )
 _OPEN_DQUOTED_KEY_RE = re.compile(
     rf'^"(?i:{_SENSITIVE_KEYS_ALT})"(?:\s*|\s*:(?:\s*|\s*"(?:\\.|[^"\\\r\n])*\\?))?$'

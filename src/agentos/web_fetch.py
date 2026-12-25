@@ -748,6 +748,17 @@ class PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
             raise Problem(504, "fetch_timeout") from last_exc
         raise Problem(502, "fetch_network_error") from last_exc
 
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise Problem(403, "fetch_destination_denied")
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
 
 def build_direct_web_network_backend(
     *,
@@ -756,6 +767,7 @@ def build_direct_web_network_backend(
     dns_phase_state: dict[str, bool] | None = None,
     doh_transport: httpx.AsyncBaseTransport | None = None,
     inner: httpcore.AsyncNetworkBackend | None = None,
+    allow_any_port: bool = False,
 ) -> PinnedPublicNetworkBackend:
     """Shared direct-web resolver policy factory (system default or explicit google_doh)."""
     eff_mode = parse_worker_web_dns_mode() if mode is None else parse_worker_web_dns_mode(mode)
@@ -773,21 +785,11 @@ def build_direct_web_network_backend(
     return PinnedPublicNetworkBackend(
         resolver=resolver,
         inner=inner,
+        allow_any_port=allow_any_port,
         direct_web=True,
         deadline=deadline,
         dns_phase_state=dns_phase_state,
     )
-
-    async def connect_unix_socket(
-        self,
-        path: str,
-        timeout: float | None = None,
-        socket_options: Iterable[Any] | None = None,
-    ) -> httpcore.AsyncNetworkStream:
-        raise Problem(403, "fetch_destination_denied")
-
-    async def sleep(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
 
 
 class _HttpcoreAsyncByteStream(httpx.AsyncByteStream):
@@ -830,7 +832,7 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
         self.network_backend = (
             network_backend
             if network_backend is not None
-            else PinnedPublicNetworkBackend(allow_any_port=allow_any_port)
+            else build_direct_web_network_backend(allow_any_port=allow_any_port)
         )
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl.create_default_context(),

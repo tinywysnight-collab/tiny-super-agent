@@ -188,6 +188,7 @@ function stageLabel(span, t) {
   if (op === "invoke_agent" && st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
   if (op === "execute_tool") return t("traceStageTool");
   if (st === "router") return t("traceStageRouter");
+  if (st === "decision") return t("traceStageDecision");
   if (st === "grader") return t("traceStageGrader");
   if (st === "fallback") return t("traceStageFallback");
   if (st.startsWith("sub:")) return t("traceStageSubagent") + " · " + st.slice(4);
@@ -244,7 +245,7 @@ function spanMetricsLine(span, t, esc, fmt) {
   const chips = [];
   chips.push(`<span>${esc(t("traceDuration"))} <b>${esc(formatMs(span.duration_ms))}</b></span>`);
 
-  if (span.operation === "chat") {
+  if (span.operation === "chat" || span.operation === "decision") {
     if (attrs["agentos.timing.first_data_ms"] != null) {
       chips.push(`<span>${esc(t("traceTtft"))} <b>${esc(formatMs(attrs["agentos.timing.first_data_ms"]))}</b></span>`);
     }
@@ -263,7 +264,7 @@ function spanMetricsLine(span, t, esc, fmt) {
     if (inTok != null || outTok != null) {
       chips.push(`<span>${esc(t("traceTokensInOut"))} <b>${esc(fmt(inTok ?? 0))} / ${esc(fmt(outTok ?? 0))}</b></span>`);
     }
-    const cachedTok = attrs["gen_ai.usage.cache_read_input_tokens"];
+    const cachedTok = attrs["gen_ai.usage.cache_read_input_tokens"] ?? attrs["agentos.usage.cached_input_tokens"];
     if (inTok != null && Number(inTok) > 0 && cachedTok != null) {
       const pct = Math.round((Number(cachedTok) / Number(inTok)) * 100);
       chips.push(`<span>${esc(t("traceCacheRatio"))} <b>${esc(pct + "%")}</b></span>`);

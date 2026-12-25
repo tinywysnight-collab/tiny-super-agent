@@ -280,6 +280,10 @@ class OperationDiscovery(SkillsMiddleware[Any]):
 class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
     """DM-6 pre-finish side-effect claim vs recorded tool receipt guard via Gemini Decisions API."""
 
+    _MUTATING_SYSTEM_TOOLS: frozenset[str] = frozenset(
+        {"write_file", "edit_file", "delete", "apply_patch", "generate_image", "execute"}
+    )
+
     def __init__(
         self,
         *,
@@ -288,32 +292,53 @@ class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
         http: httpx.AsyncClient,
         telemetry: RunTelemetry | None,
         allowed_system_tools: frozenset[str],
-        read_only_wires: Mapping[str, bool],
+        mutating_external_wires: frozenset[str] = frozenset(),
+        budget: RunBudget | None = None,
     ) -> None:
         super().__init__()
         self.store = store
         self.run = run
         self.http = http
         self.telemetry = telemetry
-        self._has_mutating_tools = bool(
-            allowed_system_tools
-            & {"write_file", "edit_file", "delete", "apply_patch", "generate_image", "execute"}
-        ) or any(
-            not is_ro
-            for w_name, is_ro in read_only_wires.items()
-            if w_name not in SYSTEM_TOOL_NAMES
+        self.budget = budget
+        sys_mut = frozenset(allowed_system_tools) & self._MUTATING_SYSTEM_TOOLS
+        ext_mut = frozenset(
+            w for w in mutating_external_wires if w not in SYSTEM_TOOL_NAMES
         )
-        self._read_only_wires = dict(read_only_wires)
+        self._mutating_tool_names: frozenset[str] = sys_mut | ext_mut
+        self._has_mutating_tools = bool(self._mutating_tool_names)
 
     def _has_completed_mutation_sync(self) -> bool:
+        run_id = str(self.run["id"])
+        budget_owner = (
+            str(self.run["budget_owner"]) if self.run.get("budget_owner") else None
+        )
         with self.store.connection() as db:
             rows = db.execute(
-                "SELECT name FROM tool_calls WHERE run = %s AND status = 'completed'",
-                (self.run["id"],),
+                """WITH RECURSIVE lineage(id, depth) AS (
+                       SELECT %s::text, 0
+                       UNION ALL
+                       SELECT r.resumed_from_run, l.depth + 1
+                         FROM runs r
+                         JOIN lineage l ON r.id = l.id
+                        WHERE r.resumed_from_run IS NOT NULL
+                          AND l.depth < 32
+                   )
+                   SELECT DISTINCT tc.name
+                     FROM tool_calls tc
+                    WHERE tc.status = 'completed'
+                      AND (
+                          tc.run IN (SELECT id FROM lineage)
+                          OR (
+                              %s::text IS NOT NULL
+                              AND tc.run IN (SELECT id FROM runs WHERE budget_owner = %s)
+                          )
+                      )""",
+                (run_id, budget_owner, budget_owner),
             ).fetchall()
         return any(
-            not self._read_only_wires.get(str(r["name"]), False)
-            and not self._read_only_wires.get(wire_name(str(r["name"])), False)
+            str(r["name"]) in self._mutating_tool_names
+            or wire_name(str(r["name"])) in self._mutating_tool_names
             for r in rows
         )
 
@@ -376,6 +401,7 @@ class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                 },
             },
             run=self.run,
+            budget=self.budget,
             telemetry=self.telemetry,
             purpose="receipt_guard",
         )
@@ -1079,6 +1105,7 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
                             }
                         },
                         run=self.telemetry.run,
+                        budget=self.budget,
                         telemetry=self.telemetry,
                         parent_span_id=inv_id,
                         purpose="watchdog_adjudicate",
@@ -3233,14 +3260,32 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
         and cfg.run is not None
         and isinstance(cfg.model, ScopeModel)
     ):
+        has_sb_exec = "execute" in cfg.allowed_system_tools or any(
+            t.name == "execute" for t in cfg.tools
+        )
+        eff_sys = (
+            frozenset(cfg.allowed_system_tools) | {"execute"}
+            if has_sb_exec
+            else frozenset(cfg.allowed_system_tools)
+        )
+        bound_ext_names = (
+            ({t.name for t in cfg.tools} | {t.name for t in cfg.deferred_mcp})
+            - set(SYSTEM_TOOL_NAMES)
+            - set(MCP_RESOURCE_TOOL_NAMES)
+            - {"mention_agent", "execute"}
+        )
+        mutating_ext_wires = frozenset(
+            w for w in bound_ext_names if not cfg.read_only_wires.get(w, False)
+        )
         mw.append(
             PreFinishReceiptGuardMiddleware(
                 store=cfg.store,
                 run=cfg.run,
                 http=cfg.model.http,
                 telemetry=cfg.telemetry,
-                allowed_system_tools=cfg.allowed_system_tools,
-                read_only_wires=cfg.read_only_wires,
+                allowed_system_tools=eff_sys,
+                mutating_external_wires=mutating_ext_wires,
+                budget=cfg.budget,
             )
         )
 

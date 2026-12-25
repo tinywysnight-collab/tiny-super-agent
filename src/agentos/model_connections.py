@@ -592,7 +592,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
             return catalog(db, user["ws"])
 
     def save(user: Row, body: ConnectionInput, cid: str | None) -> Row:
-        from .crypto import cipher as _cipher
+        from .crypto import encrypt_secret
 
         if {"pdf", "pdf_text"}.issubset(body.input_media):
             raise Problem(422, "invalid_input")
@@ -601,7 +601,9 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
         raw_api_key = body.api_key.get_secret_value() if body.api_key is not None else ""
         has_replacement_key = bool(raw_api_key)
         secret: bytes | None = (
-            _cipher().encrypt(raw_api_key.encode()) if has_replacement_key else None
+            encrypt_secret(raw_api_key, context="model_connections")
+            if has_replacement_key
+            else None
         )
         ws = user["ws"]
         with store.connection(True) as db:

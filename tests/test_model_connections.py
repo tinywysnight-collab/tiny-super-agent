@@ -46,7 +46,9 @@ def test_storage_and_permissions(workspace, monkeypatch):
     with store.connection() as db:
         rows = db.execute("SELECT * FROM model_connection_revisions").fetchall()
         token = bytes(rows[0]["secret"])
-        assert Fernet(master).decrypt(token).decode() == fake
+        from agentos.crypto import decrypt_secret
+
+        assert decrypt_secret(token, context="model_connections") == fake
         raw_dump = repr(rows)
         assert fake not in raw_dump
         assert master.decode() not in raw_dump
@@ -64,7 +66,7 @@ def test_storage_and_permissions(workspace, monkeypatch):
             "SELECT * FROM model_connection_revisions ORDER BY revision DESC"
         ).fetchall()
         current = bytes(rows[0]["secret"])
-        assert Fernet(master).decrypt(current).decode() == replacement
+        assert decrypt_secret(current, context="model_connections") == replacement
         raw_bytes = b"".join(
             bytes(r["secret"]) for r in rows if r["secret"] is not None
         ) + repr(rows).encode()

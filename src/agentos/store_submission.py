@@ -1389,10 +1389,14 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     rerun_peer_resume,
                 ),
             )
-            if rerun_peer_resume:
+            db.execute(
+                "UPDATE peer_barriers SET successor = %s WHERE successor = %s",
+                (new_run, latest["id"]),
+            )
+            if rerun_peer_resume and latest.get("resumed_from_run"):
                 db.execute(
-                    "UPDATE peer_barriers SET successor = %s WHERE successor = %s OR run = %s",
-                    (new_run, latest["id"], latest.get("resumed_from_run")),
+                    "UPDATE peer_barriers SET successor = %s WHERE run = %s",
+                    (new_run, latest["resumed_from_run"]),
                 )
             if is_stage_plan_rerun and batch_id:
                 db.execute(

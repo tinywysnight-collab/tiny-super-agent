@@ -1,11 +1,11 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=5cca08766f5b";
+import { copy } from "./strings.js?v=e94e29ff2a32";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=53765e232aae";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=6c75021a2228";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=0abc694bd52c";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -1443,11 +1443,13 @@ function activeComposerAgent() {
 }
 function reasoningPicker(agent) {
   if (!agent?.reasoning_enabled) return "";
-  const current = reasoningEfforts.get(path()) || agent.reasoning_effort || "medium";
+  const current = reasoningEfforts.has(path())
+    ? reasoningEfforts.get(path())
+    : (agent.reasoning_effort || "medium");
   const opt = (val, label) => '<option value="' + val + '"' + (current === val ? ' selected' : '') + '>' + esc(t(label)) + '</option>';
   return '<label class="reasoning-control"><span>' + esc(t("reasoningEffort")) +
     '</span><select id="turn-reasoning-effort" name="reasoning_effort">' +
-    opt("low", "effortLow") + opt("medium", "effortMedium") + opt("high", "effortHigh") + opt("max", "effortMax") +
+    opt("", "effortAuto") + opt("low", "effortLow") + opt("medium", "effortMedium") + opt("high", "effortHigh") + opt("max", "effortMax") +
     '</select></label>';
 }
 function compose(key) {
@@ -1557,7 +1559,11 @@ function summarizeActiveRun(d, run) {
         const reqKey = v.request_id || "__default__";
         pendingModels.set(reqKey, { event, retrying: null, terminal: null });
       } else if (event.kind === "model_attempt_failed") {
-        const reqKey = v.request_id || "__default__";
+        const reqKey = v.request_id || v.call_id || "__default__";
+        if (v.non_fatal === true || v.stage === "decision") {
+          pendingModels.delete(reqKey);
+          continue;
+        }
         const cur = pendingModels.get(reqKey) || { event, retrying: null, terminal: null };
         let willRetry;
         if (typeof v.will_retry === "boolean") {
@@ -1579,9 +1585,9 @@ function summarizeActiveRun(d, run) {
         }
         pendingModels.set(reqKey, cur);
       } else if (event.kind === "model_response") {
-        const reqKey = v.request_id || "__default__";
+        const reqKey = v.request_id || v.call_id || "__default__";
         pendingModels.delete(reqKey);
-        if (!v.request_id && pendingModels.size === 1) pendingModels.clear();
+        if (!v.request_id && !v.call_id && pendingModels.size === 1) pendingModels.clear();
         since = event.created;
       } else if (event.kind === "tool_request") {
         const tKey = v.call_id || ((v.turn || "") + ":" + (v.name || "") + ":" + i);
@@ -4082,6 +4088,7 @@ function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
   }
   const ctxRow = form.querySelector("[data-context-window-row]");
   if (ctxRow) ctxRow.hidden = locksGemini;
+  if (form.elements.context_window) form.elements.context_window.disabled = locksGemini;
   const defRow = form.querySelector("[data-default-model-row]");
   if (defRow) defRow.hidden = isImage;
   const defLabel = form.querySelector("[data-default-model-label]");

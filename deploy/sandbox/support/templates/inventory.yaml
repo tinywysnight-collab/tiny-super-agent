@@ -37,12 +37,30 @@ kind: NetworkPolicy
 metadata: {name: inventory-ingress}
 spec:
   podSelector: {matchLabels: {app: sandbox-inventory}}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ $v.workers }}}}
           podSelector: {matchLabels: {agentos.io/sandbox-client: "true"}}
       ports: [{port: 5185}]
+  egress:
+    - ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - podSelector: {matchLabels: {app: osb-packages}}
+      ports: [{port: 3141}, {port: 3143}]
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: osb-squid}}
+      ports: [{port: 3128}]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: "::/0"
+            except: ["fd00:ec2::254/128", "fe80::/10"]
+      ports: [{port: 443}, {port: 6443}, {port: 8443}]
 ---
 apiVersion: v1
 kind: Service

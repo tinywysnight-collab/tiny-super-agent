@@ -273,17 +273,52 @@ def _resume(db: TxConn, barrier: Row, payload: Row) -> None:
     record(db, successor, "queued", {"mode": "peer_resume", "resumed_from_run": parent})
 
 
+def _ancestor_run_ids(db: TxConn, run_id: str, resumed_from_run: str | None) -> list[str]:
+    seeds: list[str] = []
+    if resumed_from_run:
+        seeds.append(str(resumed_from_run))
+    pb_row = db.execute(
+        "SELECT run FROM peer_barriers WHERE successor = %s",
+        (run_id,),
+    ).fetchone()
+    if pb_row and pb_row["run"] and str(pb_row["run"]) not in seeds:
+        seeds.append(str(pb_row["run"]))
+    if not seeds:
+        return []
+    rows = db.execute(
+        """WITH RECURSIVE anc(id, depth) AS (
+               SELECT unnest(%s::text[]), 0
+               UNION
+               SELECT r.resumed_from_run, a.depth + 1
+                 FROM runs r
+                 JOIN anc a ON r.id = a.id
+                WHERE r.resumed_from_run IS NOT NULL
+                  AND a.depth < 32
+           )
+           SELECT id FROM anc""",
+        (seeds,),
+    ).fetchall()
+    return [str(r["id"]) for r in rows if r["id"]]
+
+
 def materialize(db: TxConn, run: Row) -> Row:
     """Expand only published, still visible answers, never persisted tool metadata."""
     payload: Row = dict(run["resume_payload"])
+    ancestor_ids: list[str] | None = None
     for iid, value in list(payload.items()):
         if isinstance(value, dict) and "answer_seq" in value:
             from .store import _load_message_attachments_map, one
 
+            if ancestor_ids is None:
+                ancestor_ids = _ancestor_run_ids(
+                    db,
+                    str(run["id"]),
+                    str(run["resumed_from_run"]) if run.get("resumed_from_run") else None,
+                )
             message = one(
                 db,
-                "SELECT text FROM messages WHERE seq=%s AND task=%s AND run=%s",
-                (value["answer_seq"], run["task"], run["resumed_from_run"]),
+                "SELECT text FROM messages WHERE seq=%s AND task=%s AND run = ANY(%s)",
+                (value["answer_seq"], run["task"], ancestor_ids),
             )
             files = _load_message_attachments_map(db, run["task"]).get(value["answer_seq"], [])
             by_id = {f["id"]: f for f in files}
@@ -516,13 +551,24 @@ def stop_run(db: TxConn, run_id: str, reason: str) -> None:
     ).fetchone()
     if not r:
         return
-    source = (
+    source = run_id
+    if (
         r["resumed_from_run"]
-        if r["resumed_from_run"]
         and (r["peer_resume"] or r["question_id"] or r["resume_payload"])
         and not r["cancel_checkpoint"]
-        else run_id
-    )
+    ):
+        anc_ids = _ancestor_run_ids(db, str(run_id), str(r["resumed_from_run"]))
+        anc_cp = (
+            db.execute(
+                """SELECT id FROM runs
+                    WHERE id = ANY(%s) AND cancel_checkpoint IS NOT NULL
+                    ORDER BY seq DESC LIMIT 1""",
+                (anc_ids,),
+            ).fetchone()
+            if anc_ids
+            else None
+        )
+        source = str(anc_cp["id"]) if anc_cp is not None else str(r["resumed_from_run"])
     db.execute(
         """UPDATE thread_checkpoints tc SET checkpoint_ref=r.cancel_checkpoint,
                pending_questions=NULL, question_id=NULL, interrupt_id=NULL, question_options=NULL

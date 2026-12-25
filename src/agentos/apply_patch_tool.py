@@ -628,18 +628,12 @@ def build_apply_patch_tool(
                     )
                     parent_pair = current_parent_task_call()
                     if parent_pair is not None:
-                        msgs_seq = state_map.get("messages")
-                        patch_ord = 0
-                        found_ord: int | None = None
-                        if isinstance(msgs_seq, Sequence):
-                            for m_it in msgs_seq:
-                                if isinstance(m_it, AIMessage) and m_it.tool_calls:
-                                    for tc_it in m_it.tool_calls:
-                                        if tc_it.get("name") == "apply_patch":
-                                            patch_ord += 1
-                                            if str(tc_it.get("id") or "") == call_id and found_ord is None:
-                                                found_ord = patch_ord
-                        eff_key = f"shared_patch:sub:{parent_pair[0]}:{parent_pair[1]}:{found_ord or max(1, patch_ord)}"
+                        from .deep_graph import _resolve_subagent_tool_ordinal
+
+                        resolved_ord = _resolve_subagent_tool_ordinal(
+                            state_map, call_id, ("apply_patch",)
+                        )
+                        eff_key = f"shared_patch:sub:{parent_pair[0]}:{parent_pair[1]}:{resolved_ord or 1}"
                     else:
                         eff_key = f"shared_patch:{model_id or 'turn'}:{call_id or 'patch'}"
                     await asyncio.to_thread(

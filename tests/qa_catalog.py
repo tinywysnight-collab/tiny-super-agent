@@ -125,6 +125,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("SDK wrapper consolidation & protocol fixes", "testcases/replace-reinvented-runtime-wrappers.md"),
         ("Prompt caching, push wakeups & live chat streaming", "testcases/optimize-prompt-cache-and-live-streaming.md"),
         ("Gemini Decision routing, tool pre-unlock & triage", "testcases/integrate-gemini-decision-models.md"),
+        ("DoH transport pinning, Decision bounds & multi-hop reruns", "testcases/fix-doh-transport-and-decision-residuals.md"),
     ),
     "tools": (
         ("Native DeepAgents & capability groups", "testcases/refactor-native-deepagent-runtime.md"),

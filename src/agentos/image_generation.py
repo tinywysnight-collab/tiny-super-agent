@@ -1576,6 +1576,7 @@ def build_generate_image_tool(
                                 "model_response",
                                 {
                                     "model": pinned_model,
+                                    "request_id": req_id,
                                     "call_id": req_id,
                                     "stage": "image_gen",
                                     **(

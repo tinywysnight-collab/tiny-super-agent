@@ -292,7 +292,7 @@ def open_cooldown(
     return code
 
 
-def blocked(store: Store, run: Row, scope: str, stage: str) -> str | None:
+def blocked(store: Store, run: Row | None, scope: str, stage: str) -> str | None:
     with store.connection() as db:
         row = db.execute(
             "SELECT reason, until FROM model_cooldowns WHERE scope = %s AND until > %s",
@@ -300,9 +300,10 @@ def blocked(store: Store, run: Row, scope: str, stage: str) -> str | None:
         ).fetchone()
     if not row:
         return None
-    store.trace(
-        run,
-        "model_cooldown",
-        {"stage": stage, "error": row["reason"], "retry_at": row["until"]},
-    )
+    if run is not None and run.get("id"):
+        store.trace(
+            run,
+            "model_cooldown",
+            {"stage": stage, "error": row["reason"], "retry_at": row["until"]},
+        )
     return str(row["reason"])

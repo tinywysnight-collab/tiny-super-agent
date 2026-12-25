@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from google import genai
@@ -17,11 +18,16 @@ from google.genai import types as genai_types
 from . import model_connections, model_recovery
 from .execution_log import record
 from .store import Problem, Row, Store, uid
-from .telemetry import RunTelemetry, new_span_id
+from .telemetry import RunTelemetry, new_span_id, root_run_span_id
+
+if TYPE_CHECKING:
+    from .deep_model import RunBudget
 
 LOG = logging.getLogger(__name__)
 
 DEFAULT_DECISION_TIMEOUT_SECONDS = 4.0
+MAX_DECISION_RESPONSE_BYTES = 256 * 1024  # 256 KiB
+_MAX_INT4 = 2_147_483_647
 _KEYLESS_DECISION_PLACEHOLDER = "agentos-keyless-decision-placeholder"
 
 
@@ -58,17 +64,67 @@ class DecisionBatchResult:
     scores: dict[str, ScoreResult]
 
 
+def _clamp_unit_float(raw: Any, default: float = 0.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return min(1.0, max(0.0, val))
+
+
+def _finite_float(raw: Any, default: float = 0.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _clamp_int4(raw: Any, default: int = 0) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return min(_MAX_INT4, max(0, val))
+
+
+class _BoundedDecisionStream(httpx.AsyncByteStream):
+    """Stream wrapper enforcing a hard 256 KiB cap on HTTP 200 decision payloads."""
+
+    def __init__(self, inner: httpx.AsyncByteStream, max_bytes: int = MAX_DECISION_RESPONSE_BYTES) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        seen = 0
+        try:
+            async for chunk in self._inner:
+                seen += len(chunk)
+                if seen > self._max_bytes:
+                    raise ValueError("decision_response_too_large")
+                yield chunk
+        finally:
+            await self._inner.aclose()
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 class _DecisionSdkTransport(httpx.AsyncBaseTransport):
-    """Route `google.genai` async decision calls over the pinned workspace transport without redirects or pool teardown."""
+    """Route `google.genai` async decision calls over the pinned workspace transport without redirects or unbounded bodies."""
 
     def __init__(
         self,
         inner: httpx.AsyncBaseTransport,
         *,
         strip_placeholder_auth: bool = False,
+        max_response_bytes: int = MAX_DECISION_RESPONSE_BYTES,
     ) -> None:
         self._inner = inner
         self._strip_placeholder_auth = strip_placeholder_auth
+        self._max_response_bytes = max_response_bytes
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._strip_placeholder_auth:
@@ -98,7 +154,20 @@ class _DecisionSdkTransport(httpx.AsyncBaseTransport):
                 request=request,
                 response=closed,
             )
-        return response
+        raw_cl = response.headers.get("content-length")
+        if raw_cl is not None:
+            with contextlib.suppress(ValueError):
+                if int(raw_cl) > self._max_response_bytes:
+                    await response.aclose()
+                    raise ValueError("decision_response_too_large")
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers.raw,
+            stream=_BoundedDecisionStream(response.stream, self._max_response_bytes),
+            extensions=response.extensions,
+            request=request,
+        )
 
     async def aclose(self) -> None:
         return None
@@ -166,6 +235,7 @@ def _record_decision_call_sync(
                 run["id"],
                 "model_response",
                 {
+                    "request_id": call_id,
                     "call_id": call_id,
                     "stage": "decision",
                     "purpose": purpose,
@@ -187,6 +257,7 @@ async def evaluate_workspace_decisions(
     input_text: str,
     questions: Mapping[str, Mapping[str, Any]],
     run: Row | None = None,
+    budget: RunBudget | None = None,
     telemetry: RunTelemetry | None = None,
     parent_span_id: str | None = None,
     purpose: str = "decision",
@@ -199,8 +270,12 @@ async def evaluate_workspace_decisions(
     if resolved is None:
         return None
     cfg, api_key = resolved
-    clean_model = model_connections.validate_gemini_model_name(str(cfg["model"]))
-    rev = int(cfg["revision"])
+    try:
+        clean_model = model_connections.validate_gemini_model_name(str(cfg["model"]))
+        rev = int(cfg["revision"])
+    except Exception:  # noqa: BLE001
+        return None
+
     scope_key = f"decision:{ws}:{rev}:{clean_model}"
     meta_run: Row = {
         **(dict(run) if run is not None else {"ws": ws}),
@@ -210,12 +285,35 @@ async def evaluate_workspace_decisions(
         "connection_id": cfg["connection_id"],
         "connection_name": cfg["connection_name"],
     }
-    if run is not None:
-        blocked = await asyncio.to_thread(
-            model_recovery.blocked, store, meta_run, scope_key, "decision"
-        )
-        if blocked is not None:
+    trace_run = meta_run if (run is not None and run.get("id")) else None
+    blocked = await asyncio.to_thread(
+        model_recovery.blocked, store, trace_run, scope_key, "decision"
+    )
+    if blocked is not None:
+        return None
+
+    est_input = min(_MAX_INT4, max(1, len(input_text.encode("utf-8")) // 4))
+    eff_timeout = max(0.5, float(timeout_seconds))
+    reserved_est: int | None = None
+    if budget is not None and run is not None and run.get("id"):
+        rem_calls, rem_tokens, rem_secs = budget.snapshot()
+        if rem_calls < 1 or rem_tokens < est_input or rem_secs <= 0.5:
             return None
+        try:
+            reserved_est = budget.reserve(est_input)
+        except Exception:  # noqa: BLE001
+            return None
+        eff_timeout = min(eff_timeout, max(0.5, rem_secs))
+
+    eff_parent_span = (
+        parent_span_id
+        or (telemetry.root_span_id if telemetry is not None else None)
+        or (
+            root_run_span_id(str(run["id"]), str(run["lease"]))
+            if run is not None and run.get("id") and run.get("lease")
+            else None
+        )
+    )
 
     is_keyless = not bool(api_key)
     clean_base = str(cfg["base_url"]).rstrip("/").removesuffix("/v1beta")
@@ -223,7 +321,6 @@ async def evaluate_workspace_decisions(
         model_connections.wrap_model_transport(http._transport),
         strip_placeholder_auth=is_keyless,
     )
-    eff_timeout = max(0.5, float(timeout_seconds))
     sdk_http = httpx.AsyncClient(
         transport=sdk_transport,
         timeout=httpx.Timeout(eff_timeout),
@@ -254,7 +351,96 @@ async def evaluate_workspace_decisions(
                 questions={str(k): dict(v) for k, v in questions.items()},
                 timeout=eff_timeout,
             )
+
+        ended_wall = time.time()
+        dur_ms = max(0, round((time.monotonic() - started_mono) * 1000))
+        usage_obj = getattr(resp, "usage", None)
+        in_tok = _clamp_int4(getattr(usage_obj, "total_input_tokens", None) or 0)
+        if in_tok <= 0:
+            in_tok = est_input
+        cached_tok = min(
+            in_tok, _clamp_int4(getattr(usage_obj, "total_cached_tokens", None) or 0)
+        )
+
+        choices_out: dict[str, ChoiceResult] = {}
+        nouls_out: dict[str, NoulResult] = {}
+        scores_out: dict[str, ScoreResult] = {}
+        raw_answers = getattr(resp, "answers", None)
+        if not isinstance(raw_answers, Mapping):
+            raise TypeError("decision_invalid_answers")
+        for q_key, ans in raw_answers.items():
+            a_type = getattr(ans, "type", None) or (
+                ans.get("type") if isinstance(ans, Mapping) else None
+            )
+            if a_type == "choice":
+                c_val = str(
+                    getattr(ans, "choice", None)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("choice") or ""
+                )
+                conf = _clamp_unit_float(
+                    getattr(ans, "confidence", 0.0)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("confidence", 0.0)
+                )
+                probs_raw = (
+                    getattr(ans, "probabilities", None)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("probabilities")
+                )
+                probs = (
+                    {
+                        str(pk): _clamp_unit_float(pv)
+                        for pk, pv in probs_raw.items()
+                    }
+                    if isinstance(probs_raw, Mapping)
+                    else {}
+                )
+                choices_out[str(q_key)] = ChoiceResult(
+                    choice=c_val, confidence=conf, probabilities=probs
+                )
+            elif a_type == "noul":
+                n_val = _clamp_unit_float(
+                    getattr(ans, "noul", 0.0)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("noul", 0.0)
+                )
+                conf = _clamp_unit_float(
+                    getattr(ans, "confidence", 0.0)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("confidence", 0.0)
+                )
+                nouls_out[str(q_key)] = NoulResult(noul=n_val, confidence=conf)
+            elif a_type == "score":
+                s_val = _finite_float(
+                    getattr(ans, "score", 0.0)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("score", 0.0)
+                )
+                conf = _clamp_unit_float(
+                    getattr(ans, "confidence", 0.0)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("confidence", 0.0)
+                )
+                probs_raw = (
+                    getattr(ans, "probabilities", None)
+                    if not isinstance(ans, Mapping)
+                    else ans.get("probabilities")
+                )
+                probs = (
+                    {
+                        str(pk): _clamp_unit_float(pv)
+                        for pk, pv in probs_raw.items()
+                    }
+                    if isinstance(probs_raw, Mapping)
+                    else {}
+                )
+                scores_out[str(q_key)] = ScoreResult(
+                    score=s_val, confidence=conf, probabilities=probs
+                )
     except Exception as exc:  # noqa: BLE001 - decision failures are strictly non-fatal
+        if budget is not None and reserved_est is not None:
+            budget.settle(reserved_est, None, dispatched=False)
         ended_wall = time.time()
         dur_ms = max(0, round((time.monotonic() - started_mono) * 1000))
         status_code: int | None = None
@@ -276,6 +462,8 @@ async def evaluate_workspace_decisions(
             err_label = (
                 "decision_timeout"
                 if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                else "decision_response_too_large"
+                if str(exc) == "decision_response_too_large"
                 else f"decision_http_{status_code}"
                 if status_code is not None
                 else "decision_unavailable"
@@ -291,6 +479,7 @@ async def evaluate_workspace_decisions(
                         "purpose": purpose,
                         "model": clean_model,
                         "error": err_label,
+                        "non_fatal": True,
                     },
                 )
             with contextlib.suppress(Exception):
@@ -298,8 +487,7 @@ async def evaluate_workspace_decisions(
                     store.record_trace_span,
                     run,
                     span_id=new_span_id(),
-                    parent_span_id=parent_span_id
-                    or (telemetry.root_span_id if telemetry is not None else None),
+                    parent_span_id=eff_parent_span,
                     operation="decision",
                     stage="decision",
                     name=f"decision {purpose} ({clean_model})",
@@ -321,83 +509,8 @@ async def evaluate_workspace_decisions(
     finally:
         await sdk_http.aclose()
 
-    ended_wall = time.time()
-    dur_ms = max(0, round((time.monotonic() - started_mono) * 1000))
-    usage_obj = getattr(resp, "usage", None)
-    in_tok = int(getattr(usage_obj, "total_input_tokens", None) or 0)
-    cached_tok = int(getattr(usage_obj, "total_cached_tokens", None) or 0)
-    if in_tok <= 0:
-        in_tok = max(1, len(input_text.encode("utf-8")) // 4)
-
-    choices_out: dict[str, ChoiceResult] = {}
-    nouls_out: dict[str, NoulResult] = {}
-    scores_out: dict[str, ScoreResult] = {}
-    raw_answers = getattr(resp, "answers", None)
-    if isinstance(raw_answers, Mapping):
-        for q_key, ans in raw_answers.items():
-            a_type = getattr(ans, "type", None) or (
-                ans.get("type") if isinstance(ans, Mapping) else None
-            )
-            if a_type == "choice":
-                c_val = str(
-                    getattr(ans, "choice", None)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("choice") or ""
-                )
-                conf = float(
-                    getattr(ans, "confidence", 0.0)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("confidence") or 0.0
-                )
-                probs_raw = (
-                    getattr(ans, "probabilities", None)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("probabilities")
-                )
-                probs = (
-                    {str(pk): float(pv) for pk, pv in probs_raw.items()}
-                    if isinstance(probs_raw, Mapping)
-                    else {}
-                )
-                choices_out[str(q_key)] = ChoiceResult(
-                    choice=c_val, confidence=conf, probabilities=probs
-                )
-            elif a_type == "noul":
-                n_val = float(
-                    getattr(ans, "noul", 0.0)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("noul") or 0.0
-                )
-                conf = float(
-                    getattr(ans, "confidence", 0.0)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("confidence") or 0.0
-                )
-                nouls_out[str(q_key)] = NoulResult(noul=n_val, confidence=conf)
-            elif a_type == "score":
-                s_val = float(
-                    getattr(ans, "score", 0.0)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("score") or 0.0
-                )
-                conf = float(
-                    getattr(ans, "confidence", 0.0)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("confidence") or 0.0
-                )
-                probs_raw = (
-                    getattr(ans, "probabilities", None)
-                    if not isinstance(ans, Mapping)
-                    else ans.get("probabilities")
-                )
-                probs = (
-                    {str(pk): float(pv) for pk, pv in probs_raw.items()}
-                    if isinstance(probs_raw, Mapping)
-                    else {}
-                )
-                scores_out[str(q_key)] = ScoreResult(
-                    score=s_val, confidence=conf, probabilities=probs
-                )
+    if budget is not None and reserved_est is not None:
+        budget.settle(reserved_est, in_tok, dispatched=True)
 
     if run is not None and run.get("id"):
         with contextlib.suppress(Exception):
@@ -416,8 +529,7 @@ async def evaluate_workspace_decisions(
                 store.record_trace_span,
                 run,
                 span_id=new_span_id(),
-                parent_span_id=parent_span_id
-                or (telemetry.root_span_id if telemetry is not None else None),
+                parent_span_id=eff_parent_span,
                 operation="decision",
                 stage="decision",
                 name=f"decision {purpose} ({clean_model})",
@@ -430,6 +542,7 @@ async def evaluate_workspace_decisions(
                     "gen_ai.request.model": clean_model,
                     "gen_ai.usage.input_tokens": in_tok,
                     "gen_ai.usage.output_tokens": 0,
+                    "gen_ai.usage.cache_read_input_tokens": cached_tok,
                     "agentos.usage.cached_input_tokens": cached_tok,
                     "agentos.decision.purpose": purpose,
                     "agentos.decision.question_count": len(questions),

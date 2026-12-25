@@ -46,13 +46,25 @@ kind: NetworkPolicy
 metadata: {name: package-ingress}
 spec:
   podSelector: {matchLabels: {app: osb-packages}}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ $v.boxes }}}}
           podSelector: {matchLabels: {osb-packages: squid}}
         - podSelector: {matchLabels: {app: sandbox-inventory}}
       ports: [{port: 3141}, {port: 3143}]
+  egress:
+    - ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: "::/0"
+            except: ["fd00:ec2::254/128", "fe80::/10"]
+      ports: [{port: 80}, {port: 443}]
 {{- if $v.httpsProxy }}
 ---
 apiVersion: networking.k8s.io/v1

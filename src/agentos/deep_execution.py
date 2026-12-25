@@ -148,9 +148,11 @@ def _load_persisted_turn0_preflight(
                   AND e.kind = 'decision_turn0_preflight'
                   AND (r.agent_id IS NOT DISTINCT FROM %s)
                 ORDER BY e.seq DESC
-                LIMIT 5""",
+                LIMIT 20""",
             (task_id, eff_agent),
         ).fetchall()
+    merged_wires: set[str] = set()
+    latest_match: dict[str, Any] | None = None
     for row in rows:
         det = row.get("data")
         if isinstance(det, str):
@@ -159,8 +161,17 @@ def _load_persisted_turn0_preflight(
         if isinstance(det, Mapping):
             saved_btid = det.get("branch_thread_id")
             if not saved_btid or str(saved_btid) == branch_tid:
-                return dict(det)
-    return None
+                if latest_match is None:
+                    latest_match = dict(det)
+                raw_w = det.get("pre_unlocked_mcp_wires")
+                if isinstance(raw_w, Sequence) and not isinstance(raw_w, (str, bytes)):
+                    for item in raw_w:
+                        if isinstance(item, str) and item:
+                            merged_wires.add(item)
+    if latest_match is None:
+        return None
+    latest_match["pre_unlocked_mcp_wires"] = sorted(merged_wires)
+    return latest_match
 
 
 async def _run_turn0_decision_preflight(
@@ -174,6 +185,7 @@ async def _run_turn0_decision_preflight(
     plugins: Mapping[str, Row],
     main_read_ok: bool,
     is_checkpoint_resume: bool,
+    budget: RunBudget | None = None,
 ) -> frozenset[str]:
     is_continuation = bool(
         is_checkpoint_resume
@@ -188,22 +200,18 @@ async def _run_turn0_decision_preflight(
         agent_id=run.get("agent_id"),
         branch_tid=branch_tid,
     )
+    prior_wires: set[str] = set()
     if persisted is not None:
         raw_wires = persisted.get("pre_unlocked_mcp_wires")
-        wires_list = (
-            sorted({str(w) for w in raw_wires if isinstance(w, str) and w})
-            if isinstance(raw_wires, Sequence) and not isinstance(raw_wires, (str, bytes))
-            else []
-        )
+        if isinstance(raw_wires, Sequence) and not isinstance(raw_wires, (str, bytes)):
+            prior_wires = {str(w) for w in raw_wires if isinstance(w, str) and w}
         saved_eff = persisted.get("reasoning_effort")
-        if (
-            is_continuation
-            and not run.get("reasoning_effort")
-            and saved_eff in ("low", "medium", "high")
-        ):
-            run["reasoning_effort"] = str(saved_eff)
-        run["pre_unlocked_mcp_wires"] = wires_list
-        return frozenset(wires_list)
+        if is_continuation:
+            if not run.get("reasoning_effort") and saved_eff in ("low", "medium", "high"):
+                run["reasoning_effort"] = str(saved_eff)
+            prior_sorted = sorted(prior_wires)
+            run["pre_unlocked_mcp_wires"] = prior_sorted
+            return frozenset(prior_sorted)
 
     if is_continuation:
         run["pre_unlocked_mcp_wires"] = []
@@ -220,6 +228,8 @@ async def _run_turn0_decision_preflight(
         if len(mcp_candidates) >= LAZY_MCP_THRESHOLD:
             for idx, (t_name, defn) in enumerate(mcp_candidates[:32]):
                 w_name = wire_name(t_name)
+                if w_name in prior_wires:
+                    continue
                 q_key = f"tool_{idx}"
                 tool_key_to_wire[q_key] = w_name
                 label = str(defn.get("label") or defn.get("remote_name") or t_name)
@@ -252,9 +262,10 @@ async def _run_turn0_decision_preflight(
             },
         }
 
+    prior_sorted = sorted(prior_wires)
     if not questions:
-        run["pre_unlocked_mcp_wires"] = []
-        return frozenset()
+        run["pre_unlocked_mcp_wires"] = prior_sorted
+        return frozenset(prior_sorted)
 
     input_chunks = [
         str(item.get("text") or "").strip()
@@ -263,8 +274,8 @@ async def _run_turn0_decision_preflight(
     ]
     user_prompt = "\n\n".join(input_chunks) if input_chunks else str(run.get("input") or "").strip()
     if not user_prompt:
-        run["pre_unlocked_mcp_wires"] = []
-        return frozenset()
+        run["pre_unlocked_mcp_wires"] = prior_sorted
+        return frozenset(prior_sorted)
 
     agent_label = str(run.get("agent_name") or run.get("agent_id") or "Agent")
     role_excerpt = str(run.get("instructions") or "").strip()[:600]
@@ -280,12 +291,13 @@ async def _run_turn0_decision_preflight(
         input_text=decision_input,
         questions=questions,
         run=run,
+        budget=budget,
         telemetry=telemetry,
         purpose="turn0_preflight",
     )
     if batch is None:
-        run["pre_unlocked_mcp_wires"] = []
-        return frozenset()
+        run["pre_unlocked_mcp_wires"] = prior_sorted
+        return frozenset(prior_sorted)
 
     scored_tools: list[tuple[float, str]] = []
     for q_key, w_name in tool_key_to_wire.items():
@@ -293,7 +305,7 @@ async def _run_turn0_decision_preflight(
         if n_res is not None and n_res.noul >= 0.55:
             scored_tools.append((n_res.noul, w_name))
     scored_tools.sort(key=lambda item: (-item[0], item[1]))
-    promoted_sorted = sorted({w_name for _score, w_name in scored_tools[:5]})
+    promoted_sorted = sorted(prior_wires | {w_name for _score, w_name in scored_tools[:5]})
 
     chosen_effort: str | None = None
     if want_effort:
@@ -1854,6 +1866,7 @@ async def execute_graph(
         plugins=plugins,
         main_read_ok=main_read_ok,
         is_checkpoint_resume=is_checkpoint_resume,
+        budget=budget,
     )
 
     model = await ScopeModel.create_for_scope(

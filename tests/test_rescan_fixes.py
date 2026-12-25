@@ -853,3 +853,388 @@ async def test_image_gen_attempt2_malformed_json_settled_cleanly(
         parsed_res = json.loads(text_res) if isinstance(text_res, str) else text_res
         assert calls == 2
         assert parsed_res.get("error") == "invalid_generated_image"
+
+
+@pytest.mark.tools
+@pytest.mark.asyncio
+async def test_pinned_transport_doh_under_fake_ip_and_backend_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos import web_fetch
+
+    # RESIDUAL-BUG-01: sleep and connect_unix_socket must live on PinnedPublicNetworkBackend
+    backend = web_fetch.PinnedPublicNetworkBackend()
+    await backend.sleep(0)
+    with pytest.raises(Problem) as unix_exc:
+        await backend.connect_unix_socket("/tmp/disallowed.sock")
+    assert unix_exc.value.status == 403 and unix_exc.value.code == "fetch_destination_denied"
+
+    # LIVE-BUG-00: under minikube host-proxy Fake-IP system DNS (198.18.0.x) + google_doh,
+    # PinnedAsyncTransport() and allow_any_port=True must resolve via Google DoH and connect.
+    monkeypatch.setenv("AGENTOS_WEB_DNS_MODE", "google_doh")
+    monkeypatch.setattr(
+        web_fetch,
+        "_resolve_system_dns",
+        lambda host, port: ["198.18.0.107"],
+    )
+    doh_calls: list[str] = []
+
+    async def fake_doh(
+        host: str,
+        *,
+        deadline: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> list[str]:
+        del deadline, transport
+        doh_calls.append(host)
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(web_fetch, "resolve_google_doh", fake_doh)
+
+    dialed: list[tuple[str, int]] = []
+
+    class _FakeStream:
+        def get_extra_info(self, name: str) -> Any:
+            if name == "peername":
+                return ("93.184.216.34", 443)
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeInner:
+        async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> Any:
+            del kwargs
+            dialed.append((host, port))
+            return _FakeStream()
+
+    tr_default = web_fetch.PinnedAsyncTransport()
+    tr_any_port = web_fetch.PinnedAsyncTransport(allow_any_port=True)
+    try:
+        tr_default.network_backend._inner = _FakeInner()  # type: ignore[assignment]
+        tr_any_port.network_backend._inner = _FakeInner()  # type: ignore[assignment]
+        await tr_default.network_backend.connect_tcp("api.z.ai", 443)
+        await tr_any_port.network_backend.connect_tcp("generativelanguage.googleapis.com", 8443)
+        assert doh_calls == ["api.z.ai", "generativelanguage.googleapis.com"]
+        assert dialed == [("93.184.216.34", 443), ("93.184.216.34", 8443)]
+    finally:
+        await tr_default.aclose()
+        await tr_any_port.aclose()
+
+
+@pytest.mark.multi_agent
+@pytest.mark.asyncio
+async def test_two_hop_continuation_rerun_materialize_stop_and_subagent_patch_ordinal(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos.apply_patch_tool import ScopeFileCoordinator, build_apply_patch_tool
+    from agentos.context_tools import bind_parent_task_call
+    from agentos.shared_store import SharedThreadBackend
+
+    st, _ = _init_store(pg_dsn, monkeypatch)
+    owner = {"id": "owner", "ws": "workspace", "admin": True}
+    peer_agent = st.save_agent(
+        owner,
+        {"name": "PeerHelper", "instructions": "Assist lead."},
+    )
+    t_resp = st.enqueue(
+        owner,
+        "Coordinate multi-hop continuation",
+        "req-2hop-init",
+        agent_ids=["general", peer_agent["id"]],
+    )
+    task_id = str(t_resp["id"])
+    r0 = st.claim()
+    assert r0 is not None
+    r0_id = str(r0["id"])
+    cancel_cp = {"lease": str(r0["lease"]), "checkpoint_id": "cp-before-barrier"}
+
+    # Persist an answered member message recorded on R0 + a peer_barriers row pointing to R1,
+    # then fail R1 -> rerun R2 -> fail R2 after advancing checkpoint -> rerun R3.
+    with st.connection(True) as db:
+        db.execute(
+            """UPDATE runs
+                  SET state = 'continued',
+                      agent_id = 'general',
+                      committed_lease = %s,
+                      cancel_checkpoint = %s
+                WHERE id = %s""",
+            (r0["lease"], jsonb(cancel_cp), r0_id),
+        )
+        ans_row = db.execute(
+            """INSERT INTO messages (task, run, role, text, speaker_user, consumed_by_run)
+               VALUES (%s, %s, 'user', 'Approved module auth', 'owner', %s)
+               RETURNING seq""",
+            (task_id, r0_id, r0_id),
+        ).fetchone()
+        assert ans_row is not None
+        ans_seq = int(ans_row["seq"])
+        db.execute(
+            """INSERT INTO thread_checkpoints (task, agent_id, checkpoint_ref, input_seq)
+               VALUES (%s, 'general', %s, %s)
+               ON CONFLICT (task, agent_id) DO UPDATE SET checkpoint_ref = EXCLUDED.checkpoint_ref""",
+            (
+                task_id,
+                jsonb({"lease": str(r0["lease"]), "checkpoint_id": "cp-barrier"}),
+                ans_seq,
+            ),
+        )
+
+        r1_id = "run_hop_1"
+        resume_pl = {
+            "iid_ask": {"answer_seq": ans_seq, "attachment_ids": []},
+            "iid_peer": {"results": []},
+        }
+        db.execute(
+            """INSERT INTO runs (
+                   id, task, ws, author, request_id, input, state, mode,
+                   resumed_from_run, agent_id, version, initiating_user,
+                   resume_payload, peer_resume, failed_checkpoint_ref, error_code,
+                   trace_id, queued_at
+               ) VALUES (
+                   %s, %s, 'workspace', 'owner', 'req-hop-1', '', 'failed', 'peer_resume',
+                   %s, 'general', 1, 'owner',
+                   %s, TRUE, %s, 'model_failed',
+                   'trace_hop_1', 100.0
+               )""",
+            (
+                r1_id,
+                task_id,
+                r0_id,
+                jsonb(resume_pl),
+                jsonb({"lease": "lease-r1", "checkpoint_id": "cp-barrier"}),
+            ),
+        )
+        db.execute(
+            """INSERT INTO peer_barriers (
+                   run, task, checkpoint_ref, call_order, status, successor
+               ) VALUES (%s, %s, %s, %s, 'sealed', %s)""",
+            (
+                r0_id,
+                task_id,
+                jsonb({"lease": str(r0["lease"]), "checkpoint_id": "cp-barrier"}),
+                ["call_peer_1"],
+                r1_id,
+            ),
+        )
+        db.execute("UPDATE tasks SET status = 'failed' WHERE id = %s", (task_id,))
+
+    # First rerun: R1 -> R2 (two hops from R0!)
+    st.rerun(owner, task_id, "req-rerun-r2")
+    with st.connection(True) as db:
+        r2 = db.execute(
+            "SELECT * FROM runs WHERE task = %s ORDER BY seq DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        assert r2 is not None
+        assert r2["resumed_from_run"] == "run_hop_1"
+        mat_r2 = peer_waits.materialize(db, dict(r2))
+        assert mat_r2["iid_ask"]["member_answer"] == "Approved module auth"
+
+        # Now simulate R2 advancing past the barrier checkpoint and failing on a later model turn,
+        # then rerunning R2 -> R3: peer_barriers.successor must still advance to R3!
+        db.execute(
+            """UPDATE runs
+                  SET state = 'failed',
+                      error_code = 'model_failed',
+                      failed_checkpoint_ref = %s
+                WHERE id = %s""",
+            (jsonb({"lease": "lease-r2", "checkpoint_id": "cp-after-barrier"}), r2["id"]),
+        )
+        db.execute(
+            """UPDATE thread_checkpoints
+                  SET checkpoint_ref = %s
+                WHERE task = %s AND agent_id = 'general'""",
+            (jsonb({"lease": "lease-r2", "checkpoint_id": "cp-after-barrier"}), task_id),
+        )
+        db.execute("UPDATE tasks SET status = 'failed' WHERE id = %s", (task_id,))
+
+    st.rerun(owner, task_id, "req-rerun-r3")
+    with st.connection(True) as db:
+        r3 = db.execute(
+            "SELECT * FROM runs WHERE task = %s ORDER BY seq DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        assert r3 is not None
+        pb = db.execute("SELECT successor FROM peer_barriers WHERE run = %s", (r0_id,)).fetchone()
+        assert pb is not None and pb["successor"] == r3["id"]
+
+        # Also verify stop_run on a 2-hop barrier continuation restores R0's cancel_checkpoint
+        db.execute(
+            """UPDATE runs
+                  SET peer_resume = TRUE,
+                      resume_payload = %s,
+                      cancel_checkpoint = NULL
+                WHERE id = %s""",
+            (jsonb(resume_pl), r3["id"]),
+        )
+        db.execute(
+            """UPDATE thread_checkpoints
+                  SET checkpoint_ref = %s
+                WHERE task = %s AND agent_id = 'general'""",
+            (jsonb({"lease": str(r0["lease"]), "checkpoint_id": "cp-barrier"}), task_id),
+        )
+        peer_waits.stop_run(db, str(r3["id"]), "cancelled_by_user")
+        tc_after = db.execute(
+            "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s AND agent_id = 'general'",
+            (task_id,),
+        ).fetchone()
+        assert tc_after is not None
+        assert tc_after["checkpoint_ref"]["checkpoint_id"] == "cp-before-barrier"
+
+    # RESIDUAL-BUG-06: subagent apply_patch with reused tool_call_id ("call_dup") across 2 turns
+    st.enqueue(owner, "Subagent shared patch ordinal", "req-sub-patch-ord")
+    sub_run = st.claim()
+    assert sub_run is not None
+    coord = ScopeFileCoordinator()
+    shared_be = SharedThreadBackend(
+        store=st,
+        run=sub_run,
+    )
+    patch_tool = build_apply_patch_tool(
+        store=st,
+        run=sub_run,
+        allowed_system_tools=("apply_patch", "write_file", "edit_file"),
+        coordinator=coord,
+        get_active_checkpoint_ref=AsyncMock(return_value=None),
+        shared_backend=shared_be,
+    )
+    assert patch_tool.coroutine is not None
+    ops_1 = [{"op": "add", "path": "/shared/plan.md", "content": "line1\n"}]
+    ops_2 = [
+        {
+            "op": "update",
+            "path": "/shared/plan.md",
+            "hunks": [{"old_text": "line1", "new_text": "line1\nline2"}],
+        }
+    ]
+    ai_t1 = AIMessage(
+        content="",
+        id="sub-turn-1",
+        tool_calls=[{"id": "call_dup", "name": "apply_patch", "args": {"operations": ops_1}}],
+    )
+    ai_t2 = AIMessage(
+        content="",
+        id="sub-turn-2",
+        tool_calls=[{"id": "call_dup", "name": "apply_patch", "args": {"operations": ops_2}}],
+    )
+    with bind_parent_task_call("parent-turn-1", "task-call-1"):
+        await patch_tool.coroutine(
+            operations=ops_1,
+            runtime=Mock(
+                tool_call_id="call_dup",
+                state={"messages": [ai_t1], "files": {}},
+                context=sub_run,
+            ),
+        )
+        await patch_tool.coroutine(
+            operations=ops_2,
+            runtime=Mock(
+                tool_call_id="call_dup",
+                state={"messages": [ai_t1, ai_t2], "files": {}},
+                context=sub_run,
+            ),
+        )
+
+    read_shared = shared_be.download_files(["/plan.md"])
+    assert read_shared[0].content is not None
+    assert read_shared[0].content.decode("utf-8").strip().splitlines() == ["line1", "line2"]
+
+
+@pytest.mark.workspace
+@pytest.mark.asyncio
+async def test_context_bound_model_secret_url_path_at_sign_and_support_egress_policies(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos.redaction import redact_text
+
+    st, _ = _init_store(pg_dsn, monkeypatch)
+    app = api_mod.create_app(st)
+    with TestClient(app, headers={"X-Workspace-Request": "1"}) as client:
+        client.post(
+            "/api/login", json={"username": "owner", "password": "OwnerPassword123!"}
+        ).raise_for_status()
+        created = client.post(
+            "/api/model-connections",
+            json={
+                "name": "ContextBoundModel",
+                "kind": "chat",
+                "protocol": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-5.4-mini",
+                "api_key": "sk-contextBoundSecret987654321",
+            },
+        )
+        assert created.status_code == 200, created.text
+
+    with st.connection() as db:
+        row = db.execute(
+            "SELECT secret FROM model_connection_revisions ORDER BY revision DESC LIMIT 1"
+        ).fetchone()
+        assert row is not None and row["secret"] is not None
+        raw_sec = bytes(row["secret"])
+        assert crypto.decrypt_secret(raw_sec, context="model_connections") == "sk-contextBoundSecret987654321"
+        with pytest.raises(InvalidToken):
+            crypto.decrypt_secret(raw_sec, context="event_channels")
+
+    # RESCAN-NEW-05: explicit `:port/path/.../alice@corp.com` must NOT be redacted as URL userinfo
+    harmless_url = "https://registry.example.com:8443/orgs/acme/members/alice@corp.com"
+    assert redact_text(harmless_url) == harmless_url
+    sr = StreamRedactor()
+    assert sr.push(harmless_url) + sr.finish() == harmless_url
+
+    secret_url = "https://admin:myTopSecret99@registry.example.com:8443/v1"
+    assert redact_text(secret_url) == f"https://admin:{REDACTED}@registry.example.com:8443/v1"
+
+    # RESCAN-PRIOR-16: main chart IPv6 IMDS exclusion + support chart egress NetworkPolicy coverage
+    main_res = await asyncio.to_thread(
+        subprocess.run,
+        [
+            "helm",
+            "template",
+            "agentos",
+            "deploy/helm/agentos",
+            "-n",
+            "test-1",
+            "-f",
+            "deploy/minikube/render.yaml",
+            "--set",
+            "networkPolicy.enabled=true",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    main_netpols = [
+        d for d in yaml.safe_load_all(main_res.stdout) if d and d.get("kind") == "NetworkPolicy"
+    ]
+    for np in main_netpols:
+        assert "fd00:ec2::254/128" in str(np["spec"].get("egress"))
+
+    sup_res = await asyncio.to_thread(
+        subprocess.run,
+        [
+            "helm",
+            "template",
+            "support",
+            "deploy/sandbox/support",
+            "-n",
+            "packages",
+            "--set",
+            "boxes=boxes,workers=workers,system=control,enabled=true",
+            "--set-string",
+            "inventoryImage=inventory,cacheIP=10.96.1.1",
+            "--set-string",
+            "image=box@sha256:" + "a" * 64 + ",certificate=" + "b" * 64,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sup_netpols = {
+        d["metadata"]["name"]: d
+        for d in yaml.safe_load_all(sup_res.stdout)
+        if d and d.get("kind") == "NetworkPolicy"
+    }
+    assert "Egress" in sup_netpols["package-ingress"]["spec"]["policyTypes"]
+    assert "Egress" in sup_netpols["inventory-ingress"]["spec"]["policyTypes"]

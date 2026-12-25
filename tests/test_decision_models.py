@@ -1052,3 +1052,369 @@ async def test_dm07_github_channel_polite_ack_noise_triage(
             assert "thanks, looks great" not in str(queued_runs[0]["input"])
     finally:
         await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dm08_decision_bounds_budget_cooldown_dm6_lineage_multiturn_and_ui_contracts(
+    dm_workspace: Any,
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    from agentos import decision_model, deep_execution, deep_graph, deep_model
+    from agentos.telemetry import root_run_span_id
+
+    store, owner_api = dm_workspace
+    owner_api.post(
+        "/api/model-connections",
+        json={
+            "name": "Gemini Decision",
+            "kind": "decision",
+            "protocol": "gemini",
+            "base_url": "http://127.0.0.1:18197",
+            "model": "gemini-decision-2",
+            "api_key": "AIzaSyDecisionKey123",
+            "default": True,
+        },
+    ).raise_for_status()
+
+    # 1) >256 KiB HTTP 200 response rejected cleanly without raising
+    oversized_body = b'{"answers": {"q": {"type": "noul", "noul": 0.8, "confidence": 0.9}}, "pad": "' + (
+        b"x" * 300_000
+    ) + b'"}'
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=oversized_body))
+    ) as big_http:
+        res_big = await decision_model.evaluate_workspace_decisions(
+            store,
+            big_http,
+            ws="workspace",
+            input_text="Check oversized body cap",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            purpose="oversized_test",
+        )
+        assert res_big is None
+
+    # 2) Non-finite / out-of-range numeric & token values clamped safely + RunBudget & root_run_span_id parity
+    task_info = store.enqueue(
+        {"id": "owner", "ws": "workspace"}, "Test decision budget & bounds", "req-dm08-1"
+    )
+    claimed = store.claim()
+    assert claimed is not None
+    budget = deep_model.RunBudget(max_input_tokens=50_000, max_model_calls=10, max_run_seconds=60)
+
+    weird_payload = (
+        '{"answers": {"q_noul": {"type": "noul", "noul": 1.8, "confidence": -0.4}, '
+        '"q_bad": "not-a-dict"}, '
+        '"usage": {"total_input_tokens": 200, "total_cached_tokens": 999}}'
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                content=weird_payload.encode("utf-8"),
+                headers={"content-type": "application/json"},
+            )
+        )
+    ) as weird_http:
+        res_weird = await decision_model.evaluate_workspace_decisions(
+            store,
+            weird_http,
+            ws="workspace",
+            input_text="Check clamping and budget",
+            questions={"q_noul": {"type": "noul", "instructions": "Need tool?"}},
+            run=claimed,
+            budget=budget,
+            purpose="bounds_test",
+        )
+        assert res_weird is not None
+        assert res_weird.nouls["q_noul"].noul == 1.0
+        assert res_weird.nouls["q_noul"].confidence == 0.0
+        assert res_weird.input_tokens == 200
+        assert res_weird.cached_tokens == 200
+        assert budget.calls_reserved == 1
+        assert budget.input_tokens_settled == 200
+
+    with store.connection() as db:
+        mr_ev = db.execute(
+            "SELECT data FROM run_events WHERE run = %s AND kind = 'model_response'",
+            (claimed["id"],),
+        ).fetchone()
+        assert mr_ev is not None
+        assert mr_ev["data"].get("request_id") == mr_ev["data"].get("call_id")
+
+        sp_row = db.execute(
+            "SELECT parent_span_id, attributes FROM trace_spans WHERE run = %s AND stage = 'decision'",
+            (claimed["id"],),
+        ).fetchone()
+        assert sp_row is not None
+        assert sp_row["parent_span_id"] == root_run_span_id(
+            str(claimed["id"]), str(claimed["lease"])
+        )
+        assert sp_row["attributes"].get("gen_ai.usage.cache_read_input_tokens") == 200
+
+    # 3) Failed decision call marks model_attempt_failed non_fatal=True & rolls back RunBudget reservation,
+    #    and HTTP 429 with run=None opens cooldown respected on subsequent run=None poll!
+    quota_hits = 0
+
+    def _fail_429(req: httpx.Request) -> httpx.Response:
+        nonlocal quota_hits
+        quota_hits += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "120"},
+            json={"error": {"message": "Quota exceeded for decision quota"}},
+            request=req,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_fail_429)) as q_http:
+        res_fail_run = await decision_model.evaluate_workspace_decisions(
+            store,
+            q_http,
+            ws="workspace",
+            input_text="Trigger 429",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            run=claimed,
+            budget=budget,
+            purpose="fail_test",
+        )
+        assert res_fail_run is None
+        assert budget.calls_reserved == 1  # rolled back failed decision reservation!
+        assert quota_hits == 1
+
+        # Subsequent run=None call (e.g. ChannelPoller DM-7) MUST honor active cooldown without hitting network!
+        res_poll = await decision_model.evaluate_workspace_decisions(
+            store,
+            q_http,
+            ws="workspace",
+            input_text="Channel poll during cooldown",
+            questions={"q": {"type": "noul", "instructions": "Test?"}},
+            run=None,
+            purpose="channel_triage",
+        )
+        assert res_poll is None
+        assert quota_hits == 1
+
+    with store.connection(True) as db:
+        fail_ev = db.execute(
+            "SELECT data FROM run_events WHERE run = %s AND kind = 'model_attempt_failed'",
+            (claimed["id"],),
+        ).fetchone()
+        assert fail_ev is not None and fail_ev["data"].get("non_fatal") is True
+        db.execute("DELETE FROM model_cooldowns")
+
+    # 4) DM-6 PreFinishReceiptGuardMiddleware:
+    #    a) Pure read-only Agent -> _has_mutating_tools is False (0 HTTP requests)
+    ro_guard = deep_graph.PreFinishReceiptGuardMiddleware(
+        store=store,
+        run=claimed,
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: (_ for _ in ()).throw(AssertionError("Read-only agent called DM-6!"))
+            )
+        ),
+        telemetry=None,
+        allowed_system_tools=frozenset({"read_file", "grep", "glob", "write_todos", "send_update"}),
+        mutating_external_wires=frozenset(),
+    )
+    assert ro_guard._has_mutating_tools is False
+
+    #    b) Mutating Agent that completed `write_todos` ONLY must STILL trigger DM-6 on unbacked claim!
+    with store.connection(True) as db:
+        db.execute(
+            """INSERT INTO tool_calls (run, model_turn, call_id, name, args, result, status)
+               VALUES (%s, 't1', 'c_todo', 'write_todos', '{}'::jsonb, '{}'::jsonb, 'completed')""",
+            (claimed["id"],),
+        )
+    dm6_hits = 0
+
+    def _dm6_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal dm6_hits
+        dm6_hits += 1
+        return _decision_json_response(
+            {
+                "claims_mutation": {"type": "noul", "noul": 0.92, "confidence": 0.95},
+                "receipt_alignment": {
+                    "type": "score",
+                    "score": 0.1,
+                    "confidence": 0.93,
+                    "probabilities": {"0": 0.9, "1": 0.1, "2": 0.0},
+                },
+            }
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_dm6_handler)) as dm6_http:
+        mut_guard = deep_graph.PreFinishReceiptGuardMiddleware(
+            store=store,
+            run=claimed,
+            http=dm6_http,
+            telemetry=None,
+            allowed_system_tools=frozenset({"read_file", "write_file", "write_todos"}),
+            mutating_external_wires=frozenset(),
+        )
+        verdict = await mut_guard.aafter_agent(
+            {"messages": [AIMessage(content="I have created /report.md and saved all updates.")]},
+            runtime=None,  # type: ignore[arg-type]
+        )
+        assert dm6_hits == 1
+        assert verdict is not None and verdict.get("jump_to") == "model"
+
+        # c) Continuation Run whose ancestor Run completed `write_file` must recognize lineage receipt & skip DM-6!
+        with store.connection(True) as db:
+            db.execute(
+                """INSERT INTO tool_calls (run, model_turn, call_id, name, args, result, status)
+                   VALUES (%s, 't1', 'c_wf', 'write_file', '{}'::jsonb, '{}'::jsonb, 'completed')""",
+                (claimed["id"],),
+            )
+            child_run_id = "run_dm6_child"
+            db.execute(
+                """INSERT INTO runs (
+                       id, task, ws, author, request_id, input, state, mode,
+                       resumed_from_run, budget_owner, agent_id, version, trace_id, queued_at
+                   ) VALUES (
+                       %s, %s, 'workspace', 'owner', 'req-dm6-child', 'Yes', 'running', 'reply',
+                       %s, %s, 'general', 1, 'tr_dm6_child', 200.0
+                   )""",
+                (child_run_id, task_info["id"], claimed["id"], claimed["id"]),
+            )
+            child_row = db.execute("SELECT * FROM runs WHERE id = %s", (child_run_id,)).fetchone()
+            assert child_row is not None
+        child_guard = deep_graph.PreFinishReceiptGuardMiddleware(
+            store=store,
+            run=dict(child_row),
+            http=dm6_http,
+            telemetry=None,
+            allowed_system_tools=frozenset({"read_file", "write_file"}),
+            mutating_external_wires=frozenset(),
+        )
+        child_verdict = await child_guard.aafter_agent(
+            {"messages": [AIMessage(content="I created /report.md as you confirmed.")]},
+            runtime=None,  # type: ignore[arg-type]
+        )
+        assert child_verdict is None
+        assert dm6_hits == 1  # No extra DM-6 call because ancestor write_file receipt exists!
+
+    # 5) Multi-turn DM-1b monotonic union + Turn 2+ DM-3 effort selection
+    plugins = {
+        f"srv:tool_{i}": {
+            "server": "srv",
+            "remote_name": f"tool_{i}",
+            "label": f"Tool {i}",
+            "description": f"MCP tool {i}",
+            "read_only": True,
+        }
+        for i in range(10)
+    }
+    enabled_tools = list(plugins.keys())
+    pf_calls = 0
+
+    def _pf_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal pf_calls
+        pf_calls += 1
+        body = json.loads(req.content.decode("utf-8"))
+        if "Turn 1 hello" in body["input"]:
+            return _decision_json_response(
+                {
+                    "tool_0": {"type": "noul", "noul": 0.85, "confidence": 0.9},
+                    "reasoning_effort": {
+                        "type": "choice",
+                        "choice": "low",
+                        "confidence": 0.9,
+                        "probabilities": {"low": 0.9, "medium": 0.08, "high": 0.02},
+                    },
+                }
+            )
+        return _decision_json_response(
+            {
+                "tool_2": {"type": "noul", "noul": 0.91, "confidence": 0.92},
+                "reasoning_effort": {
+                    "type": "choice",
+                    "choice": "high",
+                    "confidence": 0.88,
+                    "probabilities": {"low": 0.02, "medium": 0.10, "high": 0.88},
+                },
+            }
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_pf_handler)) as pf_http:
+        fake_chat = ChatModel(pf_http)
+        from agentos.telemetry import RunTelemetry
+
+        run_t1 = {
+            **dict(claimed),
+            "input": "Turn 1 hello",
+            "engine_inputs": [{"text": "Turn 1 hello"}],
+            "reasoning_enabled": True,
+            "reasoning_effort": None,
+        }
+        telem = RunTelemetry.from_run(store, run_t1)
+        w_t1 = await deep_execution._run_turn0_decision_preflight(
+            store,
+            fake_chat,
+            run=run_t1,
+            telemetry=telem,
+            branch_tid="tid:general",
+            enabled=enabled_tools,
+            plugins=plugins,
+            main_read_ok=True,
+            is_checkpoint_resume=False,
+        )
+        assert w_t1 == frozenset({external_wire_name("srv:tool_0")})
+        assert run_t1["reasoning_effort"] == "low"
+        assert pf_calls == 1
+
+        # Continuation resume reuses exact persisted set without a network call
+        run_resume = {
+            **dict(claimed),
+            "input": "Turn 1 hello",
+            "reasoning_enabled": True,
+            "reasoning_effort": None,
+        }
+        w_res = await deep_execution._run_turn0_decision_preflight(
+            store,
+            fake_chat,
+            run=run_resume,
+            telemetry=telem,
+            branch_tid="tid:general",
+            enabled=enabled_tools,
+            plugins=plugins,
+            main_read_ok=True,
+            is_checkpoint_resume=True,
+        )
+        assert w_res == frozenset({external_wire_name("srv:tool_0")})
+        assert run_resume["reasoning_effort"] == "low"
+        assert pf_calls == 1
+
+        # Turn 2 new user prompt monotonically unions tool_2 onto tool_0 and selects "high" effort!
+        run_t2 = {
+            **dict(claimed),
+            "input": "Turn 2 deep security audit",
+            "engine_inputs": [{"text": "Turn 2 deep security audit"}],
+            "reasoning_enabled": True,
+            "reasoning_effort": None,
+        }
+        w_t2 = await deep_execution._run_turn0_decision_preflight(
+            store,
+            fake_chat,
+            run=run_t2,
+            telemetry=telem,
+            branch_tid="tid:general",
+            enabled=enabled_tools,
+            plugins=plugins,
+            main_read_ok=True,
+            is_checkpoint_resume=False,
+        )
+        assert w_t2 == frozenset(
+            {external_wire_name("srv:tool_0"), external_wire_name("srv:tool_2")}
+        )
+        assert run_t2["reasoning_effort"] == "high"
+        assert pf_calls == 2
+
+    # 6) Static JS contracts for non_fatal model_attempt_failed, context_window.disabled, effortAuto, and traceStageDecision
+    static_root = Path(__file__).resolve().parents[1] / "src" / "agentos" / "static"
+    ws_js = (static_root / "workspace.js").read_text(encoding="utf-8")
+    obs_js = (static_root / "observability.js").read_text(encoding="utf-8")
+    str_js = (static_root / "strings.js").read_text(encoding="utf-8")
+    assert "non_fatal" in ws_js
+    assert "context_window.disabled = locksGemini" in ws_js
+    assert "effortAuto" in ws_js and "effortAuto" in str_js
+    assert "traceStageDecision" in obs_js and "traceStageDecision" in str_js
