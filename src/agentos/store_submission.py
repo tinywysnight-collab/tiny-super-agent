@@ -45,12 +45,17 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
         transaction: TxConn | None = None,
         consent: bool = False,
         reasoning_effort: str | None = None,
+        execution_mode: str = "act",
         attachment_ids: Sequence[str] | None = None,
     ) -> Row:
         from . import media_policy
         from .mentions import resolve_mentions
         from .model_connections import bind, resolve
         from .thread_files import MAX_ATTACHMENTS_PER_MESSAGE, bind_staged_attachments_locked
+
+        eff_exec_mode = str(execution_mode or "act").strip()
+        if eff_exec_mode not in ("act", "plan"):
+            raise Problem(422, "invalid_input")
 
         att_ids = [str(x) for x in (attachment_ids or ())]
         if consent and att_ids:
@@ -87,6 +92,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     question,
                     text,
                     reasoning_effort,
+                    eff_exec_mode,
                     att_ids,
                     list(mention_tokens or ()),
                     consent,
@@ -99,6 +105,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                 return receipt
             old = db.execute(
                 """SELECT t.*, r.input, r.mode AS run_mode, r.reasoning_effort AS run_reasoning_effort,
+                          COALESCE(r.execution_mode, 'act') AS run_execution_mode,
                           r.rubric AS run_rubric, r.has_rubric AS has_run_rubric,
                           r.question_id AS run_question_id,
                           r.agent_id AS run_agent_id,
@@ -175,6 +182,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     or old_atts != att_ids
                     or (explicit_new_task and old_rubric != rubric)
                     or old["run_reasoning_effort"] != reasoning_effort
+                    or old["run_execution_mode"] != eff_exec_mode
                     or old["run_question_id"] != question
                     or (thread and thread != old["thread_id"])
                     or (explicit_new_task and (old.get("sandbox_choices") or {"choices": {}, "confirmed": False}) != choices)
@@ -186,6 +194,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     "input",
                     "run_mode",
                     "run_reasoning_effort",
+                    "run_execution_mode",
                     "run_rubric",
                     "has_run_rubric",
                     "run_question_id",
@@ -677,14 +686,15 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
             db.execute(
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort, mode,
-                       question_id, answered_interrupt_id, rubric, has_rubric, resumed_from_run,
-                       requests_logged, trace_id, queued_at, attachment_ids,
+                       execution_mode, question_id, answered_interrupt_id, rubric, has_rubric,
+                       resumed_from_run, requests_logged, trace_id, queued_at, attachment_ids,
                        agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
                        parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
                        work_item_id, snapshot_msg_seq, target_agents
                    ) VALUES (
                        %s, %s, %s, %s, %s, %s, 'queued', %s, %s,
-                       %s, %s, %s, %s, %s, TRUE, %s, %s, %s,
+                       %s, %s, %s, %s, %s,
+                       %s, TRUE, %s, %s, %s,
                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                    )""",
                 (
@@ -696,6 +706,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     text,
                     reasoning_effort,
                     run_mode_col,
+                    eff_exec_mode,
                     question,
                     answered_interrupt_id,
                     run_rubric,
@@ -757,13 +768,13 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                         """INSERT INTO task_work_items (
                                id, task, batch_id, stage_index, ordinal, assignee_agent,
                                bound_model_snapshot, depends_on, status, trigger_kind,
-                               prompt, attachment_ids, reasoning_effort, rubric,
+                               prompt, attachment_ids, reasoning_effort, execution_mode, rubric,
                                initiating_user, created_by_agent, hop_index,
                                human_turn_epoch, snapshot_msg_seq, run_id, created
                            ) VALUES (
                                %s, %s, %s, %s, %s, %s,
                                %s, '[]'::jsonb, 'planning', 'direct',
-                               %s, %s, %s, %s,
+                               %s, %s, %s, %s, %s,
                                %s, NULL, 0,
                                %s, %s, NULL, %s
                            )""",
@@ -778,6 +789,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                             text,
                             jsonb(att_ids),
                             reasoning_effort,
+                            eff_exec_mode,
                             run_rubric,
                             run_initiating_user,
                             run_human_turn_epoch,
@@ -1336,7 +1348,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
             db.execute(
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort,
-                       mode, rubric, has_rubric, resumed_from_run, requests_logged,
+                       mode, execution_mode, rubric, has_rubric, resumed_from_run, requests_logged,
                        trace_id, queued_at, attachment_ids,
                        agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
                        parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
@@ -1344,7 +1356,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                        resume_payload, question_id, answered_interrupt_id, peer_resume
                    ) VALUES (
                        %s, %s, %s, %s, %s, %s, 'queued', %s,
-                       %s, %s, %s, %s, TRUE,
+                       %s, %s, %s, %s, %s, TRUE,
                        %s, %s, %s,
                        %s, %s, %s, %s, %s,
                        %s, %s, %s, %s, %s,
@@ -1360,6 +1372,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     latest["input"],
                     latest["reasoning_effort"],
                     new_mode,
+                    str(latest.get("execution_mode") or "act"),
                     latest_rubric,
                     latest_has_rubric,
                     latest["id"],

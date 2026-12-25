@@ -115,6 +115,7 @@ def parse_verify_directive(text: str) -> tuple[str, str | None]:
 
 CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.sandbox_profile, v.system_tools, v.tools, v.model,
+                           COALESCE(v.approval_policy, 'none') AS approval_policy,
                            (SELECT connection FROM version_model_connections m
                             WHERE m.agent = v.agent AND m.version = v.version) AS model_connection,
                            COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,

@@ -78,6 +78,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_deep_runtime.py": ("tools", "integration"),
     "test_rubric_verification.py": ("tools", "integration"),
     "test_slim_review_regressions.py": ("tools", "integration"),
+    "test_hitl_and_plan_mode.py": ("tools", "integration"),
     # 4. multi_agent
     "test_multi_agent_threads.py": ("multi_agent", "integration"),
     "test_peer_scenarios.py": ("multi_agent", "integration"),
@@ -136,6 +137,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Workspace skills", "testcases/publish-agent-skills.md"),
         ("Wheel distribution", "testcases/distribute-tool-wheels.md"),
         ("Scoped instructions", "testcases/scope-github-tool-instructions.md"),
+        ("60ms streaming, HITL tool approval & Plan mode", "testcases/add-tool-approval-plan-mode-and-fast-streaming.md"),
     ),
     "multi_agent": (
         ("Multi-Agent threads", "testcases/add-multi-agent-threads.md"),

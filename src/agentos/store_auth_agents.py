@@ -749,6 +749,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
     def logout(self, token: str) -> None:
         with self.connection(True) as db:
             db.execute("DELETE FROM sessions WHERE token = %s", (self.digest(token),))
+        self._live_auth_epoch += 1
 
     def locale(self, user: Row, locale: str) -> Row:
         with self.connection(True) as db:
@@ -790,6 +791,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             ),
             "reasoning_enabled": bool(item.get("reasoning_enabled", False)),
             "reasoning_effort": str(item.get("reasoning_effort") or "medium"),
+            "approval_policy": str(item.get("approval_policy") or "none"),
             "fallback_model_connection": item.get("fallback_model_connection"),
             "image_model_connection": item.get("image_model_connection"),
             "max_image_calls": int(item.get("max_image_calls") or DEFAULT_MAX_IMAGE_CALLS),
@@ -917,6 +919,14 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 if "reasoning_enabled" in data
                 else (current["reasoning_enabled"] if current else False)
             )
+            raw_approval = (
+                data["approval_policy"]
+                if "approval_policy" in data
+                else (current.get("approval_policy") if current else "none")
+            )
+            approval_policy = str(raw_approval or "none").strip()
+            if approval_policy not in ("none", "external_writes", "sandbox_and_writes"):
+                raise Problem(422, "invalid_approval_policy")
             if "watchdog_mode" in data or "visible_system_tools" in data:
                 raise Problem(422, "invalid_input")
             reasoning_effort = str(
@@ -1097,6 +1107,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 "max_image_calls": max_image_calls,
                 "reasoning_enabled": reasoning_enabled,
                 "reasoning_effort": reasoning_effort,
+                "approval_policy": approval_policy,
                 "harness_limits": limits,
                 "skill_ids": skills,
                 "capability_groups": cap_groups,
@@ -1121,6 +1132,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     == max_image_calls
                     and bool(current["reasoning_enabled"]) == reasoning_enabled
                     and current["reasoning_effort"] == reasoning_effort
+                    and str(current.get("approval_policy") or "none") == approval_policy
                     and prior_limits == limits
                     and set(current_norm_sys) == set(norm_sys)
                     and set(current_norm_ext) == set(chosen_ext_tools)
@@ -1147,8 +1159,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             assert agent_id is not None
             agent_catalog_changed(db, user["ws"])
             db.execute(
-                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model, sandbox_profile)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                """INSERT INTO versions (agent, version, name, instructions, system_tools, tools, model, sandbox_profile, approval_policy)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     agent_id,
                     version,
@@ -1158,6 +1170,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     jsonb(chosen_ext_tools),
                     data["model"],
                     grant,
+                    approval_policy,
                 ),
             )
             if connection:

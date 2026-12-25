@@ -7,6 +7,7 @@ disposable schema -> live stateless Worker -> loopback `tests.protocol_stub` & `
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import socket
 import threading
@@ -668,3 +669,122 @@ def test_e2e_k8s_health_probes_and_static_asset_fingerprints(
     assert asset_resp.status == 200
     assert "text/css" in (asset_resp.headers.get("content-type") or "")
     _capture(page, stack_env, request, "e2e_08_k8s_probes_and_assets")
+
+
+@pytest.mark.tools
+def test_e2e_hitl_tool_approval_and_plan_mode(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    # Turn 1 (Plan mode): model returns read-only rollout plan prose
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "PLAN-E2E-OK:\n1. Write /shared/plan_out.md\n2. Confirm file contents.",
+        }
+    )
+    # Turn 2 (Act mode after Approve & Execute Plan): model proposes write_file, gated by sandbox_and_writes
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "call_e2e_hitl_wf",
+                    "name": "write_file",
+                    "args": {
+                        "file_path": "/shared/plan_out.md",
+                        "content": "unreviewed-v1",
+                    },
+                }
+            ],
+        }
+    )
+    # Turn 3 (Resumed after reviewer JSON edit): model reads /shared/plan_out.md to confirm edited content
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "tool_calls": [
+                {
+                    "id": "call_e2e_hitl_rf",
+                    "name": "read_file",
+                    "args": {"file_path": "/shared/plan_out.md"},
+                }
+            ],
+        }
+    )
+    # Turn 4: final answer confirming completion
+    stack_env.stub.add_fault(
+        {
+            "prefix": "/openai/v1",
+            "kind": "response",
+            "count": 1,
+            "text": "HITL-E2E-DONE: Executed approved & edited write_file cleanly.",
+        }
+    )
+
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "new", "owner")
+    page.locator('#definition [name="name"]').fill("Guarded Planner")
+    page.locator('#definition [name="instructions"]').fill("Plan first, then write carefully.")
+    page.locator('#definition [name="approval_policy"]').select_option("sandbox_and_writes")
+    page.locator("#save-agent").click()
+
+    expect(page.locator("[data-agent-approval-policy]")).to_contain_text(
+        "Approve sandbox, file & external writes"
+    )
+    page.locator("#start-agent").click()
+    expect(page.locator("#composer")).to_contain_text("@")
+    page.locator("#turn-execution-mode").select_option("plan")
+    page.locator("#composer").evaluate(
+        "el => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }"
+    )
+    page.locator("#composer").press_sequentially("Draft a plan for /shared/plan_out.md")
+    page.locator("#send").click()
+
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+    expect(page.locator("[data-plan-badge]")).to_be_visible()
+    expect(page.locator("[data-approve-plan]")).to_contain_text("Approve & Execute Plan")
+
+    # Switch to zh-CN and verify localized Plan approval button
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("[data-approve-plan]")).to_contain_text("批准并执行计划")
+
+    # Click Approve & Execute Plan -> pauses on HITL tool_approval card
+    page.locator("[data-approve-plan]").click()
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "waiting", timeout=15_000
+    )
+    ta_form = page.locator("[data-tool-approval-form]")
+    expect(ta_form).to_be_visible()
+    expect(ta_form).to_contain_text("待人工审批工具调用")
+
+    # Select Edit arguments, edit JSON, and verify draft survives locale switch back to English!
+    ta_form.locator('input[data-ta-choice="0"][value="edit"]').check()
+    ta_args = ta_form.locator('textarea[data-ta-args="0"]')
+    expect(ta_args).to_be_visible()
+    ta_args.fill('{"file_path": "/shared/plan_out.md", "content": "reviewer-edited-v2"}')
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    expect(page.locator('textarea[data-ta-args="0"]')).to_have_value(
+        '{"file_path": "/shared/plan_out.md", "content": "reviewer-edited-v2"}'
+    )
+    page.locator(".tool-approval-submit").click()
+
+    expect(page.locator("[data-thread-status]")).to_have_attribute(
+        "data-thread-status", "completed", timeout=15_000
+    )
+    expect(page.locator("#messages")).to_contain_text("HITL-E2E-DONE")
+    thread_id = page.url.split("#thread/", 1)[1].split("?", 1)[0]
+    detail_json = page.request.get(f"{stack_env.base_url}/api/threads/{thread_id}").json()
+    assert [c["name"] for c in detail_json["calls"]] == ["write_file", "read_file"]
+    assert "reviewer-edited-v2" in json.dumps(stack_env.stub.requests[-1])
+    _capture(page, stack_env, request, "e2e_09_hitl_and_plan_mode")

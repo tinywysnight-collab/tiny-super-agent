@@ -85,6 +85,7 @@ from .pending_writes import (
     reserve_write,
     write_keys,
 )
+from .redaction import redact_value
 from .runtime import (
     TOOL_PARAMS,
     ChatModel,
@@ -2266,6 +2267,8 @@ async def execute_graph(
                 compact_context=(store, run),
                 get_active_checkpoint_ref=get_active_checkpoint_ref,
                 pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
+                approval_policy=str(run.get("approval_policy") or "none"),
+                execution_mode=str(run.get("execution_mode") or "act"),
             )
             prior_state = await graph.aget_state(config, subgraphs=is_checkpoint_resume)
             last_prior_ai_id: str | None = None
@@ -2467,6 +2470,45 @@ async def execute_graph(
                         [],
                     )
                     peer_calls.append({**val, "interrupt_id": item.id, "call_order": order})
+                    continue
+                if isinstance(val, Mapping) and isinstance(val.get("action_requests"), list):
+                    wire_meta: dict[str, tuple[str, str | None]] = {}
+                    for tid, tdef in plugins.items():
+                        disp_n = str(tdef.get("remote_name") or tdef.get("name") or tid)
+                        srv_n = str(tdef["server_name"]) if tdef.get("server_name") else None
+                        wire_meta[wire_name(tid)] = (disp_n, srv_n)
+                    action_items: list[dict[str, Any]] = []
+                    for ar in val["action_requests"]:
+                        if not isinstance(ar, Mapping):
+                            continue
+                        w_name = str(ar.get("name") or "tool")
+                        disp_name, srv_name = wire_meta.get(w_name, (w_name, None))
+                        raw_ar_args = ar.get("args")
+                        clean_args = (
+                            redact_value(dict(raw_ar_args))
+                            if isinstance(raw_ar_args, Mapping)
+                            else {}
+                        )
+                        action_items.append(
+                            {
+                                "wire_name": w_name,
+                                "name": disp_name,
+                                "server_name": srv_name,
+                                "args": clean_args,
+                            }
+                        )
+                    summary_names = ", ".join(a["name"] for a in action_items) or "tool"
+                    questions.append(
+                        {
+                            "question_id": prior_qids.get(item.id) or uid(),
+                            "interrupt_id": item.id,
+                            "kind": "tool_approval",
+                            "text": f"Tool execution requires approval: {summary_names}",
+                            "options": [],
+                            "mcp_server": None,
+                            "action_requests": action_items,
+                        }
+                    )
                     continue
                 q_text = val["text"] if isinstance(val, dict) else str(val)
                 q_opts = val.get("options") if isinstance(val, dict) else None

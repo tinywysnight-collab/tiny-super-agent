@@ -44,6 +44,7 @@ Each domain matches the automated test classification (`workspace`, `models`, `t
 | [Workspace skills](publish-agent-skills.md) | Skills ZIP | `tests/test_skills.py`, `tests/acceptance_mcp_skills.py` | macOS Finder ZIP drag-and-drop preview, release pinning across Agent versions, and live progressive `SKILL.md` reading |
 | [Wheel distribution](distribute-tool-wheels.md) | `WHEEL-01`..`WHEEL-07` | `tests/test_plugin_api.py`, `tests/test_worker_plugins.py`, `tests/test_rollouts.py`, `tests/acceptance_tool_wheels.py` | Multi-terminal `SIGSTOP`/`SIGCONT` managed Worker rollout, offline catch-up, and open-editor live catalog updates |
 | [Scoped execution instructions](scope-github-tool-instructions.md) | `INS-01`..`INS-05` | `tests/test_scoped_instructions.py` | Live model adherence to combined Agent instructions, bound Skill procedures, and per-server MCP guidance |
+| [60ms streaming, HITL tool approval, and read-only Plan mode](add-tool-approval-plan-mode-and-fast-streaming.md) | `SHP-01`..`SHP-05` | `tests/test_hitl_and_plan_mode.py`, `tests/test_prompt_cache_and_streaming.py`, `tests/test_e2e_browser.py` | Live `60ms` tool pills & Markdown deltas, batched `Approve / Edit JSON / Reject` review cards, and `Plan` -> **Approve & Execute Plan** EN/ZH UX |
 
 ### 4. Router, Subagents, Multi-Agent Threads, Peer Waits & Checkpoints (`multi_agent`)
 

@@ -52,6 +52,8 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
     ExtendedModelResponse,
+    HumanInTheLoopMiddleware,
+    InterruptOnConfig,
     ModelRequest,
     ModelResponse,
     TodoListMiddleware,
@@ -98,6 +100,7 @@ from .general_tools import (
 )
 from .model_connections import DEFAULT_CONTEXT_WINDOW
 from .pending_writes import RecoverableToolError
+from .redaction import redact_text
 from .shared_store import shared_tool_call_context
 from .skill_backend import OperationIndex, operation_slug
 from .store import Problem, Row, Store
@@ -401,7 +404,9 @@ class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
             w for w in mutating_external_wires if w not in SYSTEM_TOOL_NAMES
         )
         self._mutating_tool_names: frozenset[str] = sys_mut | ext_mut
-        self._has_mutating_tools = bool(self._mutating_tool_names)
+        self._has_mutating_tools = bool(self._mutating_tool_names) and (
+            str(run.get("execution_mode") or "act") != "plan"
+        )
 
     def _has_completed_mutation_sync(self) -> bool:
         run_id = str(self.run["id"])
@@ -836,6 +841,10 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
     ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
         effective = self._get_effective_messages(request)
         total_tokens = self._count_tokens(effective, request.system_message, request.tools)
+        if self._should_summarize(effective, total_tokens) or self._over_budget(
+            request, total_tokens
+        ):
+            return await super().awrap_model_call(request, handler)
         aged_messages, aged_replacements = await self._aoffload_aged_large_tool_messages(
             effective, total_tokens
         )
@@ -1856,6 +1865,13 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
         tool_span_id = new_span_id()
         started_at = time.time()
 
+        raw_detail: str | None = None
+        for d_key in ("file_path", "path", "query", "url", "zone", "subagent_type"):
+            d_val = args.get(d_key)
+            if isinstance(d_val, str) and d_val.strip():
+                raw_detail = redact_text(d_val.strip())[:96]
+                break
+
         self.telemetry.schedule_live(
             "tool_start",
             span_id=tool_span_id,
@@ -1863,6 +1879,7 @@ class TelemetryToolMiddleware(AgentMiddleware[Any, Any, Any]):
             stage=self.stage,
             tool=logical_name,
             call_id=call_id,
+            **({"detail": raw_detail} if raw_detail else {}),
         )
 
         if raw_name == "task":
@@ -2806,6 +2823,8 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         deferred_mcp_paths: Mapping[str, str] | None = None,
         legacy_bare_wires: frozenset[str] = frozenset(),
         legacy_checkpoint_ai_ids: set[str] | None = None,
+        execution_mode: str = "act",
+        read_only_wires: Mapping[str, bool] | None = None,
     ) -> None:
         self._sandbox_tool = sandbox_tool
         self._sandbox_store = sandbox_store
@@ -2816,6 +2835,14 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
         self._deferred_wires = frozenset(self._deferred_paths)
         self._legacy_bare_wires = legacy_bare_wires
         self._legacy_ai_ids = legacy_checkpoint_ai_ids if legacy_checkpoint_ai_ids is not None else set()
+        self._execution_mode = execution_mode
+        self._read_only_wires = dict(read_only_wires or {})
+
+    def _is_plan_allowed(self, name: str) -> bool:
+        return bool(self._read_only_wires.get(name, False)) or name in {
+            "write_todos",
+            "ask_user",
+        }
 
     def _filter_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         disclosed = (
@@ -2824,6 +2851,8 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
             else set()
         )
         permitted = (self._allowed_eager | disclosed) - self._replay_only
+        if self._execution_mode == "plan":
+            permitted = frozenset(w for w in permitted if self._is_plan_allowed(w))
         filtered = [t for t in request.tools if _extract_offered_tool_name(t) in permitted]
         return request.override(tools=filtered)
 
@@ -2841,8 +2870,13 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
     ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
         filtered = self._filter_request(request)
         # Deep Agents filters its own execute by filesystem backend capability.
-        # Only add our separate, version-authorized tool after that filter.
-        if self._sandbox_tool and self._sandbox_store and self._sandbox_run:
+        # Only add our separate, version-authorized tool after that filter (never in Plan mode).
+        if (
+            self._execution_mode != "plan"
+            and self._sandbox_tool
+            and self._sandbox_store
+            and self._sandbox_run
+        ):
             from .sandbox_tools import discovery
 
             ctx = await discovery(self._sandbox_store, self._sandbox_run)
@@ -2861,6 +2895,24 @@ class _ScopeToolFilterMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def _check_dispatch(self, request: ToolCallRequest) -> ToolMessage | None:
         name = request.tool_call["name"]
+        if self._execution_mode == "plan" and not self._is_plan_allowed(name):
+            set_tool_receipt_meta(already_receipted=True)
+            return ToolMessage(
+                content=json.dumps(
+                    {
+                        "error": "plan_mode_read_only",
+                        "message": (
+                            f"Tool '{name}' is disabled while in Plan mode. "
+                            "Use read-only inspection tools and write_todos to draft the plan; "
+                            "mutations can run once the user switches to Act mode."
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_call_id=request.tool_call["id"] or "",
+                name=name,
+                status="error",
+            )
         if name in self._allowed_eager:
             return None
         if name in self._deferred_wires:
@@ -3443,11 +3495,66 @@ class ScopeConfig:
     legacy_checkpoint_ai_ids: set[str] | None = None
     grader: GraderConfig | None = None
     batch_events: dict[tuple[str, str], asyncio.Event] | None = None
+    approval_policy: str = "none"
+    execution_mode: str = "act"
+
+
+_SANDBOX_AND_WRITES_GATED_SYS: frozenset[str] = frozenset(
+    {"execute", "write_file", "edit_file", "delete", "apply_patch", "generate_image"}
+)
+
+
+def _build_hitl_interrupt_on(
+    *,
+    approval_policy: str,
+    execution_mode: str,
+    allowed_system_tools: Collection[str],
+    tools: Sequence[BaseTool],
+    deferred_mcp: Sequence[BaseTool],
+    read_only_wires: Mapping[str, bool],
+) -> dict[str, bool | InterruptOnConfig]:
+    if approval_policy == "none" or execution_mode == "plan":
+        return {}
+    candidate_wires = (
+        set(allowed_system_tools)
+        | {t.name for t in tools}
+        | {t.name for t in deferred_mcp}
+    )
+    gated: dict[str, bool | InterruptOnConfig] = {}
+    cfg = InterruptOnConfig(allowed_decisions=["approve", "edit", "reject"])
+    for w_name in sorted(candidate_wires):
+        is_ext_write = (
+            w_name not in SYSTEM_TOOL_NAMES
+            and w_name not in MCP_RESOURCE_TOOL_NAMES
+            and w_name not in {"mention_agent", "execute", "generate_image"}
+            and not read_only_wires.get(w_name, False)
+        )
+        if (approval_policy == "external_writes" and is_ext_write) or (
+            approval_policy == "sandbox_and_writes"
+            and (is_ext_write or w_name in _SANDBOX_AND_WRITES_GATED_SYS)
+        ):
+            gated[w_name] = cfg
+    return gated
 
 
 def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, Any]]:
     """Build the composable middleware stack for one execution scope without duplicating assembly."""
     mw: list[AgentMiddleware[Any, Any, Any]] = []
+    hitl_map = _build_hitl_interrupt_on(
+        approval_policy=cfg.approval_policy,
+        execution_mode=cfg.execution_mode,
+        allowed_system_tools=cfg.allowed_system_tools,
+        tools=cfg.tools,
+        deferred_mcp=cfg.deferred_mcp,
+        read_only_wires=cfg.read_only_wires,
+    )
+    if hitl_map:
+        mw.append(
+            HumanInTheLoopMiddleware(
+                interrupt_on=hitl_map,
+                interrupt_mode="batched",
+            )
+        )
     if cfg.telemetry is not None:
         mw.append(
             TelemetryToolMiddleware(
@@ -3715,6 +3822,8 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             deferred_mcp_paths=deferred_paths,
             legacy_bare_wires=cfg.legacy_bare_wires,
             legacy_checkpoint_ai_ids=cfg.legacy_checkpoint_ai_ids,
+            execution_mode=cfg.execution_mode,
+            read_only_wires=cfg.read_only_wires,
         )
     )
     # Filter before discovery persists new grants, then meter the final prompt and tools.
@@ -3772,6 +3881,8 @@ def build_graph(
     compact_context: tuple[Store, Row] | None = None,
     get_active_checkpoint_ref: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
     pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
+    approval_policy: str | None = None,
+    execution_mode: str | None = None,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     if budget is None and isinstance(model, ScopeModel):
         budget = model.budget
@@ -3847,6 +3958,23 @@ def build_graph(
     main_run = compact_context[1] if compact_context is not None else (
         model.run if isinstance(model, ScopeModel) else None
     )
+    eff_approval_policy = str(
+        approval_policy
+        if approval_policy is not None
+        else ((main_run or {}).get("approval_policy") or "none")
+    )
+    eff_execution_mode = str(
+        execution_mode
+        if execution_mode is not None
+        else ((main_run or {}).get("execution_mode") or "act")
+    )
+    if eff_execution_mode == "plan":
+        instructions = (
+            instructions
+            + "\n[Plan Mode Active] Inspect context using read-only tools and write_todos only. "
+            "Do not attempt mutating actions; conclude with a clear, structured execution plan "
+            "ready for user approval."
+        )
 
     def _scope_mounts_and_alts(
         scope_name: str,
@@ -3952,6 +4080,8 @@ def build_graph(
             legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
             grader=grader_cfg,
             batch_events=main_batch_events,
+            approval_policy=eff_approval_policy,
+            execution_mode=eff_execution_mode,
         )
     )
 
@@ -4022,6 +4152,8 @@ def build_graph(
                 legacy_bare_wires=main_legacy_bare,
                 legacy_checkpoint_ai_ids=legacy_checkpoint_ai_ids,
                 batch_events=main_batch_events,
+                approval_policy=eff_approval_policy,
+                execution_mode=eff_execution_mode,
             )
         )
         all_subagents.append(

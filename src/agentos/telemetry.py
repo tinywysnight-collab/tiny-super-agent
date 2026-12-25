@@ -661,7 +661,7 @@ def emit_otlp_log(
     _append_rotated_jsonl("logs.jsonl", payload)
 
 
-LIVE_THROTTLE_SECONDS = 0.15
+LIVE_THROTTLE_SECONDS = 0.06
 LIVE_FRAME_MAX_BYTES = 3200
 
 

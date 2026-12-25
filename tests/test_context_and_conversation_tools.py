@@ -1143,6 +1143,7 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
 
     sleep_results: list[dict[str, Any]] = []
     seen_prompts: list[str] = []
+    turn1_dispatched = asyncio.Event()
 
     def wake_model(req: httpx.Request) -> httpx.Response:
         msgs = json.loads(req.content)["messages"]
@@ -1166,6 +1167,7 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
                         "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
                     },
                 )
+            turn1_dispatched.set()
             return httpx.Response(
                 200,
                 json={
@@ -1246,8 +1248,10 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
         worker = Worker(store, ChatModel(http), Adapter(http).call)
 
         async def _bea_posts() -> None:
-            await asyncio.sleep(0.25)
-            resp = bea_c.post(
+            await turn1_dispatched.wait()
+            await asyncio.sleep(0.15)
+            resp = await asyncio.to_thread(
+                bea_c.post,
                 f"/api/threads/{tid}/messages",
                 json={"text": "Bea cross-author msg", "request_id": "req-gtc6-bea"},
             )
@@ -1267,6 +1271,7 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
 
         # Part 2: Same author Alex with DIFFERENT binding (reasoning_effort='high') wakes sleep(2) early without merging!
         sleep_results.clear()
+        turn1_dispatched.clear()
         t2 = alex_c.post(
             "/api/tasks",
             json={"text": "Alex second task", "request_id": "req-gtc6-2", "agent_id": ag["id"]},
@@ -1274,8 +1279,10 @@ async def test_sleep_wakes_on_other_member_and_rebound_messages_without_stale_re
         tid2 = t2["thread_id"]
 
         async def _alex_rebound_posts() -> None:
-            await asyncio.sleep(0.25)
-            resp = alex_c.post(
+            await turn1_dispatched.wait()
+            await asyncio.sleep(0.15)
+            resp = await asyncio.to_thread(
+                alex_c.post,
                 f"/api/threads/{tid2}/messages",
                 json={
                     "text": "Alex high-effort msg",

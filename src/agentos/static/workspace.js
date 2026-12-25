@@ -1,5 +1,5 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=e94e29ff2a32";
+import { copy } from "./strings.js?v=ecf207f4984d";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=53765e232aae";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
@@ -68,6 +68,8 @@ let catalogDirty = false;
 let refreshingCatalog = false;
 const composerAttachments = new Map();
 const renameSubmissions = new Map();
+const toolApprovalDrafts = new Map();
+const planApproveRequests = new Map();
 let nextLocalAttachSeq = 0;
 let composerSessionEpoch = 0;
 
@@ -78,6 +80,8 @@ function clearStagedComposerAttachments() {
   }
   composerAttachments.clear();
   renameSubmissions.clear();
+  toolApprovalDrafts.clear();
+  planApproveRequests.clear();
 }
 
 function formatBytes(bytes) {
@@ -327,6 +331,7 @@ function githubPill(task) {
 
 const drafts = new Map();
 const reasoningEfforts = new Map();
+const executionModes = new Map();
 const rerunRequests = new Map();
 const mentions = new Map();
 const selectedTaskAgents = new Map();
@@ -365,6 +370,9 @@ function restoreSubmissions() {
     drafts.set(route, submission.body.text);
     if (submission.body?.reasoning_effort) {
       reasoningEfforts.set(route, String(submission.body.reasoning_effort));
+    }
+    if (submission.body?.execution_mode === "plan") {
+      executionModes.set(route, "plan");
     }
     if (Array.isArray(submission.attachments) && submission.attachments.length) {
       composerAttachments.set(
@@ -420,6 +428,7 @@ function clearComposerSession() {
   saveSubmissions();
   drafts.clear();
   reasoningEfforts.clear();
+  executionModes.clear();
   rerunRequests.clear();
   mentions.clear();
   selectedTaskAgents.clear();
@@ -457,10 +466,11 @@ function messageTime(stamp, source) {
   const prefix = source === "publication" || source === "event" ? t(label) + " · " : "";
   return '<span class="message-time">' + prefix + taskTime(stamp, label) + '</span>';
 }
-function messageByline(sender, avatar, source, stamp, timeSource, agentId) {
+function messageByline(sender, avatar, source, stamp, timeSource, agentId, badgesHtml = "") {
   const initial = [...(sender || "")][0]?.toLocaleUpperCase() || "";
   return '<span class="message-byline">' + (agentId ? agentAvatar(agentId, sender) :
     '<span class="message-avatar" aria-hidden="true">' + (avatar || esc(initial)) + '</span>') + '<strong class="message-sender">' + esc(sender) + '</strong>' +
+    (badgesHtml ? " " + badgesHtml : "") +
     (source ? '<span class="message-source">' + esc(source) + '</span>' : "") +
     messageTime(stamp, timeSource) + '</span>';
 }
@@ -672,6 +682,76 @@ function renderRenameProposals(d) {
       controls + '</aside>';
   }).join("");
 }
+function ensureToolApprovalDraft(threadId, q) {
+  const key = threadId + ":" + q.question_id;
+  const actions = Array.isArray(q.action_requests) ? q.action_requests : [];
+  let state = toolApprovalDrafts.get(key);
+  if (!state || state.items.length !== actions.length) {
+    state = {
+      requestId: null,
+      items: actions.map((ar) => ({
+        type: "approve",
+        argsText: JSON.stringify(ar?.args ?? {}, null, 2),
+        message: "",
+        jsonError: false,
+      })),
+    };
+    toolApprovalDrafts.set(key, state);
+  }
+  return state;
+}
+function renderToolApprovalCards(d) {
+  const approvals = (d.pending_questions || []).filter(
+    (q) => q.kind === "tool_approval" && q.question_id && Array.isArray(q.action_requests) && q.action_requests.length,
+  );
+  if (!approvals.length) return "";
+  return approvals.map((q) => {
+    const draftState = ensureToolApprovalDraft(d.thread_id, q);
+    const qAgentName = q.agent_name || agentName(d);
+    const qAgentId = q.agent_id || d.agent_id;
+    const rows = q.action_requests.map((ar, idx) => {
+      const item = draftState.items[idx];
+      const logical = ar.logical_name || ar.name || ar.wire_name || "tool";
+      const displayLabel = ar.server_name
+        ? ar.server_name + " · " + logical
+        : toolLabel(logical);
+      const wireBadge = ar.wire_name && ar.wire_name !== displayLabel
+        ? ' <code>' + esc(ar.wire_name) + '</code>'
+        : "";
+      const radio = (val, labelKey) =>
+        '<label class="tool-approval-choice"><input type="radio" name="ta_choice_' + idx +
+        '" value="' + val + '" data-ta-choice="' + idx + '"' +
+        (item.type === val ? " checked" : "") + '><span>' + esc(t(labelKey)) + "</span></label>";
+      return '<div class="tool-approval-item" data-ta-item="' + idx + '">' +
+        '<div class="tool-approval-item-head"><strong>' + esc(displayLabel) + "</strong>" + wireBadge +
+        '<div class="tool-approval-choices" role="radiogroup">' +
+        radio("approve", "toolApprovalApprove") +
+        radio("edit", "toolApprovalEdit") +
+        radio("reject", "toolApprovalReject") +
+        "</div></div>" +
+        '<pre class="tool-approval-args-preview" data-ta-preview="' + idx + '"' +
+        (item.type === "edit" ? " hidden" : "") + ">" +
+        esc(JSON.stringify(ar.args ?? {}, null, 2)) + "</pre>" +
+        '<label class="tool-approval-edit-box" data-ta-edit-wrap="' + idx + '"' +
+        (item.type === "edit" ? "" : " hidden") + '><span>' + esc(t("toolApprovalArgsLabel")) +
+        '</span><textarea data-ta-args="' + idx + '" rows="4" spellcheck="false">' +
+        esc(item.argsText) + '</textarea><small class="sb-warn" data-ta-error="' + idx + '"' +
+        (item.jsonError ? "" : " hidden") + ">" + esc(t("toolApprovalInvalidJson")) + "</small></label>" +
+        '<input type="text" class="tool-approval-reject-note" data-ta-reject-msg="' + idx +
+        '" maxlength="1000" placeholder="' + esc(t("toolApprovalRejectPlaceholder")) +
+        '" value="' + esc(item.message) + '"' + (item.type === "reject" ? "" : " hidden") + ">" +
+        "</div>";
+    }).join("");
+    return '<form class="tool-approval-card" data-tool-approval-form data-question-id="' + esc(q.question_id) + '">' +
+      '<div class="tool-approval-head">' +
+      agentAvatar(qAgentId, qAgentName) +
+      '<div><span class="pill tool-approval-pill">' + esc(t("toolApprovalBadge")) + "</span> " +
+      '<strong>' + esc(qAgentName) + '</strong><p class="tool-approval-sub">' + esc(t("toolApprovalHeading")) + "</p></div></div>" +
+      '<div class="tool-approval-list">' + rows + "</div>" +
+      '<div class="tool-approval-footer"><button type="submit" class="tool-approval-submit">' +
+      icon("check") + '<span>' + esc(t("toolApprovalSubmit")) + "</span></button></div></form>";
+  }).join("");
+}
 function mediaNotices(d, runId) {
   const events = d.execution_log?.find(r => r.run === runId)?.events || [];
   const messages = new Set();
@@ -711,6 +791,9 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
   const speakerAgentId = assistant ? (m.speaker_agent || d.agent_id) : m.author_agent_id;
   const speakerBadges = [
     progressBadge,
+    assistant && !isProgress && m.run_execution_mode === "plan"
+      ? '<span class="pill plan-mode-pill" data-plan-badge>' + esc(t("planModeBadge")) + '</span>'
+      : "",
     assistant && isMulti && m.speaker_handle
       ? '<span class="pill speaker-handle-pill">@' + esc(m.speaker_handle) + '</span>'
       : "",
@@ -722,13 +805,20 @@ function threadMessage(d, m, failedReasons, question, activePendingQ = null) {
     ? '<div class="handoff-targets" data-handoff-targets>' + esc(t("handoffTo")) + ": " +
       m.handoff_targets.map((h) => '<span class="pill handoff-target-chip">@' + esc(h) + '</span>').join(" ") + '</div>'
     : "";
+  const canApprovePlan = assistant && !isProgress && !isErrorCode && !m.unverified &&
+    m.run_execution_mode === "plan" && m === d.messages.at(-1) &&
+    !inFlight(d.status) && d.status !== "waiting" && !(d.assignment_closed && d.parent_thread_id);
+  const planActionHtml = canApprovePlan
+    ? '<div class="plan-approval-bar"><button type="button" class="approve-plan-btn" data-approve-plan="' +
+      esc(m.seq) + '">' + icon("check") + '<span>' + esc(t("approveAndExecutePlan")) + "</span></button></div>"
+    : "";
   return '<article class="' + esc(m.role) + authorStyle + (isProgress ? " progress-note" : "") + (m.unverified ? " unverified-draft" : "") + '"' +
     (assistant && speakerAgentId ? ' data-speaker-agent="' + esc(speakerAgentId) + '"' : "") + '>' +
-    messageByline(speakerName, "", speakerBadges, m.created, m.time_source, speakerAgentId) +
+    messageByline(speakerName, "", "", m.created, m.time_source, speakerAgentId, speakerBadges) +
     messageBody(text, "message-body-" + m.seq, assistant && !isProgress, m === d.messages.at(-1), assistant && !isErrorCode) +
     messageAttachmentsHtml(d, m.attachments) +
     (m.role === "user" ? mediaNotices(d, m.run) : "") +
-    handoffBar + unverifiedBanner + wdBanner +
+    handoffBar + unverifiedBanner + wdBanner + planActionHtml +
     (m === question ? replyChoices(d.question_id, d.question_options, activePendingQ) : "") + '</article>';
 }
 
@@ -968,6 +1058,7 @@ function routerBody(a) {
     t("agent") +
     '</span></button><button type="button" id="attach-file-btn" class="attach-btn">' +
     icon("upload") + '<span>' + esc(t("attachFiles")) + '</span></button>' +
+    executionModePicker() +
     reasoningPicker(activeComposerAgent()) +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + t("agents") + '" hidden></div></form></div>'
@@ -1441,6 +1532,30 @@ function activeComposerAgent() {
   if (picked.length) return agents.find(x => x.id === picked[0]) || null;
   return agents.length === 1 ? agents[0] : null;
 }
+function executionModePicker() {
+  const current = executionModes.get(path()) || "act";
+  const opt = (val, label) =>
+    '<option value="' + val + '"' + (current === val ? " selected" : "") + ">" + esc(t(label)) + "</option>";
+  return '<label class="execution-mode-control"><span>' + esc(t("executionModeLabel")) +
+    '</span><select id="turn-execution-mode" name="execution_mode" data-mode="' + esc(current) + '">' +
+    opt("act", "executionModeAct") + opt("plan", "executionModePlan") + "</select></label>";
+}
+function approvalPolicyLabelText(policy) {
+  if (policy === "external_writes") return t("approvalPolicyExternalWrites");
+  if (policy === "sandbox_and_writes") return t("approvalPolicySandboxAndWrites");
+  return t("approvalPolicyNone");
+}
+function approvalPolicyControl(agent) {
+  const cur = agent?.approval_policy || "none";
+  const opt = (val, key) =>
+    '<option value="' + val + '"' + (cur === val ? " selected" : "") + ">" + esc(t(key)) + "</option>";
+  return '<label class="approval-policy-field"><span>' + esc(t("approvalPolicyLabel")) + "</span>" +
+    '<select name="approval_policy">' +
+    opt("none", "approvalPolicyNone") +
+    opt("external_writes", "approvalPolicyExternalWrites") +
+    opt("sandbox_and_writes", "approvalPolicySandboxAndWrites") +
+    '</select><small class="field-hint">' + esc(t("approvalPolicyHint")) + "</small></label>";
+}
 function reasoningPicker(agent) {
   if (!agent?.reasoning_enabled) return "";
   const current = reasoningEfforts.has(path())
@@ -1466,6 +1581,7 @@ function compose(key) {
     '<button type="button" id="attach-file-btn" class="attach-btn">' +
     icon("upload") + '<span>' + esc(t("attachFiles")) + '</span></button>' +
     (detail && inFlight(detail.status) ? statusPill(detail.status) : "") +
+    executionModePicker() +
     reasoningPicker(activeComposerAgent()) +
     sendButton() +
     '</div><div id="suggestions" role="group" aria-label="' + esc(t("agents")) + '" hidden></div></form>'
@@ -1671,20 +1787,35 @@ function renderLiveChatDraftItems(d) {
       (turn) => (!turn.stage || turn.stage === "agent") && (turn.content || turn.reasoning),
     );
     const activeTurn = mainTurns.at(-1);
-    if (!activeTurn) continue;
+    const recentTools = [...liveRun.tools.values()].slice(-4);
+    if (!activeTurn && !recentTools.length) continue;
     const agId = liveRun.agent_id || d.agent_id;
     const agName = liveRun.agent_name || agentName(d);
     const handleHtml = isMulti && liveRun.handle
       ? ' <span class="pill speaker-handle-pill">@' + esc(liveRun.handle) + "</span>"
       : "";
-    const reasoningHtml = activeTurn.reasoning
+    const toolsHtml = recentTools.length
+      ? '<div class="live-tool-pills" data-live-tools>' +
+        recentTools.map((tl) => {
+          const isRunning = tl.status === "running";
+          const isErr = tl.status === "error";
+          const statusGlyph = isRunning
+            ? progressDots
+            : (isErr ? icon("alert") : icon("check"));
+          const detailTag = tl.detail ? ' <code>' + esc(tl.detail) + "</code>" : "";
+          return '<span class="live-tool-pill" data-live-tool-status="' + esc(tl.status) + '">' +
+            statusGlyph + '<span>' + esc(toolLabel(tl.tool)) + "</span>" + detailTag + "</span>";
+        }).join("") +
+        "</div>"
+      : "";
+    const reasoningHtml = activeTurn?.reasoning
       ? '<details class="live-chat-reasoning" data-live-reasoning-run="' + esc(liveRun.run) + '"><summary>' +
         esc(t("traceReasoningHeading")) +
         '</summary><pre class="live-chat-reasoning-body">' +
         esc(activeTurn.reasoning) +
         "</pre></details>"
       : "";
-    const contentHtml = activeTurn.content
+    const contentHtml = activeTurn?.content
       ? '<div class="message-body markdown live-chat-content" data-live-chat-content>' +
         markdown.render(String(activeTurn.content)).trimEnd() +
         "</div>"
@@ -1696,6 +1827,7 @@ function renderLiveChatDraftItems(d) {
         '<strong class="message-sender">' + esc(agName) + "</strong>" +
         handleHtml +
         ' <span class="progress-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>' +
+        toolsHtml +
         reasoningHtml +
         contentHtml +
       "</div>",
@@ -1795,7 +1927,9 @@ function stageProgressBanner(d) {
   return banners.join("");
 }
 function pendingQuestionsCards(d) {
-  const items = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread" && q.question_id);
+  const items = (d.pending_questions || []).filter(
+    q => !q.mcp_server && q.kind !== "rename_thread" && q.kind !== "tool_approval" && q.question_id,
+  );
   if (!items.length) return "";
   const cards = items.map((q) => {
     const key = pendingQuestionKey(d.thread_id, q.question_id);
@@ -1805,7 +1939,7 @@ function pendingQuestionsCards(d) {
     return '<article class="child-assignment" data-pending-question="' + esc(q.question_id) + '"' +
       (q.agent_id ? ' data-pending-agent="' + esc(q.agent_id) + '"' : "") + '>' +
       '<div class="child-result assistant">' +
-      messageByline(qAgentName, "", qHandleBadge, null, null, qAgentId) +
+      messageByline(qAgentName, "", "", null, null, qAgentId, qHandleBadge) +
       messageBody(q.text, "pending-q-" + q.question_id, true, true) +
       watchdogWaitBanner(d, q) +
       '</div><form class="pending-question-reply" data-question-id="' + esc(q.question_id) + '"><label>' +
@@ -2572,6 +2706,8 @@ function body() {
       esc(a.instructions) +
       "</p><h2>" + t("imageGenerationHeading") + "</h2><p data-agent-image-summary>" +
       esc(imgSummary) +
+      "</p><h2>" + t("approvalPolicyLabel") + "</h2><p data-agent-approval-policy>" +
+      esc(approvalPolicyLabelText(a.approval_policy)) +
       "</p><h2>" +
       t("tools") +
       "</h2>" +
@@ -2603,7 +2739,7 @@ function body() {
       "</textarea></label><label>" +
       t("model") +
       modelSelector(a, catalog, t, esc) +
-      "</label>" + modelPolicy(a, catalog, t, esc) + '<fieldset id="tool-choices"><legend>' +
+      "</label>" + modelPolicy(a, catalog, t, esc) + approvalPolicyControl(a) + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
       toolChoices(a?.tools || [], a || null) +
@@ -2619,7 +2755,9 @@ function body() {
       u = d.usage;
     const failedReasons = new Map((d.execution_log || [])
       .filter(run => run.error).map(run => [run.run, run.error]));
-    const nonMcpPending = (d.pending_questions || []).filter(q => !q.mcp_server && q.kind !== "rename_thread");
+    const nonMcpPending = (d.pending_questions || []).filter(
+      q => !q.mcp_server && q.kind !== "rename_thread" && q.kind !== "tool_approval",
+    );
     const isMultiAgent = activeThreadAgents(d).length >= 2;
     const activePendingQ = nonMcpPending.length === 1 ? nonMcpPending[0] : null;
     const inlineReply = d.question_id && (!nonMcpPending.length ||
@@ -2650,7 +2788,7 @@ function body() {
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
-      renderLiveChatStream(d) + runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
+      renderLiveChatStream(d) + runProgress(d) + failedToolDiagnosticsBanner(d) + "</section>" + renderThreadExports(d) + renderRenameProposals(d) + renderToolApprovalCards(d) + rerunBanner(d) + (question ? "" : pendingQuestionsCards(d)) + childAssignments(d.children) +
       "<h2>" +
       t(d.children?.length ? "totalTaskUsage" : "usage") +
       '</h2><div id="usage" data-total="' +
@@ -3105,6 +3243,7 @@ function handleLiveTraceFrame(frame) {
     liveRun.tools.set(spanId, {
       span_id: spanId,
       tool: String(frame.tool || ""),
+      detail: frame.detail ? String(frame.detail) : "",
       stage: String(frame.stage || "agent"),
       status: "running",
     });
@@ -3234,6 +3373,30 @@ root.addEventListener("beforeinput", ({ target }) => {
 });
 root.addEventListener("input", (e) => {
   if (e.target.id === "trace-search") traceExplorer.input(e.target.value);
+  const taForm = e.target.closest("[data-tool-approval-form]");
+  if (taForm && detail && root.dataset.view === path()) {
+    const qid = taForm.dataset.questionId;
+    const q = (detail.pending_questions || []).find((item) => item.question_id === qid);
+    if (q) {
+      const draftState = ensureToolApprovalDraft(detail.thread_id, q);
+      if (e.target.dataset.taArgs !== undefined) {
+        const idx = Number(e.target.dataset.taArgs);
+        if (draftState.items[idx]) {
+          draftState.items[idx].argsText = e.target.value;
+          draftState.items[idx].jsonError = false;
+          draftState.requestId = null;
+          const errEl = taForm.querySelector('[data-ta-error="' + idx + '"]');
+          if (errEl) errEl.hidden = true;
+        }
+      } else if (e.target.dataset.taRejectMsg !== undefined) {
+        const idx = Number(e.target.dataset.taRejectMsg);
+        if (draftState.items[idx]) {
+          draftState.items[idx].message = e.target.value;
+          draftState.requestId = null;
+        }
+      }
+    }
+  }
   if (e.target.matches(".pending-question-reply input") && root.dataset.view === path() && detail) {
     drafts.set(pendingQuestionKey(detail.thread_id, e.target.form.dataset.questionId), e.target.value);
   }
@@ -3351,6 +3514,34 @@ root.addEventListener("change", async (e) => {
   }
   if (e.target.id === "turn-reasoning-effort") {
     reasoningEfforts.set(path(), e.target.value);
+    return;
+  }
+  if (e.target.id === "turn-execution-mode") {
+    const modeVal = e.target.value === "plan" ? "plan" : "act";
+    if (modeVal === "plan") executionModes.set(path(), "plan");
+    else executionModes.delete(path());
+    e.target.dataset.mode = modeVal;
+    return;
+  }
+  const taForm = e.target.closest("[data-tool-approval-form]");
+  if (taForm && e.target.dataset.taChoice !== undefined && detail) {
+    const qid = taForm.dataset.questionId;
+    const q = (detail.pending_questions || []).find((item) => item.question_id === qid);
+    if (q) {
+      const draftState = ensureToolApprovalDraft(detail.thread_id, q);
+      const idx = Number(e.target.dataset.taChoice);
+      if (draftState.items[idx]) {
+        const nextType = e.target.value;
+        draftState.items[idx].type = nextType;
+        draftState.requestId = null;
+        const previewEl = taForm.querySelector('[data-ta-preview="' + idx + '"]');
+        const editWrap = taForm.querySelector('[data-ta-edit-wrap="' + idx + '"]');
+        const rejectInput = taForm.querySelector('[data-ta-reject-msg="' + idx + '"]');
+        if (previewEl) previewEl.hidden = nextType === "edit";
+        if (editWrap) editWrap.hidden = nextType !== "edit";
+        if (rejectInput) rejectInput.hidden = nextType !== "reject";
+      }
+    }
     return;
   }
   const questionFiles = e.target.closest("[data-question-files]");
@@ -3495,6 +3686,36 @@ root.addEventListener("click", async (e) => {
   if (zoomBtn && detail && path() === "thread/" + detail.thread_id) {
     const exp = (detail.exports || []).find((item) => item.id === zoomBtn.dataset.zoomExport);
     if (exp) openImageZoomModal(detail.thread_id, exp);
+    return;
+  }
+  const approvePlanBtn = e.target.closest("[data-approve-plan]");
+  if (approvePlanBtn && detail && path() === "thread/" + detail.thread_id) {
+    const msgSeq = approvePlanBtn.dataset.approvePlan;
+    const cacheKey = detail.thread_id + ":" + msgSeq;
+    const reqId = planApproveRequests.get(cacheKey) || crypto.randomUUID();
+    planApproveRequests.set(cacheKey, reqId);
+    executionModes.delete("thread/" + detail.thread_id);
+    approvePlanBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      const effortSelect = $("#turn-reasoning-effort");
+      const payload = {
+        text: t("approvedExecutePlanPrompt"),
+        request_id: reqId,
+        execution_mode: "act",
+      };
+      if (effortSelect?.value) payload.reasoning_effort = effortSelect.value;
+      await api("threads/" + encodeURIComponent(detail.thread_id) + "/messages", "POST", payload);
+      planApproveRequests.delete(cacheKey);
+      await load();
+    } catch (err) {
+      if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+        planApproveRequests.delete(cacheKey);
+      }
+      report(err);
+    } finally {
+      if (approvePlanBtn.isConnected) approvePlanBtn.disabled = false;
+    }
     return;
   }
   const renameBtn = e.target.closest("[data-rename-decision]");
@@ -4221,6 +4442,72 @@ root.addEventListener("submit", async (e) => {
     await answerChild(e.target, e.submitter?.value);
     return;
   }
+  if (e.target.matches("[data-tool-approval-form]") && detail && path() === "thread/" + detail.thread_id) {
+    if (pending) return;
+    const taForm = e.target;
+    const qid = taForm.dataset.questionId;
+    const q = (detail.pending_questions || []).find((item) => item.question_id === qid);
+    if (!q) return;
+    const draftState = ensureToolApprovalDraft(detail.thread_id, q);
+    const decisions = [];
+    let hasJsonErr = false;
+    draftState.items.forEach((item, idx) => {
+      if (item.type === "approve") {
+        decisions.push({ type: "approve" });
+      } else if (item.type === "edit") {
+        try {
+          const parsed = JSON.parse(item.argsText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("not_object");
+          }
+          item.jsonError = false;
+          decisions.push({ type: "edit", args: parsed });
+        } catch {
+          item.jsonError = true;
+          hasJsonErr = true;
+          const errEl = taForm.querySelector('[data-ta-error="' + idx + '"]');
+          if (errEl) errEl.hidden = false;
+        }
+      } else {
+        const cleanMsg = String(item.message || "").trim();
+        decisions.push(cleanMsg ? { type: "reject", message: cleanMsg } : { type: "reject" });
+      }
+    });
+    if (hasJsonErr) {
+      report(Error("invalid_tool_approval"));
+      return;
+    }
+    if (!draftState.requestId) draftState.requestId = crypto.randomUUID();
+    pending = true;
+    notice.hidden = true;
+    const submitBtn = taForm.querySelector(".tool-approval-submit");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const effortSelect = $("#turn-reasoning-effort");
+      const payload = {
+        question_id: qid,
+        request_id: draftState.requestId,
+        decisions,
+      };
+      if (effortSelect?.value) payload.reasoning_effort = effortSelect.value;
+      await api("threads/" + encodeURIComponent(detail.thread_id) + "/tool-approval", "POST", payload);
+      toolApprovalDrafts.delete(detail.thread_id + ":" + qid);
+      await load();
+    } catch (err) {
+      if (err.status === 409) {
+        toolApprovalDrafts.delete(detail.thread_id + ":" + qid);
+        await load();
+      } else if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+        draftState.requestId = null;
+      }
+      report(err);
+    } finally {
+      pending = false;
+      if (submitBtn?.isConnected) submitBtn.disabled = false;
+      refreshShared();
+    }
+    return;
+  }
   if (pending) return;
   const f = e.target,
     v = Object.fromEntries(new FormData(f)),
@@ -4357,6 +4644,7 @@ root.addEventListener("submit", async (e) => {
       submissions.clear();
       drafts.clear();
       reasoningEfforts.clear();
+      executionModes.clear();
       rerunRequests.clear();
       mentions.clear();
       selectedTaskAgents.clear();
@@ -4403,13 +4691,16 @@ root.addEventListener("submit", async (e) => {
         : (boundAgent?.max_image_calls ?? 8);
       const reasoningEnabled = Boolean(f.elements.reasoning_enabled?.checked);
       const reasoningEffort = f.elements.reasoning_effort?.value || boundAgent?.reasoning_effort || "medium";
+      const approvalPolicy = f.elements.approval_policy?.value || boundAgent?.approval_policy || "none";
       const supportsPolicy = !boundAgent || Object.hasOwn(boundAgent, "fallback_model_connection");
       const supportsImagePolicy = !boundAgent || Object.hasOwn(boundAgent, "image_model_connection");
+      const supportsApprovalPolicy = !boundAgent || Object.hasOwn(boundAgent, "approval_policy");
       const definition = {
         name: v.name, instructions: v.instructions, model: v.model, model_connection: v.model_connection,
         ...(supportsPolicy || fallbackConn ? { fallback_model_connection: fallbackConn } : {}),
         ...(supportsImagePolicy || imageConn ? { image_model_connection: imageConn, max_image_calls: maxImgCalls } : {}),
         ...(supportsPolicy || reasoningEnabled ? { reasoning_enabled: reasoningEnabled, reasoning_effort: reasoningEffort } : {}),
+        ...(supportsApprovalPolicy || approvalPolicy !== "none" ? { approval_policy: approvalPolicy } : {}),
         ...(!id || capChanged ? { capability_groups: selectedCapGroups } : {}),
         tools: v.tools, skill_ids: v.skill_ids,
       };
@@ -4445,7 +4736,7 @@ root.addEventListener("submit", async (e) => {
           if (id) definition.expected_version = boundAgent.version;
         }
       }
-      const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=image_model_connection], [name=max_image_calls], [name=reasoning_enabled], [name=reasoning_effort], [name=capability_groups], [name=tools]"))
+      const configChanged = sandboxChanged || skillsChanged || capChanged || Array.from(f.querySelectorAll("[name=instructions], [name=model_connection], [name=fallback_model_connection], [name=image_model_connection], [name=max_image_calls], [name=reasoning_enabled], [name=reasoning_effort], [name=approval_policy], [name=capability_groups], [name=tools]"))
         .some((field) => field.type === "checkbox"
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
@@ -4500,8 +4791,12 @@ root.addEventListener("submit", async (e) => {
       })();
       const effortSelect = f.elements.reasoning_effort;
       const turnEffort = effortSelect ? effortSelect.value : null;
+      const modeSelect = f.elements.execution_mode;
+      const turnMode = modeSelect?.value === "plan" ? "plan" : "act";
       const nonMcpAsk = isReply
-        ? (detail?.pending_questions || []).filter((q) => !q.mcp_server && q.kind !== "rename_thread")
+        ? (detail?.pending_questions || []).filter(
+            (q) => !q.mcp_server && q.kind !== "rename_thread" && q.kind !== "tool_approval",
+          )
         : [];
       const isMultiReply = isReply && activeThreadAgents(detail).length >= 2;
       const replyQid = choice
@@ -4550,6 +4845,7 @@ root.addEventListener("submit", async (e) => {
         JSON.stringify(choices) !== JSON.stringify(submission.body.sandbox_choices || {}) ||
         prevTokKey !== JSON.stringify(validTokens) ||
         submission.body.reasoning_effort !== (turnEffort || undefined) ||
+        (submission.body.execution_mode || "act") !== turnMode ||
         prevAttKey !== readyAttachmentIds.join(",") ||
         (replyQid && submission.body.question_id !== replyQid)
       ) {
@@ -4567,6 +4863,7 @@ root.addEventListener("submit", async (e) => {
         sandboxPendingConfirm.delete(composeConfirmKey);
         if (validTokens.length) body.mention_tokens = validTokens;
         if (turnEffort) body.reasoning_effort = turnEffort;
+        if (turnMode === "plan") body.execution_mode = "plan";
         if (readyAttachmentIds.length) body.attachment_ids = readyAttachmentIds;
         submission = {
           body,

@@ -6,7 +6,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -190,6 +190,8 @@ def _resolve_client_ip(request: Request) -> str:
 Locale = Literal["en", "zh-CN"]
 ApiCompatibility = Literal["openai", "claude"]
 ReasoningEffort = Literal["low", "medium", "high", "max"]
+ApprovalPolicy = Literal["none", "external_writes", "sandbox_and_writes"]
+ExecutionMode = Literal["act", "plan"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
@@ -228,6 +230,7 @@ class Definition(AgentName):
     api_compatibility: ApiCompatibility | None = None
     reasoning_enabled: bool = False
     reasoning_effort: ReasoningEffort = "medium"
+    approval_policy: ApprovalPolicy = "none"
     harness_limits: HarnessLimits | None = None
     instructions: Text
     capability_groups: list[str] = Field(default_factory=lambda: list(CAPABILITY_GROUP_NAMES))
@@ -249,6 +252,7 @@ class Message(Payload):
     text: Text
     request_id: Id
     reasoning_effort: ReasoningEffort | None = None
+    execution_mode: ExecutionMode = "act"
     attachment_ids: list[Id] = Field(default_factory=list, max_length=10)
     mention_tokens: list[MentionToken] = Field(default_factory=list, max_length=50)
 
@@ -276,6 +280,19 @@ class ThreadAgentInvite(Payload):
 class RenameConfirmation(Payload):
     question_id: Id
     decision: Literal["confirm", "cancel"]
+    request_id: Id
+    reasoning_effort: ReasoningEffort | None = None
+
+
+class ToolApprovalDecisionItem(Payload):
+    type: Literal["approve", "edit", "reject"]
+    args: dict[str, Any] | None = None
+    message: str | None = Field(default=None, max_length=1000)
+
+
+class ToolApprovalSubmission(Payload):
+    question_id: Id
+    decisions: list[ToolApprovalDecisionItem] = Field(min_length=1, max_length=64)
     request_id: Id
     reasoning_effort: ReasoningEffort | None = None
 
@@ -514,7 +531,14 @@ def create_app(store: Store) -> FastAPI:
         if {"capability_groups", "system_tools"} <= body.model_fields_set:
             raise Problem(422, "invalid_input")
         omitted = (
-            {"capability_groups", "system_tools", "tools", "image_model_connection", "max_image_calls"}
+            {
+                "capability_groups",
+                "system_tools",
+                "tools",
+                "image_model_connection",
+                "max_image_calls",
+                "approval_policy",
+            }
             - body.model_fields_set
         ) | {"api_compatibility"}
         payload = body.model_dump(exclude=omitted)
@@ -542,6 +566,7 @@ def create_app(store: Store) -> FastAPI:
             "max_image_calls",
             "reasoning_enabled",
             "reasoning_effort",
+            "approval_policy",
             "harness_limits",
         } - body.model_fields_set
         payload = body.model_dump(exclude=omitted | {"api_compatibility"})
@@ -569,6 +594,7 @@ def create_app(store: Store) -> FastAPI:
             confirm_shared=body.confirm_shared,
             mention_tokens=[t.model_dump() for t in body.mention_tokens],
             reasoning_effort=body.reasoning_effort,
+            execution_mode=body.execution_mode,
             attachment_ids=body.attachment_ids,
         )
 
@@ -615,6 +641,7 @@ def create_app(store: Store) -> FastAPI:
             question=body.question_id,
             mention_tokens=[t.model_dump() for t in body.mention_tokens],
             reasoning_effort=body.reasoning_effort,
+            execution_mode=body.execution_mode,
             attachment_ids=body.attachment_ids,
         )
 
@@ -629,6 +656,21 @@ def create_app(store: Store) -> FastAPI:
             thread,
             body.question_id,
             body.decision,
+            body.request_id,
+            reasoning_effort=body.reasoning_effort,
+        )
+
+    @app.post("/api/threads/{thread}/tool-approval")
+    def submit_tool_approval(
+        thread: str,
+        body: ToolApprovalSubmission,
+        user: Annotated[Row, Depends(auth)],
+    ) -> Row:
+        return store.approve_thread_tool_calls(
+            user,
+            thread,
+            body.question_id,
+            [d.model_dump(exclude_none=True) for d in body.decisions],
             body.request_id,
             reasoning_effort=body.reasoning_effort,
         )

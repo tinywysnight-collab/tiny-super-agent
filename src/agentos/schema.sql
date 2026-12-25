@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS versions (
     PRIMARY KEY (agent, version)
 );
 ALTER TABLE versions ADD COLUMN IF NOT EXISTS system_tools JSONB;
+ALTER TABLE versions ADD COLUMN IF NOT EXISTS approval_policy TEXT NOT NULL DEFAULT 'none'
+    CHECK (approval_policy IN ('none', 'external_writes', 'sandbox_and_writes'));
 
 CREATE TABLE IF NOT EXISTS version_delegates (
     agent TEXT NOT NULL,
@@ -161,6 +163,8 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS stage_index INTEGER NOT NULL DEFAULT 0
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS work_item_id TEXT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS snapshot_msg_seq BIGINT;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS target_agents JSONB;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT 'act'
+    CHECK (execution_mode IN ('act', 'plan'));
 
 CREATE INDEX IF NOT EXISTS runs_ready ON runs (state, seq);
 CREATE INDEX IF NOT EXISTS runs_task ON runs (task, seq);
@@ -1119,6 +1123,8 @@ CREATE TABLE IF NOT EXISTS task_work_items (
     run_id TEXT REFERENCES runs(id),
     created DOUBLE PRECISION NOT NULL
 );
+ALTER TABLE task_work_items ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT 'act'
+    CHECK (execution_mode IN ('act', 'plan'));
 
 CREATE INDEX IF NOT EXISTS idx_task_work_items_task_batch
     ON task_work_items (task, batch_id, stage_index, ordinal);

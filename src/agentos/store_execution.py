@@ -160,6 +160,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                               COALESCE(r.agent_id, t.agent_id) AS eff_agent_id,
                               COALESCE(r.version, t.version) AS eff_version,
                               v.instructions, v.system_tools, v.tools, v.sandbox_profile,
+                              COALESCE(v.approval_policy, 'none') AS approval_policy,
                               COALESCE(p.reasoning_enabled, FALSE) AS reasoning_enabled,
                               COALESCE(p.reasoning_effort, 'medium') AS default_reasoning_effort,
                               p.fallback_connection AS fallback_model_connection,
@@ -1456,6 +1457,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     agent_name=str(active_entry["name"]),
                     agent_handle=str(active_entry["handle"]),
                     version=chosen_ver,
+                    approval_policy=str(active_entry.get("approval_policy") or "none"),
                     system_tools=norm_sys,
                     system_tools_raw=parsed_sys,
                     tools=norm_ext,
@@ -1592,6 +1594,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 agent_name=display_name,
                 agent_handle=str(enrolled["handle"]),
                 version=agent["version"],
+                approval_policy=str(agent.get("approval_policy") or "none"),
                 system_tools=norm_sys,
                 system_tools_raw=parsed_sys,
                 tools=norm_ext,
@@ -1714,16 +1717,16 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
         db.execute(
             """INSERT INTO runs (
                    id, task, ws, author, request_id, input, state, reasoning_effort, mode,
-                   rubric, has_rubric, requests_logged, trace_id, queued_at, attachment_ids,
-                   agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
-                   parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
-                   work_item_id, snapshot_msg_seq, target_agents
+                   execution_mode, rubric, has_rubric, requests_logged, trace_id, queued_at,
+                   attachment_ids, agent_id, version, initiating_user, trigger_kind,
+                   triggered_by_agent, parent_run, hop_index, human_turn_epoch, batch_id,
+                   stage_index, work_item_id, snapshot_msg_seq, target_agents
                ) VALUES (
                    %s, %s, %s, %s, %s, %s, 'queued', %s, 'normal',
-                   %s, %s, TRUE, %s, %s, %s,
+                   %s, %s, %s, TRUE, %s, %s,
                    %s, %s, %s, %s, %s,
-                   NULL, %s, %s, %s, %s,
-                   %s, %s, %s
+                   %s, NULL, %s, %s, %s,
+                   %s, %s, %s, %s
                )""",
             (
                 derived_run,
@@ -1733,6 +1736,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 f"work:{work_item['id']}",
                 str(work_item["prompt"]),
                 work_item.get("reasoning_effort"),
+                str(work_item.get("execution_mode") or "act"),
                 wi_rubric,
                 wi_rubric is not None,
                 run_trace_id(derived_run),
@@ -2366,7 +2370,9 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                         target_sig = self._run_bindings_signature(db, str(run["id"]))
                         queued_cands = db.execute(
                             """SELECT r.id, r.author, r.reasoning_effort, r.agent_id,
-                                      r.mode, r.batch_id, m.seq AS msg_seq
+                                      r.mode, r.batch_id,
+                                      COALESCE(r.execution_mode, 'act') AS execution_mode,
+                                      m.seq AS msg_seq
                                FROM runs r
                                JOIN messages m ON m.run = r.id AND m.role = 'user'
                                WHERE r.task = %s
@@ -2389,6 +2395,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                                 or qmseq not in delivered_set
                                 or str(qcand["author"]) != str(run["author"])
                                 or qcand["reasoning_effort"] != run.get("reasoning_effort")
+                                or str(qcand.get("execution_mode") or "act")
+                                != str(run.get("execution_mode") or "act")
                                 or self._run_bindings_signature(db, qcid) != target_sig
                             ):
                                 break

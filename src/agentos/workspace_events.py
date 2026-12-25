@@ -6,6 +6,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -24,6 +27,8 @@ from .telemetry import decrypt_live_frame, live_notify_channel
 LOG = logging.getLogger(__name__)
 Revision = tuple[int, int]
 MAX_LIVE_QUEUE_SIZE = 2048
+LIVE_AUTH_CACHE_TTL_SECONDS = 2.0
+MAX_LIVE_AUTH_CACHE_ENTRIES = 2048
 
 
 @dataclass(eq=False)
@@ -70,14 +75,33 @@ def rev_notify_channel(schema: str) -> str:
     return "agentos_rev_" + hashlib.sha256(schema.encode("utf-8")).hexdigest()[:16]
 
 
+def _current_channel_map_stamp() -> tuple[str, int]:
+    raw_path = os.environ.get("AGENTOS_CHANNEL_MAP", "").strip()
+    if not raw_path:
+        return ("", 0)
+    try:
+        return (raw_path, os.stat(raw_path).st_mtime_ns)
+    except OSError:
+        return (raw_path, -1)
+
+
 class WorkspaceEvents:
     def __init__(self, store: Store):
         self.store = store
         self.rollouts = Rollouts(store)
         self.clients: set[ClientSubscription] = set()
         self._commit_wakeups: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._live_auth_lock = threading.Lock()
+        self._live_auth_cache: dict[tuple[str, str, str, str, str], float] = {}
+        self._live_auth_stamp: tuple[int, tuple[str, int]] = (
+            store._live_auth_epoch,
+            _current_channel_map_stamp(),
+        )
+        self._latest_run_attempt: dict[str, tuple[int, str]] = {}
 
     def _trigger_commit_wakeup(self) -> None:
+        with self._live_auth_lock:
+            self._live_auth_cache.clear()
         current_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             current_loop = asyncio.get_running_loop()
@@ -208,6 +232,35 @@ class WorkspaceEvents:
         lease = str(frame.get("lease") or "")
         if not (ws and task_id and run_id and lease):
             return
+        try:
+            attempt_num = int(frame.get("attempt") or 0)
+        except (TypeError, ValueError):
+            attempt_num = 0
+        frame_kind = str(frame.get("kind") or "")
+        with self._live_auth_lock:
+            if frame_kind == "run_end":
+                self._latest_run_attempt.pop(run_id, None)
+                for ck in [k for k in self._live_auth_cache if k[3] == run_id]:
+                    self._live_auth_cache.pop(ck, None)
+            else:
+                prev_att = self._latest_run_attempt.get(run_id)
+                if frame_kind == "attempt_reset" or prev_att is None or attempt_num > prev_att[0]:
+                    if prev_att is not None and prev_att[1] != lease:
+                        for ck in [
+                            k for k in self._live_auth_cache if k[3] == run_id and k[4] != lease
+                        ]:
+                            self._live_auth_cache.pop(ck, None)
+                    if (
+                        run_id not in self._latest_run_attempt
+                        and len(self._latest_run_attempt) >= MAX_LIVE_AUTH_CACHE_ENTRIES
+                    ):
+                        self._latest_run_attempt.pop(next(iter(self._latest_run_attempt)), None)
+                    self._latest_run_attempt[run_id] = (attempt_num, lease)
+                elif attempt_num < prev_att[0] or prev_att[1] != lease:
+                    for ck in [
+                        k for k in self._live_auth_cache if k[3] == run_id and k[4] == lease
+                    ]:
+                        self._live_auth_cache.pop(ck, None)
 
         meta = {
             "ws": ws,
@@ -246,6 +299,65 @@ class WorkspaceEvents:
                     sub.live_queue.get_nowait()
             sub.live_queue.put_nowait((meta, public_frame))
 
+    def _sync_live_auth_stamp_locked(self) -> None:
+        cur_stamp = (self.store._live_auth_epoch, _current_channel_map_stamp())
+        if cur_stamp != self._live_auth_stamp:
+            self._live_auth_cache.clear()
+            self._live_auth_stamp = cur_stamp
+
+    def _peek_cached_live_auth(
+        self,
+        sub: ClientSubscription,
+        meta: dict[str, str],
+    ) -> bool:
+        cache_key = (
+            sub.token_digest,
+            sub.ws,
+            meta["task"],
+            meta["run"],
+            meta["lease"],
+        )
+        now_mono = time.monotonic()
+        with self._live_auth_lock:
+            self._sync_live_auth_stamp_locked()
+            known_att = self._latest_run_attempt.get(meta["run"])
+            if known_att is not None and known_att[1] != meta["lease"]:
+                self._live_auth_cache.pop(cache_key, None)
+                return False
+            exp = self._live_auth_cache.get(cache_key)
+            if exp is None:
+                return False
+            if now_mono < exp:
+                return True
+            self._live_auth_cache.pop(cache_key, None)
+            return False
+
+    def _remember_live_auth_ok(
+        self,
+        sub: ClientSubscription,
+        meta: dict[str, str],
+    ) -> None:
+        cache_key = (
+            sub.token_digest,
+            sub.ws,
+            meta["task"],
+            meta["run"],
+            meta["lease"],
+        )
+        exp = time.monotonic() + LIVE_AUTH_CACHE_TTL_SECONDS
+        with self._live_auth_lock:
+            self._sync_live_auth_stamp_locked()
+            known_att = self._latest_run_attempt.get(meta["run"])
+            if known_att is not None and known_att[1] != meta["lease"]:
+                return
+            if (
+                cache_key not in self._live_auth_cache
+                and len(self._live_auth_cache) >= MAX_LIVE_AUTH_CACHE_ENTRIES
+            ):
+                oldest = next(iter(self._live_auth_cache))
+                self._live_auth_cache.pop(oldest, None)
+            self._live_auth_cache[cache_key] = exp
+
     def _verify_and_classify_live_frame(
         self,
         sub: ClientSubscription,
@@ -258,6 +370,8 @@ class WorkspaceEvents:
         frame_tid = meta.get("thread_id") or ""
         if sub.live_thread_id is not None and frame_tid and sub.live_thread_id != frame_tid:
             return "purged", None
+        if self._peek_cached_live_auth(sub, meta):
+            return "deliver", public_frame
         verdict = self.store.session_can_deliver_live_frame(
             sub.token_digest,
             sub.ws,
@@ -266,6 +380,7 @@ class WorkspaceEvents:
             meta["lease"],
         )
         if verdict == "ok":
+            self._remember_live_auth_ok(sub, meta)
             return "deliver", public_frame
         if verdict == "session_invalid":
             _clear_live_queue(sub.live_queue)
@@ -292,6 +407,13 @@ class WorkspaceEvents:
     ) -> tuple[str, dict[str, Any] | None]:
         """Dequeue one live frame and re-verify live session, task access, and Run lease."""
         meta, public_frame = await sub.live_queue.get()
+        if not sub.want_live_trace:
+            return "purged", None
+        frame_tid = meta.get("thread_id") or ""
+        if sub.live_thread_id is not None and frame_tid and sub.live_thread_id != frame_tid:
+            return "purged", None
+        if self._peek_cached_live_auth(sub, meta):
+            return "deliver", public_frame
         return await asyncio.to_thread(
             self._verify_and_classify_live_frame, sub, meta, public_frame
         )

@@ -108,6 +108,7 @@ class _StoreBootstrapMixin:
         self.cfg = cfg
         self.db = Database(cfg.database, schema=cfg.schema)
         self._obs_fernet_key: bytes | None = None
+        self._live_auth_epoch: int = 0
         self.legacy_search_digest: str | None = None
         self._legacy_search_checked: bool = False
 

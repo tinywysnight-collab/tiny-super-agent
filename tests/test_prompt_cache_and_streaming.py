@@ -591,3 +591,65 @@ async def test_cec03_presummarization_truncation_and_preserved_working_state_anc
             assert "/large_tool_results/c_huge" in str(aged_out[2].content)
     finally:
         store.close()
+
+
+@pytest.mark.models
+@pytest.mark.asyncio
+async def test_shp01_60ms_streaming_auth_cache_and_notify_invalidation(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos import telemetry
+    from agentos.workspace_events import ClientSubscription, WorkspaceEvents
+
+    assert telemetry.LIVE_THROTTLE_SECONDS == 0.06
+
+    store = Store(Settings(database=pg_dsn, password="pw"))
+    store.initialize()
+    try:
+        tok, owner = store.login("owner", "pw", None)
+        sub_info = store.enqueue(owner, "Test live auth cache", "req-shp01-1")
+        claimed = store.claim()
+        assert claimed is not None
+
+        events = WorkspaceEvents(store)
+        client_sub = ClientSubscription(
+            token_digest=store.digest(tok),
+            ws=str(owner["ws"]),
+            want_live_trace=True,
+            live_thread_id=str(sub_info["thread_id"]),
+        )
+        meta = {
+            "ws": str(owner["ws"]),
+            "task": str(claimed["task"]),
+            "thread_id": str(sub_info["thread_id"]),
+            "run": str(claimed["id"]),
+            "lease": str(claimed["lease"]),
+        }
+        frame = {"kind": "content_delta", "delta": "hello"}
+
+        db_checks = 0
+        orig_check = store.session_can_deliver_live_frame
+
+        def _counted_check(*args: Any, **kwargs: Any) -> str:
+            nonlocal db_checks
+            db_checks += 1
+            return orig_check(*args, **kwargs)
+
+        monkeypatch.setattr(store, "session_can_deliver_live_frame", _counted_check)
+
+        for _ in range(5):
+            action, payload = events._verify_and_classify_live_frame(client_sub, meta, frame)
+            assert action == "deliver" and payload == frame
+        assert db_checks == 1
+
+        # Logout + rev_channel commit wakeup invalidates the cache immediately -> close_1008!
+        store.logout(tok)
+        events._trigger_commit_wakeup()
+        action_after, payload_after = events._verify_and_classify_live_frame(
+            client_sub, meta, frame
+        )
+        assert action_after == "close_1008" and payload_after is None
+        assert db_checks == 2
+    finally:
+        store.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from . import peer_waits
@@ -128,6 +128,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                        ta.role_in_task, ta.active, ta.added_by, ta.created,
                        a.display_name AS name, a.display_name,
                        v.instructions, v.system_tools, v.tools, v.model, v.sandbox_profile,
+                       COALESCE(v.approval_policy, 'none') AS approval_policy,
                        EXISTS(
                            SELECT 1 FROM thread_checkpoints tc
                            WHERE tc.task = ta.task AND tc.agent_id = ta.agent_id
@@ -781,11 +782,16 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
         target_agent_id: str | None = None,
     ) -> list[str]:
         target_sig = _StoreThreadsMixin._run_bindings_signature(db, target_run_id)
+        tr = db.execute(
+            "SELECT agent_id, COALESCE(execution_mode, 'act') AS execution_mode FROM runs WHERE id = %s",
+            (target_run_id,),
+        ).fetchone()
         if target_agent_id is None:
-            tr = db.execute("SELECT agent_id FROM runs WHERE id = %s", (target_run_id,)).fetchone()
             target_agent_id = str(tr["agent_id"]) if tr and tr["agent_id"] else None
+        target_exec_mode = str(tr["execution_mode"]) if tr else "act"
         candidates = db.execute(
-            """SELECT id, author, reasoning_effort, agent_id, mode, batch_id
+            """SELECT id, author, reasoning_effort, agent_id, mode, batch_id,
+                      COALESCE(execution_mode, 'act') AS execution_mode
                FROM runs
                WHERE task = %s
                  AND state = 'queued'
@@ -806,6 +812,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 or (target_agent_id is not None and cand_agent != target_agent_id)
                 or str(cand["author"]) != str(author)
                 or cand["reasoning_effort"] != reasoning_effort
+                or str(cand.get("execution_mode") or "act") != target_exec_mode
                 or _StoreThreadsMixin._run_bindings_signature(db, cid) != target_sig
             ):
                 break
@@ -821,7 +828,8 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
         """Return contiguous leading queued supplement messages matching `run`'s target Agent, author, and model bindings."""
         with self.connection() as db:
             locked = db.execute(
-                """SELECT state, lease, lease_until, author, reasoning_effort, agent_id
+                """SELECT state, lease, lease_until, author, reasoning_effort, agent_id,
+                          COALESCE(execution_mode, 'act') AS execution_mode
                    FROM runs WHERE id = %s""",
                 (run["id"],),
             ).fetchone()
@@ -836,7 +844,8 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             target_agent_id = str(locked["agent_id"]) if locked.get("agent_id") else None
             target_sig = self._run_bindings_signature(db, str(run["id"]))
             queued = db.execute(
-                """SELECT id, author, reasoning_effort, agent_id, mode, batch_id
+                """SELECT id, author, reasoning_effort, agent_id, mode, batch_id,
+                          COALESCE(execution_mode, 'act') AS execution_mode
                    FROM runs
                    WHERE task = %s
                      AND state = 'queued'
@@ -856,6 +865,8 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                     or (target_agent_id is not None and cand_agent != target_agent_id)
                     or str(cand["author"]) != str(locked["author"])
                     or cand["reasoning_effort"] != locked["reasoning_effort"]
+                    or str(cand.get("execution_mode") or "act")
+                    != str(locked.get("execution_mode") or "act")
                     or self._run_bindings_signature(db, cid) != target_sig
                 ):
                     break
@@ -894,7 +905,8 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
     ) -> tuple[bool, bool, int]:
         """Return `(lease_valid, should_wake, next_baseline_queued_seq)` for `run`."""
         locked = db.execute(
-            """SELECT seq, state, lease, lease_until, author, reasoning_effort, agent_id
+            """SELECT seq, state, lease, lease_until, author, reasoning_effort, agent_id,
+                      COALESCE(execution_mode, 'act') AS execution_mode
                FROM runs WHERE id = %s""",
             (run["id"],),
         ).fetchone()
@@ -912,6 +924,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
         queued = db.execute(
             """SELECT r.id, r.seq AS run_seq, r.author, r.reasoning_effort,
                       r.agent_id, r.mode, r.batch_id,
+                      COALESCE(r.execution_mode, 'act') AS execution_mode,
                       m.seq AS msg_seq, m.consumed_by_run
                FROM runs r
                LEFT JOIN messages m ON m.run = r.id AND m.role = 'user'
@@ -936,6 +949,8 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 or (target_agent_id is not None and cand_agent != target_agent_id)
                 or str(cand["author"]) != str(locked["author"])
                 or cand["reasoning_effort"] != locked["reasoning_effort"]
+                or str(cand.get("execution_mode") or "act")
+                != str(locked.get("execution_mode") or "act")
                 or _StoreThreadsMixin._run_bindings_signature(db, cid) != target_sig
             ):
                 prefix_open = False
@@ -1080,6 +1095,13 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             is_chd = bool(task.pop("is_child", False))
             if is_ch or is_chd or str(task["owner"]) != str(user["id"]):
                 raise Problem(403, "owner_confirmation_required")
+
+            already_answered = db.execute(
+                "SELECT 1 FROM runs WHERE task = %s AND question_id = %s LIMIT 1",
+                (task["id"], question_id),
+            ).fetchone()
+            if already_answered is not None:
+                raise Problem(409, "stale_question")
 
             active_pending = self._active_pending_questions(db, str(task["id"]))
             target_q = next(
@@ -1289,6 +1311,308 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             )
             return task
 
+    def approve_thread_tool_calls(
+        self,
+        user: Row,
+        thread: str,
+        question_id: str,
+        decisions: Sequence[Mapping[str, Any]],
+        request_id: str,
+        *,
+        reasoning_effort: str | None = None,
+    ) -> Row:
+        from .model_connections import bind, resolve
+
+        if not decisions:
+            raise Problem(422, "invalid_tool_approval")
+        decision_summary = json.dumps(list(decisions), sort_keys=True, separators=(",", ":"))
+        with self.connection(True) as db:
+            db.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext('agentos_request_id'), hashtext(%s || ':' || %s || ':' || %s))",
+                (str(user["ws"]), str(user["id"]), request_id),
+            )
+            fingerprint = peer_waits.fingerprint(
+                ["tool_approval", thread, question_id, decision_summary, reasoning_effort]
+            )
+            receipt = peer_waits.replay(self, db, user, request_id, fingerprint)
+            if receipt is not None:
+                return receipt
+            old = db.execute(
+                """SELECT t.*, r.mode AS run_mode, r.input AS run_decision,
+                          r.question_id AS run_question_id,
+                          r.reasoning_effort AS run_reasoning_effort
+                   FROM runs r
+                   JOIN tasks t ON t.id = r.task
+                   WHERE r.ws = %s AND r.author = %s AND r.request_id = %s""",
+                (user["ws"], user["id"], request_id),
+            ).fetchone()
+            if old is not None:
+                if not self._can_access_task_row(
+                    db, user, str(old["id"]), str(old["ws"]), str(old["owner"])
+                ):
+                    raise Problem(404, "not_found")
+                if (
+                    old["run_mode"] != "tool_approval"
+                    or old["thread_id"] != thread
+                    or old["run_question_id"] != question_id
+                    or old["run_decision"] != decision_summary
+                    or old["run_reasoning_effort"] != reasoning_effort
+                ):
+                    raise Problem(409, "request_conflict")
+                res = dict(old)
+                for extra_k in (
+                    "run_mode",
+                    "run_decision",
+                    "run_question_id",
+                    "run_reasoning_effort",
+                ):
+                    res.pop(extra_k, None)
+                return res
+
+            task = one(
+                db,
+                "SELECT * FROM tasks WHERE thread_id = %s AND ws = %s FOR UPDATE",
+                (thread, user["ws"]),
+            )
+            if not self._can_access_task_row(
+                db, user, str(task["id"]), str(task["ws"]), str(task["owner"])
+            ):
+                raise Problem(404, "not_found")
+
+            already_answered = db.execute(
+                "SELECT 1 FROM runs WHERE task = %s AND question_id = %s LIMIT 1",
+                (task["id"], question_id),
+            ).fetchone()
+            if already_answered is not None:
+                raise Problem(409, "stale_question")
+
+            active_pending = self._active_pending_questions(db, str(task["id"]))
+            target_q = next(
+                (
+                    q
+                    for q in active_pending
+                    if q.get("question_id") == question_id and q.get("kind") == "tool_approval"
+                ),
+                None,
+            )
+            if target_q is None or not target_q.get("interrupt_id"):
+                raise Problem(409, "stale_question")
+
+            action_requests = list(target_q.get("action_requests") or ())
+            if not action_requests or len(decisions) != len(action_requests):
+                raise Problem(422, "invalid_tool_approval")
+
+            normalized_decisions: list[dict[str, Any]] = []
+            for dec, req_item in zip(decisions, action_requests, strict=True):
+                if not isinstance(dec, Mapping) or not isinstance(req_item, Mapping):
+                    raise Problem(422, "invalid_tool_approval")
+                dtype = str(dec.get("type") or "").strip()
+                locked_wire = str(req_item.get("wire_name") or req_item.get("name") or "").strip()
+                if not locked_wire:
+                    raise Problem(422, "invalid_tool_approval")
+                if dtype == "approve":
+                    normalized_decisions.append({"type": "approve"})
+                elif dtype == "edit":
+                    raw_args = dec.get("args")
+                    if raw_args is None and isinstance(dec.get("edited_action"), Mapping):
+                        raw_args = dec["edited_action"].get("args")
+                    if not isinstance(raw_args, Mapping):
+                        raise Problem(422, "invalid_tool_approval")
+                    normalized_decisions.append(
+                        {
+                            "type": "edit",
+                            "edited_action": {
+                                "name": locked_wire,
+                                "args": dict(raw_args),
+                            },
+                        }
+                    )
+                elif dtype == "reject":
+                    raw_msg = dec.get("message")
+                    clean_msg = str(raw_msg).strip()[:1000] if raw_msg is not None else ""
+                    normalized_decisions.append(
+                        {
+                            "type": "reject",
+                            **({"message": clean_msg} if clean_msg else {}),
+                        }
+                    )
+                else:
+                    raise Problem(422, "invalid_tool_approval")
+
+            target_agent_id = str(target_q.get("agent_id") or task["agent_id"])
+            target_agent_row = db.execute(
+                "SELECT version FROM task_agents WHERE task = %s AND agent_id = %s",
+                (task["id"], target_agent_id),
+            ).fetchone()
+            target_version = (
+                int(target_agent_row["version"])
+                if target_agent_row is not None
+                else int(task["version"])
+            )
+            agent_pending = [
+                q
+                for q in active_pending
+                if str(q.get("agent_id") or task["agent_id"]) == target_agent_id
+            ]
+            remaining_pending = [
+                sq for sq in agent_pending if sq.get("question_id") != question_id
+            ]
+            resume_map: dict[str, Any] = {
+                str(target_q["interrupt_id"]): {"decisions": normalized_decisions}
+            }
+            rem_first_qid = (
+                str(remaining_pending[0]["question_id"]) if remaining_pending else None
+            )
+            rem_first_opts = (
+                list(remaining_pending[0].get("options") or [])
+                if remaining_pending and remaining_pending[0].get("options")
+                else None
+            )
+            db.execute(
+                """UPDATE thread_checkpoints
+                   SET pending_questions = %s,
+                       question_id = %s,
+                       question_options = %s
+                   WHERE task = %s AND agent_id = %s""",
+                (
+                    jsonb(remaining_pending) if remaining_pending else None,
+                    rem_first_qid,
+                    jsonb(rem_first_opts) if rem_first_opts else None,
+                    task["id"],
+                    target_agent_id,
+                ),
+            )
+
+            accepted = peer_waits.answer(
+                self,
+                db,
+                user,
+                task,
+                target_agent_id,
+                question_id,
+                request_id,
+                fingerprint,
+                decisions=resume_map,
+            )
+            if accepted is not None:
+                if not remaining_pending:
+                    db.execute(
+                        "UPDATE thread_checkpoints SET interrupt_id = NULL WHERE task = %s AND agent_id = %s",
+                        (task["id"], target_agent_id),
+                    )
+                return accepted
+
+            paused_run = db.execute(
+                """SELECT id, snapshot_msg_seq, work_item_id, batch_id, stage_index,
+                          initiating_user, trigger_kind, triggered_by_agent, parent_run,
+                          hop_index, human_turn_epoch,
+                          COALESCE(execution_mode, 'act') AS execution_mode
+                   FROM runs
+                   WHERE task = %s AND COALESCE(agent_id, %s) = %s AND state = 'waiting'
+                   ORDER BY seq DESC LIMIT 1""",
+                (task["id"], task["agent_id"], target_agent_id),
+            ).fetchone()
+            run_id = uid()
+            queued_now = time.time()
+            prior_rubric = db.execute(
+                """SELECT rubric, has_rubric
+                   FROM runs
+                   WHERE task = %s AND has_rubric = TRUE
+                   ORDER BY seq DESC LIMIT 1""",
+                (task["id"],),
+            ).fetchone()
+            run_rubric = (
+                prior_rubric["rubric"] if (prior_rubric and prior_rubric["has_rubric"]) else None
+            )
+            has_run_rubric = bool(prior_rubric and prior_rubric["has_rubric"])
+            inherited_exec_mode = (
+                str(paused_run["execution_mode"]) if paused_run else "act"
+            )
+
+            db.execute(
+                """INSERT INTO runs (
+                       id, task, ws, author, request_id, input, state, reasoning_effort, mode,
+                       execution_mode, question_id, answered_interrupt_id, rubric, has_rubric,
+                       requests_logged, trace_id, queued_at, resume_payload, resumed_from_run,
+                       agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
+                       parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
+                       work_item_id, snapshot_msg_seq
+                   ) VALUES (
+                       %s, %s, %s, %s, %s, %s, 'queued', %s, 'tool_approval',
+                       %s, %s, %s, %s, %s,
+                       TRUE, %s, %s, %s, %s,
+                       %s, %s, %s, %s, %s,
+                       %s, %s, %s, %s, %s,
+                       %s, %s
+                   )""",
+                (
+                    run_id,
+                    task["id"],
+                    user["ws"],
+                    user["id"],
+                    request_id,
+                    decision_summary,
+                    reasoning_effort,
+                    inherited_exec_mode,
+                    question_id,
+                    str(target_q["interrupt_id"]),
+                    run_rubric,
+                    has_run_rubric,
+                    run_trace_id(run_id),
+                    queued_now,
+                    jsonb(resume_map),
+                    paused_run["id"] if paused_run else None,
+                    target_agent_id,
+                    target_version,
+                    str(paused_run["initiating_user"])
+                    if paused_run and paused_run.get("initiating_user")
+                    else str(user["id"]),
+                    str(paused_run["trigger_kind"]) if paused_run else "direct",
+                    paused_run["triggered_by_agent"] if paused_run else None,
+                    paused_run["parent_run"] if paused_run else None,
+                    int(paused_run["hop_index"] or 0) if paused_run else 0,
+                    int(paused_run["human_turn_epoch"] or task.get("human_turn_epoch") or 0)
+                    if paused_run
+                    else int(task.get("human_turn_epoch") or 0),
+                    paused_run["batch_id"] if paused_run else None,
+                    int(paused_run["stage_index"] or 0) if paused_run else 0,
+                    paused_run["work_item_id"] if paused_run else None,
+                    paused_run["snapshot_msg_seq"] if paused_run else None,
+                ),
+            )
+            if paused_run and paused_run.get("work_item_id"):
+                db.execute(
+                    "UPDATE task_work_items SET run_id = %s, status = 'queued' WHERE id = %s",
+                    (run_id, paused_run["work_item_id"]),
+                )
+            setting = resolve(db, user["ws"], self.cfg.default_model, target_agent_id)
+            bind(db, run_id, "agent", setting, agent=target_agent_id, version=target_version)
+            if not remaining_pending:
+                self._merge_eligible_queued_prefix(
+                    db,
+                    task_id=str(task["id"]),
+                    target_run_id=run_id,
+                    author=str(user["id"]),
+                    reasoning_effort=reasoning_effort,
+                    event_meta={"answer_run": run_id, "question_id": question_id},
+                    target_agent_id=target_agent_id,
+                )
+            new_status, new_qid = self._recompute_task_status(db, str(task["id"]))
+            task["status"] = new_status
+            task["question_id"] = new_qid
+            record(
+                db,
+                run_id,
+                "queued",
+                {
+                    "mode": "tool_approval",
+                    "question_id": question_id,
+                    "decisions": [d["type"] for d in normalized_decisions],
+                },
+            )
+            return task
+
     @staticmethod
     def _rerun_blocked_by_writes(
         db: TxConn,
@@ -1493,6 +1817,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                           r.state AS run_state, r.hop_index AS run_hop_index,
                           r.trigger_kind AS run_trigger_kind,
                           r.triggered_by_agent AS run_triggered_by_agent,
+                          COALESCE(r.execution_mode, 'act') AS run_execution_mode,
                           u.id AS author_id, u.username AS author_name,
                           sa.display_name AS speaker_name,
                           sta.handle AS speaker_handle
