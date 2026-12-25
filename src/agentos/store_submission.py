@@ -45,7 +45,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
         transaction: TxConn | None = None,
         consent: bool = False,
         reasoning_effort: str | None = None,
-        execution_mode: str = "act",
+        execution_mode: str | None = None,
         attachment_ids: Sequence[str] | None = None,
     ) -> Row:
         from . import media_policy
@@ -53,9 +53,13 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
         from .model_connections import bind, resolve
         from .thread_files import MAX_ATTACHMENTS_PER_MESSAGE, bind_staged_attachments_locked
 
-        eff_exec_mode = str(execution_mode or "act").strip()
-        if eff_exec_mode not in ("act", "plan"):
-            raise Problem(422, "invalid_input")
+        explicit_exec_mode: str | None = None
+        if execution_mode is not None:
+            explicit_exec_mode = str(execution_mode).strip()
+            if explicit_exec_mode not in ("act", "plan"):
+                raise Problem(422, "invalid_input")
+        eff_exec_mode = explicit_exec_mode or "act"
+        fp_exec_mode = explicit_exec_mode if (thread and question) else eff_exec_mode
 
         att_ids = [str(x) for x in (attachment_ids or ())]
         if consent and att_ids:
@@ -92,7 +96,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     question,
                     text,
                     reasoning_effort,
-                    eff_exec_mode,
+                    fp_exec_mode,
                     att_ids,
                     list(mention_tokens or ()),
                     consent,
@@ -182,7 +186,10 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     or old_atts != att_ids
                     or (explicit_new_task and old_rubric != rubric)
                     or old["run_reasoning_effort"] != reasoning_effort
-                    or old["run_execution_mode"] != eff_exec_mode
+                    or (
+                        (explicit_exec_mode is not None or not (thread and question))
+                        and old["run_execution_mode"] != eff_exec_mode
+                    )
                     or old["run_question_id"] != question
                     or (thread and thread != old["thread_id"])
                     or (explicit_new_task and (old.get("sandbox_choices") or {"choices": {}, "confirmed": False}) != choices)
@@ -302,6 +309,8 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     )
                     if matched_pq is not None and matched_pq.get("kind") == "rename_thread":
                         raise Problem(409, "rename_confirmation_required")
+                    if matched_pq is not None and matched_pq.get("kind") == "tool_approval":
+                        raise Problem(409, "tool_approval_required")
                     kinds = validate_uploads()
                     if matched_pq and matched_pq.get("agent_id"):
                         accepted = peer_waits.answer(
@@ -352,13 +361,16 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     paused_run = db.execute(
                         """SELECT id, snapshot_msg_seq, work_item_id, batch_id, stage_index,
                                   initiating_user, trigger_kind, triggered_by_agent, parent_run,
-                                  hop_index, human_turn_epoch
+                                  hop_index, human_turn_epoch,
+                                  COALESCE(execution_mode, 'act') AS execution_mode
                            FROM runs
                            WHERE task = %s AND COALESCE(agent_id, %s) = %s AND state = 'waiting'
                            ORDER BY seq DESC LIMIT 1""",
                         (task["id"], task["agent_id"], asking_agent_id),
                     ).fetchone()
                     if paused_run is not None:
+                        if explicit_exec_mode is None:
+                            eff_exec_mode = str(paused_run["execution_mode"] or "act")
                         run_resumed_from = str(paused_run["id"])
                         run_snapshot_msg_seq = (
                             int(paused_run["snapshot_msg_seq"])
@@ -1269,11 +1281,12 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     """INSERT INTO task_work_items (
                            id, task, batch_id, stage_index, ordinal, assignee_agent,
                            bound_model_snapshot, status, trigger_kind, prompt, attachment_ids,
-                           reasoning_effort, rubric, initiating_user, created_by_agent, hop_index,
-                           human_turn_epoch, snapshot_msg_seq, created)
+                           reasoning_effort, execution_mode, rubric, initiating_user,
+                           created_by_agent, hop_index, human_turn_epoch, snapshot_msg_seq, created)
                        SELECT %s, task, %s, 0, 0, assignee_agent, bound_model_snapshot, 'queued',
-                              trigger_kind, prompt, attachment_ids, reasoning_effort, rubric,
-                              initiating_user, created_by_agent, hop_index, human_turn_epoch,
+                              trigger_kind, prompt, attachment_ids, reasoning_effort,
+                              COALESCE(execution_mode, 'act'), rubric, initiating_user,
+                              created_by_agent, hop_index, human_turn_epoch,
                               snapshot_msg_seq, %s
                        FROM task_work_items WHERE id = %s""",
                     (wi_id, batch_id, time.time(), original),

@@ -252,7 +252,7 @@ class Message(Payload):
     text: Text
     request_id: Id
     reasoning_effort: ReasoningEffort | None = None
-    execution_mode: ExecutionMode = "act"
+    execution_mode: ExecutionMode | None = None
     attachment_ids: list[Id] = Field(default_factory=list, max_length=10)
     mention_tokens: list[MentionToken] = Field(default_factory=list, max_length=50)
 

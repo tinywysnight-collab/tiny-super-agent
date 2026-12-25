@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import json
@@ -40,6 +41,11 @@ from .store_types import (
     one,
     salted_password,
     uid,
+)
+
+_LAST_LIVE_AUTH_TTL_CAP: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "agentos_last_live_auth_ttl_cap",
+    default=None,
 )
 
 
@@ -124,10 +130,11 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
         """Re-verify live session, current task access, and active/winning Run lease at WebSocket send time."""
         from .channels import is_workspace_admin
 
+        _LAST_LIVE_AUTH_TTL_CAP.set(None)
         now = time.time()
         with self.connection() as db:
             joined = db.execute(
-                """SELECT u.id, u.ws, u.username,
+                """SELECT u.id, u.ws, u.username, s.expires AS session_expires,
                           t.id AS task_found, t.ws AS task_ws, t.owner AS task_owner,
                           EXISTS (
                               SELECT 1 FROM effective_task_members m
@@ -185,6 +192,10 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 and str(joined["run_committed_lease"]) == lease
             )
             if active_ok or committed_ok:
+                ttl_cap = max(0.0, float(joined["session_expires"]) - now)
+                if active_ok and not committed_ok and joined["run_lease_until"] is not None:
+                    ttl_cap = min(ttl_cap, max(0.0, float(joined["run_lease_until"]) - now))
+                _LAST_LIVE_AUTH_TTL_CAP.set(ttl_cap)
                 return "ok"
             return "lease_superseded"
 

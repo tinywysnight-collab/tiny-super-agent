@@ -956,7 +956,7 @@ _ECHOED_PAYLOAD_CUTOFF_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_QUERY_RE = re.compile(
-    r"""(\b(?:https?|wss?)://[^\s'"<>?#)]+|\b\[endpoint\][^\s'"<>?#)]*)(\?[^#\s'"<>)\]}]+)""",
+    r"""(\b(?:https?|wss?)://[^\s'"<>?#)]+|(?<!\w)\[endpoint\][^\s'"<>?#)]*)(\?[^#\s'"<>)\]}]+)""",
     re.IGNORECASE,
 )
 _BARE_SENSITIVE_QUERY_RE = re.compile(
@@ -1091,8 +1091,10 @@ def _scrub_diagnostic_node(
             key_norm = key_str.strip().lower()
             if key_norm in _SENSITIVE_DICT_KEYS:
                 cleaned[key_str] = REDACTED
-            elif key_norm in _ECHOED_DICT_CONTAINER_KEYS and isinstance(
-                raw_v, (Mapping, list, tuple)
+            elif (
+                key_norm in _ECHOED_DICT_CONTAINER_KEYS
+                and isinstance(raw_v, (Mapping, list, tuple, str, bytes, bytearray, memoryview))
+                and raw_v
             ):
                 cleaned[key_str] = "[omitted]"
             else:

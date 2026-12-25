@@ -233,11 +233,12 @@ def _resume(db: TxConn, barrier: Row, payload: Row) -> None:
     parent = barrier["run"]
     db.execute(
         """INSERT INTO runs(id, task, ws, author, request_id, input, state, reasoning_effort,
-                 rubric,has_rubric,resumed_from_run,trace_id,queued_at,agent_id,version,
+                 execution_mode,rubric,has_rubric,resumed_from_run,trace_id,queued_at,agent_id,version,
                  initiating_user,trigger_kind,triggered_by_agent,parent_run,hop_index,
                  human_turn_epoch,batch_id,stage_index,work_item_id,snapshot_msg_seq,target_agents,
                  resume_payload,peer_resume)
-                 SELECT %s,task,ws,author,%s,'','queued',reasoning_effort,rubric,has_rubric,
+                 SELECT %s,task,ws,author,%s,'','queued',reasoning_effort,
+                 COALESCE(execution_mode, 'act'),rubric,has_rubric,
                  id,%s,%s,agent_id,version,initiating_user,trigger_kind,triggered_by_agent,
                  parent_run,hop_index,human_turn_epoch,batch_id,stage_index,work_item_id,
                  snapshot_msg_seq,target_agents,%s,TRUE FROM runs WHERE id=%s""",

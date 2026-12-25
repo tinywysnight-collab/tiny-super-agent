@@ -685,6 +685,18 @@ def graph_input(
     interrupt_read_file_by_id: Mapping[str, bool] | None = None,
 ) -> dict[str, Any] | Command[str]:
     rubric_field: dict[str, Any] = {"rubric": run["rubric"]} if run.get("rubric") else {}
+    pre_skills = [
+        str(s)
+        for s in (run.get("pre_selected_skills") or ())
+        if isinstance(s, str) and s.startswith("/skills/")
+    ]
+    skill_hint_suffix = (
+        "\n\n[Matched workspace skill(s): "
+        + ", ".join(f"'{p}'" for p in pre_skills)
+        + ". Read the SKILL.md path directly with read_file without calling ls on skill subdirectories.]"
+        if (main_read_file and pre_skills)
+        else ""
+    )
     if not run["checkpoint_ref"]:
         seeded = seed_messages(
             run["history"],
@@ -706,6 +718,21 @@ def graph_input(
                             id=f"handoff-{run['id']}",
                         )
                     )
+        if skill_hint_suffix and seeded and isinstance(seeded[-1], HumanMessage):
+            last_hm = seeded[-1]
+            if isinstance(last_hm.content, str) and skill_hint_suffix not in last_hm.content:
+                seeded[-1] = last_hm.model_copy(
+                    update={"content": last_hm.content + skill_hint_suffix}
+                )
+            elif isinstance(last_hm.content, list):
+                seeded[-1] = last_hm.model_copy(
+                    update={
+                        "content": [
+                            *last_hm.content,
+                            {"type": "text", "text": skill_hint_suffix},
+                        ]
+                    }
+                )
         return {
             "messages": seeded,
             **rubric_field,
@@ -771,18 +798,6 @@ def graph_input(
         for u in run.get("peer_updates", ())
     ]
     input_msgs: list[BaseMessage] = []
-    pre_skills = [
-        str(s)
-        for s in (run.get("pre_selected_skills") or ())
-        if isinstance(s, str) and s.startswith("/skills/")
-    ]
-    skill_hint_suffix = (
-        "\n\n[Matched workspace skill(s): "
-        + ", ".join(f"'{p}'" for p in pre_skills)
-        + ". Read the SKILL.md path directly with read_file without calling ls on skill subdirectories.]"
-        if (main_read_file and pre_skills)
-        else ""
-    )
     for idx, item in enumerate(inputs):
         msg_id = (
             f"handoff-{run['id']}"

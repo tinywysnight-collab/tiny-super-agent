@@ -2723,7 +2723,14 @@ class AgentOSChatAnthropic(ChatAnthropic):
             self._convert_input(input_).to_messages(), "anthropic"
         )
         if extra_user_blocks:
-            lc_messages = [*lc_messages, HumanMessage(content=list(extra_user_blocks))]
+            ins = len(lc_messages)
+            while ins > 0 and isinstance(lc_messages[ins - 1], SystemMessage):
+                ins -= 1
+            lc_messages = [
+                *lc_messages[:ins],
+                HumanMessage(content=list(extra_user_blocks)),
+                *lc_messages[ins:],
+            ]
         payload: dict[str, Any] = super()._get_request_payload(lc_messages, stop=stop, **kwargs)
         if isinstance(ant_max_tokens, int) and ant_max_tokens > 0:
             payload["max_tokens"] = ant_max_tokens

@@ -1,11 +1,11 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=ec92c422cf32";
+import { copy } from "./strings.js?v=05826f6a31ef";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=53765e232aae";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
-import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=316c4dfbd4bd";
+import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=53613e0efe35";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -3974,8 +3974,8 @@ root.addEventListener("click", async (e) => {
         : null;
       const scopeEl = runCard || inspectorEl;
       const diagDetails = [
-        ...scopeEl.querySelectorAll('.trace-span-row:not([data-span-op="invoke_agent"]) details.trace-span-diagnostic'),
         ...scopeEl.querySelectorAll("details.trace-span-diagnostic"),
+        ...scopeEl.querySelectorAll('.trace-span-row:not([data-span-op="invoke_agent"]) details.trace-span-diagnostic'),
       ];
       const targetDiag =
         diagDetails.findLast((el) => el.querySelector("[data-error-diagnostic]")) ||
@@ -5044,6 +5044,7 @@ root.addEventListener("submit", async (e) => {
         else drafts.delete(p);
         mentions.delete(p);
         selectedTaskAgents.delete(p);
+        if (!isReply) executionModes.delete(p);
       }
       if (path() !== p) return;
       if (p === "router" || isReply) await load();

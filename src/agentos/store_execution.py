@@ -1017,7 +1017,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
             sp_rows = db.execute(
                 """SELECT wi.id AS work_item_id, wi.ordinal, wi.assignee_agent AS id,
                           a.display_name AS name, ta.handle, v.instructions,
-                          v.system_tools, v.tools
+                          v.system_tools, v.tools,
+                          COALESCE(wi.execution_mode, 'act') AS wi_execution_mode
                    FROM task_work_items wi
                    JOIN agents a ON a.id = wi.assignee_agent
                    LEFT JOIN task_agents ta ON ta.task = wi.task AND ta.agent_id = wi.assignee_agent
@@ -1027,8 +1028,10 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                    ORDER BY wi.ordinal ASC""",
                 (plan_batch_id,),
             ).fetchall()
+            plan_run_is_act = str(row.get("execution_mode") or "act") != "plan"
             for sp_r in sp_rows:
                 sp_dict = dict(sp_r)
+                wi_exec_mode = str(sp_dict.pop("wi_execution_mode", "act") or "act")
                 t_raw_sys = sp_dict.pop("system_tools", None)
                 t_parsed_sys = json.loads(t_raw_sys) if isinstance(t_raw_sys, str) else t_raw_sys
                 t_raw_tools = sp_dict.pop("tools", None) or []
@@ -1040,7 +1043,11 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 t_norm_sys, _ = normalize_version_tools(
                     t_parsed_sys, t_parsed_tools, legacy_search_digest=legacy_digest
                 )
-                sp_dict["can_mention_peers"] = can_mention_peers_for_system_tools(t_norm_sys)
+                sp_dict["can_mention_peers"] = (
+                    plan_run_is_act
+                    and wi_exec_mode != "plan"
+                    and can_mention_peers_for_system_tools(t_norm_sys)
+                )
                 stage_plan_targets.append(sp_dict)
             recent_rows = db.execute(
                 """SELECT m.seq, m.role, m.text, m.speaker_agent, m.speaker_user,
@@ -1639,13 +1646,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 """INSERT INTO task_work_items (
                        id, task, batch_id, stage_index, ordinal, assignee_agent,
                        bound_model_snapshot, depends_on, status, cancel_reason,
-                       trigger_kind, prompt, attachment_ids, reasoning_effort,
+                       trigger_kind, prompt, attachment_ids, reasoning_effort, execution_mode,
                        rubric, initiating_user, created_by_agent, hop_index,
                        human_turn_epoch, snapshot_msg_seq, run_id, created
                    ) VALUES (
                        %s, %s, %s, %s, %s, %s,
                        %s, %s, %s, %s,
-                       'agent_handoff', %s, '[]'::jsonb, %s,
+                       'agent_handoff', %s, '[]'::jsonb, %s, %s,
                        NULL, %s, %s, %s,
                        %s, %s, NULL, %s
                    )""",
@@ -1662,6 +1669,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     wi_cancel,
                     sh_prompt,
                     run.get("reasoning_effort"),
+                    str(run.get("execution_mode") or "act"),
                     init_user,
                     eff_agent_id,
                     next_hop,
@@ -1816,7 +1824,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
 
             legacy_digest = self._resolve_legacy_search_digest(db)
             ver_rows = db.execute(
-                """SELECT wi.assignee_agent AS id, v.system_tools, v.tools
+                """SELECT wi.assignee_agent AS id, v.system_tools, v.tools,
+                          COALESCE(wi.execution_mode, 'act') AS wi_execution_mode
                    FROM task_work_items wi
                    LEFT JOIN task_agents ta ON ta.task = wi.task AND ta.agent_id = wi.assignee_agent
                    JOIN versions v ON v.agent = wi.assignee_agent
@@ -1827,6 +1836,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                    WHERE wi.batch_id = %s AND wi.status = 'planning'""",
                 (batch_id,),
             ).fetchall()
+            plan_run_is_act = str(run.get("execution_mode") or "act") != "plan"
             can_mention_by_agent: dict[str, bool] = {}
             for vr in ver_rows:
                 vr_sys_raw = vr["system_tools"]
@@ -1840,8 +1850,10 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 vr_norm_sys, _ = normalize_version_tools(
                     vr_sys, vr_tools, legacy_search_digest=legacy_digest
                 )
-                can_mention_by_agent[str(vr["id"])] = can_mention_peers_for_system_tools(
-                    vr_norm_sys
+                can_mention_by_agent[str(vr["id"])] = (
+                    plan_run_is_act
+                    and str(vr["wi_execution_mode"] or "act") != "plan"
+                    and can_mention_peers_for_system_tools(vr_norm_sys)
                 )
 
             clean_stages, is_valid = validate_stage_plan_stages(

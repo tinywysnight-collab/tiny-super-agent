@@ -779,6 +779,7 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
         http: httpx.AsyncClient | None = None,
         budget: RunBudget | None = None,
         telemetry: RunTelemetry | None = None,
+        read_only_wires: Mapping[str, bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -787,6 +788,34 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
         self._agentos_http = http
         self._agentos_budget = budget
         self._agentos_telemetry = telemetry
+        self._read_only_wires: dict[str, bool] = dict(read_only_wires or {})
+
+    def _lineage_run_ids_sync(self) -> set[str]:
+        if self._agentos_store is None or self._agentos_run is None:
+            return set()
+        run_id = str(self._agentos_run["id"])
+        budget_owner = (
+            str(self._agentos_run["budget_owner"])
+            if self._agentos_run.get("budget_owner")
+            else None
+        )
+        with self._agentos_store.connection() as db:
+            rows = db.execute(
+                """WITH RECURSIVE lineage(id, depth) AS (
+                       SELECT %s::text, 0
+                       UNION ALL
+                       SELECT r.resumed_from_run, l.depth + 1
+                         FROM runs r
+                         JOIN lineage l ON r.id = l.id
+                        WHERE r.resumed_from_run IS NOT NULL
+                          AND l.depth < 32
+                   )
+                   SELECT id FROM lineage
+                   UNION
+                   SELECT id FROM runs WHERE %s::text IS NOT NULL AND budget_owner = %s""",
+                (run_id, budget_owner, budget_owner),
+            ).fetchall()
+        return {str(r["id"]) for r in rows} | {run_id}
 
     async def _aoffload_aged_large_tool_messages(
         self,
@@ -796,7 +825,7 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
         if not self._should_truncate_args(messages, total_tokens):
             return messages, []
         cutoff = self._determine_truncate_cutoff_index(messages)
-        if cutoff <= 0:
+        if cutoff <= 0 or cutoff >= len(messages):
             return messages, []
         call_paths: dict[str, str] = {}
         for msg in messages[:cutoff]:
@@ -832,8 +861,7 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
             )
             if evicted is not None:
                 updated[idx] = evicted
-                if getattr(evicted, "id", None):
-                    replacements.append(evicted)
+                replacements.append(evicted)
         return updated, replacements
 
     async def awrap_model_call(
@@ -847,22 +875,47 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
             request, total_tokens
         ):
             return await super().awrap_model_call(request, handler)
-        aged_messages, aged_replacements = await self._aoffload_aged_large_tool_messages(
+        _aged_messages, aged_replacements = await self._aoffload_aged_large_tool_messages(
             effective, total_tokens
         )
         if not aged_replacements:
             return await super().awrap_model_call(request, handler)
-        # Apply aged offloads to request.messages when state and request align, and persist replacements
+        # Map offloads back onto raw `request.messages` so `super().awrap_model_call`
+        # never applies `request.state["_summarization_event"]` a second time.
+        rep_by_id = {m.id: m for m in aged_replacements if getattr(m, "id", None)}
+        rep_by_tcid = {
+            str(m.tool_call_id): m
+            for m in aged_replacements
+            if isinstance(m, ToolMessage) and not getattr(m, "id", None) and m.tool_call_id
+        }
+        raw_with_offloads: list[AnyMessage] = []
+        for m in request.messages:
+            mid = getattr(m, "id", None)
+            if mid and mid in rep_by_id:
+                raw_with_offloads.append(rep_by_id[mid])
+            elif (
+                isinstance(m, ToolMessage)
+                and m.tool_call_id
+                and str(m.tool_call_id) in rep_by_tcid
+            ):
+                raw_with_offloads.append(rep_by_tcid[str(m.tool_call_id)])
+            else:
+                raw_with_offloads.append(m)
+        persistable_replacements = [
+            m for m in aged_replacements if getattr(m, "id", None)
+        ]
         out = await super().awrap_model_call(
-            request.override(messages=aged_messages), handler
+            request.override(messages=raw_with_offloads), handler
         )
+        if not persistable_replacements:
+            return out
         if isinstance(out, ExtendedModelResponse):
             cmd = out.command
             upd = dict(cmd.update) if (cmd is not None and isinstance(cmd.update, Mapping)) else {}
             existing_msgs = list(upd.get("messages") or ())
             seen_ids = {getattr(m, "id", None) for m in existing_msgs if getattr(m, "id", None)}
             merged_msgs = [
-                *[m for m in aged_replacements if getattr(m, "id", None) not in seen_ids],
+                *[m for m in persistable_replacements if getattr(m, "id", None) not in seen_ids],
                 *existing_msgs,
             ]
             if merged_msgs:
@@ -871,7 +924,7 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
                 model_response=out.model_response,
                 command=Command(update=upd),
             )
-        return self._with_replacements(out, aged_replacements)
+        return self._with_replacements(out, persistable_replacements)
 
     async def _acreate_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
         base_summary = await super()._acreate_summary(messages_to_summarize)
@@ -880,13 +933,34 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
 
         if self._agentos_store is not None and self._agentos_run is not None:
             with suppress(Exception):
+                lineage_ids = await asyncio.to_thread(self._lineage_run_ids_sync)
                 receipts = await asyncio.to_thread(
                     self._agentos_store.task_business_receipts,
                     self._agentos_run["task"],
                     self._agentos_run["id"],
                 )
+                coord_non_mutations = {
+                    "write_todos",
+                    "send_update",
+                    "sleep",
+                    "compact_conversation",
+                    "mention_agent",
+                }
                 for rec in receipts:
-                    if rec.get("status") == "completed" and rec.get("tool"):
+                    if (
+                        rec.get("status") != "completed"
+                        or not rec.get("tool")
+                        or str(rec.get("run") or "") not in lineage_ids
+                    ):
+                        continue
+                    tid = str(rec.get("tool_id") or rec.get("tool") or "")
+                    w_tid = wire_name(tid)
+                    if tid in coord_non_mutations or w_tid in coord_non_mutations:
+                        continue
+                    is_ro = self._read_only_wires.get(
+                        w_tid, self._read_only_wires.get(tid, False)
+                    )
+                    if not is_ro:
                         completed_muts.append(str(rec["tool"]))
 
             if self._agentos_http is not None:
@@ -3203,6 +3277,7 @@ def configure_agent_scope(
     main_gen_scope: str = "main",
     effective_agent_id: str | None = None,
     pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
+    execution_mode: str = "act",
 ) -> tuple[
     list[BaseTool],
     list[FilesystemPermission],
@@ -3316,14 +3391,19 @@ def configure_agent_scope(
                 remaining_mcp_defs.append((name, definition))
         promoted_tools.sort(key=lambda t: t.name)
         eager_tools.extend(promoted_tools)
-        if remaining_mcp_defs:
+        visible_mcp_defs = (
+            [(n, d) for n, d in remaining_mcp_defs if bool(d.get("read_only"))]
+            if execution_mode == "plan"
+            else remaining_mcp_defs
+        )
+        if visible_mcp_defs:
             routes[f"/mcp-tools/{scope}/"] = OperationIndex(
                 {
                     wire_name(name): (
                         f"{definition.get('label', name)} — "
                         f"{definition.get('description') or 'No description provided.'}"
                     )
-                    for name, definition in remaining_mcp_defs
+                    for name, definition in visible_mcp_defs
                 }
             )
 
@@ -3340,7 +3420,10 @@ def configure_agent_scope(
                 mode="allow",
             )
         )
-    if deferred_mcp:
+    has_visible_deferred_mcp = bool(deferred_mcp) and (
+        execution_mode != "plan" or f"/mcp-tools/{scope}/" in routes
+    )
+    if has_visible_deferred_mcp:
         mcp_prefix = f"/mcp-tools/{scope}"
         sources.append((f"{mcp_prefix}/", "MCP Operation"))
         allow_rules.append(
@@ -3703,6 +3786,7 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             http=cfg.model.http if isinstance(cfg.model, ScopeModel) else None,
             budget=cfg.budget,
             telemetry=cfg.telemetry,
+            read_only_wires=cfg.read_only_wires,
         )
         summ._lc_helper._summary_model = cast(
             "Any",
@@ -3858,12 +3942,22 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
     # Filter before discovery persists new grants, then meter the final prompt and tools.
     # Keep the class name distinct: Deep Agents moves "SkillsMiddleware" to the end.
     if cfg.sources:
+        disc_deferred_mcp = (
+            [t for t in cfg.deferred_mcp if cfg.read_only_wires.get(t.name, False)]
+            if cfg.execution_mode == "plan"
+            else cfg.deferred_mcp
+        )
+        disc_deferred_paths = {
+            t.name: deferred_paths[t.name]
+            for t in disc_deferred_mcp
+            if t.name in deferred_paths
+        }
         mw.append(
             OperationDiscovery(
                 backend=cfg.backend,
                 sources=cfg.sources,
-                tools=cfg.deferred_mcp,
-                deferred_paths=deferred_paths,
+                tools=disc_deferred_mcp,
+                deferred_paths=disc_deferred_paths,
             )
         )
     if isinstance(cfg.model, ScopeModel):
@@ -3918,6 +4012,23 @@ def build_graph(
     main_sys = frozenset(SYSTEM_TOOL_NAMES if system_tools is None else system_tools)
     task_enabled = "task" in main_sys
 
+    main_store = compact_context[0] if compact_context is not None else (
+        model.store if isinstance(model, ScopeModel) else None
+    )
+    main_run = compact_context[1] if compact_context is not None else (
+        model.run if isinstance(model, ScopeModel) else None
+    )
+    eff_approval_policy = str(
+        approval_policy
+        if approval_policy is not None
+        else ((main_run or {}).get("approval_policy") or "none")
+    )
+    eff_execution_mode = str(
+        execution_mode
+        if execution_mode is not None
+        else ((main_run or {}).get("execution_mode") or "act")
+    )
+
     routes: dict[str, BackendProtocol] = dict(extra_routes or {})
     main_base_tools: list[BaseTool] = [ask_user, *extra_system_tools]
     tools, permissions, sources, deferred_mcp, main_legacy_bare, main_batch_events = (
@@ -3939,6 +4050,7 @@ def build_graph(
             main_gen_scope=main_gen_scope,
             effective_agent_id=effective_agent_id,
             pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
+            execution_mode=eff_execution_mode,
         )
     )
     deferred_wire_names = [t.name for t in deferred_mcp]
@@ -3981,22 +4093,6 @@ def build_graph(
     att_clean = attachments_root.rstrip("/") or "/attachments"
     gen_clean = generated_root.rstrip("/") or "/generated"
     shared_clean = shared_root.rstrip("/") or "/shared"
-    main_store = compact_context[0] if compact_context is not None else (
-        model.store if isinstance(model, ScopeModel) else None
-    )
-    main_run = compact_context[1] if compact_context is not None else (
-        model.run if isinstance(model, ScopeModel) else None
-    )
-    eff_approval_policy = str(
-        approval_policy
-        if approval_policy is not None
-        else ((main_run or {}).get("approval_policy") or "none")
-    )
-    eff_execution_mode = str(
-        execution_mode
-        if execution_mode is not None
-        else ((main_run or {}).get("execution_mode") or "act")
-    )
     if eff_execution_mode == "plan":
         instructions = (
             instructions

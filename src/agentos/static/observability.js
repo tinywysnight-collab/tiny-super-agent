@@ -258,10 +258,17 @@ function spanAnomalies(span, t, esc, errorText) {
   if (span.status === "error" && (span.error_code || attrs["agentos.error"])) {
     const label = span.error_code ? errorText(span.error_code) : conciseSpanErrorBadge(span, errorText);
     const httpCode = attrs["agentos.error"]?.http_status ?? attrs["http.response.status_code"];
-    const prefix = httpCode != null ? `HTTP ${httpCode} · ` : "";
-    badges.push(
-      `<span class="obs-pill obs-trace-error" data-trace-anomaly="error">${esc(prefix + label)}</span>`,
-    );
+    const labelStr = String(label || "");
+    const prefix =
+      httpCode != null && !labelStr.startsWith(`HTTP ${httpCode}`)
+        ? `HTTP ${httpCode}${labelStr ? " · " : ""}`
+        : "";
+    const badgeText = `${prefix}${labelStr}`.trim();
+    if (badgeText) {
+      badges.push(
+        `<span class="obs-pill obs-trace-error" data-trace-anomaly="error">${esc(badgeText)}</span>`,
+      );
+    }
   }
   return badges.join("");
 }

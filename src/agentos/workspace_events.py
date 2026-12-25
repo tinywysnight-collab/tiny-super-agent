@@ -19,9 +19,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from . import channels
 from .db import is_transient_db_error, validate_identifier
 from .rollouts import Rollouts
 from .store import Problem, Store
+from .store_auth_agents import _LAST_LIVE_AUTH_TTL_CAP
 from .telemetry import decrypt_live_frame, live_notify_channel
 
 LOG = logging.getLogger(__name__)
@@ -75,14 +77,14 @@ def rev_notify_channel(schema: str) -> str:
     return "agentos_rev_" + hashlib.sha256(schema.encode("utf-8")).hexdigest()[:16]
 
 
-def _current_channel_map_stamp() -> tuple[str, int]:
-    raw_path = os.environ.get("AGENTOS_CHANNEL_MAP", "").strip()
-    if not raw_path:
-        return ("", 0)
+def _current_channel_map_stamp() -> tuple[str, int, int, int]:
+    path_obj = channels._channel_map_path()
+    raw_path = str(path_obj)
     try:
-        return (raw_path, os.stat(raw_path).st_mtime_ns)
+        st = os.stat(path_obj)
+        return (raw_path, st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
-        return (raw_path, -1)
+        return (raw_path, -1, 0, 0)
 
 
 class WorkspaceEvents:
@@ -93,7 +95,7 @@ class WorkspaceEvents:
         self._commit_wakeups: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._live_auth_lock = threading.Lock()
         self._live_auth_cache: dict[tuple[str, str, str, str, str], float] = {}
-        self._live_auth_stamp: tuple[int, tuple[str, int]] = (
+        self._live_auth_stamp: tuple[int, tuple[str, int, int, int]] = (
             store._live_auth_epoch,
             _current_channel_map_stamp(),
         )
@@ -237,30 +239,40 @@ class WorkspaceEvents:
         except (TypeError, ValueError):
             attempt_num = 0
         frame_kind = str(frame.get("kind") or "")
+        stale_notification = False
         with self._live_auth_lock:
-            if frame_kind == "run_end":
+            prev_att = self._latest_run_attempt.get(run_id)
+            if prev_att is not None and (
+                attempt_num < prev_att[0]
+                or (
+                    attempt_num == prev_att[0]
+                    and prev_att[1] != lease
+                    and frame_kind != "attempt_reset"
+                )
+            ):
+                for ck in [
+                    k for k in self._live_auth_cache if k[3] == run_id and k[4] == lease
+                ]:
+                    self._live_auth_cache.pop(ck, None)
+                stale_notification = True
+            elif frame_kind == "run_end":
                 self._latest_run_attempt.pop(run_id, None)
                 for ck in [k for k in self._live_auth_cache if k[3] == run_id]:
                     self._live_auth_cache.pop(ck, None)
-            else:
-                prev_att = self._latest_run_attempt.get(run_id)
-                if frame_kind == "attempt_reset" or prev_att is None or attempt_num > prev_att[0]:
-                    if prev_att is not None and prev_att[1] != lease:
-                        for ck in [
-                            k for k in self._live_auth_cache if k[3] == run_id and k[4] != lease
-                        ]:
-                            self._live_auth_cache.pop(ck, None)
-                    if (
-                        run_id not in self._latest_run_attempt
-                        and len(self._latest_run_attempt) >= MAX_LIVE_AUTH_CACHE_ENTRIES
-                    ):
-                        self._latest_run_attempt.pop(next(iter(self._latest_run_attempt)), None)
-                    self._latest_run_attempt[run_id] = (attempt_num, lease)
-                elif attempt_num < prev_att[0] or prev_att[1] != lease:
+            elif frame_kind == "attempt_reset" or prev_att is None or attempt_num > prev_att[0]:
+                if prev_att is not None and prev_att[1] != lease:
                     for ck in [
-                        k for k in self._live_auth_cache if k[3] == run_id and k[4] == lease
+                        k for k in self._live_auth_cache if k[3] == run_id and k[4] != lease
                     ]:
                         self._live_auth_cache.pop(ck, None)
+                if (
+                    run_id not in self._latest_run_attempt
+                    and len(self._latest_run_attempt) >= MAX_LIVE_AUTH_CACHE_ENTRIES
+                ):
+                    self._latest_run_attempt.pop(next(iter(self._latest_run_attempt)), None)
+                self._latest_run_attempt[run_id] = (attempt_num, lease)
+        if stale_notification:
+            return
 
         meta = {
             "ws": ws,
@@ -336,7 +348,16 @@ class WorkspaceEvents:
         self,
         sub: ClientSubscription,
         meta: dict[str, str],
+        *,
+        ttl_cap: float | None = None,
     ) -> None:
+        eff_ttl = (
+            LIVE_AUTH_CACHE_TTL_SECONDS
+            if ttl_cap is None
+            else min(LIVE_AUTH_CACHE_TTL_SECONDS, max(0.0, ttl_cap))
+        )
+        if eff_ttl <= 0.0:
+            return
         cache_key = (
             sub.token_digest,
             sub.ws,
@@ -344,7 +365,7 @@ class WorkspaceEvents:
             meta["run"],
             meta["lease"],
         )
-        exp = time.monotonic() + LIVE_AUTH_CACHE_TTL_SECONDS
+        exp = time.monotonic() + eff_ttl
         with self._live_auth_lock:
             self._sync_live_auth_stamp_locked()
             known_att = self._latest_run_attempt.get(meta["run"])
@@ -372,6 +393,7 @@ class WorkspaceEvents:
             return "purged", None
         if self._peek_cached_live_auth(sub, meta):
             return "deliver", public_frame
+        _LAST_LIVE_AUTH_TTL_CAP.set(None)
         verdict = self.store.session_can_deliver_live_frame(
             sub.token_digest,
             sub.ws,
@@ -380,7 +402,11 @@ class WorkspaceEvents:
             meta["lease"],
         )
         if verdict == "ok":
-            self._remember_live_auth_ok(sub, meta)
+            self._remember_live_auth_ok(
+                sub,
+                meta,
+                ttl_cap=_LAST_LIVE_AUTH_TTL_CAP.get(),
+            )
             return "deliver", public_frame
         if verdict == "session_invalid":
             _clear_live_queue(sub.live_queue)
