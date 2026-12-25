@@ -1043,6 +1043,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
                 lazy_mcp_active=lazy_mcp_active,
                 mention_agent_enabled=bool(cfg.is_main and cfg.mention_agent_enabled),
                 generate_image_enabled=has_image_gen,
+                is_child=cfg.is_child,
             )
         )
     if "context_info" in chosen:
@@ -1157,6 +1158,7 @@ def build_scope_extra_system_tools(cfg: ScopeExtraToolsConfig) -> list[BaseTool]
             version_tools=cfg.raw_version_tools or cfg.enabled_external_tools,
             catalog_map=cfg.plugins,
             budget=cfg.budget,
+            is_child=cfg.is_child,
         )
     )
     return built
@@ -1485,9 +1487,16 @@ async def execute_graph(
                             dispatched = False
                             reserved_by_worker = False
                             released_unsent = False
-                        if run.get("mode") == "channel" and not await asyncio.to_thread(
-                            store.can_access_task, run["ws"], run["author"], run["task"]
-                        ):
+                        def _revoked_channel_member() -> bool:
+                            from .store import mcp_execution_member
+
+                            eff_member = str(mcp_execution_member(run) or run.get("author") or "")
+                            with store.connection() as db:
+                                if run.get("mode") != "channel" and store._channel_thread_repo(db, str(run["task"])) is None:
+                                    return False
+                                return not store.can_access_task(run["ws"], eff_member, run["task"], db=db)
+
+                        if await asyncio.to_thread(_revoked_channel_member):
                             raise BusinessToolError("mcp_connection_required") from exc
                         answer = interrupt(
                             {
@@ -2028,9 +2037,17 @@ async def execute_graph(
                 main_read_ok=main_read_ok,
                 subagent_read_ok=subagent_read_ok,
             )
+            has_pending_interrupt = any(
+                getattr(t_item, "interrupts", None)
+                for t_item in getattr(prior_state, "tasks", ())
+            )
+            needs_resume_command = bool(
+                has_pending_interrupt
+                and (run.get("resume_payload") is not None or run.get("peer_resume"))
+            )
             inputs: dict[str, Any] | Command[str] | None = (
                 None
-                if is_checkpoint_resume
+                if (is_checkpoint_resume and not needs_resume_command)
                 else graph_input(
                     run,
                     attachments_root=attachments_root,

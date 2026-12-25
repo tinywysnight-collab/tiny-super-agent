@@ -114,7 +114,25 @@ async def run_host(python: Path, request: Row, *, timeout: float | None = None) 
                     start_new_session=(sys.platform != "win32"),
                 )
                 try:
-                    stdout, _ = await proc.communicate(json.dumps(request).encode())
+                    max_stdout = 4 * 1024 * 1024
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(json.dumps(request).encode())
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                    chunks: list[bytes] = []
+                    total_out = 0
+                    while True:
+                        piece = await proc.stdout.read(65536)
+                        if not piece:
+                            break
+                        total_out += len(piece)
+                        if total_out > max_stdout:
+                            _kill_process_tree(proc)
+                            await proc.wait()
+                            raise ValueError("Plugin subprocess output exceeded 4 MiB limit")
+                        chunks.append(piece)
+                    await proc.wait()
+                    stdout = b"".join(chunks)
                 except BaseException:
                     _kill_process_tree(proc)
                     await proc.wait()

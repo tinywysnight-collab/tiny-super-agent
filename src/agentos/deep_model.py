@@ -66,6 +66,7 @@ from agentos.model_connections import (
     binding,
     normalize_protocol,
     provider,
+    wrap_model_transport,
 )
 from agentos.model_stream import (
     STREAM_FIRST_SECONDS,
@@ -1911,11 +1912,12 @@ class AgentOSChatOpenAI(ChatOpenAI):
         eff_secret = SecretStr(_KEYLESS_PLACEHOLDER if is_keyless else raw_key)
         compat_client = httpx.AsyncClient(
             transport=_OpenAICompatTransport(
-                http._transport,
+                wrap_model_transport(http._transport),
                 strip_placeholder_auth=is_keyless,
             ),
             timeout=http.timeout,
             follow_redirects=False,
+            trust_env=False,
         )
         inst = cls(
             model=model_name,
@@ -2324,7 +2326,7 @@ class AgentOSChatAnthropic(ChatAnthropic):
         clean_base = base_url.rstrip("/")
         clean_base = clean_base.removesuffix("/v1")
         compat_transport = _ProtocolCompatTransport(
-            http._transport,
+            wrap_model_transport(http._transport),
             protocol="anthropic",
             strip_placeholder_auth=is_keyless,
         )
@@ -2660,12 +2662,13 @@ class AgentOSChatGemini(ChatGoogleGenerativeAI):
         clean_base = clean_base.removesuffix("/v1beta")
         compat_client = httpx.AsyncClient(
             transport=_ProtocolCompatTransport(
-                http._transport,
+                wrap_model_transport(http._transport),
                 protocol="gemini",
                 strip_placeholder_auth=is_keyless,
             ),
             timeout=http.timeout,
             follow_redirects=False,
+            trust_env=False,
         )
         inst = cls(
             model=model_name,

@@ -101,3 +101,12 @@ The API SHALL reject wheel uploads exceeding 25 MiB with HTTP 413 (`wheel_too_la
 
 - **WHEN** a Worker installs a wheel declaring an unbundled external dependency or executes a published wheel tool that inspects `os.environ` and blocks beyond the tool execution deadline
 - **THEN** offline installation fails deterministically without outbound PyPI traffic, the executing tool subprocess sees zero `AGENTOS_*`, database DSN, master key, or model API key variables in `os.environ`, and the hung subprocess is killed on timeout and reported as a bounded tool error without hanging the Worker thread.
+
+### Requirement: Enforce streaming archive decompression and plugin output byte caps
+
+When validating uploaded Python wheel metadata or Skill ZIP archives, the platform SHALL enforce decompressed per-entry and cumulative byte caps by streaming bounded chunks rather than trusting ZIP header sizes, and Workers SHALL cap plugin subprocess standard-output bytes so runaway output terminates the subprocess immediately without exhausting Worker memory.
+
+#### Scenario: Reject forged ZIP headers and oversized plugin subprocess stdout
+
+- **WHEN** an upload supplies a ZIP entry whose declared `file_size` header is small while its compressed stream expands past the permitted byte cap, or an executed wheel tool writes more than 4 MiB to standard output
+- **THEN** archive inspection aborts at the byte cap with HTTP 422 without buffering the full decompressed payload, and the Worker terminates the runaway plugin subprocess and returns a bounded tool error without crashing the Worker process.

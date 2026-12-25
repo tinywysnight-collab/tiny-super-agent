@@ -6,7 +6,9 @@ import json
 import os
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 REDACTED = "[REDACTED]"
 MAX_HOLDBACK_CHARS = 512
@@ -14,6 +16,7 @@ MAX_HOLDBACK_CHARS = 512
 _SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
     {
         "authorization",
+        "proxy-authorization",
         "cookie",
         "set-cookie",
         "x-api-key",
@@ -50,9 +53,10 @@ _ENV_SECRET_VARS: tuple[str, ...] = (
 )
 
 _SINGLE_VALUE_HEADERS: tuple[str, ...] = ("x-goog-api-key", "x-api-key")
+_AUTH_HEADERS: tuple[str, ...] = ("authorization", "proxy-authorization")
 _COOKIE_HEADERS: tuple[str, ...] = ("set-cookie", "cookie")
 _HEADER_NAMES: tuple[str, ...] = (
-    "authorization",
+    *_AUTH_HEADERS,
     *_COOKIE_HEADERS,
     *_SINGLE_VALUE_HEADERS,
 )
@@ -62,7 +66,11 @@ _SENSITIVE_KEY_TUPLE: tuple[str, ...] = tuple(
 _SENSITIVE_KEYS_ALT: str = "|".join(re.escape(k) for k in _SENSITIVE_KEY_TUPLE)
 _HEADER_NAMES_ALT: str = "|".join(re.escape(h) for h in _HEADER_NAMES)
 _SINGLE_HDR_ALT: str = "|".join(re.escape(h) for h in _SINGLE_VALUE_HEADERS)
+_AUTH_HDR_ALT: str = "|".join(re.escape(h) for h in _AUTH_HEADERS)
 _COOKIE_HDR_ALT: str = "|".join(re.escape(h) for h in _COOKIE_HEADERS)
+_URL_USERINFO_RE = re.compile(
+    r"""(?i)(\b(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]+:)([^@\s'"<>]+)(@)"""
+)
 
 # Printable ASCII (0x21..0x7E) character classes that stop cleanly before CJK (> 0x7E) and quotes/braces:
 # 1) Single-token API-key header value: printable ASCII excluding " ' , ; } and whitespace
@@ -92,7 +100,7 @@ _CLOSED_QUOTED_PATTERNS: tuple[re.Pattern[str], ...] = (
         rf"(?i)'(?:{_SENSITIVE_KEYS_ALT})'\s*:\s*'(?:\\.|[^'\\\r\n])*'"
     ),
     re.compile(
-        rf"""(?i)(?<![A-Za-z0-9_-])(?:authorization|{_SINGLE_HDR_ALT})[ \t]*[:=][ \t]*{_CLOSED_QUOTED_SEG}"""
+        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_AUTH_HDR_ALT}|{_SINGLE_HDR_ALT})[ \t]*[:=][ \t]*{_CLOSED_QUOTED_SEG}"""
     ),
 )
 
@@ -101,7 +109,7 @@ _CLOSED_QUOTED_PATTERNS: tuple[re.Pattern[str], ...] = (
 _STATIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     *_CLOSED_QUOTED_PATTERNS,
     re.compile(
-        rf"""(?i)(?<![A-Za-z0-9_-])authorization[ \t]*[:=][ \t]*{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+(?:[ \t]+{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+)*"""
+        rf"""(?i)(?<![A-Za-z0-9_-])(?:{_AUTH_HDR_ALT})[ \t]*[:=][ \t]*{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+(?:[ \t]+{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+)*"""
     ),
     re.compile(
         rf"""(?i)(?<![A-Za-z0-9_-])(?:{_COOKIE_HDR_ALT})[ \t]*[:=][ \t]*{_NEXT_HDR_LOOKAHEAD}{_COOKIE_UNIT}+(?:[ \t]+{_NEXT_HDR_LOOKAHEAD}{_COOKIE_UNIT}+)*"""
@@ -140,7 +148,7 @@ _OPEN_QUOTED_VALUE_TAIL = r"""[ \t]*"(?:\\.|[^"\\\r\n])*\\?|[ \t]*'(?:\\.|[^'\\\
 _OPEN_HDR_DQUOTE_TAIL_RE = re.compile(r'[:=][ \t]*"(?:\\.|[^"\\\r\n])*\\?$')
 _OPEN_HDR_SQUOTE_TAIL_RE = re.compile(r"[:=][ \t]*'(?:\\.|[^'\\\r\n])*\\?$")
 _OPEN_AUTH_HDR_RE = re.compile(
-    r"^(?i:authorization)"
+    rf"^(?i:{_AUTH_HDR_ALT})"
     rf"""(?:[ \t]*|[ \t]*[:=](?:[ \t]*|{_OPEN_QUOTED_VALUE_TAIL}|[ \t]*{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+(?:[ \t]+(?:{_NEXT_HDR_LOOKAHEAD}{_AUTH_VAL_CH}+)?)*))$"""
 )
 _OPEN_COOKIE_HDR_RE = re.compile(
@@ -283,6 +291,26 @@ def runtime_env_secrets() -> tuple[str, ...]:
             for val in parsed.values():
                 if isinstance(val, str) and len(val.strip()) >= 4:
                     found.add(val.strip())
+    for dsn_var in ("AGENTOS_DB", "AGENTOS_TEST_DB_URL"):
+        dsn_raw = os.getenv(dsn_var, "").strip()
+        if dsn_raw:
+            try:
+                dsn_parsed = urlsplit(dsn_raw)
+                if dsn_parsed.password and len(dsn_parsed.password) >= 4:
+                    found.add(dsn_parsed.password)
+                    unq = unquote(dsn_parsed.password)
+                    if len(unq) >= 4:
+                        found.add(unq)
+            except ValueError:
+                pass
+    key_file = os.getenv("AGENTOS_MODEL_KEY_FILE", "").strip()
+    if key_file:
+        try:
+            kf_val = Path(key_file).read_text(encoding="utf-8", errors="ignore").strip()
+            if 4 <= len(kf_val) <= 4096:
+                found.add(kf_val)
+        except OSError:
+            pass
     return tuple(sorted(found, key=len, reverse=True))
 
 
@@ -290,7 +318,7 @@ def redact_text(text: str, *, extra_secrets: tuple[str, ...] | None = None) -> s
     """Scrub credentials, auth headers, JSON secret fields, and runtime secrets from a string."""
     if not text:
         return text
-    out = text
+    out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}\3", text)
     secrets = extra_secrets if extra_secrets is not None else runtime_env_secrets()
     for sec in secrets:
         if sec and sec in out:
@@ -308,7 +336,7 @@ def redact_value(value: Any, *, extra_secrets: tuple[str, ...] | None = None) ->
 
 def _redact_inner(value: Any, secrets: tuple[str, ...], *, depth: int = 0) -> Any:
     if isinstance(value, str):
-        if depth < 4 and len(value) >= 2 and value.lstrip().startswith(("{", "[")):
+        if depth < 12 and len(value) >= 2 and value.lstrip().startswith(("{", "[")):
             try:
                 parsed = json.loads(value)
             except ValueError:
@@ -432,9 +460,10 @@ def _candidate_at(
                 return True, _is_fernet_char, None
             if _OPEN_FERNET_RE.fullmatch(tail):
                 return True, _is_fernet_char, None
-        if first_low == "a":
-            if tail_len < len("authorization") and "authorization".startswith(tail_low):
-                return True, _is_bearer_val_char, "auth"
+        if first_low in ("a", "p"):
+            for ah in _AUTH_HEADERS:
+                if tail_len < len(ah) and ah.startswith(tail_low):
+                    return True, _is_bearer_val_char, "auth"
             if _OPEN_AUTH_HDR_RE.fullmatch(tail):
                 is_cand, pred, auth_q = _header_quote_override(tail, _is_bearer_val_char)
                 return is_cand, pred, (auth_q if auth_q is not None else "auth")
@@ -494,6 +523,43 @@ class StreamRedactor:
     ) -> None:
         self._reset_overflow()
         if hold_mode_or_quote in ('"', "'") and hold_pred is not None:
+            if tail.startswith('\\"'):
+                end_k = tail.find('\\"', 2)
+                rest = tail[end_k + 2 :] if end_k >= 2 else ""
+                if ":" not in rest:
+                    self._ov_mode = "token"
+                    self._ov_pred = _is_single_hdr_val_char
+                    self._ov_awaiting_sep = True
+                    self._ov_awaiting_val = True
+                    self._ov_allow_val_quote = True
+                    self._ov_escaped_json = True
+                    return
+                after_colon = rest.split(":", 1)[1].strip()
+                if not after_colon or after_colon == "\\":
+                    self._ov_mode = "token"
+                    self._ov_pred = _is_single_hdr_val_char
+                    self._ov_awaiting_val = True
+                    self._ov_allow_val_quote = True
+                    self._ov_escaped_json = True
+                    return
+            elif tail[0] in ('"', "'"):
+                q_key = tail[0]
+                end_k = tail.find(q_key, 1)
+                rest = tail[end_k + 1 :] if end_k >= 1 else ""
+                if ":" not in rest:
+                    self._ov_mode = "token"
+                    self._ov_pred = _is_single_hdr_val_char
+                    self._ov_awaiting_sep = True
+                    self._ov_awaiting_val = True
+                    self._ov_allow_val_quote = True
+                    return
+                after_colon = rest.split(":", 1)[1]
+                if not after_colon.strip():
+                    self._ov_mode = "token"
+                    self._ov_pred = _is_single_hdr_val_char
+                    self._ov_awaiting_val = True
+                    self._ov_allow_val_quote = True
+                    return
             self._ov_mode = "quoted"
             self._ov_quote = hold_mode_or_quote
             self._ov_escaped_json = tail.startswith('\\"')

@@ -1278,6 +1278,59 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                 and pending_route_row.get("message_seq") is not None
             ):
                 rerun_snapshot_seq = int(pending_route_row["message_seq"])
+            has_continuation = (
+                latest.get("resume_payload") is not None
+                or bool(latest.get("peer_resume"))
+                or latest.get("question_id") is not None
+            )
+            preserve_continuation = False
+            if has_continuation:
+                failed_cp = latest.get("failed_checkpoint_ref")
+                failed_cp_id = (
+                    str(failed_cp.get("checkpoint_id") or "")
+                    if isinstance(failed_cp, Mapping)
+                    else ""
+                )
+                if not failed_cp_id:
+                    preserve_continuation = True
+                elif target_agent_id is not None:
+                    tc_row = db.execute(
+                        "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s AND agent_id = %s",
+                        (task_id, target_agent_id),
+                    ).fetchone()
+                    tc_cp_id = (
+                        str(tc_row["checkpoint_ref"].get("checkpoint_id") or "")
+                        if tc_row and isinstance(tc_row["checkpoint_ref"], Mapping)
+                        else ""
+                    )
+                    if failed_cp_id == tc_cp_id:
+                        preserve_continuation = True
+                if not preserve_continuation and latest.get("resumed_from_run"):
+                    pb_row = db.execute(
+                        "SELECT checkpoint_ref FROM peer_barriers WHERE run = %s",
+                        (latest["resumed_from_run"],),
+                    ).fetchone()
+                    pb_cp_id = (
+                        str(pb_row["checkpoint_ref"].get("checkpoint_id") or "")
+                        if pb_row and isinstance(pb_row["checkpoint_ref"], Mapping)
+                        else ""
+                    )
+                    if pb_cp_id and failed_cp_id == pb_cp_id:
+                        preserve_continuation = True
+
+            rerun_resume_payload = (
+                latest.get("resume_payload") if preserve_continuation else None
+            )
+            rerun_question_id = (
+                latest.get("question_id") if preserve_continuation else None
+            )
+            rerun_answered_interrupt_id = (
+                latest.get("answered_interrupt_id") if preserve_continuation else None
+            )
+            rerun_peer_resume = (
+                bool(latest.get("peer_resume")) if preserve_continuation else False
+            )
+
             db.execute(
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort,
@@ -1285,14 +1338,16 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                        trace_id, queued_at, attachment_ids,
                        agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
                        parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
-                       work_item_id, snapshot_msg_seq, target_agents
+                       work_item_id, snapshot_msg_seq, target_agents,
+                       resume_payload, question_id, answered_interrupt_id, peer_resume
                    ) VALUES (
                        %s, %s, %s, %s, %s, %s, 'queued', %s,
                        %s, %s, %s, %s, TRUE,
                        %s, %s, %s,
                        %s, %s, %s, %s, %s,
                        %s, %s, %s, %s, %s,
-                       %s, %s, %s
+                       %s, %s, %s,
+                       %s, %s, %s, %s
                    )""",
                 (
                     new_run,
@@ -1324,6 +1379,12 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     jsonb(latest["target_agents"])
                     if latest.get("target_agents") is not None
                     else None,
+                    jsonb(rerun_resume_payload)
+                    if rerun_resume_payload is not None
+                    else None,
+                    rerun_question_id,
+                    rerun_answered_interrupt_id,
+                    rerun_peer_resume,
                 ),
             )
             if is_stage_plan_rerun and batch_id:

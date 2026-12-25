@@ -1182,6 +1182,11 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 decisions=resume_map,
             )
             if accepted is not None:
+                if not remaining_pending:
+                    db.execute(
+                        "UPDATE thread_checkpoints SET interrupt_id = NULL WHERE task = %s AND agent_id = %s",
+                        (task["id"], target_agent_id),
+                    )
                 return accepted
             paused_run = db.execute(
                 """SELECT id, snapshot_msg_seq, work_item_id, batch_id, stage_index,
@@ -1208,13 +1213,13 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 """INSERT INTO runs (
                        id, task, ws, author, request_id, input, state, reasoning_effort, mode,
                        question_id, answered_interrupt_id, rubric, has_rubric, requests_logged,
-                       trace_id, queued_at, resume_payload,
+                       trace_id, queued_at, resume_payload, resumed_from_run,
                        agent_id, version, initiating_user, trigger_kind, triggered_by_agent,
                        parent_run, hop_index, human_turn_epoch, batch_id, stage_index,
                        work_item_id, snapshot_msg_seq
                    ) VALUES (
                        %s, %s, %s, %s, %s, %s, 'queued', %s, 'rename_confirm',
-                       %s, %s, %s, %s, TRUE, %s, %s, %s,
+                       %s, %s, %s, %s, TRUE, %s, %s, %s, %s,
                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                    )""",
                 (
@@ -1232,6 +1237,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                     run_trace_id(run_id),
                     queued_now,
                     jsonb(resume_map),
+                    paused_run["id"] if paused_run else None,
                     target_agent_id,
                     target_version,
                     str(paused_run["initiating_user"])

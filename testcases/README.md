@@ -47,6 +47,7 @@ Each domain matches the automated test classification (`workspace`, `models`, `t
 | [Multi-Agent threads](add-multi-agent-threads.md) | `MAT-01`..`MAT-12` | `tests/test_multi_agent_threads.py`, `tests/acceptance_multi_agent.py` | Three-Worker live parallel reasoning streams in `#thread/<id>`, War Room roster UX, and `/shared/` collaboration |
 | [Peer waits and specialist retirement](replace-specialist-delegation-with-mention-wait.md) | `PW-01`..`PW-16` | `tests/test_peer_scenarios.py`, `tests/test_delegation_runtime.py`, `tests/test_delegate_configuration.py` | Interactive `mention_agent(wait=true)` diamond/ordered barriers, human preemption, and historical specialist compatibility |
 | [Slim model facade, lease-fenced checkpoint saver, and modular Store](slim-model-fenced-saver-and-store-modules.md) | `SL-01`..`SL-05` | `tests/test_checkpoint_rerun.py`, `tests/test_engine_checkpoint.py`, `tests/test_postgresql_storage.py` | Multi-Worker lease loss mid-checkpoint rollback (`checkpoint_write_journal`) and `Rerun from checkpoint` UX |
+| [Runtime consistency and security hardening](harden-runtime-consistency-and-security.md) | `RCS-01`..`RCS-06` | `tests/test_runtime_security_hardening.py`, `tests/test_workspace.py`, `tests/test_observability.py` | Subagent crash-takeover deduplication, `MultiFernet` rotation, cross-replica login throttling, SSRF/OAuth guards, and CSP inspection |
 
 ### 5. Streamable HTTP MCP, GitHub Review MCP & Polling Channels (`mcp_channels`)
 

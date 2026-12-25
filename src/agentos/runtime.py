@@ -571,8 +571,27 @@ class Worker:
             with suppress(Exception):
                 await asyncio.to_thread(process_heartbeat.set_busy, str(run["id"]))
         heartbeat = asyncio.create_task(self.heartbeat(run))
+        exec_task = asyncio.create_task(self.execute(run))
         try:
-            await self.execute(run)
+            done, _ = await asyncio.wait(
+                {exec_task, heartbeat},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if heartbeat in done and exec_task not in done:
+                exec_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await exec_task
+                hb_exc = heartbeat.exception()
+                if hb_exc is not None:
+                    if database_busy(hb_exc):
+                        raise hb_exc
+                    LOG.warning(
+                        "Heartbeat for run %s exited with %s; cancelled foreground execution",
+                        run["id"],
+                        type(hb_exc).__name__,
+                    )
+                return
+            await exec_task
         except Exception as exc:
             if database_busy(exc):
                 raise
@@ -581,8 +600,12 @@ class Worker:
             LOG.warning("Run %s failed: %s", run["id"], type(exc).__name__)
             await asyncio.to_thread(self.store.finish, run, "failed", run_failure_code(exc))
         finally:
+            if not exec_task.done():
+                exec_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await exec_task
             heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError, Exception):
                 await heartbeat
             if process_heartbeat is not None:
                 with suppress(Exception):

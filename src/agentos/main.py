@@ -31,7 +31,9 @@ async def work(store: Store) -> None:
     loop = asyncio.get_running_loop()
     async with AsyncExitStack() as stack:
         timeout = httpx.Timeout(150, connect=12)
-        http = await stack.enter_async_context(httpx.AsyncClient(timeout=timeout))
+        http = await stack.enter_async_context(
+            httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False)
+        )
         worker_id = os.getenv("AGENTOS_WORKER_ID", "")
         token = os.getenv("AGENTOS_WORKER_TOKEN", "")
         service = None

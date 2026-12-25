@@ -13,6 +13,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .context_tools import current_parent_task_call
 from .deep_model import FatalRunError, RunBudget
 from .sandbox_engine import Engine
 from .sandbox_journal import Project, Slot
@@ -61,10 +62,40 @@ async def for_tool(store: Store, run: Row, reader: CheckpointReader | None) -> E
     return engine(store, run, checkpoint)
 
 
-def slot_for(child: bool, config: Row) -> Slot:
+def _next_helper_sandbox_ordinal(run: Row | None, parent_pair: tuple[str, str], call_id: str) -> int:
+    if run is None:
+        return 1
+    tracker = run.setdefault("_helper_sandbox_ordinals", {})
+    by_call, seq = tracker.get(parent_pair, ({}, 0))
+    if call_id and call_id in by_call:
+        return int(by_call[call_id])
+    seq = int(seq) + 1
+    if call_id:
+        by_call[call_id] = seq
+    tracker[parent_pair] = (by_call, seq)
+    return seq
+
+
+def slot_for(
+    child: bool,
+    config: Row,
+    *,
+    ordinal: int | None = None,
+    run: Row | None = None,
+) -> Slot:
     lifecycle = current_tool_lifecycle()
     if not lifecycle or not lifecycle.owning_ai_id:
         raise ToolProblem("sandbox_missing_identity")
+    if child:
+        parent_pair = current_parent_task_call()
+        if parent_pair is not None:
+            p_turn, p_call = parent_pair
+            eff_ord = (
+                ordinal
+                if ordinal is not None
+                else _next_helper_sandbox_ordinal(run, parent_pair, lifecycle.call_id)
+            )
+            return Slot("helper", p_turn, f"{p_call}:{eff_ord}", "general-purpose")
     path = str(config.get("configurable", {}).get("checkpoint_ns") or "").split("|")
     if child and (not path or not path[0]):
         raise ToolProblem("sandbox_missing_identity")
@@ -93,7 +124,7 @@ def build_execute(
     store: Store, run: Row, budget: RunBudget, child: bool, checkpoint: CheckpointReader | None
 ) -> BaseTool:
     async def invoke(runtime: ToolRuntime[None, Any], **kwargs: Any) -> str:
-        slot = slot_for(child, dict(runtime.config))
+        slot = slot_for(child, dict(runtime.config), run=run)
         set_tool_receipt_meta(args={"scope": slot.scope})
         try:
             args = Execution.model_validate(kwargs)
@@ -151,7 +182,7 @@ async def route_file(
             return None
         if not await discovery(store, run):
             return None
-        slot = slot_for(child, config)
+        slot = slot_for(child, config, run=run)
         if child and name == "export_file":
             raise Problem(403, "access_denied")
         eng = await for_tool(store, run, checkpoint)

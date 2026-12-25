@@ -134,14 +134,16 @@ def build_tool_search_tool(
     plugins: Mapping[str, Row],
     bound_skills: Sequence[Row],
     delegates: Sequence[Mapping[str, Any]],
-    lazy_mcp_active: bool,
+    lazy_mcp_active: bool = False,
     mention_agent_enabled: bool = False,
     generate_image_enabled: bool = False,
+    is_child: bool = False,
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
     read_ok = "read_file" in sys_set
     task_ok = "task" in sys_set
-    cursor_seed = f"tool_search:{run['task']}:{scope_name}"
+    eff_scope = "sub:general-purpose" if (is_child and scope_name == "main") else scope_name
+    cursor_seed = f"tool_search:{run['task']}:{eff_scope}"
 
     schema: dict[str, Any] = {
         "type": "object",
@@ -208,7 +210,7 @@ def build_tool_search_tool(
                     cursor,
                     expected_fields={
                         "task": str(run["task"]),
-                        "scope": scope_name,
+                        "scope": eff_scope,
                         "q": norm_q,
                         "kind": norm_kind,
                     },
@@ -466,14 +468,14 @@ def build_tool_search_tool(
                 cursor_seed,
                 {
                     "task": str(run["task"]),
-                    "scope": scope_name,
+                    "scope": eff_scope,
                     "q": norm_q,
                     "kind": norm_kind,
                     "offset": offset + MAX_SEARCH_PAGE_SIZE,
                 },
             )
         out = {
-            "scope": scope_name,
+            "scope": eff_scope,
             "total": total,
             "items": page,
             "next_cursor": next_cur,
@@ -526,6 +528,7 @@ def build_context_info_tool(
     main_gen_scope: str = "main",
 ) -> BaseTool:
     sys_set = frozenset(allowed_system_tools)
+    eff_info_scope = "sub:general-purpose" if (is_child and scope_name == "main") else scope_name
     schema: dict[str, Any] = {
         "type": "object",
         "properties": {},
@@ -602,7 +605,7 @@ def build_context_info_tool(
                 "id": agent_id,
                 "name": agent_name,
                 "version": agent_version,
-                "scope": scope_name,
+                "scope": eff_info_scope,
                 "is_delegate": is_child,
             },
             "model": {
@@ -635,7 +638,7 @@ def build_context_info_tool(
         set_tool_receipt_meta(
             args={},
             result={
-                "scope": scope_name,
+                "scope": eff_info_scope,
                 "delegate_count": len(visible_delegates),
                 "remaining_model_calls": rem_calls,
             },
@@ -954,10 +957,10 @@ def build_send_update_tool(
             from .execution_log import record
 
             m_row = db.execute(
-                """INSERT INTO messages (task, run, role, kind, text)
-                   VALUES (%s, %s, 'assistant', 'progress', %s)
+                """INSERT INTO messages (task, run, role, kind, text, speaker_agent)
+                   VALUES (%s, %s, 'assistant', 'progress', %s, %s)
                    RETURNING seq, created""",
-                (run["task"], run["id"], cleaned),
+                (run["task"], run["id"], cleaned, run.get("agent_id")),
             ).fetchone()
             assert m_row is not None
             m_seq = int(m_row["seq"])

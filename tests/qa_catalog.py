@@ -86,6 +86,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_deep_worker.py": ("multi_agent", "integration"),
     "test_worker_queue.py": ("multi_agent", "integration"),
     "test_postgresql_storage.py": ("multi_agent", "integration"),
+    "test_runtime_security_hardening.py": ("multi_agent", "integration"),
     # 5. mcp_channels
     "test_mcp_connections.py": ("mcp_channels", "integration"),
     "test_mcp_resources_and_images.py": ("mcp_channels", "integration"),
@@ -131,6 +132,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Multi-Agent threads", "testcases/add-multi-agent-threads.md"),
         ("Peer waits & specialist retirement", "testcases/replace-specialist-delegation-with-mention-wait.md"),
         ("Fenced saver & modular Store", "testcases/slim-model-fenced-saver-and-store-modules.md"),
+        ("Runtime consistency & security hardening", "testcases/harden-runtime-consistency-and-security.md"),
     ),
     "mcp_channels": (
         ("HTTP MCP connections", "testcases/add-http-mcp-connections.md"),

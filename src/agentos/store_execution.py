@@ -2096,7 +2096,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 )
                 cp_agent_id = eff_agent_id or str(locked_task["agent_id"])
                 old_cp = db.execute(
-                    "SELECT checkpoint_ref FROM thread_checkpoints WHERE task = %s AND agent_id = %s",
+                    "SELECT checkpoint_ref, input_seq FROM thread_checkpoints WHERE task = %s AND agent_id = %s",
                     (run["task"], cp_agent_id),
                 ).fetchone()
                 winning_lease = str(run["lease"])

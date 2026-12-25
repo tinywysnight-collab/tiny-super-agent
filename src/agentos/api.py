@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import mcp_connections, model_connections
+from . import deployment, mcp_connections, model_connections
 from .channel_api import mount_channel_routes
 from .general_tools import (
     CAPABILITY_GROUP_DEFINITIONS,
@@ -38,6 +38,7 @@ from .workspace_events import WorkspaceEvents
 LOGIN_WINDOW_SECONDS = 60.0
 LOGIN_MAX_ACCOUNT_FAILURES = 5
 LOGIN_MAX_IP_FAILURES = 10
+LOGIN_MAX_GLOBAL_ACCOUNT_FAILURES = 25
 LOGIN_MAX_TRACKED_KEYS = 4096
 LOGIN_MAX_CONCURRENT = 4
 LOGIN_SEMAPHORE_TIMEOUT_SECONDS = 2.0
@@ -112,14 +113,28 @@ _LOGIN_SEMAPHORE = _ProcessLoginSemaphore()
 
 def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    is_dep = bool(deployment.deployed() or os.getenv("AGENTOS_HTTPS") == "1")
     for raw in os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1").split(","):
         token = raw.strip()
         if not token:
             continue
+        if token == "*":
+            if is_dep:
+                continue
+            nets.extend(
+                (
+                    ipaddress.ip_network("0.0.0.0/0"),
+                    ipaddress.ip_network("::/0"),
+                )
+            )
+            continue
         try:
-            nets.append(ipaddress.ip_network(token, strict=False))
+            net = ipaddress.ip_network(token, strict=False)
         except ValueError:
             continue
+        if is_dep and net.prefixlen == 0:
+            continue
+        nets.append(net)
     return nets
 
 
@@ -291,6 +306,23 @@ def create_app(store: Store) -> FastAPI:
             "admin": (user["ws"] == "workspace" and user["id"] == "owner") or plugin_admin,
         }
 
+    @app.middleware("http")
+    async def security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
+        return resp
+
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem) -> JSONResponse:
         details = exc.details if isinstance(exc, MediaProblem) else {}
@@ -347,10 +379,11 @@ def create_app(store: Store) -> FastAPI:
 
         def verify_login() -> tuple[str, Row]:
             try:
+                now_ts = LOGIN_CLOCK()
                 retry_after = login_limiter.check(
                     client_ip,
                     body.username,
-                    now=LOGIN_CLOCK(),
+                    now=now_ts,
                     window_seconds=LOGIN_WINDOW_SECONDS,
                     max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
                     max_ip_failures=LOGIN_MAX_IP_FAILURES,
@@ -358,14 +391,37 @@ def create_app(store: Store) -> FastAPI:
                 )
                 if retry_after is not None:
                     raise Problem(429, "login_rate_limited", headers={"Retry-After": str(retry_after)})
+                db_retry = store.check_account_login_throttle(
+                    client_ip,
+                    body.username,
+                    now=now_ts,
+                    window_seconds=LOGIN_WINDOW_SECONDS,
+                    max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
+                    max_ip_failures=LOGIN_MAX_IP_FAILURES,
+                    max_global_account_failures=LOGIN_MAX_GLOBAL_ACCOUNT_FAILURES,
+                )
+                if db_retry is not None:
+                    login_limiter.release(client_ip, body.username)
+                    raise Problem(429, "login_rate_limited", headers={"Retry-After": str(db_retry)})
                 try:
                     result = store.login(body.username, body.password, body.locale)
                     login_limiter.clear_account(client_ip, body.username)
+                    store.clear_account_login_throttle(client_ip, body.username)
                     return result
                 except Problem as exc:
                     if exc.status == 401:
+                        fail_ts = LOGIN_CLOCK()
                         login_limiter.record_failure(
-                            client_ip, body.username, now=LOGIN_CLOCK(), window_seconds=LOGIN_WINDOW_SECONDS
+                            client_ip, body.username, now=fail_ts, window_seconds=LOGIN_WINDOW_SECONDS
+                        )
+                        store.record_account_login_failure(
+                            client_ip,
+                            body.username,
+                            now=fail_ts,
+                            window_seconds=LOGIN_WINDOW_SECONDS,
+                            max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
+                            max_ip_failures=LOGIN_MAX_IP_FAILURES,
+                            max_global_account_failures=LOGIN_MAX_GLOBAL_ACCOUNT_FAILURES,
                         )
                     raise
                 finally:

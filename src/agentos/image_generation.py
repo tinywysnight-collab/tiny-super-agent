@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
 import json
 import posixpath
 import re
@@ -17,10 +18,11 @@ from typing import Any
 
 import httpx
 from langchain.tools import ToolRuntime
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 
 from . import model_connections, model_recovery, model_stream
+from .context_tools import current_parent_task_call
 from .db import TxConn, jsonb
 from .deep_model import FatalRunError, RunBudget, wire_tokens
 from .execution_log import record
@@ -49,6 +51,40 @@ ALLOWED_ASPECT_RATIOS: tuple[str, ...] = (
 )
 ALLOWED_IMAGE_SIZES: tuple[str, ...] = ("1K", "2K")
 MAX_PROMPT_CHARS = 4000
+_SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _resolve_subagent_image_ordinal(state: Any, call_id: str) -> int | None:
+    if not call_id or not isinstance(state, Mapping):
+        return None
+    msgs = state.get("messages")
+    if not isinstance(msgs, Sequence):
+        return None
+    owning_idx: int | None = None
+    pos_in_turn = 0
+    for idx in range(len(msgs) - 1, -1, -1):
+        msg = msgs[idx]
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            cur_pos = 0
+            matched_pos: int | None = None
+            for tc in msg.tool_calls:
+                if tc.get("name") == "generate_image":
+                    cur_pos += 1
+                    if str(tc.get("id") or "") == call_id and matched_pos is None:
+                        matched_pos = cur_pos
+            if matched_pos is not None:
+                owning_idx = idx
+                pos_in_turn = matched_pos
+                break
+    if owning_idx is None:
+        return None
+    prior_calls = 0
+    for msg in msgs[:owning_idx]:
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                if tc.get("name") == "generate_image":
+                    prior_calls += 1
+    return prior_calls + pos_in_turn
 MAX_SOURCE_IMAGES = 4
 ESTIMATED_TOKENS_PER_SOURCE_IMAGE = 258
 GEMINI_IMAGE_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
@@ -355,6 +391,7 @@ def build_generate_image_tool(
         "connection_name": image_binding.get("connection_name"),
     }
     budget_owner = str(run.get("budget_owner") or run["id"])
+    sub_ordinals_by_parent: dict[tuple[str, str], int] = {}
 
     def _err(
         code: str,
@@ -377,7 +414,7 @@ def build_generate_image_tool(
                     (budget_owner,),
                 ).fetchall()
             ]
-            for extra_rid in (run.get("id"), run.get("resumed_from_run")):
+            for extra_rid in (run.get("id"), run.get("resumed_from_run"), run.get("origin_run_id")):
                 if extra_rid and str(extra_rid) not in candidate_ids:
                     candidate_ids.append(str(extra_rid))
             existing = db.execute(
@@ -769,13 +806,48 @@ def build_generate_image_tool(
             raw_args["size"] = size
         set_tool_receipt_meta(args=raw_args)
 
-        effect_key = (
-            f"generate_image:{execution_scope}:{model_id or 'turn'}:{call_id or uid()}"
+        req_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "prompt": prompt,
+                    "source_images": source_images,
+                    "aspect_ratio": aspect_ratio,
+                    "size": size,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        parent_pair = (
+            current_parent_task_call() if execution_scope.startswith("sub:") else None
         )
+        if parent_pair is not None:
+            p_turn, p_call = parent_pair
+            state_ord = _resolve_subagent_image_ordinal(runtime.state, call_id)
+            if state_ord is not None:
+                sub_ord = state_ord
+                sub_ordinals_by_parent[(p_turn, p_call)] = max(
+                    sub_ordinals_by_parent.get((p_turn, p_call), 0), sub_ord
+                )
+            else:
+                sub_ord = sub_ordinals_by_parent.get((p_turn, p_call), 0) + 1
+                sub_ordinals_by_parent[(p_turn, p_call)] = sub_ord
+            effect_key = f"generate_image:sub:{p_turn}:{p_call}:{sub_ord}"
+        else:
+            effect_key = (
+                f"generate_image:{execution_scope}:{model_id or 'turn'}:{call_id or uid()}"
+            )
 
         # 1. Pre-dispatch replay deduplication across Worker failover / checkpoint replay
         replayed = await asyncio.to_thread(_check_existing_effect, effect_key)
         if replayed is not None:
+            stored_digest = replayed.pop("_request_digest", None)
+            if isinstance(stored_digest, str) and stored_digest != req_digest:
+                raise _err(
+                    "request_conflict",
+                    "Replayed generate_image arguments conflict with the committed helper slot.",
+                )
             set_tool_receipt_meta(already_receipted=True)
             return json.dumps(replayed, ensure_ascii=False)
 
@@ -783,6 +855,11 @@ def build_generate_image_tool(
             raise _err(
                 "image_generation_not_configured",
                 "No Gemini image model connection is bound to this Agent version.",
+            )
+        if not _SAFE_GEMINI_MODEL_RE.fullmatch(pinned_model):
+            raise _err(
+                "invalid_image_model",
+                "Bound Gemini image model identifier contains invalid URL characters.",
             )
 
         # 2. Validate prompt, aspect_ratio, size, source_images, and outbound input_media gate
@@ -902,7 +979,14 @@ def build_generate_image_tool(
                     budget.image_calls_reserved, new_reserved
                 )
 
-            # Build Gemini generateContent wire request
+            # Validate model endpoint against SSRF before dispatching Gemini generateContent
+            try:
+                model_connections.validate_model_base_url(base_url)
+            except Problem as url_exc:
+                raise _err(
+                    "invalid_model_url",
+                    "Bound Gemini image model endpoint is not a permitted address.",
+                ) from url_exc
             clean_base = base_url.rstrip("/")
             if clean_base.endswith("/v1beta"):
                 endpoint = f"{clean_base}/models/{pinned_model}:generateContent"
@@ -1408,6 +1492,10 @@ def build_generate_image_tool(
                             "max_image_calls": eff_max_calls,
                         }
 
+                        stored_effect_payload = {
+                            **result_payload,
+                            "_request_digest": req_digest,
+                        }
                         db.execute(
                             """INSERT INTO tool_effects (
                                    run, effect_key, tool, scope, model_turn, call_id,
@@ -1419,7 +1507,7 @@ def build_generate_image_tool(
                                 execution_scope,
                                 model_id or None,
                                 call_id or None,
-                                jsonb(result_payload),
+                                jsonb(stored_effect_payload),
                                 now_ts,
                             ),
                         )

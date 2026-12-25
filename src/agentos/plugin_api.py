@@ -20,6 +20,23 @@ from .rollouts import Rollouts
 from .store import Problem, Row
 
 MAX_WHEEL_BYTES = 25 * 1024 * 1024
+MAX_WHEEL_ARCHIVE_ENTRIES = 4096
+MAX_WHEEL_METADATA_BYTES = 2 * 1024 * 1024
+
+
+def _read_zip_member_bounded(archive: ZipFile, member: str, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(member) as fp:
+        while True:
+            piece = fp.read(min(65536, max_bytes + 1 - total))
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise ValueError("wheel_metadata_too_large")
+            chunks.append(piece)
+    return b"".join(chunks)
 
 
 def wheel_identity(filename: str, content: bytes) -> tuple[str, str]:
@@ -28,9 +45,12 @@ def wheel_identity(filename: str, content: bytes) -> tuple[str, str]:
             raise ValueError
         name, version, _, _ = parse_wheel_filename(filename)
         with ZipFile(io.BytesIO(content)) as archive:
+            names = archive.namelist()
+            if len(names) > MAX_WHEEL_ARCHIVE_ENTRIES:
+                raise ValueError
             (metadata_path,) = [
                 path
-                for path in archive.namelist()
+                for path in names
                 if path.endswith(".dist-info/METADATA") and path.count("/") == 1
             ]
             folder = metadata_path.split("/")[0]
@@ -38,7 +58,8 @@ def wheel_identity(filename: str, content: bytes) -> tuple[str, str]:
             if canonicalize_name(distribution) != name or Version(release) != version:
                 raise ValueError
             archive.getinfo(folder + "/WHEEL")
-            info = BytesParser().parsebytes(archive.read(metadata_path), headersonly=True)
+            raw_meta = _read_zip_member_bounded(archive, metadata_path, MAX_WHEEL_METADATA_BYTES)
+            info = BytesParser().parsebytes(raw_meta, headersonly=True)
             if (
                 canonicalize_name(str(info["Name"])) != name
                 or Version(str(info["Version"])) != version

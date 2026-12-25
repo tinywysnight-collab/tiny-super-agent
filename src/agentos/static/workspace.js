@@ -2773,7 +2773,7 @@ function draw() {
     '</button></aside></div></div></div><div class="shell"><header>' +
     t("workspace") +
     " <i>/</i> <b>" +
-    t(current) +
+    esc(t(current)) +
     '</b></header><div class="columns"><main class="view ' +
     esc(view) +
     '">' +

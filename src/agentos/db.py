@@ -193,6 +193,8 @@ def is_transient_db_error(exc: BaseException) -> bool:
     """Classify transient PostgreSQL contention, deadlock, serialization, or connection errors."""
     if isinstance(exc, PoolTimeout):
         return True
+    if isinstance(exc, psycopg.InterfaceError):
+        return True
     if isinstance(exc, psycopg.Error):
         if exc.sqlstate in TRANSIENT_SQLSTATES:
             return True

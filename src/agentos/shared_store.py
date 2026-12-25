@@ -199,6 +199,34 @@ def _is_tombstone(value: Mapping[str, Any]) -> bool:
     return bool(value.get("deleted", False))
 
 
+def _matches_store_filter(value: Mapping[str, Any], flt: Mapping[str, Any]) -> bool:
+    for fk, fv in flt.items():
+        actual = value.get(fk)
+        if isinstance(fv, Mapping) and set(fv.keys()).issubset({"$eq", "$ne", "$gt", "$gte", "$lt", "$lte"}):
+            for op_key, target in fv.items():
+                if op_key == "$eq" and actual != target:
+                    return False
+                if op_key == "$ne" and actual == target:
+                    return False
+                if op_key in {"$gt", "$gte", "$lt", "$lte"}:
+                    if actual is None or target is None:
+                        return False
+                    try:
+                        if op_key == "$gt" and not (actual > target):
+                            return False
+                        if op_key == "$gte" and not (actual >= target):
+                            return False
+                        if op_key == "$lt" and not (actual < target):
+                            return False
+                        if op_key == "$lte" and not (actual <= target):
+                            return False
+                    except TypeError:
+                        return False
+        elif actual != fv:
+            return False
+    return True
+
+
 class AgentOSPostgresBaseStore(BaseStore):
     """LangGraph BaseStore backed by the active non-`public` schema's `store` table."""
 
@@ -269,19 +297,28 @@ class AgentOSPostgresBaseStore(BaseStore):
                     results.append(None)
                 elif isinstance(op, SearchOp):
                     pref = namespace_prefix(op.namespace_prefix)
+                    escaped_pref = (
+                        pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    )
                     rows = db.execute(
                         """SELECT prefix, key, value, created_at, updated_at
                            FROM store
-                           WHERE (prefix = %s OR prefix LIKE %s)
+                           WHERE (prefix = %s OR prefix LIKE %s ESCAPE '\\')
                              AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
-                           ORDER BY key ASC
-                           LIMIT %s OFFSET %s""",
-                        (pref, pref + ".%", max(1, int(op.limit)), max(0, int(op.offset))),
+                           ORDER BY key ASC""",
+                        (pref, escaped_pref + ".%"),
                     ).fetchall()
-                    items: list[SearchItem] = []
+                    matched_items: list[SearchItem] = []
+                    q_norm = op.query.strip().lower() if isinstance(op.query, str) and op.query.strip() else ""
                     for r in rows:
                         it = _row_to_item(r)
-                        items.append(
+                        if op.filter and not _matches_store_filter(it.value, op.filter):
+                            continue
+                        if q_norm:
+                            haystack = f"{it.key} {json.dumps(it.value, ensure_ascii=False, default=str)}".lower()
+                            if q_norm not in haystack:
+                                continue
+                        matched_items.append(
                             SearchItem(
                                 namespace=it.namespace,
                                 key=it.key,
@@ -291,7 +328,9 @@ class AgentOSPostgresBaseStore(BaseStore):
                                 score=None,
                             )
                         )
-                    results.append(items)
+                    off = max(0, int(op.offset))
+                    lim = max(1, int(op.limit))
+                    results.append(matched_items[off : off + lim])
                 elif isinstance(op, ListNamespacesOp):
                     rows = db.execute(
                         """SELECT DISTINCT prefix FROM store

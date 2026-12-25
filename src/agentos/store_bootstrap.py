@@ -149,6 +149,7 @@ class _StoreBootstrapMixin:
             "peer_batches",
             "store",
             "checkpoint_write_journal",
+            "login_throttles",
         )
         required_columns = (
             ("versions", "system_tools"),

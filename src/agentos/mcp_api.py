@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Callable
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import psycopg
 from fastapi import Depends, FastAPI
@@ -45,6 +46,12 @@ class Callback(BaseModel):
 class PersonalToken(BaseModel):
     token: SecretStr = Field(min_length=1)
     url: str | None = None
+
+
+def _is_valid_oauth_callback(raw_callback: str) -> bool:
+    checked = mcp.callback_endpoint(raw_callback)
+    parsed = urlsplit(checked)
+    return parsed.path == "/api/mcp/callback" and not parsed.query and not parsed.fragment
 
 
 def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
@@ -150,7 +157,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     def register(body: Registration, user: Annotated[Row, Depends(admin)]) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not mcp.callback_endpoint(body.callback).endswith("/api/mcp/callback")
+            not body.client_id or not _is_valid_oauth_callback(body.callback)
         ):
             raise Problem(422, "invalid_oauth_client")
         shared_secret: bytes | None = None
@@ -209,7 +216,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
     ) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not mcp.callback_endpoint(body.callback).endswith("/api/mcp/callback")
+            not body.client_id or not _is_valid_oauth_callback(body.callback)
         ):
             raise Problem(422, "invalid_oauth_client")
         new_client_id = body.client_id if body.auth == "oauth" else ""

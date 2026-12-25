@@ -133,3 +133,12 @@ The platform SHALL durably track ownership, generation, immutable identity, purp
 
 - **WHEN** `Store.initialize_schema()` runs twice on an existing workspace schema containing `upload`, `generated`, and `export` rows, and a Worker executes a held `generate_image` call while concurrent tasks poll the queue and an administrator edits the image connection's rates mid-run
 - **THEN** both schema initialization passes succeed without rewriting existing rows, `upload` inserts over `5 MiB` fail constraint checks while `generated`/`export` inserts up to `15 MiB` succeed, `run_model_bindings` preserves the Run's pinned `stage = 'image_gen'` revision across mid-run edits, and zero pooled PostgreSQL sessions remain `idle in transaction` while the Gemini HTTP request is in flight.
+
+### Requirement: Supervise lease heartbeats and preserve continuation state across takeovers and reruns
+
+Workers SHALL treat client-side PostgreSQL connection interface errors as transient, cancel foreground run execution immediately if lease heartbeat renewal terminates unexpectedly, preserve monotonic message watermarks on run completion, retain pending interrupt or peer-resume continuation payloads across failed-run reruns and thread-rename confirmations, and anchor helper sandbox slots to parent delegation ordinals.
+
+#### Scenario: Cancel foreground execution when lease renewal fails and preserve watermarks and reruns
+
+- **WHEN** a Worker experiences a transient connection interface drop or sustained heartbeat failure, finishes a peer-resumed run without an explicit checkpoint watermark override, confirms a thread rename while a peer barrier wait is active, reruns a failed interrupt or peer-resume continuation before its tool node advances, or searches shared namespace prefixes containing `_` or `%` with metadata filters
+- **THEN** transient interface drops retry cleanly while fatal heartbeat exit cancels foreground execution without crashing sibling Worker loops, `input_seq` watermarks never regress on finish, rename confirmation links `resumed_from_run` and clears stale `interrupt_id` values, rerun preserves continuation payloads without `checkpoint_answer_missing`, helper sandbox replays match parent ordinals, and shared store searches escape SQL wildcards while enforcing metadata filters.

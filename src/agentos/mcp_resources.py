@@ -260,7 +260,9 @@ def build_mcp_resource_tools(
     version_tools: Sequence[str],
     catalog_map: Mapping[str, Row],
     budget: RunBudget,
+    is_child: bool = False,
 ) -> list[BaseTool]:
+    eff_scope = "sub:general-purpose" if (is_child and scope_name == "main") else scope_name
     granted_by_server = extract_version_resource_grants(version_tools)
     if not granted_by_server:
         return []
@@ -273,7 +275,7 @@ def build_mcp_resource_tools(
             server_names_by_id[srv_id] = str(entry["server_name"])
 
     caches: dict[tuple[str, int, str], _ScopedResourceCache] = {}
-    cursor_seed = f"mcp_res:{run['task']}:{scope_name}"
+    cursor_seed = f"mcp_res:{run['task']}:{eff_scope}"
 
     def _resolve_requested_server(server_arg: str | None) -> tuple[str, int]:
         cleaned = (server_arg or "").strip()
@@ -339,9 +341,14 @@ def build_mcp_resource_tools(
         except Problem as exc:
             if exc.code != "mcp_connection_required":
                 raise
-            if run.get("mode") == "channel" and not await asyncio.to_thread(
-                store.can_access_task, run["ws"], run["author"], run["task"]
-            ):
+            def _revoked_channel_member() -> bool:
+                eff_member = str(mcp_execution_member(run) or run.get("author") or "")
+                with store.connection() as db:
+                    if run.get("mode") != "channel" and store._channel_thread_repo(db, str(run["task"])) is None:
+                        return False
+                    return not store.can_access_task(run["ws"], eff_member, run["task"], db=db)
+
+            if await asyncio.to_thread(_revoked_channel_member):
                 raise BusinessToolError("mcp_connection_required") from exc
             answer = interrupt(
                 {
@@ -447,7 +454,7 @@ def build_mcp_resource_tools(
                     expected={
                         "op": "list_resources",
                         "task": str(run["task"]),
-                        "scope": scope_name,
+                        "scope": eff_scope,
                         "server": srv_id,
                         "gen": grant_gen,
                         "principal": principal,
@@ -516,14 +523,14 @@ def build_mcp_resource_tools(
                 {
                     "op": "list_resources",
                     "task": str(run["task"]),
-                    "scope": scope_name,
+                    "scope": eff_scope,
                     "server": srv_id,
                     "gen": grant_gen,
                     "principal": principal,
                     "offset": offset + MAX_RESOURCE_PAGE_SIZE,
                 },
             )
-        ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
+        ptag = _principal_tag(str(run["task"]), eff_scope, srv_id, grant_gen, principal)
         out = {
             "server": srv_id,
             "server_name": srv_name,
@@ -594,7 +601,7 @@ def build_mcp_resource_tools(
                     expected={
                         "op": "list_templates",
                         "task": str(run["task"]),
-                        "scope": scope_name,
+                        "scope": eff_scope,
                         "server": srv_id,
                         "gen": grant_gen,
                         "principal": principal,
@@ -669,14 +676,14 @@ def build_mcp_resource_tools(
                 {
                     "op": "list_templates",
                     "task": str(run["task"]),
-                    "scope": scope_name,
+                    "scope": eff_scope,
                     "server": srv_id,
                     "gen": grant_gen,
                     "principal": principal,
                     "offset": offset + MAX_RESOURCE_PAGE_SIZE,
                 },
             )
-        ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
+        ptag = _principal_tag(str(run["task"]), eff_scope, srv_id, grant_gen, principal)
         out = {
             "server": srv_id,
             "server_name": srv_name,
@@ -752,7 +759,7 @@ def build_mcp_resource_tools(
         set_tool_receipt_meta(server_name=srv_name)
         member = mcp_execution_member(run)
         principal = "__workspace__" if srv["auth"] in ("anonymous", "workspace_bearer") else member
-        ptag = _principal_tag(str(run["task"]), scope_name, srv_id, grant_gen, principal)
+        ptag = _principal_tag(str(run["task"]), eff_scope, srv_id, grant_gen, principal)
         cache = caches.setdefault((srv_id, grant_gen, principal), _ScopedResourceCache())
         _hydrate_discovered_from_state(runtime.state, ptag, cache)
 

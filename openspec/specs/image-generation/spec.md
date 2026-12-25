@@ -62,3 +62,17 @@ The repository SHALL include a publishable `examples/image-gen/` Workspace Skill
 
 - **WHEN** a workspace administrator previews and publishes a ZIP built from `examples/image-gen/`, pins it on an image-enabled Agent, and a member asks the Agent to revise an attached banner image and deliver the checked result
 - **THEN** the Skill previews and publishes cleanly as an immutable release, the Agent reads `/skills/main/image-gen/SKILL.md` on demand, generates and visually checks the edited image via `read_file` before calling `export_file`, and pinning the Skill alone never grants `generate_image` to an Agent version lacking `image_model_connection`.
+
+### Requirement: Deduplicate subagent image calls across crash takeover and validate model paths
+
+When the built-in helper invokes `generate_image` across a Worker crash takeover before the parent task checkpoint advances, the Worker SHALL anchor replay deduplication to the parent delegation call and sequential helper ordinal, verify the request digest before replaying settled outputs, and reject model identifiers containing path separators, reserved URL characters, or whitespace before constructing upstream request paths.
+
+#### Scenario: Replay a committed helper image generation call after Worker crash takeover
+
+- **WHEN** Worker A commits a helper `generate_image` result to PostgreSQL and loses its lease before the parent delegation tool completes, and Worker B re-runs the uncheckpointed helper with a newly minted child tool call ID and identical image arguments
+- **THEN** Worker B matches the parent-anchored helper ordinal, verifies the stored request digest, replays the committed generated image receipt with zero duplicate upstream Gemini requests or extra slot charges, and rejects a conflicting digest at the same ordinal without dispatching an upstream call.
+
+#### Scenario: Reject unsafe model identifiers before constructing Gemini request URLs
+
+- **WHEN** an image generation binding references a model identifier containing `/`, `?`, `#`, `:`, `..`, percent-encoding, or control characters
+- **THEN** the Worker refuses the call before sending any HTTP request or charging an image slot and records a sanitized validation error.

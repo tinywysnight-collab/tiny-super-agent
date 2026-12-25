@@ -9,7 +9,7 @@ import stat
 from collections.abc import Callable
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated
-from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import yaml  # type: ignore[import-untyped]
 from fastapi import Depends, FastAPI, Request
@@ -25,6 +25,23 @@ def _reject_constant(value: str) -> None:
     raise ValueError(value)
 
 
+def _read_skill_entry_bounded(archive: ZipFile, item: ZipInfo, remaining_bytes: int) -> bytes:
+    if remaining_bytes < 0:
+        raise ValueError
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(item) as fp:
+        while True:
+            piece = fp.read(min(65536, remaining_bytes + 1 - total))
+            if not piece:
+                break
+            total += len(piece)
+            if total > remaining_bytes:
+                raise ValueError
+            chunks.append(piece)
+    return b"".join(chunks)
+
+
 def preview(data: bytes) -> Row:
     from .store import Problem
 
@@ -34,6 +51,7 @@ def preview(data: bytes) -> Row:
             if len(entries) > 64 or sum(item.file_size for item in entries) > MAX_BYTES:
                 raise ValueError
             documents: dict[str, str] = {}
+            total_decompressed = 0
             for item in entries:
                 path = PurePosixPath(item.filename)
                 mode = item.external_attr >> 16
@@ -61,7 +79,11 @@ def preview(data: bytes) -> Row:
                     ZIP_DEFLATED,
                 }:
                     raise ValueError
-                content = archive.read(item).decode("utf-8")
+                raw_entry = _read_skill_entry_bounded(
+                    archive, item, MAX_BYTES - total_decompressed
+                )
+                total_decompressed += len(raw_entry)
+                content = raw_entry.decode("utf-8")
                 if "\0" in content:
                     raise ValueError
                 documents[item.filename] = content

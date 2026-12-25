@@ -1200,3 +1200,10 @@ CREATE TABLE IF NOT EXISTS checkpoint_write_journal (
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoint_write_journal_thread_seq
     ON checkpoint_write_journal (thread_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS login_throttles (
+    throttle_key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    window_started DOUBLE PRECISION NOT NULL,
+    locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
+);

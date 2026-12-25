@@ -32,6 +32,7 @@ from pydantic import AnyUrl, ValidationError
 
 from .crypto import cipher as _cipher
 from .mcp_connections import (
+    _classify_mcp_url,
     assert_server_unchanged,
     endpoint,
     mcp_http_client,
@@ -143,6 +144,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
     if pinned:
         endpoint(pinned)
 
+    _, root_uses_direct = _classify_mcp_url(root, allow_loopback_redirect=False)
     async with mcp_http_client(timeout=15.0) as client:
         raw_resource = await metadata(
             client, build_protected_resource_metadata_discovery_urls(None, root)
@@ -166,7 +168,9 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
             raise Problem(502, "mcp_oauth_discovery_invalid")
         if origin.hostname == "api.githubcopilot.com" and urlsplit(raw_issuer).hostname != "github.com":
             raise Problem(502, "mcp_oauth_discovery_invalid")
-        issuer = endpoint(raw_issuer)
+        issuer, issuer_uses_direct = _classify_mcp_url(raw_issuer, allow_loopback_redirect=False)
+        if not root_uses_direct and not pinned and issuer_uses_direct:
+            raise Problem(502, "mcp_oauth_discovery_invalid")
 
         raw_discovery = await metadata(
             client, build_oauth_authorization_server_metadata_discovery_urls(issuer, root)
@@ -182,10 +186,16 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
 
     raw_tok = raw_discovery.get("token_endpoint")
     raw_auth = raw_discovery.get("authorization_endpoint")
-    token_url = endpoint(raw_tok.strip() if isinstance(raw_tok, str) else str(oauth_meta.token_endpoint))
-    auth_url = endpoint(
-        raw_auth.strip() if isinstance(raw_auth, str) else str(oauth_meta.authorization_endpoint)
+    token_url, tok_uses_direct = _classify_mcp_url(
+        raw_tok.strip() if isinstance(raw_tok, str) else str(oauth_meta.token_endpoint),
+        allow_loopback_redirect=False,
     )
+    auth_url, auth_uses_direct = _classify_mcp_url(
+        raw_auth.strip() if isinstance(raw_auth, str) else str(oauth_meta.authorization_endpoint),
+        allow_loopback_redirect=False,
+    )
+    if not root_uses_direct and not pinned and (tok_uses_direct or auth_uses_direct):
+        raise Problem(502, "mcp_oauth_discovery_invalid")
     trusted_origin = urlsplit(pinned) if pinned else origin
     if origin.hostname == "api.githubcopilot.com":
         trusted_origin = urlsplit("https://github.com")

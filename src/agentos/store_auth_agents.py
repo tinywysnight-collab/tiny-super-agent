@@ -534,6 +534,120 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 )
                 record(db, run["id"], "member_invited", {"username": username})
 
+    @staticmethod
+    def _login_throttle_keys(client_ip: str, username: str) -> tuple[tuple[str, int], ...]:
+        from .store_types import LoginRateLimiter
+
+        ip_b = LoginRateLimiter._bucket(client_ip)
+        uname = username.strip().lower()
+        return (
+            (f"acct:{ip_b}:{uname}", 0),
+            (f"ip:{ip_b}", 1),
+            (f"global:{uname}", 2),
+        )
+
+    def check_account_login_throttle(
+        self,
+        client_ip: str,
+        username: str,
+        *,
+        now: float,
+        window_seconds: float,
+        max_account_failures: int,
+        max_ip_failures: int,
+        max_global_account_failures: int = 25,
+    ) -> int | None:
+        if not username.strip():
+            return None
+        limits = (max_account_failures, max_ip_failures, max_global_account_failures)
+        key_specs = self._login_throttle_keys(client_ip, username)
+        keys = [k for k, _ in key_specs]
+        with self.connection() as db:
+            if not _table_exists_in_current_schema(db, "login_throttles"):
+                return None
+            rows = {
+                str(r["throttle_key"]): r
+                for r in db.execute(
+                    "SELECT throttle_key, failures, window_started, locked_until FROM login_throttles WHERE throttle_key = ANY(%s)",
+                    (keys,),
+                ).fetchall()
+            }
+            best_retry: int | None = None
+            for k, lim_idx in key_specs:
+                row = rows.get(k)
+                if row is None:
+                    continue
+                locked_until = float(row["locked_until"] or 0.0)
+                if locked_until > now:
+                    cand = max(1, int(locked_until - now) + 1)
+                    best_retry = cand if best_retry is None else max(best_retry, cand)
+                    continue
+                win_start = float(row["window_started"] or 0.0)
+                if now - win_start < window_seconds and int(row["failures"] or 0) >= limits[lim_idx]:
+                    rem = window_seconds - (now - win_start)
+                    cand = max(1, int(rem) + 1)
+                    best_retry = cand if best_retry is None else max(best_retry, cand)
+            return best_retry
+
+    def record_account_login_failure(
+        self,
+        client_ip: str,
+        username: str,
+        *,
+        now: float,
+        window_seconds: float,
+        max_account_failures: int,
+        max_ip_failures: int,
+        max_global_account_failures: int = 25,
+    ) -> None:
+        if not username.strip():
+            return
+        limits = (max_account_failures, max_ip_failures, max_global_account_failures)
+        key_specs = sorted(self._login_throttle_keys(client_ip, username), key=lambda x: x[0])
+        with self.connection(True) as db:
+            if not _table_exists_in_current_schema(db, "login_throttles"):
+                return
+            db.execute(
+                "DELETE FROM login_throttles WHERE window_started < %s AND locked_until < %s",
+                (now - 86400, now),
+            )
+            for k, lim_idx in key_specs:
+                row = db.execute(
+                    "SELECT failures, window_started FROM login_throttles WHERE throttle_key = %s FOR UPDATE",
+                    (k,),
+                ).fetchone()
+                if row is None or (now - float(row["window_started"] or 0.0)) >= window_seconds:
+                    failures = 1
+                    win_start = now
+                else:
+                    failures = int(row["failures"] or 0) + 1
+                    win_start = float(row["window_started"])
+                locked_until = (win_start + window_seconds) if failures >= limits[lim_idx] else 0.0
+                db.execute(
+                    """INSERT INTO login_throttles (throttle_key, failures, window_started, locked_until)
+                       VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (throttle_key) DO UPDATE
+                       SET failures = EXCLUDED.failures,
+                           window_started = EXCLUDED.window_started,
+                           locked_until = EXCLUDED.locked_until""",
+                    (k, failures, win_start, locked_until),
+                )
+
+    def clear_account_login_throttle(self, client_ip: str, username: str) -> None:
+        from .store_types import LoginRateLimiter
+
+        uname = username.strip().lower()
+        if not uname:
+            return
+        ip_b = LoginRateLimiter._bucket(client_ip)
+        with self.connection(True) as db:
+            if not _table_exists_in_current_schema(db, "login_throttles"):
+                return
+            db.execute(
+                "DELETE FROM login_throttles WHERE throttle_key = %s",
+                (f"acct:{ip_b}:{uname}",),
+            )
+
     def login(self, username: str, password: str, locale: str | None) -> tuple[str, Row]:
         with self.connection() as db:
             row = db.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()

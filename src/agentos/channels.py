@@ -817,6 +817,16 @@ async def _get_feed_page(
     link = resp.headers.get("link", "")
     match = _NEXT_LINK.search(link)
     next_link = match.group(1) if match else None
+    if next_link is not None:
+        base_split = urlsplit(url)
+        next_split = urlsplit(next_link)
+        if (
+            next_split.scheme.lower() != base_split.scheme.lower()
+            or next_split.netloc.lower() != base_split.netloc.lower()
+            or next_split.username is not None
+            or next_split.password is not None
+        ):
+            raise _TransientPollError("github_invalid_pagination_link")
     return entries, page_ids, page_max_ts, next_link
 
 

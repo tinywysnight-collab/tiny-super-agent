@@ -1,17 +1,26 @@
 """Workspace model connections and immutable provider bindings for execution."""
 
+import ipaddress
 import json
+import os
 from collections.abc import Callable, Iterable
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import httpx
 from cryptography.fernet import InvalidToken
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, Field, SecretStr
 
 from .db import TxConn, jsonb
-from .store import Row, Store
+from .store import Problem, Row, Store
+from .web_fetch import (
+    _BLOCKED_HOST_EXACT,
+    _BLOCKED_HOST_SUFFIXES,
+    PinnedAsyncTransport,
+    is_allowed_public_ip,
+)
 
 DEFAULT_CONTEXT_WINDOW = 128000
 ConnectionKind = Literal["chat", "image"]
@@ -20,6 +29,128 @@ ModelProtocol = Literal["openai", "anthropic", "gemini"]
 VALID_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 InputModality = Literal["image", "pdf", "pdf_text"]
 VALID_INPUT_MEDIA: tuple[str, ...] = ("image", "pdf", "pdf_text")
+_LOOPBACK_MODEL_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _normalize_model_host(raw_host: str) -> str:
+    cleaned = raw_host.strip().rstrip(".").lower()
+    try:
+        return ipaddress.ip_address(cleaned).compressed
+    except ValueError:
+        return cleaned
+
+
+def _parse_allowed_model_hosts() -> set[tuple[str, int | None]]:
+    raw = os.getenv("AGENTOS_MODEL_ALLOWED_HOSTS", "")
+    allowed: set[tuple[str, int | None]] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        host_part = item
+        port_val: int | None = None
+        if item.startswith("["):
+            end_b = item.find("]")
+            if end_b <= 1:
+                continue
+            host_part = item[1:end_b]
+            rest = item[end_b + 1 :]
+            if rest.startswith(":"):
+                if not rest[1:].isdigit():
+                    continue
+                port_val = int(rest[1:])
+            elif rest:
+                continue
+        elif item.count(":") == 1:
+            left, right = item.rsplit(":", 1)
+            if right.isdigit():
+                host_part = left
+                port_val = int(right)
+        if port_val is not None and not (1 <= port_val <= 65535):
+            continue
+        norm = _normalize_model_host(host_part)
+        if norm:
+            allowed.add((norm, port_val))
+    return allowed
+
+
+def validate_model_base_url(raw_url: str, *, allow_query_path: bool = False) -> tuple[str, bool]:
+    """Validate a model URL and return `(cleaned_url, use_direct_transport)`."""
+    base = raw_url.rstrip("/") if not allow_query_path else raw_url
+    if not base or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in base):
+        raise Problem(422, "invalid_model_url")
+    try:
+        parsed = urlsplit(base)
+        explicit_port = parsed.port
+    except ValueError:
+        raise Problem(422, "invalid_model_url") from None
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.fragment
+        or (not allow_query_path and bool(parsed.query))
+    ):
+        raise Problem(422, "invalid_model_url")
+    norm_host = _normalize_model_host(parsed.hostname)
+    eff_port = explicit_port if explicit_port is not None else (443 if parsed.scheme == "https" else 80)
+    allowed = _parse_allowed_model_hosts()
+    is_allowlisted = (norm_host, None) in allowed or (norm_host, eff_port) in allowed
+    if norm_host in _LOOPBACK_MODEL_HOSTS:
+        if parsed.scheme in ("http", "https"):
+            return base, True
+        raise Problem(422, "invalid_model_url")
+    if parsed.scheme != "https":
+        raise Problem(422, "invalid_model_url")
+    if is_allowlisted:
+        return base, True
+    try:
+        ip_obj = ipaddress.ip_address(norm_host)
+    except ValueError:
+        try:
+            idna = norm_host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise Problem(422, "invalid_model_url") from None
+        if (
+            not idna
+            or len(idna) > 253
+            or "." not in idna
+            or idna in _BLOCKED_HOST_EXACT
+            or idna.endswith(_BLOCKED_HOST_SUFFIXES)
+        ):
+            raise Problem(422, "invalid_model_url")
+    else:
+        if not is_allowed_public_ip(ip_obj):
+            raise Problem(422, "invalid_model_url")
+    return base, False
+
+
+class _ModelRoutingTransport(httpx.AsyncBaseTransport):
+    """Route loopback/allowlisted model requests directly and pin external HTTPS model hosts to public IPs."""
+
+    def __init__(self) -> None:
+        self._direct = httpx.AsyncHTTPTransport(trust_env=False)
+        self._pinned = PinnedAsyncTransport(allow_any_port=True)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            _, use_direct = validate_model_base_url(str(request.url), allow_query_path=True)
+            if use_direct:
+                return await self._direct.handle_async_request(request)
+            return await self._pinned.handle_async_request(request)
+        except Problem as exc:
+            raise httpx.ConnectError(f"model_endpoint_blocked:{exc.code}", request=request) from exc
+
+    async def aclose(self) -> None:
+        await self._direct.aclose()
+        await self._pinned.aclose()
+
+
+def wrap_model_transport(inner: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
+    if isinstance(inner, httpx.AsyncHTTPTransport):
+        return _ModelRoutingTransport()
+    return inner
 
 
 def normalize_kind(raw: Any) -> ConnectionKind:
@@ -392,24 +523,7 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
         if {"pdf", "pdf_text"}.issubset(body.input_media):
             raise Problem(422, "invalid_input")
         window = body.context_window if body.context_window is not None else DEFAULT_CONTEXT_WINDOW
-        base = body.base_url.rstrip("/")
-        try:
-            parsed = urlsplit(base)
-        except ValueError:
-            raise Problem(422, "invalid_model_url") from None
-        if (
-            not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-            or not (
-                parsed.scheme == "https"
-                or parsed.scheme == "http"
-                and parsed.hostname in ("127.0.0.1", "localhost", "::1")
-            )
-        ):
-            raise Problem(422, "invalid_model_url")
+        base, _ = validate_model_base_url(body.base_url)
         raw_api_key = body.api_key.get_secret_value() if body.api_key is not None else ""
         has_replacement_key = bool(raw_api_key)
         secret: bytes | None = (
