@@ -1,0 +1,43 @@
+# Proposal
+
+## Why
+
+A line-by-line post-hardening rescan of the `5642974` codebase uncovered nine runtime edge-case defects (including a missing read-write barrier on mixed intra-turn tool calls, an Anthropic dual prompt-cache middleware collision, broken `peer_resume` continuation reruns, and an event-loop lock leak), sixteen security, deployment, and connection-pool boundary gaps (including node-local `time.monotonic()` values persisted in cross-replica `login_throttles`, single-key `Fernet()` validation blocking `MultiFernet` rotation in Kubernetes mode, a public-PKCE pinned-issuer discovery bypass, and cross-chunk URL-userinfo stream redaction leaks), and half-migrated duplicate wrappers in `image_generation.py`, `telemetry.py`, `observability_api.py`, and `web_fetch.py`. Resolving all P0 defects/security gaps and slimming the P1 half-migrated wrappers closes these reliability and trust-boundary risks without altering existing user workflows before integrating Gemini Decision models.
+
+## What Changes
+
+- **Runtime Consistency & Concurrency Fixes (P0 Bugs)**:
+  - Enforce a strict intra-turn read-write fence in `_business_tool` (`src/agentos/deep_graph.py`) so consecutive `read_only=True` external/MCP calls overlap in parallel while waiting on any preceding mutating call, and mutating (`read_only=False`) calls wait on all preceding calls (reads and writes).
+  - Strip `deepagents`'s top-level `payload["cache_control"]` before applying prefix-stable Anthropic cache markers (`tools[-1]`, `system[-1]`, `messages[-2]`) in `src/agentos/deep_model.py` so mutated tail budget notices neither incur a 25% per-turn cache-write tax nor push requests past the four-breakpoint limit, and filter unsigned legacy `thinking` blocks during checkpoint protocol projection.
+  - Advance `peer_barriers.successor` during `Store.rerun` of a failed `peer_resume=True` continuation (`src/agentos/store_submission.py`) and resolve `peer_waits.call_ids` across `successor` (`src/agentos/peer_waits.py`) so rerun continuations retain frozen peer results and barrier cancellation links.
+  - Key `Database._async_ckpt_locks` via `weakref.WeakKeyDictionary` on the live `AbstractEventLoop` (`src/agentos/db.py`), derive deterministic 1-based `AIMessage.tool_calls` ordinals for parallel child sandbox calls and parent-anchored `/shared/` `effect_key`s (`src/agentos/sandbox_tools.py`, `src/agentos/apply_patch_tool.py`, `src/agentos/deep_graph.py`), wrap `generate_image` Attempt-2 `imageSize`-strip retries in uniform validation handling (`src/agentos/image_generation.py`), prune finished/persisted `liveRun` drafts in `#live-chat-stream` during multi-Agent handoffs or cancellations (`src/agentos/static/workspace.js`), stream-redact sandbox command chunks through `StreamRedactor` prior to `12 KiB` head/tail slicing (`src/agentos/sandbox_provider.py`), and support empty root-prefix `SearchOp(())` queries (`src/agentos/shared_store.py`).
+- **Security, Deployment & Resource-Leak Hardening (P0 Security)**:
+  - Use wall-clock UTC timestamps for cross-replica PostgreSQL `login_throttles` while keeping `time.monotonic()` for in-process rate limiting, and remove unauthenticated `global:{username}` hard lockouts that allow multi-IP lockout DoS against `owner` (`src/agentos/api.py`, `src/agentos/store_auth_agents.py`).
+  - Validate comma-separated `MultiFernet` keys in `deployment.validate()` (`src/agentos/deployment.py`), add backward-compatible context-bound secret envelopes in `src/agentos/crypto.py`, and support optional TLS CA verification (`AGENTOS_SANDBOX_INVENTORY_CA_FILE`) for `sandbox-inventory`.
+  - Block public-PKCE MCP OAuth servers with a pinned public `issuer` from advertising internal/loopback `token_endpoint` or `authorization_endpoint` targets, bound OAuth HTTP responses to `256 KiB`, merge query strings safely, and verify OAuth `callback` origin (`src/agentos/mcp_oauth.py`, `src/agentos/mcp_api.py`).
+  - Extend `StreamRedactor` and `runtime_env_secrets()` (`src/agentos/redaction.py`) to hold back split URL userinfo credentials (`postgresql://user:pass@host`), preserve `>512`-space overflow tracking across newlines and escaped JSON quotes, split comma-separated `AGENTOS_CREDENTIAL_KEY` rings, and extract libpq DSN passwords.
+  - Pass validated `forwarded_allow_ips` explicitly to `uvicorn.run` (`src/agentos/main.py`), gate deployed loopback model URLs on `AGENTOS_MODEL_ALLOWED_HOSTS` while enforcing `_SAFE_GEMINI_MODEL_RE` on Gemini chat models and reusing cached `_ModelRoutingTransport` pools (`src/agentos/model_connections.py`, `src/agentos/deep_model.py`, `deploy/minikube/fixtures.py`), attest `osb-squid:3128` for `approved_https` and tighten `agentos-role: execute` + optional Helm `NetworkPolicy` templates (`src/agentos/sandbox_inventory.py`, `deploy/sandbox/support/`, `deploy/helm/agentos/`), emit `Strict-Transport-Security` under HTTPS with `connect-src 'self'`, bound WebSocket command frames, reject `.`/`..` GitHub repo segments and non-finite `Retry-After` values, and bound `pip install` subprocess streams.
+- **Half-Migrated Wrapper & Duplication Slimming (P1 Cleanup)**:
+  - Delete HTTP 200 `last_ok_body` double-buffering/re-parsing and `APIError -> HTTPStatusError` re-wrapping in `src/agentos/image_generation.py`, using typed `google-genai` responses and `APIError` attributes directly.
+  - Reuse process-level locked rotating handlers for `AGENTOS_OTEL_LOG_DIR` in `src/agentos/telemetry.py` and unify duplicated workspace/global metric SQL queries in `src/agentos/observability_api.py`.
+  - Replace the manual `httpcore` + `zlib`-only fetch loop in `src/agentos/web_fetch.py` with `httpx.AsyncClient(transport=PinnedAsyncTransport(...))` streaming body reads supporting gzip, deflate, and zstd/brotli encodings while preserving per-hop IP pinning, redirect limits, content-type enforcement, and streaming byte caps.
+
+## Capabilities
+
+### New Capabilities
+
+### Modified Capabilities
+- `task-conversations`: Enforce intra-turn read-write barriers across concurrent `read_only=true` and mutating tools, prune per-run live streaming drafts upon run completion or cancellation during multi-Agent handoffs, and anchor parallel child helper effects deterministically.
+- `peer-result-waits`: Preserve barrier successor linkage and frozen peer call delivery when rerunning a failed `peer_resume` continuation.
+- `workspace-access`: Persist wall-clock UTC timestamps in cross-replica login throttles without global unauthenticated account lockout DoS, enforce validated proxy trust at server startup, and emit `Strict-Transport-Security` on HTTPS responses with tightened CSP `connect-src 'self'`.
+- `model-connections`: Accept comma-separated `MultiFernet` keys during deployed startup validation, gate deployed loopback model endpoints on `AGENTOS_MODEL_ALLOWED_HOSTS`, validate Gemini chat model identifiers, reuse `_ModelRoutingTransport` pools without socket leaks, and eliminate top-level Anthropic cache-control collisions.
+- `http-mcp-connections`: Block public-PKCE OAuth servers with a pinned public issuer from discovering internal or loopback OAuth endpoints, bound OAuth metadata/token body reads, and enforce same-origin OAuth callback URLs.
+- `observability`: Redact split streaming URL userinfo credentials, post-overflow JSON newlines/escaped quotes, and comma-separated keyrings, reuse process-scoped OTLP rotating file handlers, and bound incoming WebSocket control frames.
+- `sandbox-execution`: Stream-redact sandbox command output prior to `12 KiB` head/tail truncation so credentials spanning the truncation boundary cannot leak.
+- `kubernetes-deployment`: Attest `osb-squid` service availability for `approved_https` sandboxes, enforce `agentos-role: execute` on external-proxy network policies, and provide optional application-tier `NetworkPolicy` chart templates.
+
+## Impact
+
+- **Backend Python (`src/agentos/`)**: `deep_graph.py`, `deep_model.py`, `store_submission.py`, `peer_waits.py`, `db.py`, `sandbox_tools.py`, `apply_patch_tool.py`, `shared_store.py`, `image_generation.py`, `sandbox_provider.py`, `api.py`, `store_auth_agents.py`, `deployment.py`, `crypto.py`, `mcp_oauth.py`, `mcp_api.py`, `redaction.py`, `main.py`, `model_connections.py`, `sandbox_inventory.py`, `workspace_events.py`, `channels.py`, `worker_plugins.py`, `telemetry.py`, `observability_api.py`, `web_fetch.py`.
+- **Frontend (`src/agentos/static/`)**: `workspace.js` and cache-busting query string in `index.html`.
+- **Deployment & Test Fixtures (`deploy/`, `tests/`)**: `deploy/helm/agentos/`, `deploy/sandbox/support/`, `deploy/minikube/`, targeted unit/integration regression tests, and `testcases/fix-rescan-defects-and-slim-wrappers.md`.

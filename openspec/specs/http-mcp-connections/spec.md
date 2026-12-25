@@ -247,12 +247,12 @@ For selected MCP tools returning PNG or JPEG image blocks, the Worker SHALL vali
 
 ### Requirement: Validate MCP and OAuth network destinations and discovery metadata
 
-The API and Workers SHALL pin outbound MCP and OAuth discovery or token connections to verified public IPs, blocking private, link-local, metadata, and DNS-rebinding hosts. Loopback HTTP SHALL be allowed only outside deployed mode or via `AGENTOS_MCP_ALLOWED_HOSTS`. OAuth discovery SHALL verify any pinned issuer before contacting an authorization server, enforce RFC 8414 issuer matching, and reject malformed metadata cleanly without HTTP 500s.
+The API and Workers SHALL pin outbound MCP and OAuth discovery or token connections to verified public IPs, blocking private, link-local, metadata, and DNS-rebinding hosts. Loopback HTTP SHALL be allowed only outside deployed mode or via `AGENTOS_MCP_ALLOWED_HOSTS`. OAuth discovery SHALL prevent public servers (even with a pinned public issuer) from redirecting OAuth endpoints to internal hosts, cap metadata/token bodies, and verify callback origins.
 
 #### Scenario: Block private, loopback, and pre-pin OAuth discovery SSRF
 
-- **WHEN** an administrator or member triggers discovery or OAuth authorization against an internal RFC 1918 or link-local HTTPS address, a loopback HTTP port in deployed HTTPS mode not listed in `AGENTOS_MCP_ALLOWED_HOSTS`, or a remote MCP server whose protected-resource metadata advertises an `authorization_servers` URL differing from the server's pinned `issuer` or pointing to an internal/loopback `token_endpoint`
-- **THEN** the platform refuses the disallowed destination before establishing a connection, aborts OAuth discovery on a pinned-issuer mismatch before sending any HTTP request to the advertised authorization server, validates public PKCE `token_endpoint` targets under the same network rules, and leaks zero internal responses.
+- **WHEN** discovery or OAuth authorization targets a private or unallowlisted deployed loopback address, a public-PKCE MCP server (with or without a pinned public `issuer`) whose metadata points `token_endpoint` or `authorization_endpoint` to an internal `AGENTOS_MCP_ALLOWED_HOSTS` or loopback target, an oversized metadata payload, or an off-origin `/api/mcp/callback` URL
+- **THEN** the platform refuses the disallowed destination before sending credentials, blocks cross-zone public-to-internal OAuth endpoint redirection regardless of whether a public `issuer` was pinned, bounds discovery and token responses, and rejects mismatched callback origins.
 
 #### Scenario: Reject malformed OAuth metadata and enforce exact RFC 8414 issuer validation
 

@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from langchain.tools import ToolRuntime
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -76,12 +76,64 @@ def _next_helper_sandbox_ordinal(run: Row | None, parent_pair: tuple[str, str], 
     return seq
 
 
+def _resolve_subagent_sandbox_ordinal(
+    state: Any, call_id: str, run: Row | None
+) -> int | None:
+    if not call_id or not isinstance(state, Mapping):
+        return None
+    msgs = state.get("messages")
+    if not isinstance(msgs, Sequence):
+        return None
+    from .sandbox_files import routed
+
+    ctx = (run or {}).get("sandbox_context") or {}
+    root = ctx.get("root")
+    baseline = bool(ctx.get("read_only_baseline"))
+
+    def _is_sb_call(tc: Mapping[str, Any]) -> bool:
+        tname = str(tc.get("name") or "")
+        if tname == "execute":
+            return True
+        if not root:
+            return False
+        raw_args = tc.get("args")
+        targs: Row = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        return bool(routed(root, tname, targs, baseline=baseline))
+
+    owning_idx: int | None = None
+    pos_in_turn = 0
+    for idx in range(len(msgs) - 1, -1, -1):
+        msg = msgs[idx]
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            cur_pos = 0
+            matched_pos: int | None = None
+            for tc in msg.tool_calls:
+                if isinstance(tc, Mapping) and _is_sb_call(tc):
+                    cur_pos += 1
+                    if str(tc.get("id") or "") == call_id and matched_pos is None:
+                        matched_pos = cur_pos
+            if matched_pos is not None:
+                owning_idx = idx
+                pos_in_turn = matched_pos
+                break
+    if owning_idx is None:
+        return None
+    prior_calls = 0
+    for msg in msgs[:owning_idx]:
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                if isinstance(tc, Mapping) and _is_sb_call(tc):
+                    prior_calls += 1
+    return prior_calls + pos_in_turn
+
+
 def slot_for(
     child: bool,
     config: Row,
     *,
     ordinal: int | None = None,
     run: Row | None = None,
+    state: Any = None,
 ) -> Slot:
     lifecycle = current_tool_lifecycle()
     if not lifecycle or not lifecycle.owning_ai_id:
@@ -90,9 +142,14 @@ def slot_for(
         parent_pair = current_parent_task_call()
         if parent_pair is not None:
             p_turn, p_call = parent_pair
-            eff_ord = (
+            det_ord = (
                 ordinal
                 if ordinal is not None
+                else _resolve_subagent_sandbox_ordinal(state, lifecycle.call_id, run)
+            )
+            eff_ord = (
+                det_ord
+                if det_ord is not None
                 else _next_helper_sandbox_ordinal(run, parent_pair, lifecycle.call_id)
             )
             return Slot("helper", p_turn, f"{p_call}:{eff_ord}", "general-purpose")
@@ -124,7 +181,7 @@ def build_execute(
     store: Store, run: Row, budget: RunBudget, child: bool, checkpoint: CheckpointReader | None
 ) -> BaseTool:
     async def invoke(runtime: ToolRuntime[None, Any], **kwargs: Any) -> str:
-        slot = slot_for(child, dict(runtime.config), run=run)
+        slot = slot_for(child, dict(runtime.config), run=run, state=runtime.state)
         req_meta = {"scope": slot.scope}
         set_tool_receipt_meta(args=req_meta)
         try:
@@ -230,6 +287,8 @@ async def route_file(
     config: Row,
     allowed: set[str],
     checkpoint: CheckpointReader | None,
+    *,
+    state: Any = None,
 ) -> ToolMessage | None:
     from .sandbox_files import file_call, routed
 
@@ -241,7 +300,7 @@ async def route_file(
             return None
         if not await discovery(store, run):
             return None
-        slot = slot_for(child, config, run=run)
+        slot = slot_for(child, config, run=run, state=state)
         if child and name == "export_file":
             raise Problem(403, "access_denied")
         eng = await for_tool(store, run, checkpoint)

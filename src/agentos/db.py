@@ -463,7 +463,9 @@ class Database:
                 AsyncGenerator[None, None],
             ],
         ] = {}
-        self._async_ckpt_locks: dict[int, asyncio.Lock] = {}
+        self._async_ckpt_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
         self.provisioned_table_months: dict[str, set[tuple[int, int]]] = {
             tbl: set() for tbl in PARTITIONED_TABLES
         }
@@ -531,10 +533,14 @@ class Database:
             for lid, (lref, _tid, ap, _ag) in list(self._async_ckpt_pools.items())
             if (live_l := lref()) is None or live_l.is_closed() or ap.closed
         ]:
-            self._async_ckpt_pools.pop(stale_id, None)
-            self._async_ckpt_locks.pop(stale_id, None)
+            stale_entry = self._async_ckpt_pools.pop(stale_id, None)
+            if stale_entry is not None and (dead_l := stale_entry[0]()) is not None:
+                self._async_ckpt_locks.pop(dead_l, None)
 
-        lock = self._async_ckpt_locks.setdefault(loop_id, asyncio.Lock())
+        lock = self._async_ckpt_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._async_ckpt_locks[loop] = lock
         async with lock:
             entry = self._async_ckpt_pools.get(loop_id)
             if entry is None or entry[0]() is not loop or entry[2].closed:
@@ -557,16 +563,28 @@ class Database:
                     target_pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]],
                     owner_dict: dict[int, Any],
                     key: int,
+                    owner_loop_ref: weakref.ref[asyncio.AbstractEventLoop],
+                    locks_dict: weakref.WeakKeyDictionary[
+                        asyncio.AbstractEventLoop, asyncio.Lock
+                    ],
                 ) -> AsyncGenerator[None, None]:
                     try:
                         yield
                     finally:
                         owner_dict.pop(key, None)
+                        if (ol := owner_loop_ref()) is not None:
+                            locks_dict.pop(ol, None)
                         if not target_pool.closed:
                             with suppress(Exception):
                                 await target_pool.close()
 
-                guard = _loop_shutdown_guard(pool, self._async_ckpt_pools, loop_id)
+                guard = _loop_shutdown_guard(
+                    pool,
+                    self._async_ckpt_pools,
+                    loop_id,
+                    weakref.ref(loop),
+                    self._async_ckpt_locks,
+                )
                 await guard.__anext__()
                 orig_loop_close = loop.close
 

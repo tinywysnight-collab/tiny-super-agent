@@ -62,7 +62,11 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from .apply_patch_tool import ScopeFileCoordinator
-from .context_tools import AgentOSCompactMiddleware, bind_parent_task_call
+from .context_tools import (
+    AgentOSCompactMiddleware,
+    bind_parent_task_call,
+    current_parent_task_call,
+)
 from .deep_model import BusinessToolError, FatalRunError, RunBudget, ScopeModel, wire_tokens
 from .general_tools import (
     MAIN_ONLY_SYSTEM_TOOLS,
@@ -453,6 +457,7 @@ class ToolLifecycleMiddleware(AgentMiddleware[Any, Any, Any]):
                         dict(request.runtime.config),
                         set(self._sandbox_allowed),
                         self._checkpoint,
+                        state=request.state,
                     )
                 result = project_message if project_message is not None else await handler(request)
                 if (
@@ -1988,7 +1993,19 @@ class MeteredFilesystemMiddleware(FilesystemMiddleware[Any, Any]):
                                 corrected_text,
                             )
         is_fs_mut = name in {"write_file", "edit_file", "delete"}
-        shared_eff_key = f"shared:{name}:{message.id}:{call_id}" if is_fs_mut else None
+        shared_eff_key: str | None = None
+        if is_fs_mut:
+            parent_pair = current_parent_task_call() if self.stage.startswith("sub:") else None
+            if parent_pair is not None:
+                sub_ord = (
+                    _resolve_subagent_tool_ordinal(
+                        request.state, call_id, {"write_file", "edit_file", "delete"}
+                    )
+                    or 1
+                )
+                shared_eff_key = f"shared:{name}:sub:{parent_pair[0]}:{parent_pair[1]}:{sub_ord}"
+            else:
+                shared_eff_key = f"shared:{name}:{message.id}:{call_id}"
         allow_shared_overwrite = "edit_file" in self.allowed_system_tools
         active_cp_ref = (
             await self.get_active_checkpoint_ref()
@@ -2262,6 +2279,41 @@ def ask_user(text: str, options: list[str] | None = None) -> str:
 ask_user.metadata = {"read_only": False, "framework": True, "self_receipted": True}
 
 
+def _resolve_subagent_tool_ordinal(
+    state: Any, call_id: str, tool_names: Collection[str]
+) -> int | None:
+    if not call_id or not isinstance(state, Mapping):
+        return None
+    msgs = state.get("messages")
+    if not isinstance(msgs, Sequence):
+        return None
+    owning_idx: int | None = None
+    pos_in_turn = 0
+    for idx in range(len(msgs) - 1, -1, -1):
+        msg = msgs[idx]
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            cur_pos = 0
+            matched_pos: int | None = None
+            for tc in msg.tool_calls:
+                if tc.get("name") in tool_names:
+                    cur_pos += 1
+                    if str(tc.get("id") or "") == call_id and matched_pos is None:
+                        matched_pos = cur_pos
+            if matched_pos is not None:
+                owning_idx = idx
+                pos_in_turn = matched_pos
+                break
+    if owning_idx is None:
+        return None
+    prior_calls = 0
+    for msg in msgs[:owning_idx]:
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                if tc.get("name") in tool_names:
+                    prior_calls += 1
+    return prior_calls + pos_in_turn
+
+
 def _business_tool(
     name: str,
     definition: Row,
@@ -2270,6 +2322,7 @@ def _business_tool(
     business_wires: set[str] | None = None,
     completed_calls: set[tuple[str, str]] | None = None,
     budget: RunBudget | None = None,
+    read_only_wires: set[str] | None = None,
 ) -> StructuredTool:
     wire = wire_name(name)
     is_read_only = bool(definition.get("read_only"))
@@ -2291,7 +2344,8 @@ def _business_tool(
         if message is None or not message.id:
             raise ValueError("invalid_tool_call")
         cur_key = (message.id, runtime.tool_call_id)
-        if not is_read_only and batch_events is not None and business_wires is not None:
+        if batch_events is not None and business_wires is not None:
+            ro_wires = read_only_wires or set()
             done_ids = {
                 m.tool_call_id
                 for m in messages[msg_idx + 1 :]
@@ -2299,27 +2353,42 @@ def _business_tool(
             }
             if completed_calls:
                 done_ids |= {cid for turn, cid in completed_calls if turn == message.id}
-            batch_ids = [
-                str(c["id"])
+            pending_batch = [
+                (str(c["id"]), str(c.get("name") or "") in ro_wires)
                 for c in message.tool_calls
                 if c.get("id")
                 and c.get("name") in business_wires
                 and str(c["id"]) not in done_ids
             ]
+            batch_ids = [cid for cid, _ in pending_batch]
             pos = batch_ids.index(runtime.tool_call_id) if runtime.tool_call_id in batch_ids else 0
+            wait_ids: list[str] = []
             if pos > 0:
-                prev_ev = batch_events.setdefault((message.id, batch_ids[pos - 1]), asyncio.Event())
+                if is_read_only:
+                    for prev_cid, prev_ro in reversed(pending_batch[:pos]):
+                        if not prev_ro:
+                            wait_ids.append(prev_cid)
+                            break
+                else:
+                    wait_ids = [prev_cid for prev_cid, _ in pending_batch[:pos]]
+            if wait_ids:
+                wait_evs = [
+                    batch_events.setdefault((message.id, wid), asyncio.Event())
+                    for wid in wait_ids
+                ]
                 if budget is not None:
                     remaining = budget.deadline - time.monotonic()
                     if remaining <= 0:
                         raise BusinessToolError("run_deadline")
                     try:
                         async with asyncio.timeout(remaining):
-                            await prev_ev.wait()
+                            for ev in wait_evs:
+                                await ev.wait()
                     except TimeoutError as exc:
                         raise BusinessToolError("run_deadline") from exc
                 else:
-                    await prev_ev.wait()
+                    for ev in wait_evs:
+                        await ev.wait()
         release_next = False
         try:
             request = next(c for c in message.tool_calls if c["id"] == runtime.tool_call_id)
@@ -2417,7 +2486,12 @@ def configure_agent_scope(
         wire_name(name)
         for name in enabled
         if not name.startswith(MCP_RESOURCE_GRANT_PREFIX)
-        and not bool(plugins.get(name, {}).get("read_only"))
+    }
+    read_only_wires = {
+        wire_name(name)
+        for name in enabled
+        if not name.startswith(MCP_RESOURCE_GRANT_PREFIX)
+        and bool(plugins.get(name, {}).get("read_only"))
     }
     mcp_defs: list[tuple[str, Row]] = []
     legacy_bare_wires: set[str] = set()
@@ -2440,7 +2514,14 @@ def configure_agent_scope(
             mcp_defs.append((name, definition))
         else:
             wrapped = _business_tool(
-                name, definition, call, batch_events, business_wires, completed_calls, budget
+                name,
+                definition,
+                call,
+                batch_events,
+                business_wires,
+                completed_calls,
+                budget,
+                read_only_wires,
             )
             eager_tools.append(wrapped)
             if (
@@ -2466,13 +2547,27 @@ def configure_agent_scope(
         for name, definition in mcp_defs:
             eager_tools.append(
                 _business_tool(
-                    name, definition, call, batch_events, business_wires, completed_calls, budget
+                    name,
+                    definition,
+                    call,
+                    batch_events,
+                    business_wires,
+                    completed_calls,
+                    budget,
+                    read_only_wires,
                 )
             )
     else:
         deferred_mcp = [
             _business_tool(
-                name, definition, call, batch_events, business_wires, completed_calls, budget
+                name,
+                definition,
+                call,
+                batch_events,
+                business_wires,
+                completed_calls,
+                budget,
+                read_only_wires,
             )
             for name, definition in mcp_defs
         ]

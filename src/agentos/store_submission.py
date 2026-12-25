@@ -1305,10 +1305,12 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     )
                     if failed_cp_id == tc_cp_id:
                         preserve_continuation = True
-                if not preserve_continuation and latest.get("resumed_from_run"):
+                if not preserve_continuation and (
+                    latest.get("resumed_from_run") or latest.get("peer_resume")
+                ):
                     pb_row = db.execute(
-                        "SELECT checkpoint_ref FROM peer_barriers WHERE run = %s",
-                        (latest["resumed_from_run"],),
+                        "SELECT checkpoint_ref FROM peer_barriers WHERE successor = %s OR run = %s",
+                        (latest["id"], latest.get("resumed_from_run")),
                     ).fetchone()
                     pb_cp_id = (
                         str(pb_row["checkpoint_ref"].get("checkpoint_id") or "")
@@ -1387,6 +1389,11 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     rerun_peer_resume,
                 ),
             )
+            if rerun_peer_resume:
+                db.execute(
+                    "UPDATE peer_barriers SET successor = %s WHERE successor = %s OR run = %s",
+                    (new_run, latest["id"], latest.get("resumed_from_run")),
+                )
             if is_stage_plan_rerun and batch_id:
                 db.execute(
                     """UPDATE task_work_items

@@ -35,6 +35,18 @@
         }
       }
     },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "ingressNamespace": {
+          "type": "string"
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,

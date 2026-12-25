@@ -3,6 +3,9 @@
 import ipaddress
 import json
 import os
+import re
+import threading
+import weakref
 from collections.abc import Callable, Iterable
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -99,6 +102,8 @@ def validate_model_base_url(raw_url: str, *, allow_query_path: bool = False) -> 
     allowed = _parse_allowed_model_hosts()
     is_allowlisted = (norm_host, None) in allowed or (norm_host, eff_port) in allowed
     if norm_host in _LOOPBACK_MODEL_HOSTS:
+        if deployment.deployed() and not is_allowlisted:
+            raise Problem(422, "invalid_model_url")
         if parsed.scheme in ("http", "https"):
             return base, True
         raise Problem(422, "invalid_model_url")
@@ -154,9 +159,28 @@ class _ModelRoutingTransport(httpx.AsyncBaseTransport):
         await self._pinned.aclose()
 
 
+_SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ROUTING_TRANSPORT_LOCK = threading.Lock()
+_ROUTING_TRANSPORT_CACHE: weakref.WeakKeyDictionary[
+    httpx.AsyncBaseTransport, _ModelRoutingTransport
+] = weakref.WeakKeyDictionary()
+
+
+def validate_gemini_model_name(model_name: str) -> str:
+    cleaned = model_name.strip()
+    if not _SAFE_GEMINI_MODEL_RE.fullmatch(cleaned):
+        raise Problem(422, "invalid_model_name")
+    return cleaned
+
+
 def wrap_model_transport(inner: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
     if isinstance(inner, httpx.AsyncHTTPTransport):
-        return _ModelRoutingTransport()
+        with _ROUTING_TRANSPORT_LOCK:
+            cached = _ROUTING_TRANSPORT_CACHE.get(inner)
+            if cached is None:
+                cached = _ModelRoutingTransport()
+                _ROUTING_TRANSPORT_CACHE[inner] = cached
+            return cached
     return inner
 
 
@@ -494,7 +518,7 @@ def binding(db: TxConn, run: str, stage: str) -> Row:
 
 
 def provider(store: Store, revision: int) -> tuple[str, str | None]:
-    from .crypto import cipher as _cipher
+    from .crypto import decrypt_secret
     from .store import Problem, one
 
     with store.connection() as db:
@@ -504,7 +528,11 @@ def provider(store: Store, revision: int) -> tuple[str, str | None]:
             (revision,),
         )
     try:
-        key = _cipher().decrypt(bytes(row["secret"])).decode() if row["secret"] else None
+        key = (
+            decrypt_secret(bytes(row["secret"]), context="model_connections")
+            if row["secret"]
+            else None
+        )
     except InvalidToken:
         raise Problem(503, "credential_key_invalid") from None
     return str(row["base_url"]), key
@@ -554,6 +582,8 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                         raise Problem(422, "image_connection_cannot_be_default")
                     if any(m != "image" for m in media_list):
                         raise Problem(422, "invalid_input")
+                if protocol == "gemini":
+                    validate_gemini_model_name(body.model)
                 cid = uuid4().hex
                 db.execute("INSERT INTO model_connections (id, ws, current_revision) VALUES (%s, %s, 0)", (cid, ws))
             else:
@@ -626,6 +656,8 @@ def mount(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
                     )
                     if in_image_use:
                         raise Problem(422, "connection_in_use_for_image")
+                if protocol == "gemini":
+                    validate_gemini_model_name(body.model)
                 for name in rates.keys() - body.model_fields_set:
                     rates[name] = old[name]
                 if (

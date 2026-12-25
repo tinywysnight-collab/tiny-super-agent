@@ -59,7 +59,11 @@ def validate(command: str, mode: str | None) -> None:
             field = "AGENTOS_DB_SCHEMA"
             raise ValueError
         field = "AGENTOS_CREDENTIAL_KEY"
-        Fernet(required(field))
+        cred_keys = [part.strip() for part in required(field).split(",") if part.strip()]
+        if not cred_keys:
+            raise ValueError
+        for cred_key in cred_keys:
+            Fernet(cred_key)
         if sandbox_enabled() and command in {"serve", "worker"}:
             field = "AGENTOS_SANDBOX_IMAGE"
             if not re.fullmatch(r"[\w./:-]+@sha256:[a-f0-9]{64}", required(field)):

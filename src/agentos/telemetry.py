@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import fcntl
 import hashlib
 import json
 import logging
@@ -454,6 +455,8 @@ def _normalize_sdk_attributes(attrs: Mapping[str, Any] | None) -> list[dict[str,
 _RESOURCE_CACHE_LOCK = threading.Lock()
 _CACHED_OTEL_RESOURCE: tuple[int, str, list[dict[str, Any]]] | None = None
 _JSONL_HANDLER_LOCK = threading.Lock()
+_JSONL_HANDLERS: dict[str, tuple[int, int, _FaultSafeJsonlRotatingHandler]] = {}
+_MAX_CACHED_JSONL_HANDLERS = 32
 
 
 class _FaultSafeJsonlRotatingHandler(RotatingFileHandler):
@@ -514,29 +517,53 @@ def _append_rotated_jsonl(filename: str, record_obj: dict[str, Any]) -> None:
         try:
             log_dir = Path(raw_dir)
             log_dir.mkdir(parents=True, exist_ok=True)
-            target = log_dir / filename
-            handler = _FaultSafeJsonlRotatingHandler(
-                str(target),
-                mode="a",
-                maxBytes=max_bytes,
-                backupCount=backups,
-                encoding="utf-8",
-                delay=True,
-            )
-            handler.setFormatter(logging.Formatter("%(message)s"))
-            try:
-                rec = logging.LogRecord(
-                    name="agentos.otlp",
-                    level=logging.INFO,
-                    pathname="",
-                    lineno=0,
-                    msg=line,
-                    args=(),
-                    exc_info=None,
+            target = (log_dir / filename).resolve()
+            cache_key = str(target)
+            cached_entry = _JSONL_HANDLERS.get(cache_key)
+            if (
+                cached_entry is not None
+                and cached_entry[0] == max_bytes
+                and cached_entry[1] == backups
+                and (cached_entry[2].stream is None or target.exists())
+            ):
+                handler = cached_entry[2]
+            else:
+                if cached_entry is not None:
+                    cached_entry[2].close()
+                    _JSONL_HANDLERS.pop(cache_key, None)
+                if len(_JSONL_HANDLERS) >= _MAX_CACHED_JSONL_HANDLERS:
+                    oldest_key, oldest_val = next(iter(_JSONL_HANDLERS.items()))
+                    oldest_val[2].close()
+                    _JSONL_HANDLERS.pop(oldest_key, None)
+                handler = _FaultSafeJsonlRotatingHandler(
+                    cache_key,
+                    mode="a",
+                    maxBytes=max_bytes,
+                    backupCount=backups,
+                    encoding="utf-8",
+                    delay=True,
                 )
-                handler.emit(rec)
-            finally:
-                handler.close()
+                handler.setFormatter(logging.Formatter("%(message)s"))
+                _JSONL_HANDLERS[cache_key] = (max_bytes, backups, handler)
+
+            lock_path = target.with_name(f".{target.name}.lock")
+            with lock_path.open("a", encoding="utf-8") as lock_fp:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+                try:
+                    rec = logging.LogRecord(
+                        name="agentos.otlp",
+                        level=logging.INFO,
+                        pathname="",
+                        lineno=0,
+                        msg=line,
+                        args=(),
+                        exc_info=None,
+                    )
+                    handler.emit(rec)
+                    if handler.stream is not None:
+                        handler.stream.flush()
+                finally:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
         except OSError as exc:
             LOG.debug("OTLP JSONL export skipped due to filesystem error: %s", exc)
 

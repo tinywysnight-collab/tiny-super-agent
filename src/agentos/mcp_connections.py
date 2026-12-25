@@ -24,7 +24,7 @@ from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from . import deployment
-from .crypto import cipher as _cipher
+from .crypto import decrypt_secret, encrypt_secret
 from .db import TxConn, jsonb
 from .deep_model import FatalRunError
 from .store import Problem, Row, Store, mcp_execution_member, one, uid
@@ -718,7 +718,7 @@ def set_credential(
     expected_url: str | None = None,
     require_url: bool = False,
 ) -> None:
-    encrypted = _cipher().encrypt(json.dumps(grant).encode())
+    encrypted = encrypt_secret(json.dumps(grant), context="mcp_grants")
     raw_url = expected_url.strip() if expected_url is not None else ""
     normalized = endpoint(raw_url) if raw_url else None
     with store.connection(True) as db:
@@ -772,7 +772,10 @@ def stored_grant(
         ).fetchone()
     if row:
         try:
-            return json.loads(_cipher().decrypt(bytes(row["secret"]))), str(row["revision"])
+            return (
+                json.loads(decrypt_secret(bytes(row["secret"]), context="mcp_grants")),
+                str(row["revision"]),
+            )
         except InvalidToken:
             pass
     raise Problem(409, "mcp_connection_required")
@@ -795,7 +798,9 @@ def invalidate(
             revision == row["revision"]
             or (
                 token is not None
-                and json.loads(_cipher().decrypt(bytes(row["secret"]))).get("access_token")
+                and json.loads(decrypt_secret(bytes(row["secret"]), context="mcp_grants")).get(
+                    "access_token"
+                )
                 == token
             )
         ):
@@ -811,7 +816,7 @@ def shared_token_with_revision(srv: Row) -> tuple[str, str]:
     if not secret or not revision:
         raise Problem(503, "mcp_shared_credential_invalid", definite=True)
     try:
-        grant = json.loads(_cipher().decrypt(bytes(secret)))
+        grant = json.loads(decrypt_secret(bytes(secret), context="mcp_servers"))
         token = str(grant["access_token"])
         if not token:
             raise ValueError("empty_shared_token")

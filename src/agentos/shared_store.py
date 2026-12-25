@@ -297,17 +297,25 @@ class AgentOSPostgresBaseStore(BaseStore):
                     results.append(None)
                 elif isinstance(op, SearchOp):
                     pref = namespace_prefix(op.namespace_prefix)
-                    escaped_pref = (
-                        pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                    )
-                    rows = db.execute(
-                        """SELECT prefix, key, value, created_at, updated_at
-                           FROM store
-                           WHERE (prefix = %s OR prefix LIKE %s ESCAPE '\\')
-                             AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
-                           ORDER BY key ASC""",
-                        (pref, escaped_pref + ".%"),
-                    ).fetchall()
+                    if not pref:
+                        rows = db.execute(
+                            """SELECT prefix, key, value, created_at, updated_at
+                               FROM store
+                               WHERE NOT COALESCE((value->>'deleted')::boolean, FALSE)
+                               ORDER BY prefix ASC, key ASC"""
+                        ).fetchall()
+                    else:
+                        escaped_pref = (
+                            pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                        )
+                        rows = db.execute(
+                            """SELECT prefix, key, value, created_at, updated_at
+                               FROM store
+                               WHERE (prefix = %s OR prefix LIKE %s ESCAPE '\\')
+                                 AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
+                               ORDER BY key ASC""",
+                            (pref, escaped_pref + ".%"),
+                        ).fetchall()
                     matched_items: list[SearchItem] = []
                     q_norm = op.query.strip().lower() if isinstance(op.query, str) and op.query.strip() else ""
                     for r in rows:

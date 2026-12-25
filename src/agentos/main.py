@@ -162,11 +162,14 @@ def main() -> None:
         elif args.command == "worker":
             asyncio.run(work(store))
         elif args.command == "serve":
+            from .api import validated_forwarded_allow_ips
+
             uvicorn.run(
                 create_app(store),
                 host=os.getenv("AGENTOS_HOST", "127.0.0.1"),
                 port=args.port,
                 access_log=False,
+                forwarded_allow_ips=validated_forwarded_allow_ips(),
                 ssl_certfile=os.getenv("AGENTOS_TLS_CERT_FILE"),
                 ssl_keyfile=os.getenv("AGENTOS_TLS_KEY_FILE"),
             )

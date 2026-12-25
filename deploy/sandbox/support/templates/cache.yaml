@@ -62,9 +62,7 @@ spec:
   podSelector:
     matchLabels:
       agentos-network: approved_https
-      {{- if $v.githubProxyIP }}
       agentos-role: execute
-      {{- end }}
   policyTypes: [Egress]
   egress:
     - to:

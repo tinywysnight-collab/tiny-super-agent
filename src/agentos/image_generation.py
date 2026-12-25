@@ -246,15 +246,31 @@ def _message_explicitly_rejects_image_size(raw_msg: str) -> bool:
     return _EXPLICIT_IMAGE_SIZE_REJECT_RE.search(head) is not None
 
 
-def _is_image_size_400(exc: httpx.HTTPStatusError) -> bool:
-    if exc.response.status_code != 400:
+def _extract_error_dict_from_exc(exc: BaseException) -> tuple[int | None, Mapping[str, Any] | None, str]:
+    resp = model_recovery.extract_http_response(exc)
+    if resp is not None:
+        parsed_json: Mapping[str, Any] | None = None
+        with contextlib.suppress(httpx.HTTPError, UnicodeDecodeError, ValueError):
+            cand = resp.json()
+            if isinstance(cand, Mapping):
+                parsed_json = cand
+        raw_txt = ""
+        if parsed_json is None:
+            with contextlib.suppress(httpx.HTTPError, UnicodeDecodeError, ValueError):
+                raw_txt = resp.text
+        return resp.status_code, parsed_json, raw_txt
+    if isinstance(exc, genai_errors.APIError):
+        code = exc.code if isinstance(exc.code, int) else None
+        det = exc.details if isinstance(exc.details, Mapping) else None
+        return code, det, str(exc.message or exc)
+    return None, None, str(exc)
+
+
+def _is_image_size_400(exc: BaseException) -> bool:
+    status_code, parsed_json, raw_text = _extract_error_dict_from_exc(exc)
+    if status_code != 400:
         return False
-    parsed_json: object = ...
-    with contextlib.suppress(httpx.HTTPError, UnicodeDecodeError, ValueError):
-        parsed_json = exc.response.json()
-    if parsed_json is not ...:
-        if not isinstance(parsed_json, Mapping):
-            return False
+    if parsed_json is not None:
         explicit_fields: list[str] = []
         error_texts: list[str] = []
         err_obj = parsed_json.get("error")
@@ -293,11 +309,8 @@ def _is_image_size_400(exc: httpx.HTTPStatusError) -> bool:
                 error_texts.append(top_val)
         if explicit_fields:
             return any(_field_targets_image_size(f) for f in explicit_fields)
-        return any(_message_explicitly_rejects_image_size(t) for t in error_texts)
-    try:
-        raw_text = exc.response.text
-    except (httpx.HTTPError, UnicodeDecodeError, ValueError):
-        return False
+        if error_texts:
+            return any(_message_explicitly_rejects_image_size(t) for t in error_texts)
     return _message_explicitly_rejects_image_size(raw_text)
 
 
@@ -319,10 +332,8 @@ class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
     ) -> None:
         self._inner = inner
         self._strip_placeholder_auth = strip_placeholder_auth
-        self.last_ok_body: bytes | None = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        self.last_ok_body = None
         if self._strip_placeholder_auth:
             clean_headers = [
                 (k, v)
@@ -355,16 +366,6 @@ class _GeminiImageSdkTransport(httpx.AsyncBaseTransport):
                 "Redirects are not allowed",
                 request=request,
                 response=closed_redir,
-            )
-        if response.status_code == 200:
-            raw_body = await response.aread()
-            self.last_ok_body = raw_body
-            return httpx.Response(
-                status_code=200,
-                headers=response.headers.raw,
-                content=raw_body,
-                extensions=response.extensions,
-                request=request,
             )
         return response
 
@@ -1090,22 +1091,40 @@ def build_generate_image_tool(
                     image_config=img_cfg,
                 )
 
-            async def _dispatch_sdk(include_size: bool) -> genai_types.GenerateContentResponse:
+            async def _dispatch_sdk(
+                include_size: bool, *, cur_attempt: int
+            ) -> tuple[genai_types.GenerateContentResponse | None, bool]:
+                nonlocal attempt_settled
                 try:
-                    return await sdk_client.aio.models.generate_content(
+                    resp_obj = await sdk_client.aio.models.generate_content(
                         model=pinned_model,
                         contents=sdk_contents,
                         config=_build_config(include_size),
                     )
-                except genai_errors.APIError as api_exc:
-                    raw_resp = getattr(api_exc, "response", None)
-                    if isinstance(raw_resp, httpx.Response):
-                        raise httpx.HTTPStatusError(
-                            str(api_exc),
-                            request=raw_resp.request,
-                            response=raw_resp,
-                        ) from api_exc
-                    raise httpx.TransportError(str(api_exc)) from api_exc
+                    return resp_obj, False
+                except ValidationError:
+                    return None, True
+                except ValueError as val_exc:
+                    await asyncio.to_thread(
+                        store.trace,
+                        image_run_meta,
+                        "model_attempt_failed",
+                        {
+                            "request_id": req_id,
+                            "stage": "image_gen",
+                            "model": pinned_model,
+                            "error": "invalid_json_response",
+                            "attempt": cur_attempt,
+                        },
+                    )
+                    budget.settle(
+                        reserved_est, None, dispatched=True, retain_estimate=False
+                    )
+                    attempt_settled = True
+                    raise _err(
+                        "invalid_generated_image",
+                        "Image model returned a malformed non-JSON payload.",
+                    ) from val_exc
 
             stop_renew = asyncio.Event()
 
@@ -1127,8 +1146,10 @@ def build_generate_image_tool(
             attempt_no = 1
             try:
                 try:
-                    sdk_resp = await _dispatch_sdk(include_size=True)
-                except httpx.HTTPStatusError as exc_1:
+                    sdk_resp, sdk_validation_err = await _dispatch_sdk(
+                        include_size=True, cur_attempt=1
+                    )
+                except (genai_errors.APIError, httpx.HTTPStatusError) as exc_1:
                     if norm_size is not None and _is_image_size_400(exc_1):
                         # Targeted one-time imageSize strip retry
                         await asyncio.to_thread(
@@ -1187,34 +1208,13 @@ def build_generate_image_tool(
                                 raise FatalRunError("superseded") from exc_2
                             raise
                         attempt_dispatched = True
-                        sdk_resp = await _dispatch_sdk(include_size=False)
+                        sdk_resp, sdk_validation_err = await _dispatch_sdk(
+                            include_size=False, cur_attempt=2
+                        )
                     else:
                         raise
-                except ValidationError:
-                    sdk_validation_err = True
-                except ValueError as val_exc:
-                    await asyncio.to_thread(
-                        store.trace,
-                        image_run_meta,
-                        "model_attempt_failed",
-                        {
-                            "request_id": req_id,
-                            "stage": "image_gen",
-                            "model": pinned_model,
-                            "error": "invalid_json_response",
-                            "attempt": attempt_no,
-                        },
-                    )
-                    budget.settle(
-                        reserved_est, None, dispatched=True, retain_estimate=False
-                    )
-                    attempt_settled = True
-                    raise _err(
-                        "invalid_generated_image",
-                        "Image model returned a malformed non-JSON payload.",
-                    ) from val_exc
-            except httpx.HTTPError as http_exc:
-                kind, cls_code, _ = model_recovery.classify(http_exc, False)
+            except (genai_errors.APIError, httpx.HTTPError) as provider_exc:
+                kind, cls_code, _ = model_recovery.classify(provider_exc, False)
                 await asyncio.to_thread(
                     store.trace,
                     image_run_meta,
@@ -1232,111 +1232,55 @@ def build_generate_image_tool(
                 )
                 attempt_settled = True
 
-                status_code = (
-                    http_exc.response.status_code
-                    if isinstance(http_exc, httpx.HTTPStatusError)
-                    else None
-                )
+                status_code, _, _ = _extract_error_dict_from_exc(provider_exc)
                 if status_code in (402, 429):
                     opened = await asyncio.to_thread(
                         model_recovery.open_cooldown,
                         store,
                         img_scope,
-                        http_exc,
+                        provider_exc,
                         run=image_run_meta,
                     )
                     if opened is not None:
                         raise _err(
                             "image_model_quota_exceeded",
                             "Image generation quota is exhausted on the bound Gemini connection.",
-                        ) from http_exc
+                        ) from provider_exc
                     raise _err(
                         "image_model_rate_limited",
                         "Image generation rate limit reached; retry shortly.",
-                    ) from http_exc
+                    ) from provider_exc
                 if status_code in (401, 403):
                     raise _err(
                         "image_model_auth_failed",
                         "Image generation authentication failed on the bound Gemini connection.",
-                    ) from http_exc
+                    ) from provider_exc
                 if status_code is not None and 400 <= status_code < 500:
                     raise _err(
                         "image_request_rejected",
                         "Image generation request was rejected by the upstream Gemini model.",
                         {"status_code": status_code},
-                    ) from http_exc
+                    ) from provider_exc
                 if kind == "timeout":
                     raise _err(
                         "image_model_timeout",
                         "Image generation timed out waiting for the upstream Gemini model.",
-                    ) from http_exc
+                    ) from provider_exc
                 raise _err(
                     "image_model_unavailable",
                     "Image generation service failed or is temporarily unavailable.",
-                ) from http_exc
+                ) from provider_exc
             finally:
                 stop_renew.set()
                 with contextlib.suppress(BaseException):
                     await renew_task
                 await sdk_http.aclose()
 
-            raw_ok = sdk_transport.last_ok_body
-            parsed_ok: object = None
-            if raw_ok is not None:
-                try:
-                    parsed_ok = json.loads(raw_ok)
-                except ValueError as exc:
-                    await asyncio.to_thread(
-                        store.trace,
-                        image_run_meta,
-                        "model_attempt_failed",
-                        {
-                            "request_id": req_id,
-                            "stage": "image_gen",
-                            "model": pinned_model,
-                            "error": "invalid_json_response",
-                            "attempt": attempt_no,
-                        },
-                    )
-                    budget.settle(
-                        reserved_est, None, dispatched=True, retain_estimate=False
-                    )
-                    attempt_settled = True
-                    raise _err(
-                        "invalid_generated_image",
-                        "Image model returned a malformed non-JSON payload.",
-                    ) from exc
-                if not isinstance(parsed_ok, Mapping):
-                    await asyncio.to_thread(
-                        store.trace,
-                        image_run_meta,
-                        "model_attempt_failed",
-                        {
-                            "request_id": req_id,
-                            "stage": "image_gen",
-                            "model": pinned_model,
-                            "error": "invalid_json_structure",
-                            "attempt": attempt_no,
-                        },
-                    )
-                    budget.settle(
-                        reserved_est, None, dispatched=True, retain_estimate=False
-                    )
-                    attempt_settled = True
-                    raise _err(
-                        "invalid_generated_image",
-                        "Image model returned an unexpected response structure.",
-                    )
-
             usage_meta: Mapping[str, Any] | None = None
             if sdk_resp is not None and sdk_resp.usage_metadata is not None:
                 usage_meta = sdk_resp.usage_metadata.model_dump(
                     by_alias=True, exclude_none=True
                 )
-            elif isinstance(parsed_ok, Mapping) and isinstance(
-                parsed_ok.get("usageMetadata"), Mapping
-            ):
-                usage_meta = parsed_ok["usageMetadata"]
             has_usage = isinstance(usage_meta, Mapping) and bool(usage_meta)
             inp: int | None = None
             out: int | None = None

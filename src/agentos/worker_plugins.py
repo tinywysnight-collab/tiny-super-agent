@@ -252,13 +252,14 @@ def install_and_inspect(root: Path, filename: str, data: bytes, package: str) ->
                                 raise ValueError(f"Plugin {label} failed (timeout)")
                             proc = subprocess.Popen(
                                 command,
-                                stdout=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE,
                                 env=install_env,
                                 start_new_session=(sys.platform != "win32"),
                             )
                             try:
-                                _, stderr = proc.communicate(timeout=remaining)
+                                _, raw_stderr = proc.communicate(timeout=remaining)
+                                stderr = (raw_stderr or b"")[:65536]
                             except subprocess.TimeoutExpired:
                                 _kill_process_tree(proc)
                                 proc.communicate()

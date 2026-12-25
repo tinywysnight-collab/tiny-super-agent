@@ -16,7 +16,7 @@ from .channels import (
     normalize_trigger,
     poll_clock,
 )
-from .crypto import cipher
+from .crypto import encrypt_secret
 from .db import TxConn, jsonb
 from .store import Problem, Row, Store, uid
 
@@ -173,7 +173,7 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
         raw_token = body.token.get_secret_value().strip()
         if not is_valid_ascii_token(raw_token):
             raise Problem(422, "invalid_channel_secret")
-        encrypted = cipher().encrypt(raw_token.encode("utf-8"))
+        encrypted = encrypt_secret(raw_token, context="event_channels")
         channel_id = uid()
         secret_rev = uid()
         now = poll_clock()
@@ -240,7 +240,9 @@ def mount_channel_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -
         raw_token = body.token.get_secret_value().strip() if body.token is not None else ""
         if body.token is not None and raw_token and not is_valid_ascii_token(raw_token):
             raise Problem(422, "invalid_channel_secret")
-        rotated_secret = cipher().encrypt(raw_token.encode("utf-8")) if raw_token else None
+        rotated_secret = (
+            encrypt_secret(raw_token, context="event_channels") if raw_token else None
+        )
         rotated_rev = uid() if raw_token else None
         now = poll_clock()
         try:

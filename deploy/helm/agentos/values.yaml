@@ -51,3 +51,6 @@ sandbox:
   cacheIP: ""
   certificate: ""
   httpsProxy: ""
+networkPolicy:
+  enabled: false
+  ingressNamespace: ""

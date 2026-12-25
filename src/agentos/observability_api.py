@@ -23,6 +23,133 @@ PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
 
+def _collect_core_observability_counts(
+    db: Any,
+    *,
+    ts: float,
+    ws: str | None = None,
+) -> dict[str, Any]:
+    """Query shared queue, uncertain-write, and 24h Watchdog aggregates (workspace-scoped or schema-wide)."""
+    ws_clause = "ws = %s AND " if ws is not None else ""
+    t_ws_clause = "t.ws = %s AND " if ws is not None else ""
+    r_ws_clause = "r.ws = %s AND " if ws is not None else ""
+    ws_args: tuple[Any, ...] = (ws,) if ws is not None else ()
+
+    waiting_row = db.execute(
+        f"SELECT COUNT(*) AS c FROM tasks WHERE {ws_clause}status = 'waiting'",
+        ws_args,
+    ).fetchone()
+    waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
+
+    wd_wait_row = db.execute(
+        f"""SELECT COUNT(*) AS c
+            FROM tasks t
+            JOIN thread_checkpoints tc ON tc.task = t.id
+            WHERE {t_ws_clause}t.status = 'waiting'
+              AND tc.pending_questions IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(tc.pending_questions) AS q
+                  WHERE q->>'kind' = 'watchdog'
+              )""",
+        ws_args,
+    ).fetchone()
+    watchdog_waiting_tasks = int(wd_wait_row["c"]) if wd_wait_row is not None else 0
+
+    state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
+    for sr in db.execute(
+        f"""SELECT state, COUNT(*) AS c
+            FROM runs
+            WHERE {ws_clause}state IN ('queued', 'running', 'awaiting_children')
+            GROUP BY state""",
+        ws_args,
+    ).fetchall():
+        st_key = str(sr["state"])
+        if st_key in state_counts:
+            state_counts[st_key] = int(sr["c"])
+
+    oldest_queued = 0.0
+    if state_counts["queued"] > 0:
+        age_row = db.execute(
+            f"""SELECT MAX(
+                    GREATEST(
+                        0.0,
+                        %s - COALESCE(
+                            r.queued_at,
+                            (SELECT MIN(e.created) FROM run_events e WHERE e.run = r.id AND e.kind = 'queued'),
+                            t.created
+                        )
+                    )
+                ) AS max_age
+                FROM runs r
+                JOIN tasks t ON t.id = r.task
+                WHERE {r_ws_clause}r.state = 'queued'""",
+            (ts, *ws_args),
+        ).fetchone()
+        if age_row is not None and age_row["max_age"] is not None:
+            oldest_queued = max(0.0, float(age_row["max_age"]))
+
+    uncertain_writes = 0
+    if _table_exists_in_current_schema(db, "pending_tool_writes"):
+        if ws is not None:
+            uw_row = db.execute(
+                """SELECT COUNT(*) AS c
+                   FROM pending_tool_writes p
+                   JOIN tasks t ON t.id = p.task
+                   WHERE t.ws = %s AND p.state = 'uncertain'""",
+                (ws,),
+            ).fetchone()
+        else:
+            uw_row = db.execute(
+                "SELECT COUNT(*) AS c FROM pending_tool_writes WHERE state = 'uncertain'"
+            ).fetchone()
+        if uw_row is not None:
+            uncertain_writes = int(uw_row["c"])
+
+    if _table_exists_in_current_schema(db, "sandbox_operations"):
+        sb_row = db.execute(
+            f"SELECT COUNT(*) AS c FROM sandbox_operations WHERE {ws_clause}state = 'unknown'",
+            ws_args,
+        ).fetchone()
+        if sb_row is not None:
+            uncertain_writes += int(sb_row["c"])
+
+    wd_24h = {"observed": 0, "intervened": 0, "paused": 0}
+    wd_24h_row = db.execute(
+        f"""SELECT
+                COUNT(*) FILTER (
+                    WHERE COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                ) AS paused_c,
+                COUNT(*) FILTER (
+                    WHERE NOT COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
+                      AND COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0
+                ) AS intervened_c,
+                COUNT(*) FILTER (
+                    WHERE COALESCE((r.watchdog_summary->>'action_count')::integer, 0) = 0
+                      AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
+                ) AS observed_c
+            FROM runs r
+            WHERE {r_ws_clause}r.mode != 'channel_ingest'
+              AND r.watchdog_summary IS NOT NULL
+              AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
+              AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
+        (*ws_args, ts - 86400.0),
+    ).fetchone()
+    if wd_24h_row is not None:
+        wd_24h["paused"] = int(wd_24h_row["paused_c"] or 0)
+        wd_24h["intervened"] = int(wd_24h_row["intervened_c"] or 0)
+        wd_24h["observed"] = int(wd_24h_row["observed_c"] or 0)
+
+    return {
+        "waiting_tasks": waiting_tasks,
+        "watchdog_waiting_tasks": watchdog_waiting_tasks,
+        "state_counts": state_counts,
+        "oldest_queued": oldest_queued,
+        "uncertain_writes": uncertain_writes,
+        "wd_24h": wd_24h,
+    }
+
+
 def build_observability_snapshot(store: Store, user: Row, *, now: float | None = None) -> Row:
     """Compute instantaneous workspace health gauges directly from PostgreSQL indexes."""
     ts = now if now is not None else time.time()
@@ -32,77 +159,13 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
     allowed_repos = set(allowed_repos_tuple)
 
     with store.connection() as db:
-        waiting_row = db.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE ws = %s AND status = 'waiting'",
-            (ws,),
-        ).fetchone()
-        waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
-
-        wd_wait_row = db.execute(
-            """SELECT COUNT(*) AS c
-               FROM tasks t
-               JOIN thread_checkpoints tc ON tc.task = t.id
-               WHERE t.ws = %s
-                 AND t.status = 'waiting'
-                 AND tc.pending_questions IS NOT NULL
-                 AND EXISTS (
-                     SELECT 1
-                     FROM jsonb_array_elements(tc.pending_questions) AS q
-                     WHERE q->>'kind' = 'watchdog'
-                 )""",
-            (ws,),
-        ).fetchone()
-        watchdog_waiting_tasks = int(wd_wait_row["c"]) if wd_wait_row is not None else 0
-
-        state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
-        for sr in db.execute(
-            """SELECT state, COUNT(*) AS c
-               FROM runs
-               WHERE ws = %s AND state IN ('queued', 'running', 'awaiting_children')
-               GROUP BY state""",
-            (ws,),
-        ).fetchall():
-            st_key = str(sr["state"])
-            if st_key in state_counts:
-                state_counts[st_key] = int(sr["c"])
-
-        oldest_queued = 0.0
-        if state_counts["queued"] > 0:
-            age_row = db.execute(
-                """SELECT MAX(
-                       GREATEST(
-                           0.0,
-                           %s - COALESCE(
-                               r.queued_at,
-                               (SELECT MIN(e.created) FROM run_events e WHERE e.run = r.id AND e.kind = 'queued'),
-                               t.created
-                           )
-                       )
-                   ) AS max_age
-                   FROM runs r
-                   JOIN tasks t ON t.id = r.task
-                   WHERE r.ws = %s AND r.state = 'queued'""",
-                (ts, ws),
-            ).fetchone()
-            if age_row is not None and age_row["max_age"] is not None:
-                oldest_queued = round(max(0.0, float(age_row["max_age"])), 2)
-
-        uncertain_writes = 0
-        if _table_exists_in_current_schema(db, "pending_tool_writes"):
-            uw_row = db.execute(
-                """SELECT COUNT(*) AS c
-                   FROM pending_tool_writes p
-                   JOIN tasks t ON t.id = p.task
-                   WHERE t.ws = %s AND p.state = 'uncertain'""",
-                (ws,),
-            ).fetchone()
-            if uw_row is not None:
-                uncertain_writes = int(uw_row["c"])
-
-        if _table_exists_in_current_schema(db, "sandbox_operations"):
-            uncertain_writes += int((db.execute(
-                "SELECT count(*) AS c FROM sandbox_operations WHERE ws=%s AND state='unknown'",(ws,)
-            ).fetchone() or {"c":0})["c"])
+        core = _collect_core_observability_counts(db, ts=ts, ws=ws)
+        waiting_tasks = int(core["waiting_tasks"])
+        watchdog_waiting_tasks = int(core["watchdog_waiting_tasks"])
+        state_counts = dict(core["state_counts"])
+        oldest_queued = round(float(core["oldest_queued"]), 2)
+        uncertain_writes = int(core["uncertain_writes"])
+        wd_24h_ws = dict(core["wd_24h"])
 
         # Universal worker_heartbeats with strict OBS-R2 active_run privacy
         worker_items: list[Row] = []
@@ -245,38 +308,13 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
             "spans_24h": 0,
             "error_spans_24h": 0,
             "empty_vfs_24h": 0,
-            "watchdog_observed_24h": 0,
-            "watchdog_intervened_24h": 0,
-            "watchdog_paused_24h": 0,
+            "watchdog_observed_24h": wd_24h_ws["observed"],
+            "watchdog_intervened_24h": wd_24h_ws["intervened"],
+            "watchdog_paused_24h": wd_24h_ws["paused"],
             "span_retention_days": int(os.getenv("AGENTOS_TRACE_SPAN_RETENTION_DAYS", "90")),
             "payload_retention_days": int(os.getenv("AGENTOS_TRACE_PAYLOAD_RETENTION_DAYS", "30")),
             "otel_log_export_enabled": bool(os.getenv("AGENTOS_OTEL_LOG_DIR", "").strip()),
         }
-        wd_24h_row = db.execute(
-            """SELECT
-                   COUNT(*) FILTER (
-                       WHERE COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
-                   ) AS paused_c,
-                   COUNT(*) FILTER (
-                       WHERE NOT COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
-                         AND COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0
-                   ) AS intervened_c,
-                   COUNT(*) FILTER (
-                       WHERE COALESCE((r.watchdog_summary->>'action_count')::integer, 0) = 0
-                         AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
-                   ) AS observed_c
-               FROM runs r
-               WHERE r.ws = %s
-                 AND r.mode != 'channel_ingest'
-                 AND r.watchdog_summary IS NOT NULL
-                 AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
-                 AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
-            (ws, ts - 86400.0),
-        ).fetchone()
-        if wd_24h_row is not None:
-            trace_summary["watchdog_paused_24h"] = int(wd_24h_row["paused_c"] or 0)
-            trace_summary["watchdog_intervened_24h"] = int(wd_24h_row["intervened_c"] or 0)
-            trace_summary["watchdog_observed_24h"] = int(wd_24h_row["observed_c"] or 0)
         if _table_exists_in_current_schema(db, "trace_spans"):
             tr_row = db.execute(
                 """SELECT COUNT(*) AS total_c,
@@ -322,69 +360,13 @@ def render_metrics_exposition(
     """Render low-cardinality schema-wide gauges in Prometheus 0.0.4 or OpenMetrics 1.0.0 text format."""
     ts = now if now is not None else time.time()
     with store.connection() as db:
-        waiting_row = db.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE status = 'waiting'"
-        ).fetchone()
-        waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
-
-        wd_wait_row = db.execute(
-            """SELECT COUNT(*) AS c
-               FROM tasks t
-               JOIN thread_checkpoints tc ON tc.task = t.id
-               WHERE t.status = 'waiting'
-                 AND tc.pending_questions IS NOT NULL
-                 AND EXISTS (
-                     SELECT 1
-                     FROM jsonb_array_elements(tc.pending_questions) AS q
-                     WHERE q->>'kind' = 'watchdog'
-                 )"""
-        ).fetchone()
-        watchdog_waiting_tasks = int(wd_wait_row["c"]) if wd_wait_row is not None else 0
-
-        state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
-        for sr in db.execute(
-            """SELECT state, COUNT(*) AS c
-               FROM runs
-               WHERE state IN ('queued', 'running', 'awaiting_children')
-               GROUP BY state"""
-        ).fetchall():
-            st = str(sr["state"])
-            if st in state_counts:
-                state_counts[st] = int(sr["c"])
-
-        oldest_queued = 0.0
-        if state_counts["queued"] > 0:
-            age_row = db.execute(
-                """SELECT MAX(
-                       GREATEST(
-                           0.0,
-                           %s - COALESCE(
-                               r.queued_at,
-                               (SELECT MIN(e.created) FROM run_events e WHERE e.run = r.id AND e.kind = 'queued'),
-                               t.created
-                           )
-                       )
-                   ) AS max_age
-                   FROM runs r
-                   JOIN tasks t ON t.id = r.task
-                   WHERE r.state = 'queued'""",
-                (ts,),
-            ).fetchone()
-            if age_row is not None and age_row["max_age"] is not None:
-                oldest_queued = max(0.0, float(age_row["max_age"]))
-
-        uncertain_writes = 0
-        if _table_exists_in_current_schema(db, "pending_tool_writes"):
-            uw_row = db.execute(
-                "SELECT COUNT(*) AS c FROM pending_tool_writes WHERE state = 'uncertain'"
-            ).fetchone()
-            if uw_row is not None:
-                uncertain_writes = int(uw_row["c"])
-
-        if _table_exists_in_current_schema(db, "sandbox_operations"):
-            uncertain_writes += int((db.execute(
-                "SELECT count(*) AS c FROM sandbox_operations WHERE state='unknown'"
-            ).fetchone() or {"c":0})["c"])
+        core_all = _collect_core_observability_counts(db, ts=ts, ws=None)
+        waiting_tasks = int(core_all["waiting_tasks"])
+        watchdog_waiting_tasks = int(core_all["watchdog_waiting_tasks"])
+        state_counts = dict(core_all["state_counts"])
+        oldest_queued = float(core_all["oldest_queued"])
+        uncertain_writes = int(core_all["uncertain_writes"])
+        wd_runs_24h: dict[str, int] = dict(core_all["wd_24h"])
 
         worker_buckets: dict[tuple[str, str], int] = {
             (st, mg): 0
@@ -411,32 +393,6 @@ def render_metrics_exposition(
                 if eff_st != "stale":
                     wd_m = "observe" if str(wr["watchdog_mode"]) == "observe" else "enforce"
                     watchdog_worker_modes[wd_m] += 1
-
-        wd_runs_24h: dict[str, int] = {"observed": 0, "intervened": 0, "paused": 0}
-        wd_24h_all = db.execute(
-            """SELECT
-                   COUNT(*) FILTER (
-                       WHERE COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
-                   ) AS paused_c,
-                   COUNT(*) FILTER (
-                       WHERE NOT COALESCE((r.watchdog_summary->>'paused')::boolean, FALSE)
-                         AND COALESCE((r.watchdog_summary->>'action_count')::integer, 0) > 0
-                   ) AS intervened_c,
-                   COUNT(*) FILTER (
-                       WHERE COALESCE((r.watchdog_summary->>'action_count')::integer, 0) = 0
-                         AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
-                   ) AS observed_c
-               FROM runs r
-               WHERE r.mode != 'channel_ingest'
-                 AND r.watchdog_summary IS NOT NULL
-                 AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
-                 AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
-            (ts - 86400.0,),
-        ).fetchone()
-        if wd_24h_all is not None:
-            wd_runs_24h["paused"] = int(wd_24h_all["paused_c"] or 0)
-            wd_runs_24h["intervened"] = int(wd_24h_all["intervened_c"] or 0)
-            wd_runs_24h["observed"] = int(wd_24h_all["observed_c"] or 0)
 
         cd_rows = db.execute(
             """SELECT COALESCE(c.ws, 'workspace') AS ws_label,

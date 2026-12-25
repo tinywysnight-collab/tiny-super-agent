@@ -90,8 +90,8 @@ A waiting caller SHALL release its Worker, retain its version, model binding, ch
 
 #### Scenario: Recover dispatch and continuation once
 
-- **WHEN** a Worker fails before or after persisting a wait, two Workers finish the last peers concurrently, or a continuation is reclaimed after lease expiry
-- **THEN** each accepted call has one logical batch, at most one work item per distinct target and one delivered result. Stale attempts cannot publish, completed effects are retained and a safe rerun after synthesis failure reuses the result. Uncertain external writes remain subject to the existing rerun prohibition.
+- **WHEN** a Worker fails before or after persisting a wait, two Workers finish the last peers concurrently, a continuation is reclaimed after lease expiry, or a synthesis continuation fails before advancing its checkpoint and is rerun once or twice
+- **THEN** each accepted call has one logical batch, at most one work item per distinct target and one delivered result. Stale attempts cannot publish, completed effects are retained, barrier successor tracking follows each rerun continuation so frozen peer results are delivered without re-dispatching peers, and uncertain external writes remain subject to the existing rerun prohibition.
 
 ### Requirement: Respect authority, dependencies and member intervention
 

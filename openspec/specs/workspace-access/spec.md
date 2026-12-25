@@ -111,9 +111,9 @@ The API SHALL bound concurrent password-hashing verifications on `POST /api/logi
 
 ### Requirement: Enforce cross-replica login throttling, strict proxy trust, and browser security headers
 
-In deployed mode the API SHALL ignore wildcard `*` entries in `FORWARDED_ALLOW_IPS`, coordinate per-account failed sign-in throttling across API replicas in PostgreSQL in addition to per-process rate limits, and attach `Content-Security-Policy` (`frame-ancestors 'none'`), `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff` headers to browser responses.
+In HTTPS and deployed modes the API SHALL reject wildcard `*` and `/0` entries in `FORWARDED_ALLOW_IPS`, persist wall-clock UTC timestamps in PostgreSQL per-client and per-(client, account) login throttles without global unauthenticated account lockout DoS, and emit `Content-Security-Policy` (`connect-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and HTTPS `Strict-Transport-Security`.
 
 #### Scenario: Coordinate account lockouts across API instances and emit framing protections
 
-- **WHEN** an attacker distributes repeated invalid password attempts for the same username across multiple API replicas or sends spoofed `X-Forwarded-For` headers in deployed mode with `FORWARDED_ALLOW_IPS="*"`, or a browser loads `/`
-- **THEN** wildcard proxy trust is ignored so the real connecting address is throttled, excess account failures across replicas return HTTP 429 (`login_rate_limited`) with `Retry-After` before running password verification, and `/` returns anti-framing CSP and `nosniff` security headers with all view titles HTML-escaped.
+- **WHEN** an attacker distributes repeated invalid password attempts from a client address across API replicas on nodes with different OS uptimes, rotates failures across unrelated source IPs while `owner` signs in from a clean IP, sends spoofed `X-Forwarded-For` headers under `FORWARDED_ALLOW_IPS="*"`, or loads `/` over HTTPS
+- **THEN** wildcard proxy trust is ignored at both Uvicorn and API layers, cross-replica PostgreSQL throttles evaluate UTC wall-clock windows accurately regardless of node boot uptime, clean IPs signing in as `owner` are not locked out by third-party IPs, and HTTPS responses include `Strict-Transport-Security` alongside tightened CSP (`connect-src 'self'`), `X-Frame-Options: DENY`, and `nosniff`.

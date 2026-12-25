@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import ssl
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -26,7 +27,7 @@ from opensandbox.models.execd import ExecutionHandlers, RunCommandOpts
 from opensandbox.models.sandboxes import PVC, SandboxFilter, Volume
 from opensandbox.transport.retry import RetryPolicy
 
-from .redaction import redact_text
+from .redaction import StreamRedactor, redact_text
 from .sandbox_projects import operator_profile
 from .store import Problem, Row
 
@@ -98,10 +99,10 @@ class Output:
     def __init__(self) -> None:
         self._head = bytearray()
         self._tail = bytearray()
+        self._redactor = StreamRedactor()
         self.truncated = False
 
-    async def push(self, event: Any) -> None:
-        chunk = event.text.encode("utf-8", errors="ignore")
+    def _append_scrubbed_bytes(self, chunk: bytes) -> None:
         if not chunk:
             return
         if not self.truncated:
@@ -122,7 +123,18 @@ class Output:
                 del self._tail[:overflow]
             self._tail.extend(chunk)
 
+    async def push(self, event: Any) -> None:
+        raw_text = str(event.text or "")
+        if not raw_text:
+            return
+        scrubbed = self._redactor.push(raw_text)
+        if scrubbed:
+            self._append_scrubbed_bytes(scrubbed.encode("utf-8", errors="ignore"))
+
     def value(self) -> str:
+        flushed = self._redactor.finish()
+        if flushed:
+            self._append_scrubbed_bytes(flushed.encode("utf-8", errors="ignore"))
         if not self.truncated:
             scrubbed = redact_text(self._head.decode("utf-8", errors="ignore"))
             return _trim_utf8_bytes(scrubbed, _MAX_OUTPUT_BYTES)
@@ -184,7 +196,17 @@ class OpenSandbox:
         headers = {"Authorization": "Bearer " + os.environ["AGENTOS_SANDBOX_INVENTORY_KEY"]}
         started = time.monotonic()
         logger = logging.getLogger(__name__)
-        async with httpx.AsyncClient(trust_env=False, timeout=12) as client:
+        ca_file = os.getenv("AGENTOS_SANDBOX_INVENTORY_CA_FILE", "").strip()
+        verify_tls: ssl.SSLContext | bool = True
+        if ca_file:
+            try:
+                verify_tls = ssl.create_default_context(cafile=ca_file)
+            except OSError as exc:
+                raise Problem(
+                    503,
+                    "sandbox_inventory_unavailable" if check else "sandbox_unavailable",
+                ) from exc
+        async with httpx.AsyncClient(trust_env=False, timeout=12, verify=verify_tls) as client:
             try:
                 async with asyncio.timeout(12 if check else None):
                     for attempt, delay in enumerate((0, 0.1, 0.25) if check else (0,), 1):

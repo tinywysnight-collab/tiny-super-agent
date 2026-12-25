@@ -23,8 +23,11 @@ def call_ids(db: TxConn, run: Row) -> dict[str, str]:
     return {
         str(r["call_id"]): str(r["model_turn"])
         for r in db.execute(
-            "SELECT call_id, model_turn FROM peer_batches WHERE caller=%s",
-            (run["resumed_from_run"],),
+            """SELECT p.call_id, p.model_turn
+               FROM peer_batches p
+               LEFT JOIN peer_barriers b ON b.run = p.caller
+               WHERE p.caller = %s OR b.successor = %s""",
+            (run.get("resumed_from_run"), run.get("id")),
         ).fetchall()
     }
 

@@ -371,7 +371,7 @@ class WorkspaceEvents:
                     return "disconnect"
                 if msg_type == "websocket.receive":
                     raw_text = msg.get("text")
-                    if isinstance(raw_text, str):
+                    if isinstance(raw_text, str) and len(raw_text) <= 4096:
                         with suppress(ValueError, TypeError):
                             parsed = json.loads(raw_text)
                             if isinstance(parsed, dict):

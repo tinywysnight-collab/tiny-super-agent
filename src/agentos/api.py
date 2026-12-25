@@ -42,7 +42,17 @@ LOGIN_MAX_GLOBAL_ACCOUNT_FAILURES = 25
 LOGIN_MAX_TRACKED_KEYS = 4096
 LOGIN_MAX_CONCURRENT = 4
 LOGIN_SEMAPHORE_TIMEOUT_SECONDS = 2.0
-LOGIN_CLOCK: Callable[[], float] = time.monotonic
+_DEFAULT_LOGIN_CLOCK: Callable[[], float] = time.monotonic
+LOGIN_CLOCK: Callable[[], float] = _DEFAULT_LOGIN_CLOCK
+LOGIN_WALL_CLOCK: Callable[[], float] = time.time
+
+
+def _login_wall_now(mono_now: float) -> float:
+    if LOGIN_WALL_CLOCK is not time.time:
+        return LOGIN_WALL_CLOCK()
+    if LOGIN_CLOCK is not _DEFAULT_LOGIN_CLOCK:
+        return mono_now
+    return LOGIN_WALL_CLOCK()
 
 
 class _ProcessLoginSemaphore:
@@ -136,6 +146,10 @@ def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Netw
             continue
         nets.append(net)
     return nets
+
+
+def validated_forwarded_allow_ips() -> str:
+    return ",".join(str(net) for net in _trusted_proxy_networks())
 
 
 def _is_trusted_proxy_ip(
@@ -315,10 +329,12 @@ def create_app(store: Store) -> FastAPI:
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if store.cfg.secure_cookie:
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         resp.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
             "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         )
         return resp
@@ -380,6 +396,7 @@ def create_app(store: Store) -> FastAPI:
         def verify_login() -> tuple[str, Row]:
             try:
                 now_ts = LOGIN_CLOCK()
+                wall_now = _login_wall_now(now_ts)
                 retry_after = login_limiter.check(
                     client_ip,
                     body.username,
@@ -394,7 +411,7 @@ def create_app(store: Store) -> FastAPI:
                 db_retry = store.check_account_login_throttle(
                     client_ip,
                     body.username,
-                    now=now_ts,
+                    now=wall_now,
                     window_seconds=LOGIN_WINDOW_SECONDS,
                     max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
                     max_ip_failures=LOGIN_MAX_IP_FAILURES,
@@ -411,13 +428,14 @@ def create_app(store: Store) -> FastAPI:
                 except Problem as exc:
                     if exc.status == 401:
                         fail_ts = LOGIN_CLOCK()
+                        fail_wall = _login_wall_now(fail_ts)
                         login_limiter.record_failure(
                             client_ip, body.username, now=fail_ts, window_seconds=LOGIN_WINDOW_SECONDS
                         )
                         store.record_account_login_failure(
                             client_ip,
                             body.username,
-                            now=fail_ts,
+                            now=fail_wall,
                             window_seconds=LOGIN_WINDOW_SECONDS,
                             max_account_failures=LOGIN_MAX_ACCOUNT_FAILURES,
                             max_ip_failures=LOGIN_MAX_IP_FAILURES,

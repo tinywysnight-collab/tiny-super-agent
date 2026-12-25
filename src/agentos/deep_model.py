@@ -67,6 +67,7 @@ from agentos.model_connections import (
     binding,
     normalize_protocol,
     provider,
+    validate_gemini_model_name,
     wrap_model_transport,
 )
 from agentos.model_stream import (
@@ -408,7 +409,14 @@ def _project_messages_for_protocol(
                 and isinstance(replay.get("blocks"), list)
                 and replay["blocks"]
             ):
-                ant_content = [dict(b) for b in replay["blocks"] if isinstance(b, Mapping)]
+                filtered_blocks = [
+                    dict(b)
+                    for b in replay["blocks"]
+                    if isinstance(b, Mapping)
+                    and (b.get("type") != "thinking" or bool(b.get("signature")))
+                ]
+                if filtered_blocks:
+                    ant_content = filtered_blocks
             projected.append(
                 msg.model_copy(
                     update={
@@ -2350,7 +2358,7 @@ class AgentOSChatOpenAI(ChatOpenAI):
 
 
 def _count_anthropic_cache_breakpoints(payload: Mapping[str, Any]) -> int:
-    count = 0
+    count = 1 if "cache_control" in payload else 0
     tools = payload.get("tools")
     if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
         for t in tools:
@@ -2376,6 +2384,7 @@ def _count_anthropic_cache_breakpoints(payload: Mapping[str, Any]) -> int:
 
 def _inject_anthropic_prompt_cache_breakpoints(payload: dict[str, Any]) -> None:
     """Attach up to three ephemeral `cache_control` markers (`tools[-1]`, `system`, `messages[-2]`)."""
+    payload.pop("cache_control", None)
     budget_left = max(0, 4 - _count_anthropic_cache_breakpoints(payload))
     if budget_left <= 0:
         return
@@ -2497,6 +2506,7 @@ class AgentOSChatAnthropic(ChatAnthropic):
             transport=_Httpx2CompatTransportBridge(compat_transport),
             timeout=h2_timeout,
             follow_redirects=False,
+            trust_env=False,
         )
         inst = cls(
             model_name=model_name,
@@ -2850,6 +2860,7 @@ class AgentOSChatGemini(ChatGoogleGenerativeAI):
         first_seconds: float = STREAM_FIRST_SECONDS,
         stall_seconds: float = STREAM_STALL_SECONDS,
     ) -> "AgentOSChatGemini":
+        clean_model = validate_gemini_model_name(model_name)
         raw_key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else (api_key or "")
         is_keyless = not bool(raw_key)
         eff_secret = SecretStr(_KEYLESS_PLACEHOLDER if is_keyless else raw_key)
@@ -2866,7 +2877,7 @@ class AgentOSChatGemini(ChatGoogleGenerativeAI):
             trust_env=False,
         )
         inst = cls(
-            model=model_name,
+            model=clean_model,
             api_key=eff_secret,
             retries=0,
             disable_streaming=not streaming,

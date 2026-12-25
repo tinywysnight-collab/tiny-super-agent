@@ -54,6 +54,13 @@ async def attest(client: httpx.AsyncClient, data: Row) -> Row:
     )
     if svc["clusterIP"] != ip or {p["port"] for p in svc["ports"]} != {3141, 3143}:
         raise Problem(409, "sandbox_profile_changed")
+    if data.get("network") == "approved_https":
+        squid_resp = await client.get(f"/api/v1/namespaces/{ns}/services/osb-squid")
+        if squid_resp.status_code == 404:
+            raise Problem(409, "sandbox_profile_changed")
+        squid_spec = squid_resp.raise_for_status().json().get("spec", {})
+        if 3128 not in {p.get("port") for p in squid_spec.get("ports", []) if isinstance(p, dict)}:
+            raise Problem(409, "sandbox_profile_changed")
     import hashlib
 
     pem = Path("/trust/cache.crt").read_text()

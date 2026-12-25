@@ -149,12 +149,12 @@ Each model connection revision SHALL persist `kind` (`chat` or `image`, defaulti
 
 ### Requirement: Rotate master encryption keys and block unapproved internal model endpoints
 
-The platform SHALL accept a comma-separated keyring in `AGENTOS_CREDENTIAL_KEY` where the primary key encrypts new secrets and trailing keys decrypt historical secrets during rotation, and SHALL validate non-loopback HTTPS model endpoints against public IP addressing at save and connection time unless the host is explicitly allowlisted in `AGENTOS_MODEL_ALLOWED_HOSTS`, while preserving explicit loopback endpoints for local and trial relays.
+The platform SHALL accept a comma-separated keyring in `AGENTOS_CREDENTIAL_KEY` across all runtime and deployed startup commands, validate non-allowlisted HTTPS model endpoints against public IP addressing via cached connection pools, gate loopback model URLs in deployed mode on `AGENTOS_MODEL_ALLOWED_HOSTS`, and enforce strict Gemini model identifier syntax across chat and image connections.
 
 #### Scenario: Decrypt prior credentials after master key rotation and block private HTTPS SSRF
 
-- **WHEN** an operator prepends a fresh Fernet key ahead of the previous key in `AGENTOS_CREDENTIAL_KEY` and an administrator saves a new connection or attempts to save or invoke an `https://` model endpoint targeting a private, link-local, or internal cluster address not listed in `AGENTOS_MODEL_ALLOWED_HOSTS` (while a loopback `http://127.0.0.1` local relay remains configured)
-- **THEN** existing encrypted connections decrypt seamlessly under the secondary key while newly saved secrets encrypt under the primary key, unapproved private or internal `https://` endpoints are rejected without leaking credentials or inheriting ambient proxy variables, and explicit loopback connections continue to operate.
+- **WHEN** an operator supplies a comma-separated `NEW_KEY,OLD_KEY` keyring in `AGENTOS_CREDENTIAL_KEY` in deployed mode, saves a new secret, or attempts to save or invoke an unallowlisted private `https://` endpoint, an unallowlisted deployed loopback port, or a Gemini model ID containing path traversal characters
+- **THEN** deployed `init`, `serve`, and `worker` validation accepts the multi-key ring, historical secrets decrypt under the secondary key while new secrets encrypt under the primary key, unapproved internal or deployed loopback model URLs and malformed Gemini model IDs are rejected with HTTP 422, and valid requests reuse cached routing transports without leaking sockets.
 
 ### Requirement: Guard unsigned thinking continuations, retry malformed tool calls, and count BPE tokens
 
@@ -167,9 +167,9 @@ When extended thinking is requested on a tool-continuation turn whose preceding 
 
 ### Requirement: Mark Anthropic prompt-caching breakpoints on stable prefixes
 
-Outgoing Anthropic Messages requests SHALL attach ephemeral prompt-cache control markers to the final offered tool definition, the system prompt block, and the final cacheable content block of the stable conversation prefix preceding the ephemeral tail message, never exceeding four cache breakpoints per request or tagging thinking blocks directly.
+Outgoing Anthropic Messages requests SHALL clear any top-level automatic tail cache-control directive and attach ephemeral prompt-cache markers only to the final offered tool definition, the system prompt block, and the final non-thinking block of `messages[-2]`, never taxing mutated tail budget notices or exceeding four cache breakpoints per request.
 
 #### Scenario: Reuse cached tool, system, and conversation prefix tokens across multi-turn tool calls
 
-- **WHEN** an Agent bound to an Anthropic Messages connection executes a multi-turn tool conversation with system instructions, offered tools, and prior assistant/tool messages ahead of the current turn's ephemeral tail notice
-- **THEN** the wire request attaches `{"type": "ephemeral"}` cache markers to the last tool definition, the system instruction block, and the last non-thinking block of `messages[-2]` while keeping total `cache_control` markers at or below four.
+- **WHEN** an Agent bound to an Anthropic Messages connection executes a multi-turn tool conversation where `deepagents` middleware or message content supplies cache metadata ahead of the current turn's ephemeral tail notice
+- **THEN** top-level `payload["cache_control"]` is omitted so mutated `messages[-1]` tail notices are not cache-written every turn, while `{"type": "ephemeral"}` markers remain on `tools[-1]`, `system`, and `messages[-2]` within the four-breakpoint limit.

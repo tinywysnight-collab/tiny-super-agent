@@ -813,7 +813,7 @@ def test_unmarked_and_interrupted_target(deployment):
         assert db.execute("SELECT state FROM agentos_schema_version").fetchone()["state"] == "ready"
 
 
-async def test_fixture_export_and_denial(deployment):
+async def test_fixture_export_and_denial(deployment, monkeypatch):
     import json
     import runpy
 
@@ -821,6 +821,7 @@ async def test_fixture_export_and_denial(deployment):
 
     from agentos.runtime import Adapter, ChatModel, Worker
 
+    monkeypatch.setenv("AGENTOS_MODEL_ALLOWED_HOSTS", "127.0.0.1:8090")
     fixture = runpy.run_path("deploy/minikube/fixture.py")
     store = deployment
     store.initialize(bootstrap=True)

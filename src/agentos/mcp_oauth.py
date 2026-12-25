@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 from typing import Literal
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from mcp.client.auth import OAuthFlowError, PKCEParameters
@@ -30,7 +30,7 @@ from mcp.shared.auth_utils import (
 )
 from pydantic import AnyUrl, ValidationError
 
-from .crypto import cipher as _cipher
+from .crypto import decrypt_secret, encrypt_secret
 from .mcp_connections import (
     _classify_mcp_url,
     assert_server_unchanged,
@@ -59,26 +59,62 @@ class _NoopTokenStorage:
 
 
 _NOOP_STORAGE = _NoopTokenStorage()
+MAX_OAUTH_RESPONSE_BYTES = 262_144
+
+
+async def _read_bounded_json_dict(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    invalid_code: str,
+    data: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, Row | None]:
+    try:
+        async with client.stream(method, url, data=data, headers=headers) as response:
+            status = response.status_code
+            cl_raw = response.headers.get("content-length")
+            if cl_raw is not None:
+                try:
+                    if int(cl_raw.split(",", 1)[0].strip()) > MAX_OAUTH_RESPONSE_BYTES:
+                        raise Problem(502, invalid_code)
+                except ValueError:
+                    pass
+            if not response.is_success:
+                return status, None
+            buf = bytearray()
+            async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > MAX_OAUTH_RESPONSE_BYTES:
+                    raise Problem(502, invalid_code)
+    except Problem:
+        raise
+    except httpx.TimeoutException as exc:
+        raise Problem(504, "mcp_request_timeout") from exc
+    except httpx.HTTPError as exc:
+        raise Problem(502, "mcp_request_failed") from exc
+    try:
+        body = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Problem(502, invalid_code) from exc
+    if not isinstance(body, dict):
+        raise Problem(502, invalid_code)
+    return status, body
 
 
 async def metadata(client: httpx.AsyncClient, urls: list[str]) -> Row:
     for url in urls:
         checked = endpoint(url)
-        try:
-            response = await client.get(checked)
-        except Problem:
-            raise
-        except httpx.TimeoutException as exc:
-            raise Problem(504, "mcp_request_timeout") from exc
-        except httpx.HTTPError as exc:
-            raise Problem(502, "mcp_request_failed") from exc
-        if response.is_success:
-            try:
-                body = response.json()
-            except ValueError as exc:
-                raise Problem(502, "mcp_oauth_discovery_invalid") from exc
-            if not isinstance(body, dict):
-                raise Problem(502, "mcp_oauth_discovery_invalid")
+        status, body = await _read_bounded_json_dict(
+            client,
+            "GET",
+            checked,
+            invalid_code="mcp_oauth_discovery_invalid",
+        )
+        if 200 <= status < 300 and body is not None:
             return body
     raise Problem(422, "mcp_discovery_failed")
 
@@ -141,10 +177,12 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
     root = endpoint(srv["url"])
     origin = urlsplit(root)
     pinned = str(srv.get("issuer") or "").strip()
+    pinned_uses_direct = False
     if pinned:
-        endpoint(pinned)
+        _, pinned_uses_direct = _classify_mcp_url(pinned, allow_loopback_redirect=False)
 
     _, root_uses_direct = _classify_mcp_url(root, allow_loopback_redirect=False)
+    allow_direct_oauth = root_uses_direct or pinned_uses_direct
     async with mcp_http_client(timeout=15.0) as client:
         raw_resource = await metadata(
             client, build_protected_resource_metadata_discovery_urls(None, root)
@@ -169,7 +207,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         if origin.hostname == "api.githubcopilot.com" and urlsplit(raw_issuer).hostname != "github.com":
             raise Problem(502, "mcp_oauth_discovery_invalid")
         issuer, issuer_uses_direct = _classify_mcp_url(raw_issuer, allow_loopback_redirect=False)
-        if not root_uses_direct and not pinned and issuer_uses_direct:
+        if not allow_direct_oauth and issuer_uses_direct:
             raise Problem(502, "mcp_oauth_discovery_invalid")
 
         raw_discovery = await metadata(
@@ -194,7 +232,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
         raw_auth.strip() if isinstance(raw_auth, str) else str(oauth_meta.authorization_endpoint),
         allow_loopback_redirect=False,
     )
-    if not root_uses_direct and not pinned and (tok_uses_direct or auth_uses_direct):
+    if not allow_direct_oauth and (tok_uses_direct or auth_uses_direct):
         raise Problem(502, "mcp_oauth_discovery_invalid")
     trusted_origin = urlsplit(pinned) if pinned else origin
     if origin.hostname == "api.githubcopilot.com":
@@ -252,7 +290,7 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
                     state,
                     srv["id"],
                     user["id"],
-                    _cipher().encrypt(consent_secret.encode()),
+                    encrypt_secret(consent_secret, context="mcp_consents"),
                     token_url,
                     root,
                     thread,
@@ -273,7 +311,14 @@ async def start(store: Store, srv: Row, user: Row, thread: str, question: str | 
     }
     if srv.get("scope"):
         params["scope"] = srv["scope"]
-    return auth_url + "?" + urlencode(params)
+    auth_split = urlsplit(auth_url)
+    existing_q = [
+        (k, v)
+        for k, v in parse_qsl(auth_split.query, keep_blank_values=True)
+        if k not in params
+    ]
+    merged_q = urlencode([*existing_q, *params.items()])
+    return urlunsplit((auth_split.scheme, auth_split.netloc, auth_split.path, merged_q, ""))
 
 
 def _prepare_token_request(
@@ -314,7 +359,7 @@ async def exchange(
     checked_url = endpoint(url)
     raw_secret = srv.get("client_secret")
     decrypted_secret = (
-        _cipher().decrypt(bytes(raw_secret)).decode() if raw_secret else None
+        decrypt_secret(bytes(raw_secret), context="mcp_servers") if raw_secret else None
     )
     requested_method = token_auth_method or srv.get("_token_auth_method")
     methods_to_try: list[TokenAuthMethod]
@@ -327,7 +372,8 @@ async def exchange(
     else:
         methods_to_try = ["client_secret_basic", "client_secret_post"]
 
-    response: httpx.Response | None = None
+    status_code = 0
+    raw_grant: Row | None = None
     used_method: TokenAuthMethod = methods_to_try[0]
     async with mcp_http_client(timeout=20.0) as client:
         for idx, candidate_method in enumerate(methods_to_try):
@@ -335,32 +381,22 @@ async def exchange(
             req_data, req_headers = _prepare_token_request(
                 srv, data, candidate_method, decrypted_secret
             )
-            try:
-                response = await client.post(checked_url, data=req_data, headers=req_headers)
-            except Problem:
-                raise
-            except httpx.TimeoutException as exc:
-                raise Problem(504, "mcp_request_timeout") from exc
-            except httpx.HTTPError as exc:
-                raise Problem(502, "mcp_request_failed") from exc
-            if (
-                response.status_code in (400, 401)
-                and idx + 1 < len(methods_to_try)
-            ):
+            status_code, raw_grant = await _read_bounded_json_dict(
+                client,
+                "POST",
+                checked_url,
+                invalid_code="mcp_request_failed",
+                data=req_data,
+                headers=req_headers,
+            )
+            if status_code in (400, 401) and idx + 1 < len(methods_to_try):
                 continue
             break
 
-    assert response is not None
-    if response.status_code >= 500 or response.status_code == 429:
+    if status_code >= 500 or status_code == 429:
         raise Problem(502, "mcp_request_failed")
-    if not response.is_success:
+    if not (200 <= status_code < 300) or raw_grant is None:
         raise Problem(409, "mcp_connection_required")
-    try:
-        raw_grant = response.json()
-    except ValueError as exc:
-        raise Problem(502, "mcp_request_failed") from exc
-    if not isinstance(raw_grant, dict):
-        raise Problem(502, "mcp_request_failed")
     try:
         parsed_tok = OAuthToken.model_validate(raw_grant)
     except ValidationError as exc:
@@ -414,7 +450,7 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
     ):
         raise Problem(409, "mcp_server_changed")
     snapshot = server_fingerprint(srv)
-    raw_verifier = _cipher().decrypt(bytes(attempt["verifier"])).decode()
+    raw_verifier = decrypt_secret(bytes(attempt["verifier"]), context="mcp_consents")
     code_verifier, saved_method = _unpack_consent_verifier(raw_verifier)
     srv_for_exchange = (
         srv | {"_token_auth_method": saved_method} if saved_method else srv
@@ -459,7 +495,7 @@ async def complete(store: Store, user: Row, state: str, code: str) -> str:
                    VALUES (%s, %s, %s, %s)
                    ON CONFLICT (server, member) DO UPDATE
                    SET secret = EXCLUDED.secret, revision = EXCLUDED.revision""",
-                (srv["id"], user["id"], _cipher().encrypt(json.dumps(grant).encode()), uid()),
+                (srv["id"], user["id"], encrypt_secret(json.dumps(grant), context="mcp_grants"), uid()),
             )
             db.execute(
                 "DELETE FROM mcp_accounts WHERE server = %s AND member = %s",
@@ -527,7 +563,7 @@ async def refresh(
                 """UPDATE mcp_credentials SET secret = %s, revision = %s
                    WHERE server = %s AND member = %s AND revision = %s""",
                 (
-                    _cipher().encrypt(json.dumps(updated).encode()),
+                    encrypt_secret(json.dumps(updated), context="mcp_grants"),
                     uid(),
                     srv["id"],
                     member,

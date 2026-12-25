@@ -1,0 +1,59 @@
+{{- $v := .Values }}
+{{- if and $v.networkPolicy $v.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-api-ingress
+  labels: {agentos.io/trial: {{ $v.trial | quote }}}
+spec:
+  podSelector:
+    matchLabels: {app: {{ .Release.Name }}-api}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{port: 5184}]
+      {{- if or $v.networkPolicy.ingressNamespace $v.managed.enabled }}
+      from:
+        {{- if $v.networkPolicy.ingressNamespace }}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $v.networkPolicy.ingressNamespace | quote }}}
+        {{- end }}
+        {{- if $v.managed.enabled }}
+        - podSelector: {}
+        {{- end }}
+      {{- end }}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: "::/0"
+{{- $workerApps := list }}
+{{- if $v.managed.enabled }}
+{{- range $v.managed.workers }}
+{{- $workerApps = append $workerApps (printf "%s-worker-%s" $.Release.Name .id) }}
+{{- end }}
+{{- else }}
+{{- $workerApps = append $workerApps (printf "%s-worker" .Release.Name) }}
+{{- end }}
+{{- range $wName := $workerApps }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $wName }}-ingress
+  labels: {agentos.io/trial: {{ $v.trial | quote }}}
+spec:
+  podSelector:
+    matchLabels: {app: {{ $wName }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: "::/0"
+{{- end }}
+{{- end }}

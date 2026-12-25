@@ -298,15 +298,37 @@ def attach(t):
         obj = t.get("deployment", name)
         existing = obj["spec"]["template"]["spec"]["containers"]
         standalone = name == "agentos-worker"
+        app_container_name = "api" if name == "agentos-api" else "worker"
+        relay_env = [
+            {"name": "AGENTOS_MODEL_ALLOWED_HOSTS", "value": "127.0.0.1:8090"},
+            {"name": "AGENTOS_MCP_ALLOWED_HOSTS", "value": "127.0.0.1:8090"},
+        ]
+        app_patch = {"name": app_container_name, "env": relay_env}
         if standalone:
-            patch["spec"]["template"]["spec"]["containers"].append(
-                {"name": "worker", "command": ["python", "-c", FAULT_ENTRYPOINT]}
-            )
-        if not any(c["name"] == "relay" for c in existing) or (
-            standalone and not any(FAULT_ENTRYPOINT in c.get("command", []) for c in existing)
+            app_patch["command"] = ["python", "-c", FAULT_ENTRYPOINT]
+        containers_patch = [patch["spec"]["template"]["spec"]["containers"][0], app_patch]
+        cur_patch = {
+            "metadata": {"resourceVersion": obj["metadata"]["resourceVersion"]},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": patch["spec"]["template"]["spec"]["volumes"],
+                        "containers": containers_patch,
+                    }
+                }
+            },
+        }
+        has_allowlist = any(
+            c["name"] == app_container_name
+            and any(e.get("name") == "AGENTOS_MODEL_ALLOWED_HOSTS" for e in c.get("env", []))
+            for c in existing
+        )
+        if (
+            not any(c["name"] == "relay" for c in existing)
+            or not has_allowlist
+            or (standalone and not any(FAULT_ENTRYPOINT in c.get("command", []) for c in existing))
         ):
-            patch["metadata"] = {"resourceVersion": obj["metadata"]["resourceVersion"]}
-            t.kube("patch", "deployment", name, "--type=strategic", "-p", json.dumps(patch))
+            t.kube("patch", "deployment", name, "--type=strategic", "-p", json.dumps(cur_patch))
         t.kube("rollout", "status", "deployment/" + name, "--timeout=100s")
 
 

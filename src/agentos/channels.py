@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -22,7 +23,7 @@ import httpx
 import yaml  # type: ignore[import-untyped]
 from cryptography.fernet import InvalidToken
 
-from .crypto import cipher
+from .crypto import decrypt_secret
 from .db import TxConn, run_with_db_retry
 from .execution_log import record
 from .store import Problem, Row, Store, one, uid
@@ -106,6 +107,9 @@ def is_workspace_admin(user: Row) -> bool:
 def normalize_repo(repo: str) -> str:
     cleaned = repo.strip().lower()
     if not REPO_PATTERN.fullmatch(cleaned):
+        raise Problem(422, "invalid_channel_repository")
+    owner, repo_name = cleaned.split("/", 1)
+    if owner in {".", ".."} or repo_name in {".", ".."}:
         raise Problem(422, "invalid_channel_repository")
     return cleaned
 
@@ -702,21 +706,33 @@ def reconcile_revoked_channel_waits(
         return reconciled
 
 
+def _clamp_rate_delay(raw_delay: float) -> float | None:
+    if not math.isfinite(raw_delay):
+        return None
+    return min(max(5.0, raw_delay), 3600.0)
+
+
 def _rate_limit_delay(resp: httpx.Response, now: float) -> float:
     retry_after = resp.headers.get("retry-after")
     if retry_after:
         try:
-            return max(5.0, float(retry_after))
+            clamped = _clamp_rate_delay(float(retry_after))
+            if clamped is not None:
+                return clamped
         except ValueError:
             try:
                 dt = parsedate_to_datetime(retry_after)
-                return max(5.0, dt.timestamp() - now)
+                clamped = _clamp_rate_delay(dt.timestamp() - now)
+                if clamped is not None:
+                    return clamped
             except (TypeError, ValueError):
                 pass
     reset = resp.headers.get("x-ratelimit-reset")
     if reset:
         try:
-            return max(5.0, float(reset) - now)
+            clamped = _clamp_rate_delay(float(reset) - now)
+            if clamped is not None:
+                return clamped
         except ValueError:
             pass
     return 60.0
@@ -1626,7 +1642,7 @@ class ChannelPoller:
         if channel is None:
             return False
         try:
-            token = cipher().decrypt(channel["secret"]).decode("utf-8").strip()
+            token = decrypt_secret(channel["secret"], context="event_channels").strip()
         except (InvalidToken, UnicodeDecodeError, Problem):
             await asyncio.to_thread(self._record_error, channel, "channel_secret_invalid")
             return True

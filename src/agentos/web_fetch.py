@@ -971,18 +971,6 @@ def extract_visible_html(decoded_text: str) -> tuple[str | None, str]:
     return title, "\n".join(collapsed).strip()
 
 
-def _parse_headers(raw_headers: Sequence[tuple[bytes, bytes]]) -> dict[str, str]:
-    merged: dict[str, str] = {}
-    for k_bytes, v_bytes in raw_headers:
-        key = k_bytes.decode("latin-1", errors="replace").strip().lower()
-        val = v_bytes.decode("latin-1", errors="replace").strip()
-        if key in merged and key != "location":
-            merged[key] = f"{merged[key]}, {val}"
-        else:
-            merged[key] = val
-    return merged
-
-
 def _reject_json_constant(value: str) -> None:
     # Python's decoder accepts NaN and infinities by default.
     raise ValueError("Invalid JSON number")
@@ -1010,17 +998,37 @@ def _decompress_bounded_stream_chunk(
     decomp: Any,
     chunk: bytes,
     decoded_buf: bytearray,
+    *,
+    is_zstd: bool = False,
 ) -> None:
     remaining = MAX_FETCH_BYTES + 1 - len(decoded_buf)
     if remaining <= 0:
         raise Problem(413, "fetch_response_too_large")
     try:
-        piece = decomp.decompress(chunk, remaining)
-    except zlib.error as exc:
+        piece = (
+            decomp.decompress(chunk, max_length=remaining)
+            if is_zstd
+            else decomp.decompress(chunk, remaining)
+        )
+    except (zlib.error, OSError, EOFError, ValueError) as exc:
         raise Problem(502, "fetch_network_error") from exc
     decoded_buf.extend(piece)
-    if len(decoded_buf) > MAX_FETCH_BYTES or bool(decomp.unconsumed_tail):
+    has_unconsumed = (
+        (not bool(decomp.needs_input) and not bool(decomp.eof))
+        if is_zstd
+        else bool(decomp.unconsumed_tail)
+    )
+    if len(decoded_buf) > MAX_FETCH_BYTES or has_unconsumed:
         raise Problem(413, "fetch_response_too_large")
+
+
+def _load_stdlib_zstd() -> Any:
+    import importlib
+
+    try:
+        return importlib.import_module("compression.zstd")
+    except ImportError:
+        return None
 
 
 async def fetch_public_page(
@@ -1051,57 +1059,41 @@ async def fetch_public_page(
             deadline=deadline,
             dns_phase_state=dns_phase_state,
         )
-    ssl_ctx = ssl.create_default_context()
-    pool = httpcore.AsyncConnectionPool(
-        ssl_context=ssl_ctx,
-        proxy=None,
-        max_connections=2,
-        max_keepalive_connections=0,
-        http1=True,
-        http2=False,
-        retries=0,
-        network_backend=backend,
-    )
-    fixed_headers: list[tuple[bytes, bytes]] = [
-        (b"User-Agent", b"AgentOS-WebFetch/1.0"),
-        (
-            b"Accept",
-            b"text/html, text/plain, text/markdown, application/xhtml+xml;q=0.9, application/json;q=0.9",
-        ),
-        (b"Accept-Encoding", b"gzip, deflate"),
-        (b"Connection", b"close"),
-    ]
+
+    stdlib_zstd = _load_stdlib_zstd()
+    accept_enc = "gzip, deflate, zstd" if stdlib_zstd is not None else "gzip, deflate"
+    transport = PinnedAsyncTransport(network_backend=backend)
+    fixed_headers = {
+        "User-Agent": "AgentOS-WebFetch/1.0",
+        "Accept": "text/html, text/plain, text/markdown, application/xhtml+xml;q=0.9, application/json;q=0.9",
+        "Accept-Encoding": accept_enc,
+        "Connection": "close",
+    }
     current_scheme = orig_scheme
     final_safe_url = orig_safe_url
 
     try:
-        async with asyncio.timeout(eff_timeout):
+        async with (
+            httpx.AsyncClient(
+                transport=transport,
+                timeout=eff_timeout,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client,
+            asyncio.timeout(eff_timeout),
+        ):
             for hop in range(MAX_FETCH_REDIRECTS + 1):
                 hop_scheme, _hop_host, _hop_port, req_url, hop_safe_url = validate_public_fetch_url(
                     current_req_url
                 )
                 current_scheme = hop_scheme
                 final_safe_url = hop_safe_url
-                timeout_ext = {
-                    "timeout": {
-                        "connect": eff_timeout,
-                        "read": eff_timeout,
-                        "write": eff_timeout,
-                        "pool": eff_timeout,
-                    }
-                }
-                async with pool.stream(
-                    "GET",
-                    req_url,
-                    headers=fixed_headers,
-                    extensions=timeout_ext,
-                ) as resp:
-                    status_code = int(resp.status)
-                    hdrs = _parse_headers(resp.headers)
+                async with client.stream("GET", req_url, headers=fixed_headers) as resp:
+                    status_code = resp.status_code
                     if status_code in (301, 302, 303, 307, 308):
                         if hop >= MAX_FETCH_REDIRECTS:
                             raise Problem(502, "fetch_too_many_redirects")
-                        location = hdrs.get("location", "").strip()
+                        location = (resp.headers.get("location") or "").strip()
                         if not location:
                             raise Problem(502, "fetch_http_error")
                         resolved_target = urljoin(req_url, location)
@@ -1116,7 +1108,7 @@ async def fetch_public_page(
                     if status_code < 200 or status_code >= 300:
                         raise Problem(502, "fetch_http_error")
 
-                    cl_raw = hdrs.get("content-length")
+                    cl_raw = resp.headers.get("content-length")
                     if cl_raw is not None:
                         try:
                             if int(cl_raw.split(",", 1)[0].strip()) > MAX_FETCH_BYTES:
@@ -1124,11 +1116,11 @@ async def fetch_public_page(
                         except ValueError:
                             pass
 
-                    media_type, charset = _parse_content_type(hdrs.get("content-type", ""))
+                    media_type, charset = _parse_content_type(resp.headers.get("content-type", ""))
                     if media_type not in _ALLOWED_CONTENT_TYPES:
                         raise Problem(415, "fetch_unsupported_content_type")
 
-                    encoding = hdrs.get("content-encoding", "identity").strip().lower()
+                    encoding = (resp.headers.get("content-encoding") or "identity").strip().lower()
                     if encoding in ("", "identity"):
                         mode = "identity"
                         decomp = None
@@ -1138,13 +1130,16 @@ async def fetch_public_page(
                     elif encoding == "deflate":
                         mode = "deflate"
                         decomp = zlib.decompressobj()
+                    elif encoding == "zstd" and stdlib_zstd is not None:
+                        mode = "zstd"
+                        decomp = stdlib_zstd.ZstdDecompressor()
                     else:
                         raise Problem(415, "fetch_unsupported_content_type")
 
                     wire_bytes = 0
                     decoded_buf = bytearray()
                     raw_deflate_buf: bytearray | None = bytearray() if mode == "deflate" else None
-                    async for chunk in resp.aiter_stream():
+                    async for chunk in resp.aiter_raw():
                         if not chunk:
                             continue
                         wire_bytes += len(chunk)
@@ -1157,6 +1152,11 @@ async def fetch_public_page(
                         elif mode == "gzip":
                             assert decomp is not None
                             _decompress_bounded_stream_chunk(decomp, chunk, decoded_buf)
+                        elif mode == "zstd":
+                            assert decomp is not None
+                            _decompress_bounded_stream_chunk(
+                                decomp, chunk, decoded_buf, is_zstd=True
+                            )
                         else:
                             assert decomp is not None
                             try:
@@ -1175,16 +1175,22 @@ async def fetch_public_page(
                                     raise
 
                     if decomp is not None:
-                        # A valid JSON prefix can mask a missing trailer or another gzip member.
-                        if media_type == "application/json" and (not decomp.eof or decomp.unused_data):
-                            raise Problem(502, "fetch_network_error")
-                        try:
-                            tail = decomp.flush(MAX_FETCH_BYTES + 1 - len(decoded_buf))
-                        except zlib.error as exc:
-                            raise Problem(502, "fetch_network_error") from exc
-                        decoded_buf.extend(tail)
-                        if len(decoded_buf) > MAX_FETCH_BYTES:
-                            raise Problem(413, "fetch_response_too_large")
+                        if mode == "zstd":
+                            if not bool(decomp.eof) or bool(decomp.unused_data):
+                                raise Problem(502, "fetch_network_error")
+                        else:
+                            # A valid JSON prefix can mask a missing trailer or another gzip member.
+                            if media_type == "application/json" and (
+                                not decomp.eof or decomp.unused_data
+                            ):
+                                raise Problem(502, "fetch_network_error")
+                            try:
+                                tail = decomp.flush(MAX_FETCH_BYTES + 1 - len(decoded_buf))
+                            except zlib.error as exc:
+                                raise Problem(502, "fetch_network_error") from exc
+                            decoded_buf.extend(tail)
+                            if len(decoded_buf) > MAX_FETCH_BYTES:
+                                raise Problem(413, "fetch_response_too_large")
 
                     raw_bytes = bytes(decoded_buf)
                     if b"\x00" in raw_bytes[:4096]:
@@ -1230,13 +1236,11 @@ async def fetch_public_page(
                     }
     except Problem:
         raise
-    except (TimeoutError, httpcore.TimeoutException) as exc:
+    except (TimeoutError, httpx.TimeoutException, httpcore.TimeoutException) as exc:
         if dns_phase_state.get("active"):
             raise Problem(504, "fetch_timeout", reason="dns_lookup_failed") from exc
         raise Problem(504, "fetch_timeout") from exc
-    except (httpcore.NetworkError, httpcore.ProtocolError, ssl.SSLError, OSError) as exc:
+    except (httpx.HTTPError, httpcore.NetworkError, httpcore.ProtocolError, ssl.SSLError, OSError) as exc:
         raise Problem(502, "fetch_network_error") from exc
-    finally:
-        await pool.aclose()
 
     raise Problem(502, "fetch_too_many_redirects")

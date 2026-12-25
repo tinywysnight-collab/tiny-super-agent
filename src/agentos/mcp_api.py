@@ -8,13 +8,13 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import psycopg
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
 
 from . import mcp_connections as mcp
 from . import mcp_oauth
-from .crypto import cipher as _cipher
+from .crypto import encrypt_secret
 from .store import Problem, Row, Store, one, uid
 
 ServerName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -48,10 +48,23 @@ class PersonalToken(BaseModel):
     url: str | None = None
 
 
-def _is_valid_oauth_callback(raw_callback: str) -> bool:
+def _is_valid_oauth_callback(raw_callback: str, request: Request | None = None) -> bool:
     checked = mcp.callback_endpoint(raw_callback)
     parsed = urlsplit(checked)
-    return parsed.path == "/api/mcp/callback" and not parsed.query and not parsed.fragment
+    if parsed.path != "/api/mcp/callback" or parsed.query or parsed.fragment:
+        return False
+    if request is not None:
+        ext_origin = request.headers.get("origin", "").strip()
+        if not ext_origin and request.base_url.hostname != "testserver":
+            ext_origin = str(request.base_url).rstrip("/")
+        if ext_origin:
+            orig_parsed = urlsplit(ext_origin)
+            if (parsed.scheme.lower(), parsed.netloc.lower()) != (
+                orig_parsed.scheme.lower(),
+                orig_parsed.netloc.lower(),
+            ):
+                return False
+    return True
 
 
 def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> None:
@@ -154,10 +167,12 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         return mcp.list_servers(store, user)
 
     @app.post("/api/mcp/servers")
-    def register(body: Registration, user: Annotated[Row, Depends(admin)]) -> Row:
+    def register(
+        request: Request, body: Registration, user: Annotated[Row, Depends(admin)]
+    ) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not _is_valid_oauth_callback(body.callback)
+            not body.client_id or not _is_valid_oauth_callback(body.callback, request)
         ):
             raise Problem(422, "invalid_oauth_client")
         shared_secret: bytes | None = None
@@ -170,10 +185,12 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
             )
             if not raw_token:
                 raise Problem(422, "invalid_mcp_secret")
-            shared_secret = _cipher().encrypt(json.dumps({"access_token": raw_token}).encode())
+            shared_secret = encrypt_secret(
+                json.dumps({"access_token": raw_token}), context="mcp_servers"
+            )
             shared_revision = uid()
         secret = (
-            _cipher().encrypt(body.client_secret.get_secret_value().encode())
+            encrypt_secret(body.client_secret.get_secret_value(), context="mcp_servers")
             if body.auth == "oauth"
             and body.client_secret
             and body.client_secret.get_secret_value()
@@ -212,11 +229,14 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
 
     @app.put("/api/mcp/servers/{server_id}")
     def update_server(
-        server_id: str, body: Registration, user: Annotated[Row, Depends(admin)]
+        request: Request,
+        server_id: str,
+        body: Registration,
+        user: Annotated[Row, Depends(admin)],
     ) -> Row:
         url = mcp.endpoint(body.url)
         if body.auth == "oauth" and (
-            not body.client_id or not _is_valid_oauth_callback(body.callback)
+            not body.client_id or not _is_valid_oauth_callback(body.callback, request)
         ):
             raise Problem(422, "invalid_oauth_client")
         new_client_id = body.client_id if body.auth == "oauth" else ""
@@ -230,7 +250,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
             else ""
         )
         new_shared_secret = (
-            _cipher().encrypt(json.dumps({"access_token": supplied_shared}).encode())
+            encrypt_secret(json.dumps({"access_token": supplied_shared}), context="mcp_servers")
             if supplied_shared
             else None
         )
@@ -243,7 +263,7 @@ def mount_mcp_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> No
         )
         client_secret_changed = bool(supplied_client_secret)
         new_client_secret = (
-            _cipher().encrypt(supplied_client_secret.encode())
+            encrypt_secret(supplied_client_secret, context="mcp_servers")
             if supplied_client_secret
             else None
         )

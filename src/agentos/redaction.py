@@ -6,6 +6,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -135,6 +136,22 @@ _OPEN_SK_RE = re.compile(r"^sk-[A-Za-z0-9_-]*$")
 _OPEN_AIZA_RE = re.compile(r"^AIza[A-Za-z0-9_-]*$")
 _OPEN_FERNET_RE = re.compile(r"^gAAAAAB[A-Za-z0-9_=-]*$")
 _OPEN_BEARER_RE = re.compile(r"^(?i:bearer)(?:[ \t]*|[ \t]+[A-Za-z0-9._~+/=-]*)$")
+_URL_SCHEME_PREFIXES: tuple[str, ...] = (
+    "postgresql://",
+    "postgres://",
+    "https://",
+    "http://",
+    "wss://",
+    "ws://",
+    "redis://",
+    "amqp://",
+)
+_OPEN_URL_PRE_COLON_RE = re.compile(
+    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]{0,96}$"""
+)
+_OPEN_URL_USERINFO_RE = re.compile(
+    r"""(?i)^(?:postgres(?:ql)?|https?|wss?|redis|amqp)://[^/\s:@'"<>]+:[^@\s'"<>]*$"""
+)
 _OPEN_DQUOTED_KEY_RE = re.compile(
     rf'^"(?i:{_SENSITIVE_KEYS_ALT})"(?:\s*|\s*:(?:\s*|\s*"(?:\\.|[^"\\\r\n])*\\?))?$'
 )
@@ -187,6 +204,10 @@ def _is_single_hdr_val_char(ch: str) -> bool:
 
 def _is_cookie_seg_char(ch: str) -> bool:
     return "\x21" <= ch <= "\x7e" and ch not in "\"'{}"
+
+
+def _is_url_userinfo_val_char(ch: str) -> bool:
+    return "\x21" <= ch <= "\x7e" and ch not in "@'\"<>"
 
 
 _NEXT_HEADER_PREFIX_RE = re.compile(rf"^(?i:{_HEADER_NAMES_ALT})[ \t]*[:=]")
@@ -276,11 +297,18 @@ def _header_quote_override(
 
 def runtime_env_secrets() -> tuple[str, ...]:
     """Collect active non-empty deployment secrets from environment variables (longest first)."""
+    import psycopg
+
     found: set[str] = set()
     for var in _ENV_SECRET_VARS:
         raw = os.getenv(var, "").strip()
         if len(raw) >= 4:
             found.add(raw)
+        if var == "AGENTOS_CREDENTIAL_KEY" and "," in raw:
+            for part in raw.split(","):
+                sub = part.strip()
+                if len(sub) >= 4:
+                    found.add(sub)
     worker_map_raw = os.getenv("AGENTOS_WORKER_TOKENS", "").strip()
     if worker_map_raw:
         try:
@@ -303,12 +331,19 @@ def runtime_env_secrets() -> tuple[str, ...]:
                         found.add(unq)
             except ValueError:
                 pass
+            with suppress(psycopg.Error, ValueError):
+                conn_dict = psycopg.conninfo.conninfo_to_dict(dsn_raw)
+                libpq_pw = conn_dict.get("password")
+                if isinstance(libpq_pw, str) and len(libpq_pw.strip()) >= 4:
+                    found.add(libpq_pw.strip())
     key_file = os.getenv("AGENTOS_MODEL_KEY_FILE", "").strip()
-    if key_file:
+    candidate_files = [Path(key_file)] if key_file else [Path(".secrets/zai-key")]
+    for cand_path in candidate_files:
         try:
-            kf_val = Path(key_file).read_text(encoding="utf-8", errors="ignore").strip()
-            if 4 <= len(kf_val) <= 4096:
-                found.add(kf_val)
+            if cand_path.is_file():
+                kf_val = cand_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if 4 <= len(kf_val) <= 4096:
+                    found.add(kf_val)
         except OSError:
             pass
     return tuple(sorted(found, key=len, reverse=True))
@@ -441,6 +476,14 @@ def _candidate_at(
                 return True, _is_bearer_val_char, None
             if _OPEN_BEARER_RE.fullmatch(tail):
                 return True, _is_bearer_val_char, None
+        if first_low in ("p", "h", "w", "r", "a"):
+            for scheme in _URL_SCHEME_PREFIXES:
+                if tail_len < len(scheme) and scheme.startswith(tail_low):
+                    return True, _is_url_userinfo_val_char, "url_pre"
+            if _OPEN_URL_PRE_COLON_RE.fullmatch(tail):
+                return True, _is_url_userinfo_val_char, "url_pre"
+            if _OPEN_URL_USERINFO_RE.fullmatch(tail):
+                return True, _is_url_userinfo_val_char, None
 
     # Candidates requiring non-`[A-Za-z0-9_-]` left boundary
     left_non_sk = idx == 0 or not _is_sk_char(buf[idx - 1])
@@ -500,6 +543,7 @@ class StreamRedactor:
         self._ov_awaiting_sep: bool = False
         self._ov_awaiting_val: bool = False
         self._ov_allow_val_quote: bool = False
+        self._ov_json_ws: bool = False
         self._secrets: tuple[str, ...] = runtime_env_secrets()
 
     def _reset_overflow(self) -> None:
@@ -514,6 +558,7 @@ class StreamRedactor:
         self._ov_awaiting_sep = False
         self._ov_awaiting_val = False
         self._ov_allow_val_quote = False
+        self._ov_json_ws = False
 
     def _enter_overflow(
         self,
@@ -533,6 +578,7 @@ class StreamRedactor:
                     self._ov_awaiting_val = True
                     self._ov_allow_val_quote = True
                     self._ov_escaped_json = True
+                    self._ov_json_ws = True
                     return
                 after_colon = rest.split(":", 1)[1].strip()
                 if not after_colon or after_colon == "\\":
@@ -541,6 +587,8 @@ class StreamRedactor:
                     self._ov_awaiting_val = True
                     self._ov_allow_val_quote = True
                     self._ov_escaped_json = True
+                    self._ov_json_ws = True
+                    self._ov_backslash_run = 1 if after_colon == "\\" else 0
                     return
             elif tail[0] in ('"', "'"):
                 q_key = tail[0]
@@ -552,6 +600,7 @@ class StreamRedactor:
                     self._ov_awaiting_sep = True
                     self._ov_awaiting_val = True
                     self._ov_allow_val_quote = True
+                    self._ov_json_ws = True
                     return
                 after_colon = rest.split(":", 1)[1]
                 if not after_colon.strip():
@@ -559,6 +608,7 @@ class StreamRedactor:
                     self._ov_pred = _is_single_hdr_val_char
                     self._ov_awaiting_val = True
                     self._ov_allow_val_quote = True
+                    self._ov_json_ws = True
                     return
             self._ov_mode = "quoted"
             self._ov_quote = hold_mode_or_quote
@@ -598,8 +648,10 @@ class StreamRedactor:
         idx = 0
         n = len(piece)
 
+        ws_chars = (" ", "\t", "\r", "\n") if self._ov_json_ws else (" ", "\t")
+
         if self._ov_awaiting_sep:
-            while idx < n and piece[idx] in (" ", "\t"):
+            while idx < n and piece[idx] in ws_chars:
                 idx += 1
             if idx == n:
                 return ""
@@ -611,17 +663,43 @@ class StreamRedactor:
                 return piece[idx:]
 
         if self._ov_awaiting_val:
-            while idx < n and piece[idx] in (" ", "\t"):
-                idx += 1
-            if idx == n:
-                return ""
-            self._ov_awaiting_val = False
-            if self._ov_allow_val_quote and piece[idx] in ('"', "'"):
-                q_open = piece[idx]
-                self._reset_overflow()
-                self._ov_mode = "quoted"
-                self._ov_quote = q_open
-                idx += 1
+            if self._ov_escaped_json and self._ov_backslash_run == 1:
+                if piece[idx] == '"':
+                    self._reset_overflow()
+                    self._ov_mode = "quoted"
+                    self._ov_quote = '"'
+                    self._ov_escaped_json = True
+                    idx += 1
+                else:
+                    self._ov_backslash_run = 0
+                    self._ov_awaiting_val = False
+            else:
+                while idx < n and piece[idx] in ws_chars:
+                    idx += 1
+                if idx == n:
+                    return ""
+                if self._ov_allow_val_quote and self._ov_escaped_json and piece[idx] == "\\":
+                    if idx + 1 == n:
+                        self._ov_backslash_run = 1
+                        return ""
+                    if piece[idx + 1] == '"':
+                        self._reset_overflow()
+                        self._ov_mode = "quoted"
+                        self._ov_quote = '"'
+                        self._ov_escaped_json = True
+                        idx += 2
+                    else:
+                        self._ov_awaiting_val = False
+                else:
+                    self._ov_awaiting_val = False
+                    if self._ov_allow_val_quote and piece[idx] in ('"', "'"):
+                        q_open = piece[idx]
+                        was_escaped = self._ov_escaped_json
+                        self._reset_overflow()
+                        self._ov_mode = "quoted"
+                        self._ov_quote = q_open
+                        self._ov_escaped_json = was_escaped
+                        idx += 1
 
         if self._ov_mode == "token":
             pred = self._ov_pred or _is_bearer_val_char
@@ -839,8 +917,8 @@ class StreamRedactor:
         n = len(buf)
         hold_idx = n
         for i in range(n):
-            is_cand, _pred, _q = _candidate_at(buf, i, self._secrets)
-            if is_cand:
+            is_cand, _pred, q_mode = _candidate_at(buf, i, self._secrets)
+            if is_cand and q_mode != "url_pre":
                 hold_idx = i
                 break
         safe = redact_text(buf[:hold_idx], extra_secrets=self._secrets) if hold_idx > 0 else ""

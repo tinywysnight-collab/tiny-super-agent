@@ -1631,8 +1631,31 @@ function summarizeActiveRun(d, run) {
   const runAgentName = run?.agent || agentName(d);
   return { runId: run?.run || "", agentId: runAgentId, agentName: runAgentName, label, since };
 }
+function pruneCompletedLiveRuns(d) {
+  if (!d) return;
+  if (!inFlight(d.status)) {
+    liveTracesByTask.delete(d.id);
+    return;
+  }
+  const liveRuns = liveTracesByTask.get(d.id);
+  if (!liveRuns || !liveRuns.size) return;
+  const logByRun = new Map((d.execution_log || []).map((entry) => [entry.run, entry]));
+  const persistedRuns = new Set(
+    (d.messages || [])
+      .filter((m) => m.run && m.role === "assistant" && m.kind !== "progress")
+      .map((m) => m.run),
+  );
+  for (const runId of [...liveRuns.keys()]) {
+    const entry = logByRun.get(runId);
+    if (persistedRuns.has(runId) || (entry && !inFlight(entry.state))) {
+      liveRuns.delete(runId);
+    }
+  }
+  if (!liveRuns.size) liveTracesByTask.delete(d.id);
+}
 function renderLiveChatDraftItems(d) {
   if (!d || !inFlight(d.status)) return "";
+  pruneCompletedLiveRuns(d);
   const liveRuns = liveTracesByTask.get(d.id);
   if (!liveRuns || !liveRuns.size) return "";
   const isMulti = activeThreadAgents(d).length >= 2;
@@ -3154,7 +3177,7 @@ async function load() {
     catalog = cc;
     detail = dd;
     threadTraces = trData;
-    if (dd && !inFlight(dd.status)) liveTracesByTask.delete(dd.id);
+    pruneCompletedLiveRuns(dd);
     const targetRun = linkedRun();
     if (dd && trData?.runs.some(run => run.trace_id === targetRun))
       rememberTraceOpenState(dd.thread_id, "turn-trace-inspector", true);
@@ -4685,7 +4708,7 @@ async function refreshShared() {
     tasks = rows;
     detail = threadDetail;
     threadTraces = latestTraces;
-    if (threadDetail && !inFlight(threadDetail.status)) liveTracesByTask.delete(threadDetail.id);
+    pruneCompletedLiveRuns(threadDetail);
     summary = meter;
     draw();
   } catch (err) {
