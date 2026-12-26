@@ -363,6 +363,8 @@ def build_mcp_resource_tools(
             elif srv["auth"] == "workspace_bearer":
                 token, revision = mcp.shared_token_with_revision(srv)
             else:
+                if bool(run.get("is_eval")):
+                    raise Problem(403, "mcp_personal_execution_required", definite=True)
                 token, revision = await mcp.token_with_revision(
                     store, srv, member, expected=snapshot
                 )
@@ -472,6 +474,23 @@ def build_mcp_resource_tools(
             server_name=server_names_by_id.get(server or ""),
             remote_name="list_mcp_resources",
         )
+        if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+            run.get("eval_tool_interceptor")
+        ):
+            rec_ok, rec_payload = run["eval_tool_interceptor"]("list_mcp_resources", None, raw_args)
+            if not rec_ok:
+                raise ToolProblem(
+                    str(rec_payload),
+                    f"Recorded MCP resource fixture not found ({rec_payload}).",
+                    server_name=server_names_by_id.get(server or ""),
+                    remote_name="list_mcp_resources",
+                )
+            set_tool_receipt_meta(result=rec_payload)
+            return (
+                rec_payload
+                if isinstance(rec_payload, str)
+                else json.dumps(rec_payload, ensure_ascii=False)
+            )
 
         try:
             srv_id, grant_gen = _resolve_requested_server(server)
@@ -683,6 +702,25 @@ def build_mcp_resource_tools(
             return collected
 
         try:
+            if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+                run.get("eval_tool_interceptor")
+            ):
+                rec_ok, rec_payload = run["eval_tool_interceptor"](
+                    "list_mcp_resource_templates", None, raw_args
+                )
+                if not rec_ok:
+                    raise ToolProblem(
+                        str(rec_payload),
+                        f"Recorded MCP template fixture not found ({rec_payload}).",
+                        server_name=srv_name,
+                        remote_name="list_mcp_resource_templates",
+                    )
+                set_tool_receipt_meta(result=rec_payload)
+                return (
+                    rec_payload
+                    if isinstance(rec_payload, str)
+                    else json.dumps(rec_payload, ensure_ascii=False)
+                )
             if cache.template_items is None:
                 _, fetched = await _with_authorized_session(srv, _fetch_all_templates)
                 if isinstance(fetched, Mapping) and fetched.get("__declined__"):
@@ -786,6 +824,23 @@ def build_mcp_resource_tools(
             server_name=server_names_by_id.get(server or ""),
             remote_name="read_mcp_resource",
         )
+        if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+            run.get("eval_tool_interceptor")
+        ):
+            rec_ok, rec_payload = run["eval_tool_interceptor"]("read_mcp_resource", None, raw_args)
+            if not rec_ok:
+                raise ToolProblem(
+                    str(rec_payload),
+                    f"Recorded MCP resource read fixture not found ({rec_payload}).",
+                    server_name=server_names_by_id.get(server or ""),
+                    remote_name="read_mcp_resource",
+                )
+            set_tool_receipt_meta(result=rec_payload)
+            return (
+                rec_payload
+                if isinstance(rec_payload, str)
+                else json.dumps(rec_payload, ensure_ascii=False)
+            )
 
         try:
             srv_id, grant_gen = _resolve_requested_server(server)

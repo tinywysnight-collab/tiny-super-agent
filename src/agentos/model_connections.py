@@ -162,7 +162,7 @@ class _ModelRoutingTransport(httpx.AsyncBaseTransport):
 _SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ROUTING_TRANSPORT_LOCK = threading.Lock()
 _ROUTING_TRANSPORT_CACHE: weakref.WeakKeyDictionary[
-    httpx.AsyncBaseTransport, _ModelRoutingTransport
+    httpx.AsyncBaseTransport, dict[str, _ModelRoutingTransport]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -175,11 +175,18 @@ def validate_gemini_model_name(model_name: str) -> str:
 
 def wrap_model_transport(inner: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
     if isinstance(inner, httpx.AsyncHTTPTransport):
+        from .web_fetch import parse_worker_web_dns_mode
+
+        dns_mode = parse_worker_web_dns_mode()
         with _ROUTING_TRANSPORT_LOCK:
-            cached = _ROUTING_TRANSPORT_CACHE.get(inner)
+            by_mode = _ROUTING_TRANSPORT_CACHE.get(inner)
+            if by_mode is None:
+                by_mode = {}
+                _ROUTING_TRANSPORT_CACHE[inner] = by_mode
+            cached = by_mode.get(dns_mode)
             if cached is None:
                 cached = _ModelRoutingTransport()
-                _ROUTING_TRANSPORT_CACHE[inner] = cached
+                by_mode[dns_mode] = cached
             return cached
     return inner
 

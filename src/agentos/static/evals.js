@@ -2,6 +2,21 @@
 
 export function renderEditReleaseModeControl({ agent, t, esc }) {
   if (!agent) return "";
+  const ro = agent.rollout || null;
+  const candVer = ro?.candidate_version != null ? Number(ro.candidate_version) : null;
+  const stableVer = Number(ro?.stable_version || agent.version || 1);
+  const canaryPct = Math.max(0, Math.min(100, Math.round(Number(ro?.canary_percent ?? (ro?.canary_bps || 0) / 100))));
+  const activeHintHtml =
+    candVer != null
+      ? '<small class="sb-hint" data-rollout-edit-active-hint>' +
+        esc(
+          t("rolloutEditActiveCandidateHint")
+            .replace("{candidate}", String(candVer))
+            .replace("{pct}", String(canaryPct))
+            .replace("{stable}", String(stableVer)),
+        ) +
+        "</small>"
+      : "";
   return (
     '<fieldset class="panel rollout-release-box" id="rollout-release-box" data-rollout-release-box>' +
     "<legend>" +
@@ -26,6 +41,7 @@ export function renderEditReleaseModeControl({ agent, t, esc }) {
     esc(t("rolloutModeCanary50")) +
     "</option>" +
     "</select></label>" +
+    activeHintHtml +
     '<small class="sb-hint">' +
     esc(t("rolloutEditHint")) +
     "</small></fieldset>"
@@ -305,6 +321,9 @@ export function createEvalsController({
       forbid_tools: "",
       expected_status: "completed",
       min_rubric_score: "0.7",
+      extra_assertions: null,
+      seed_files: null,
+      recorded_tools: null,
       dirty: false,
     };
   }
@@ -405,6 +424,10 @@ export function createEvalsController({
 
   function populateCaseDraftFromCase(c) {
     const ass = c.assertions || {};
+    const extraAss = {};
+    if (Array.isArray(ass.must_not_contain)) extraAss.must_not_contain = [...ass.must_not_contain];
+    if (Object.hasOwn(ass, "require_export")) extraAss.require_export = Boolean(ass.require_export);
+    if (ass.max_tool_failures != null) extraAss.max_tool_failures = Number(ass.max_tool_failures);
     editingCaseId = String(c.id || "");
     caseDraft = {
       title: String(c.title || ""),
@@ -416,6 +439,9 @@ export function createEvalsController({
       forbid_tools: Array.isArray(ass.forbid_tools) ? ass.forbid_tools.join(", ") : "",
       expected_status: String(ass.expected_status || "completed"),
       min_rubric_score: String(ass.min_rubric_score ?? 0.7),
+      extra_assertions: extraAss,
+      seed_files: Array.isArray(c.seed_files) ? c.seed_files : null,
+      recorded_tools: Array.isArray(c.recorded_tools) ? c.recorded_tools : null,
       dirty: false,
     };
   }
@@ -537,7 +563,7 @@ export function createEvalsController({
     );
   }
 
-  function renderRunReport(canManage) {
+  function renderRunReport(canManage, agents = []) {
     if (!runDetail) return "";
     const r = runDetail;
     const k = Number(r.trials_k || 1);
@@ -547,40 +573,58 @@ export function createEvalsController({
     const vKeys = hasB ? ["a", "b"] : ["a"];
     const pct = (val) => (val == null ? "—" : Math.round(Number(val) * 1000) / 10 + "%");
 
+    const targetBAgent = hasB && r.target_b?.agent_id
+      ? agents.find((ag) => ag.id === r.target_b.agent_id)
+      : null;
+    const targetBStableVer = Number(
+      targetBAgent?.rollout?.stable_version ?? targetBAgent?.version ?? 0,
+    );
+    const isTargetBAlreadyStable =
+      Boolean(targetBAgent) && Number(r.target_b?.version) === targetBStableVer;
+    const canCanaryB = !isTargetBAlreadyStable;
+    const canPromoteB =
+      !isTargetBAlreadyStable || Boolean(targetBAgent?.rollout?.candidate_version != null);
+
     const canPromoteCandidateB =
       canManage &&
       hasB &&
       r.target_b?.agent_id &&
       r.target_b?.version &&
+      (canCanaryB || canPromoteB) &&
       (!r.target_a ||
         r.target_b.agent_id !== r.target_a.agent_id ||
         Number(r.target_b.version) !== Number(r.target_a.version));
 
     const promoteBarHtml = canPromoteCandidateB
       ? '<div class="eval-promote-bar" data-eval-promote-bar>' +
-        '<button type="button" id="eval-rollout-b-10" data-eval-promote-action="canary10" data-target-agent="' +
-        esc(r.target_b.agent_id) +
-        '" data-target-version="' +
-        esc(r.target_b.version) +
-        '">' +
-        esc(t("evalRolloutCandidate10Btn")) +
-        " (" +
-        esc(r.target_b.agent_name || r.target_b.agent_id) +
-        " v" +
-        esc(r.target_b.version) +
-        ")</button>" +
-        '<button type="button" id="eval-promote-b-100" class="primary-action" data-eval-promote-action="promote100" data-target-agent="' +
-        esc(r.target_b.agent_id) +
-        '" data-target-version="' +
-        esc(r.target_b.version) +
-        '">' +
-        icon("check") +
-        esc(t("evalPromoteCandidate100Btn")) +
-        " (" +
-        esc(r.target_b.agent_name || r.target_b.agent_id) +
-        " v" +
-        esc(r.target_b.version) +
-        ")</button></div>"
+        (canCanaryB
+          ? '<button type="button" id="eval-rollout-b-10" data-eval-promote-action="canary10" data-target-agent="' +
+            esc(r.target_b.agent_id) +
+            '" data-target-version="' +
+            esc(r.target_b.version) +
+            '">' +
+            esc(t("evalRolloutCandidate10Btn")) +
+            " (" +
+            esc(r.target_b.agent_name || r.target_b.agent_id) +
+            " v" +
+            esc(r.target_b.version) +
+            ")</button>"
+          : "") +
+        (canPromoteB
+          ? '<button type="button" id="eval-promote-b-100" class="primary-action" data-eval-promote-action="promote100" data-target-agent="' +
+            esc(r.target_b.agent_id) +
+            '" data-target-version="' +
+            esc(r.target_b.version) +
+            '">' +
+            icon("check") +
+            esc(t("evalPromoteCandidate100Btn")) +
+            " (" +
+            esc(r.target_b.agent_name || r.target_b.agent_id) +
+            " v" +
+            esc(r.target_b.version) +
+            ")</button>"
+          : "") +
+        "</div>"
       : "";
 
     const variantCardsHtml =
@@ -1111,7 +1155,7 @@ export function createEvalsController({
             )
             .join("") +
           "</div>" +
-          renderRunReport(canManage)
+          renderRunReport(canManage, agents)
         : '<p class="empty" data-eval-no-runs>' + esc(t("evalNoRuns")) + "</p>") +
       "</section>";
 
@@ -1170,8 +1214,14 @@ export function createEvalsController({
     }
     if (el.hasAttribute("data-eval-select-suite-input")) {
       activeSuiteId = el.value;
-      await refresh({ agents, isAdmin });
-      onRedraw();
+      editingCaseId = "";
+      caseDraft = emptyCaseDraft();
+      try {
+        await refresh({ agents, isAdmin });
+        onRedraw();
+      } catch (err) {
+        report(err);
+      }
       return true;
     }
     const runnerField = el.dataset.evalRunnerField;
@@ -1215,17 +1265,26 @@ export function createEvalsController({
     if (suiteTab) {
       activeSuiteId = suiteTab.dataset.evalSelectSuite;
       editingCaseId = "";
+      caseDraft = emptyCaseDraft();
       flashKey = "";
-      await refresh({ agents, isAdmin });
-      onRedraw();
+      try {
+        await refresh({ agents, isAdmin });
+        onRedraw();
+      } catch (err) {
+        report(err);
+      }
       return true;
     }
 
     const runTab = target.closest("[data-eval-select-run]");
     if (runTab) {
-      activeRunId = runTab.dataset.evalSelectRun;
+      const clickedRunId = runTab.dataset.evalSelectRun;
+      activeRunId = clickedRunId;
       flashKey = "";
-      runDetail = await api("evals/runs/" + encodeURIComponent(activeRunId)).catch(() => null);
+      const seq = ++loadSeq;
+      const fetched = await api("evals/runs/" + encodeURIComponent(clickedRunId)).catch(() => null);
+      if (seq !== loadSeq || activeRunId !== clickedRunId) return true;
+      runDetail = fetched;
       onRedraw();
       return true;
     }
@@ -1363,19 +1422,25 @@ export function createEvalsController({
     }
 
     if (f.id === "eval-case-form" && activeSuiteId) {
+      const mergedAssertions = {
+        ...(caseDraft.extra_assertions || {}),
+        expected_status: caseDraft.expected_status,
+        must_contain: splitCsv(caseDraft.must_contain),
+        must_call_tools: splitCsv(caseDraft.must_call_tools),
+        forbid_tools: splitCsv(caseDraft.forbid_tools),
+        min_rubric_score: Number(caseDraft.min_rubric_score || 0.7),
+      };
       const payload = {
         suite_id: activeSuiteId,
         title: caseDraft.title.trim(),
         prompt: caseDraft.prompt.trim(),
         execution_mode: caseDraft.execution_mode,
         rubric: caseDraft.rubric.trim(),
-        assertions: {
-          expected_status: caseDraft.expected_status,
-          must_contain: splitCsv(caseDraft.must_contain),
-          must_call_tools: splitCsv(caseDraft.must_call_tools),
-          forbid_tools: splitCsv(caseDraft.forbid_tools),
-          min_rubric_score: Number(caseDraft.min_rubric_score || 0.7),
-        },
+        assertions: mergedAssertions,
+        ...(Array.isArray(caseDraft.seed_files) ? { seed_files: caseDraft.seed_files } : {}),
+        ...(Array.isArray(caseDraft.recorded_tools)
+          ? { recorded_tools: caseDraft.recorded_tools }
+          : {}),
       };
       if (editingCaseId) {
         await api("evals/cases/" + encodeURIComponent(editingCaseId), "PUT", payload);

@@ -1103,9 +1103,34 @@ def test_e2e_evals_and_canary_rollouts_bilingual_flywheel(
     assert "sk-proj-E2EHARVESTSECRET" not in evals_html
     expect(page.locator(".eval-case-prompt").first).to_contain_text("[REDACTED]")
 
-    # 4. Import cold-start seed packs, author a custom A/B suite & unsaved case, and toggle EN -> zh-CN
+    # 4. Import cold-start seed packs, edit a seeded case without losing seed_files/assertions (EVFIX-05),
+    #    author a custom A/B suite & unsaved case, and toggle EN -> zh-CN
     page.locator("#eval-import-seeds-btn").click()
     expect(page.locator("[data-eval-select-suite]")).to_have_count(6)
+
+    # Select built-in Memory & RAG suite (`memory-rag`), edit its seeded case title, save, and verify seed_files survive!
+    mem_suite_tab = page.locator('[data-eval-select-suite]').filter(has_text="Memory")
+    mem_suite_tab.first.click()
+    expect(mem_suite_tab.first).to_have_attribute("aria-selected", "true")
+    first_edit_btn = page.locator("[data-eval-edit-case]").first
+    expect(first_edit_btn).to_be_visible()
+    edited_case_id = first_edit_btn.get_attribute("data-eval-edit-case")
+    assert edited_case_id
+    first_edit_btn.click()
+    page.locator("#eval-case-title").fill("Edited Memory Seed Case")
+    page.locator("#eval-save-case-btn").click()
+    expect(page.locator(f'[data-eval-case="{edited_case_id}"]')).to_contain_text(
+        "Edited Memory Seed Case"
+    )
+    saved_suite_json = page.evaluate(
+        """async () => {
+            const ov = await (await fetch('/api/evals')).json();
+            const ms = ov.suites.find((s) => s.slug === 'memory-rag');
+            return await (await fetch('/api/evals/suites/' + encodeURIComponent(ms.id))).json();
+        }"""
+    )
+    edited_case_obj = next(c for c in saved_suite_json["cases"] if c["id"] == edited_case_id)
+    assert len(edited_case_obj["seed_files"]) >= 1, edited_case_obj
 
     page.locator("#eval-new-suite-name").fill("E2E Canary Gate Suite")
     page.locator("#eval-create-suite-btn").click()
@@ -1164,5 +1189,19 @@ def test_e2e_evals_and_canary_rollouts_bilingual_flywheel(
     page.locator("#rollout-switch-stable-btn").click()
     expect(page.locator("[data-rollout-split-summary]")).to_contain_text("100% 稳定版 v1")
     expect(page.locator("[data-rollout-version]")).to_have_count(2)
+
+    # Stage v3 as 0% draft, then reopen #edit/<id> and click Save WITHOUT editing fields to verify 1-click promote (EVFIX-05)!
+    page.locator(f'a[href="#edit/{agent_id}"]').click()
+    page.locator('#definition [name="instructions"]').fill("Candidate v3 staged draft instructions.")
+    page.locator("#agent-release-choice").select_option("draft")
+    page.locator("#save-agent").click()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text("v3")
+
+    page.locator(f'a[href="#edit/{agent_id}"]').click()
+    expect(page.locator("[data-rollout-edit-active-hint]")).to_be_visible()
+    expect(page.locator("#agent-release-choice")).to_have_value("promote")
+    page.locator("#save-agent").click()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text("100% 稳定版 v3")
+
 
 

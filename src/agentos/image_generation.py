@@ -998,6 +998,31 @@ def build_generate_image_tool(
             )
 
         # 1. Pre-dispatch replay deduplication across Worker failover / checkpoint replay
+        if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+            run.get("eval_tool_interceptor")
+        ):
+            rec_args: dict[str, Any] = {"prompt": prompt}
+            if aspect_ratio is not None:
+                rec_args["aspect_ratio"] = aspect_ratio
+            if size is not None:
+                rec_args["size"] = size
+            if source_images is not None:
+                rec_args["source_images"] = source_images
+            rec_ok, rec_payload = run["eval_tool_interceptor"]("generate_image", None, rec_args)
+            if not rec_ok:
+                err_c = (
+                    "unrecorded_external_write_blocked"
+                    if str(rec_payload) == "unrecorded_tool_call"
+                    else str(rec_payload)
+                )
+                raise _err(err_c, "Unrecorded generate_image call blocked in recorded eval mode.")
+            set_tool_receipt_meta(result=rec_payload)
+            return (
+                rec_payload
+                if isinstance(rec_payload, str)
+                else json.dumps(rec_payload, ensure_ascii=False)
+            )
+
         replayed = await asyncio.to_thread(_check_existing_effect, effect_key)
         if replayed is not None:
             stored_digest = replayed.pop("_request_digest", None)
@@ -1417,7 +1442,7 @@ def build_generate_image_tool(
                 attempt_settled = True
 
                 status_code, _, _ = _extract_error_dict_from_exc(provider_exc)
-                if status_code in (402, 429):
+                if status_code in (402, 429) and not bool(run.get("is_eval")):
                     opened = await asyncio.to_thread(
                         model_recovery.open_cooldown,
                         store,

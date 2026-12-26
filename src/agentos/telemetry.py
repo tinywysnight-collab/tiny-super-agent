@@ -1007,11 +1007,15 @@ class RunTelemetry:
         }
 
     def emit_live(self, kind: str, **fields: Any) -> None:
+        if bool(self.run.get("is_eval")):
+            return
         frame = self._build_live_frame(kind, **fields)
         self.store.notify_live_trace(frame)
 
     def schedule_live(self, kind: str, **fields: Any) -> None:
         """Stamp `seq` synchronously and dispatch via a single per-Run FIFO sender task."""
+        if bool(self.run.get("is_eval")):
+            return
         frame = self._build_live_frame(kind, **fields)
         try:
             loop = asyncio.get_running_loop()

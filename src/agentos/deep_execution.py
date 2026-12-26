@@ -1772,24 +1772,25 @@ async def execute_graph(
                     run.get("eval_tool_interceptor")
                 ):
                     rec_ok, rec_payload = run["eval_tool_interceptor"](
-                        name, remote.get(name), args
+                        name, remote.get(name), args, read_only=read_only
                     )
                     if not rec_ok:
                         err_code_rec = (
-                            str(rec_payload)
-                            if read_only
-                            else "unrecorded_external_write_blocked"
+                            "unrecorded_external_write_blocked"
+                            if (not read_only and str(rec_payload) == "unrecorded_tool_call")
+                            else str(rec_payload)
                         )
                         await _record_business_receipt(
                             name, args, {"error": err_code_rec}, "failed", model_id, call_id
                         )
-                        if read_only:
-                            raise RecoverableToolError(
-                                err_code_rec,
-                                f"Recorded tool fixture not found for '{name}'.",
-                            )
-                        raise BusinessToolError(err_code_rec)
-                    result = rec_payload
+                        raise RecoverableToolError(
+                            err_code_rec,
+                            f"Recorded tool fixture not found for '{name}' ({err_code_rec}).",
+                        )
+                    await _record_business_receipt(
+                        name, args, rec_payload, "completed", model_id, call_id
+                    )
+                    return rec_payload
                 elif name in remote:
                     if run.get("declined_mcp_server") == remote[name]["server"] or remote[name][
                         "server"
@@ -2075,16 +2076,19 @@ async def execute_graph(
                 existing_state_paths=existing_state_paths,
             )
             if run.get("agent_id") and run.get("version"):
-                from .sandbox_journal import Project
+                if bool(run.get("is_eval")):
+                    run["sandbox_context"] = {}
+                else:
+                    from .sandbox_journal import Project
 
-                try:
-                    run["sandbox_context"] = await asyncio.to_thread(
-                        Project(store, run).context, existing_state_paths
-                    )
-                except Problem as exc:
-                    if exc.code == "channel_access_revoked":
-                        raise FatalRunError(exc.code) from exc
-                    raise
+                    try:
+                        run["sandbox_context"] = await asyncio.to_thread(
+                            Project(store, run).context, existing_state_paths
+                        )
+                    except Problem as exc:
+                        if exc.code == "channel_access_revoked":
+                            raise FatalRunError(exc.code) from exc
+                        raise
                 run["sandbox_roots"] = [attachments_root, generated_root, shared_root]
             shared_backend = await asyncio.to_thread(
                 SharedThreadBackend,
@@ -2508,7 +2512,14 @@ async def execute_graph(
                 compact_context=(store, run),
                 get_active_checkpoint_ref=get_active_checkpoint_ref,
                 pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
-                approval_policy=str(run.get("approval_policy") or "none"),
+                approval_policy=(
+                    "none"
+                    if (
+                        bool(run.get("is_eval"))
+                        and str(run.get("eval_expected_status") or "completed") != "waiting"
+                    )
+                    else str(run.get("approval_policy") or "none")
+                ),
                 execution_mode=str(run.get("execution_mode") or "act"),
                 memory_sources=memory_sources,
             )

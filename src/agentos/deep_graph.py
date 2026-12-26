@@ -1229,6 +1229,7 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
                 )
                 if (
                     bool(self._agentos_run.get("allow_user_memory"))
+                    and not bool(self._agentos_run.get("is_eval"))
                     and init_uid
                     and author_uid == init_uid
                     and has_file_write_grant

@@ -13,11 +13,15 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 from . import decision_model, memory, metering, model_connections
-from .db import TxConn, jsonb
-from .redaction import redact_text, redact_value
+from .db import TxConn, jsonb, run_with_db_retry
+from .redaction import (
+    REDACTED,
+    StreamRedactor,
+    _trim_preserving_placeholders,
+    redact_text,
+    redact_value,
+)
 from .store import (
     AGENT_BY_EXACT_VERSION,
     Problem,
@@ -46,12 +50,37 @@ _RESERVED_SEED_PREFIXES = (
     "/generated",
     "/skills",
     "/mcp",
+    "/mcp-tools",
+    "/shared",
+    "/workspace",
+    "/baseline",
     "/large_tool_results",
     "/conversation_history",
 )
 _EXCLUDED_HARVEST_TOOLS = frozenset(
     {"ask_user", "mention_agent", "rename_thread", "send_update"}
 )
+_PERSONAL_MEMORY_PATH_RE = re.compile(
+    r"""(?i)(?:%2f|/+)+memory(?:%2f|/|\.)+user(?:(?:%2f|/+)+[^\s'"<>)\]}]*)?"""
+)
+
+
+def _scrub_eval_text(raw: str) -> str:
+    if not raw:
+        return ""
+    scrubbed = redact_text(raw)
+    return _PERSONAL_MEMORY_PATH_RE.sub(REDACTED, scrubbed)
+
+
+def _scrub_eval_value(val: Any) -> Any:
+    red = redact_value(val)
+    if isinstance(red, str):
+        return _PERSONAL_MEMORY_PATH_RE.sub(REDACTED, red)
+    if isinstance(red, list):
+        return [_scrub_eval_value(item) for item in red]
+    if isinstance(red, Mapping):
+        return {str(k): _scrub_eval_value(v) for k, v in red.items()}
+    return red
 
 BUILTIN_SEED_SUITES: tuple[dict[str, Any], ...] = (
     {
@@ -277,26 +306,36 @@ def validate_seed_files(raw_files: Sequence[Mapping[str, Any]] | None) -> list[d
             raise Problem(422, "invalid_seed_file_path")
         if norm_path == "/memory/user" or norm_path.startswith("/memory/user/"):
             raise Problem(422, "invalid_seed_file_path")
-        if norm_path == "/memory" or norm_path.startswith("/memory/"):
+        is_mem_seed = norm_path == "/memory" or norm_path.startswith("/memory/")
+        if is_mem_seed:
             if len(parts) != 3 or parts[1] not in ("agent", "workspace"):
                 raise Problem(422, "invalid_seed_file_path")
             if not memory._SAFE_MEMORY_SLUG_RE.fullmatch(parts[2]):
                 raise Problem(422, "invalid_seed_file_path")
+            sanitized_content = _scrub_eval_text(memory.sanitize_memory_markdown(raw_content))
+            max_b = (
+                memory.MAX_AGENTS_MD_BYTES
+                if parts[2] == "AGENTS.md"
+                else MAX_SEED_FILE_BYTES
+            )
+            if len(sanitized_content.encode("utf-8")) > max_b:
+                raise Problem(422, "seed_file_too_large")
         elif any(
             norm_path == pref or norm_path.startswith(pref + "/")
             for pref in _RESERVED_SEED_PREFIXES
         ):
             raise Problem(422, "invalid_seed_file_path")
-        encoded = raw_content.encode("utf-8")
-        if len(encoded) > MAX_SEED_FILE_BYTES:
-            raise Problem(422, "seed_file_too_large")
+        else:
+            sanitized_content = _scrub_eval_text(raw_content)
+            if len(sanitized_content.encode("utf-8")) > MAX_SEED_FILE_BYTES:
+                raise Problem(422, "seed_file_too_large")
         if norm_path in seen_paths:
             raise Problem(422, "duplicate_seed_file_path")
         seen_paths.add(norm_path)
         cleaned.append(
             {
                 "path": norm_path,
-                "content": redact_text(raw_content),
+                "content": sanitized_content,
             }
         )
     return cleaned
@@ -321,7 +360,7 @@ def validate_assertions(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         for entry in val:
             if not isinstance(entry, str):
                 raise Problem(422, "invalid_eval_assertions")
-            s = redact_text(entry.strip())[:240]
+            s = _scrub_eval_text(entry.strip())[:240]
             if s and s not in out:
                 out.append(s)
         return out
@@ -380,22 +419,76 @@ def validate_recorded_tools(raw_tools: Sequence[Mapping[str, Any]] | None) -> li
             t_status = "completed"
         cleaned.append(
             {
-                "tool": redact_text(t_name),
-                "tool_id": redact_text(t_id),
+                "tool": _scrub_eval_text(t_name),
+                "tool_id": _scrub_eval_text(t_id),
                 "status": t_status,
-                "args": redact_value(raw_args),
-                "result": redact_value(raw_res),
+                "args": _scrub_eval_value(raw_args),
+                "result": _scrub_eval_value(raw_res),
             }
         )
     return cleaned
 
 
 def _payload_touches_personal_memory(val: Any) -> bool:
+    from urllib.parse import unquote
+
     try:
-        serialized = json.dumps(val, ensure_ascii=False, default=str).lower()
+        serialized = json.dumps(val, ensure_ascii=False, default=str)
     except Exception:  # noqa: BLE001
-        serialized = str(val).lower()
-    return "/memory/user" in serialized
+        serialized = str(val)
+    decoded = unquote(serialized).lower()
+    if "/memory/user" in decoded or _PERSONAL_MEMORY_PATH_RE.search(serialized) is not None:
+        return True
+    for token in re.findall(r"/[^\s'\"<>)\]}]+", decoded):
+        norm = posixpath.normpath(token)
+        if norm == "/memory/user" or norm.startswith("/memory/user/"):
+            return True
+    return False
+
+
+def _accessible_case_ids_for_member(
+    db: TxConn,
+    store: Store,
+    user: Row,
+    ws: str,
+    case_rows: Sequence[Mapping[str, Any]],
+    *,
+    suite_sources: Mapping[str, str] | None = None,
+) -> set[str]:
+    if bool(user.get("admin")):
+        return {str(c["id"]) for c in case_rows}
+    source_tasks = sorted(
+        {str(c["source_task"]) for c in case_rows if c.get("source_task")}
+    )
+    task_owners: dict[str, str] = {}
+    if source_tasks:
+        for tr in db.execute(
+            "SELECT id, owner FROM tasks WHERE ws = %s AND id = ANY(%s) AND NOT COALESCE(is_eval, FALSE)",
+            (ws, source_tasks),
+        ).fetchall():
+            task_owners[str(tr["id"])] = str(tr["owner"])
+    task_acl_cache: dict[str, bool] = {}
+    allowed_ids: set[str] = set()
+    for c in case_rows:
+        cid = str(c["id"])
+        stask = str(c.get("source_task") or "").strip()
+        s_source = (
+            suite_sources.get(str(c.get("suite_id") or ""), "")
+            if suite_sources is not None
+            else ""
+        )
+        if stask:
+            if stask not in task_acl_cache:
+                owner_id = task_owners.get(stask)
+                task_acl_cache[stask] = bool(
+                    owner_id
+                    and store._can_access_task_row(db, user, stask, ws, owner_id)
+                )
+            if task_acl_cache[stask]:
+                allowed_ids.add(cid)
+        elif s_source != "harvested":
+            allowed_ids.add(cid)
+    return allowed_ids
 
 
 def _format_suite_row(row: Mapping[str, Any], *, case_count: int | None = None) -> Row:
@@ -435,39 +528,70 @@ def _format_eval_run_row(row: Mapping[str, Any]) -> Row:
 
 def list_eval_overview(store: Store, user: Row) -> Row:
     ws = str(user["ws"])
+    is_admin = bool(user.get("admin"))
     with store.connection() as db:
-        suites = [
-            _format_suite_row(r)
-            for r in db.execute(
-                """SELECT s.*,
-                          (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id) AS case_count
-                   FROM eval_suites s
-                   WHERE s.ws = %s
-                   ORDER BY (s.source = 'seed') DESC, s.updated DESC, s.id ASC""",
+        raw_suites = db.execute(
+            """SELECT s.*,
+                      (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.id) AS case_count
+               FROM eval_suites s
+               WHERE s.ws = %s
+               ORDER BY (s.source = 'seed') DESC, s.updated DESC, s.id ASC""",
+            (ws,),
+        ).fetchall()
+        raw_runs = db.execute(
+            """SELECT *
+               FROM eval_runs
+               WHERE ws = %s
+               ORDER BY created DESC, id DESC
+               LIMIT 30""",
+            (ws,),
+        ).fetchall()
+        if is_admin:
+            suites = [_format_suite_row(r) for r in raw_suites]
+            runs = [_format_eval_run_row(r) for r in raw_runs]
+        else:
+            suite_sources = {str(s["id"]): str(s.get("source") or "") for s in raw_suites}
+            all_cases = db.execute(
+                "SELECT id, suite_id, source_task FROM eval_cases WHERE ws = %s",
                 (ws,),
             ).fetchall()
-        ]
-        runs = [
-            _format_eval_run_row(r)
-            for r in db.execute(
-                """SELECT *
-                   FROM eval_runs
-                   WHERE ws = %s
-                   ORDER BY created DESC, id DESC
-                   LIMIT 30""",
-                (ws,),
-            ).fetchall()
-        ]
+            allowed_cids = _accessible_case_ids_for_member(
+                db, store, user, ws, all_cases, suite_sources=suite_sources
+            )
+            counts_by_suite: dict[str, int] = {}
+            for c in all_cases:
+                if str(c["id"]) in allowed_cids:
+                    sid_c = str(c["suite_id"])
+                    counts_by_suite[sid_c] = counts_by_suite.get(sid_c, 0) + 1
+            suites = [
+                _format_suite_row(r, case_count=counts_by_suite.get(str(r["id"]), 0))
+                for r in raw_suites
+            ]
+            runs = []
+            for r in raw_runs:
+                fmt_r = _format_eval_run_row(r)
+                summ = fmt_r.get("summary")
+                if isinstance(summ, Mapping) and isinstance(summ.get("cases"), list):
+                    fmt_r["summary"] = dict(summ) | {
+                        "cases": [
+                            cm
+                            for cm in summ["cases"]
+                            if isinstance(cm, Mapping)
+                            and str(cm.get("case_id") or "") in allowed_cids
+                        ]
+                    }
+                runs.append(fmt_r)
     return {
         "suites": suites,
         "runs": runs,
         "builtin_seed_count": len(BUILTIN_SEED_SUITES),
-        "can_manage": bool(user.get("admin")),
+        "can_manage": is_admin,
     }
 
 
 def get_eval_suite_detail(store: Store, user: Row, suite_id: str) -> Row:
     ws = str(user["ws"])
+    is_admin = bool(user.get("admin"))
     with store.connection() as db:
         suite = one(
             db,
@@ -477,17 +601,30 @@ def get_eval_suite_detail(store: Store, user: Row, suite_id: str) -> Row:
                WHERE s.ws = %s AND s.id = %s""",
             (ws, suite_id),
         )
+        raw_cases = db.execute(
+            """SELECT *
+               FROM eval_cases
+               WHERE ws = %s AND suite_id = %s
+               ORDER BY created ASC, id ASC""",
+            (ws, suite_id),
+        ).fetchall()
+        if is_admin:
+            cases = [_format_case_row(c) for c in raw_cases]
+            return _format_suite_row(suite) | {"cases": cases}
+        allowed_cids = _accessible_case_ids_for_member(
+            db,
+            store,
+            user,
+            ws,
+            raw_cases,
+            suite_sources={str(suite["id"]): str(suite.get("source") or "")},
+        )
         cases = [
-            _format_case_row(c)
-            for c in db.execute(
-                """SELECT *
-                   FROM eval_cases
-                   WHERE ws = %s AND suite_id = %s
-                   ORDER BY created ASC, id ASC""",
-                (ws, suite_id),
-            ).fetchall()
+            _format_case_row(c) | {"recorded_tools": []}
+            for c in raw_cases
+            if str(c["id"]) in allowed_cids
         ]
-    return _format_suite_row(suite) | {"cases": cases}
+    return _format_suite_row(suite, case_count=len(cases)) | {"cases": cases}
 
 
 def seed_builtin_suites(store: Store, user: Row) -> Row:
@@ -629,21 +766,21 @@ def save_eval_case(
     case_id: str | None = None,
 ) -> Row:
     ws = str(user["ws"])
-    clean_title = redact_text(title.strip())[:240]
-    clean_prompt = redact_text(prompt.strip())[:10_000]
+    clean_title = _scrub_eval_text(title.strip())[:240]
+    clean_prompt = _scrub_eval_text(prompt.strip())[:10_000]
     clean_mode = execution_mode.strip()
     if not clean_title or not clean_prompt or clean_mode not in ("act", "plan"):
         raise Problem(422, "invalid_input")
-    clean_rubric = redact_text(rubric.strip())[:4000]
-    clean_assertions = validate_assertions(assertions)
-    clean_seeds = validate_seed_files(seed_files)
-    clean_recorded = validate_recorded_tools(recorded_tools)
+    clean_rubric = _scrub_eval_text(rubric.strip())[:4000]
     now = time.time()
 
     with store.connection(True) as db:
         if case_id is None:
             if not suite_id:
                 raise Problem(422, "invalid_input")
+            clean_assertions = validate_assertions(assertions)
+            clean_seeds = validate_seed_files(seed_files)
+            clean_recorded = validate_recorded_tools(recorded_tools)
             one(
                 db,
                 "SELECT id FROM eval_suites WHERE id = %s AND ws = %s",
@@ -677,16 +814,37 @@ def save_eval_case(
             )
         else:
             cid = case_id
-            existing = one(
-                db,
-                "SELECT id, suite_id FROM eval_cases WHERE id = %s AND ws = %s",
-                (cid, ws),
+            existing_fmt = _format_case_row(
+                one(
+                    db,
+                    "SELECT * FROM eval_cases WHERE id = %s AND ws = %s",
+                    (cid, ws),
+                )
             )
-            target_suite = suite_id or str(existing["suite_id"])
+            target_suite = suite_id or str(existing_fmt["suite_id"])
             one(
                 db,
                 "SELECT id FROM eval_suites WHERE id = %s AND ws = %s",
                 (target_suite, ws),
+            )
+            raw_existing_ass = existing_fmt.get("assertions")
+            merged_raw_assertions: dict[str, Any] = (
+                dict(raw_existing_ass)
+                if isinstance(raw_existing_ass, Mapping)
+                else {}
+            )
+            if assertions is not None:
+                merged_raw_assertions.update(dict(assertions))
+            clean_assertions = validate_assertions(merged_raw_assertions)
+            clean_seeds = (
+                validate_seed_files(seed_files)
+                if seed_files is not None
+                else list(existing_fmt.get("seed_files") or [])
+            )
+            clean_recorded = (
+                validate_recorded_tools(recorded_tools)
+                if recorded_tools is not None
+                else list(existing_fmt.get("recorded_tools") or [])
             )
             db.execute(
                 """UPDATE eval_cases
@@ -831,11 +989,14 @@ def list_eval_candidates(store: Store, user: Row, *, limit: int = 25) -> list[Ro
                 signals.append("rerun")
             if not signals:
                 continue
+            sr = StreamRedactor()
+            raw_cand_title = str(r["title"] or "Conversation")
+            streamed_title = sr.push(raw_cand_title) + sr.abort()
             out.append(
                 {
                     "task_id": str(r["task_id"]),
                     "thread_id": str(r["thread_id"]),
-                    "title": redact_text(str(r["title"] or "Conversation"))[:180],
+                    "title": _trim_preserving_placeholders(_scrub_eval_text(streamed_title), 180),
                     "status": str(r["status"]),
                     "agent_id": str(r["agent_id"]),
                     "agent_name": redact_text(str(r["agent_name"])),
@@ -890,7 +1051,9 @@ def harvest_task_to_eval_case(
                       r.rubric AS run_rubric
                FROM messages m
                JOIN runs r ON r.id = m.run
-               WHERE m.task = %s AND m.role = 'user'
+               WHERE m.task = %s
+                 AND m.role = 'user'
+                 AND COALESCE(m.visibility_scope, 'public') = 'public'
                ORDER BY m.seq ASC
                LIMIT 1""",
             (task["id"],),
@@ -908,7 +1071,7 @@ def harvest_task_to_eval_case(
             if first_msg is not None and str(first_msg["text"] or "").strip()
             else (str(latest_run["input"]) if latest_run is not None else str(task["title"]))
         )
-        scrubbed_prompt = redact_text(raw_prompt.strip())[:10_000]
+        scrubbed_prompt = _scrub_eval_text(raw_prompt.strip())[:10_000]
         if not scrubbed_prompt:
             raise Problem(422, "empty_thread_prompt")
 
@@ -929,10 +1092,14 @@ def harvest_task_to_eval_case(
                 or ""
             )
         )
-        scrubbed_rubric = redact_text(str(eff_rubric_raw or "").strip())[:4000]
-        scrubbed_title = redact_text(
-            str(title or task.get("title") or scrubbed_prompt[:80]).strip()
-        )[:240]
+        scrubbed_rubric = _scrub_eval_text(str(eff_rubric_raw or "").strip())[:4000]
+        if title and title.strip():
+            scrubbed_title = _trim_preserving_placeholders(
+                _scrub_eval_text(title.strip()), 240
+            )
+        else:
+            first_line_prompt = " ".join(scrubbed_prompt.splitlines()[:1]).strip() or scrubbed_prompt
+            scrubbed_title = _trim_preserving_placeholders(first_line_prompt, 80)
 
         recorded: list[dict[str, Any]] = []
         if include_recorded_tools:
@@ -943,9 +1110,17 @@ def harvest_task_to_eval_case(
                    FROM tool_calls c
                    JOIN runs r ON r.id = c.run
                    LEFT JOIN mcp_tools mt ON mt.id = c.name
+                   LEFT JOIN mcp_servers ms ON ms.id = mt.server
                    WHERE r.task = %s
                      AND c.status IN ('completed', 'failed')
-                     AND (NOT COALESCE(c.framework, FALSE) OR c.name IN ('web_search', 'web_fetch'))
+                     AND (ms.id IS NULL OR ms.auth IN ('anonymous', 'workspace_bearer'))
+                     AND (
+                         NOT COALESCE(c.framework, FALSE)
+                         OR c.name IN (
+                             'web_search', 'web_fetch', 'generate_image', 'execute',
+                             'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'
+                         )
+                     )
                    ORDER BY c.seq ASC""",
                 (task["id"],),
             ).fetchall()
@@ -964,11 +1139,11 @@ def harvest_task_to_eval_case(
                         continue
                 recorded.append(
                     {
-                        "tool": redact_text(tname),
-                        "tool_id": redact_text(tid),
+                        "tool": _scrub_eval_text(tname),
+                        "tool_id": _scrub_eval_text(tid),
                         "status": str(tc["status"]),
-                        "args": redact_value(dict(raw_a)),
-                        "result": redact_value(raw_r),
+                        "args": _scrub_eval_value(dict(raw_a)),
+                        "result": _scrub_eval_value(raw_r),
                     }
                 )
                 if len(recorded) >= MAX_RECORDED_TOOLS_PER_CASE:
@@ -1199,6 +1374,7 @@ def start_eval_run(
 
 def get_eval_run_detail(store: Store, user: Row, run_id: str) -> Row:
     ws = str(user["ws"])
+    is_admin = bool(user.get("admin"))
     with store.connection() as db:
         er = one(
             db,
@@ -1215,7 +1391,34 @@ def get_eval_run_detail(store: Store, user: Row, run_id: str) -> Row:
                 (run_id,),
             ).fetchall()
         ]
-    return _format_eval_run_row(er) | {"results": results}
+        fmt_er = _format_eval_run_row(er)
+        if not is_admin:
+            suite_sources = {
+                str(s["id"]): str(s.get("source") or "")
+                for s in db.execute(
+                    "SELECT id, source FROM eval_suites WHERE ws = %s",
+                    (ws,),
+                ).fetchall()
+            }
+            all_cases = db.execute(
+                "SELECT id, suite_id, source_task FROM eval_cases WHERE ws = %s",
+                (ws,),
+            ).fetchall()
+            allowed_cids = _accessible_case_ids_for_member(
+                db, store, user, ws, all_cases, suite_sources=suite_sources
+            )
+            results = [r for r in results if str(r.get("case_id") or "") in allowed_cids]
+            summ = fmt_er.get("summary")
+            if isinstance(summ, Mapping) and isinstance(summ.get("cases"), list):
+                fmt_er["summary"] = dict(summ) | {
+                    "cases": [
+                        cm
+                        for cm in summ["cases"]
+                        if isinstance(cm, Mapping)
+                        and str(cm.get("case_id") or "") in allowed_cids
+                    ]
+                }
+    return fmt_er | {"results": results}
 
 
 def cancel_eval_run(store: Store, user: Row, run_id: str) -> Row:
@@ -1242,6 +1445,42 @@ def cancel_eval_run(store: Store, user: Row, run_id: str) -> Row:
     return _format_eval_run_row(updated)
 
 
+def reap_expired_eval_trials(store: Store, *, now: float | None = None) -> int:
+    """Reap orphaned `tasks(is_eval = TRUE)` rows whose trial run lease has expired."""
+    ts = now if now is not None else time.time()
+    cutoff = ts - EVAL_LEASE_SECONDS
+    with store.connection() as db:
+        if not _table_exists_in_current_schema(db, "tasks"):
+            return 0
+        stale_rows = db.execute(
+            """SELECT t.id, t.thread_id
+               FROM tasks t
+               WHERE COALESCE(t.is_eval, FALSE)
+                 AND t.created < %s
+                 AND NOT EXISTS (
+                     SELECT 1 FROM runs r
+                     WHERE r.task = t.id
+                       AND r.state = 'running'
+                       AND COALESCE(r.lease_until, 0) >= %s
+                 )
+               ORDER BY t.created ASC
+               LIMIT 50""",
+            (cutoff, ts),
+        ).fetchall()
+    reaped = 0
+    for sr in stale_rows:
+        try:
+            _cleanup_ephemeral_eval_trial_sync(
+                store,
+                task_id=str(sr["id"]),
+                thread_id=str(sr["thread_id"]),
+            )
+            reaped += 1
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Failed reaping expired eval task %s: %s", sr["id"], type(exc).__name__)
+    return reaped
+
+
 def claim_eval_run(
     store: Store,
     *,
@@ -1251,6 +1490,8 @@ def claim_eval_run(
     from .rollouts import can_claim
 
     now = time.time()
+    with suppress(Exception):
+        reap_expired_eval_trials(store, now=now)
     with store.connection(True) as db:
         if not _table_exists_in_current_schema(db, "eval_runs"):
             return None
@@ -1300,8 +1541,20 @@ def renew_eval_run_lease(store: Store, eval_run_id: str, lease: str) -> bool:
         return bool(updated)
 
 
-def has_queued_live_user_run(store: Store) -> bool:
+def has_queued_live_user_run(
+    store: Store,
+    *,
+    worker: tuple[str, str] | None = None,
+) -> bool:
+    """Return True iff a currently claimable non-eval user run is waiting in `runs`."""
+    from .rollouts import can_claim
+    from .sandbox_projects import capable_worker
+
+    now = time.time()
+    sandbox_ok = capable_worker()
     with store.connection() as db:
+        if not can_claim(db, worker, now):
+            return False
         return (
             db.execute(
                 """SELECT 1
@@ -1309,7 +1562,34 @@ def has_queued_live_user_run(store: Store) -> bool:
                    JOIN tasks t ON t.id = r.task
                    WHERE NOT COALESCE(t.is_eval, FALSE)
                      AND r.state = 'queued'
-                   LIMIT 1"""
+                     AND t.question_id IS NULL
+                     AND (%s OR r.sandbox_target IS NULL)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM runs r2
+                         WHERE r2.task = r.task
+                           AND r2.id != r.id
+                           AND (
+                               (r2.state = 'running' AND COALESCE(r2.lease_until, 0) >= %s)
+                               OR r2.state IN ('awaiting_children', 'waiting')
+                           )
+                           AND (
+                               r.agent_id IS NULL
+                               OR r2.agent_id IS NULL
+                               OR r2.agent_id = r.agent_id
+                           )
+                     )
+                     AND (
+                         r.batch_id IS NULL
+                         OR COALESCE(r.stage_index, 0) = 0
+                         OR NOT EXISTS (
+                             SELECT 1 FROM runs rb
+                             WHERE rb.batch_id = r.batch_id
+                               AND COALESCE(rb.stage_index, 0) < COALESCE(r.stage_index, 0)
+                               AND rb.state NOT IN ('completed', 'failed', 'cancelled')
+                         )
+                     )
+                   LIMIT 1""",
+                (sandbox_ok, now),
             ).fetchone()
             is not None
         )
@@ -1330,7 +1610,7 @@ def release_eval_run_for_yield(store: Store, eval_run_id: str, lease: str) -> bo
 
 def build_recorded_tool_interceptor(
     recorded_tools: Sequence[Mapping[str, Any]],
-) -> Callable[[str, Mapping[str, Any] | None, Mapping[str, Any]], tuple[bool, object]]:
+) -> Callable[..., tuple[bool, object]]:
     """Build deterministic offline replay interceptor matching `(tool_name, args)` in recorded order."""
     entries: list[dict[str, Any]] = []
     for item in recorded_tools:
@@ -1352,6 +1632,8 @@ def build_recorded_tool_interceptor(
         tool_id: str,
         remote_meta: Mapping[str, Any] | None,
         args: Mapping[str, Any],
+        *,
+        read_only: bool = True,
     ) -> tuple[bool, object]:
         candidates_names = {tool_id.strip()}
         if isinstance(remote_meta, Mapping):
@@ -1372,18 +1654,16 @@ def build_recorded_tool_interceptor(
             (e for e in entries if not e["used"] and _matches_name(e) and e["args_canon"] == args_canon),
             None,
         )
-        if chosen is None:
+        if chosen is None and read_only:
             chosen = next(
                 (e for e in entries if _matches_name(e) and e["args_canon"] == args_canon),
                 None,
             )
-        if chosen is None:
-            chosen = next(
-                (e for e in entries if not e["used"] and _matches_name(e)),
-                None,
-            )
-        if chosen is None:
-            chosen = next((e for e in entries if _matches_name(e)), None)
+            if chosen is None:
+                chosen = next(
+                    (e for e in entries if not e["used"] and _matches_name(e) and e["args_canon"] == "{}"),
+                    None,
+                )
         if chosen is None:
             return False, "unrecorded_tool_call"
         chosen["used"] = True
@@ -1494,6 +1774,20 @@ def evaluate_hard_assertions(
     return hard_passed, details
 
 
+def _extract_first_json_dict(raw_text: str) -> Mapping[str, Any] | None:
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw_text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(raw_text, idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, Mapping) and "score" in obj:
+            return obj
+    return None
+
+
 async def _chat_fallback_rubric_score(
     worker: Worker,
     *,
@@ -1503,34 +1797,39 @@ async def _chat_fallback_rubric_score(
     reply_text: str,
     called_tools: Sequence[str],
 ) -> tuple[float, str] | None:
-    """Attempt a bounded single-turn read-only chat judge call when Gemini Decision is unconfigured/unavailable."""
+    """Attempt a bounded single-turn read-only chat judge call across `openai`/`anthropic`/`gemini` without closing shared transports."""
+    from langchain_core.messages import HumanMessage
+
+    from . import deep_model
+
     model_obj = worker.model
     if model_obj is None:
         return None
     chat_http = model_obj.http
 
-    def _resolve_chat_judge() -> tuple[str, str | None, str, str] | None:
+    def _resolve_chat_judge() -> tuple[str, str | None, model_connections.ModelProtocol, str, int] | None:
         with worker.store.connection() as db:
             setting = model_connections.resolve(db, ws, worker.store.cfg.default_model, None)
         rev = setting.get("revision")
-        proto = str(setting.get("protocol") or model_obj.protocol or "openai")
+        proto = model_connections.normalize_protocol(
+            setting.get("protocol") or getattr(model_obj, "protocol", None) or "openai"
+        )
         m_name = str(setting.get("model") or worker.store.cfg.default_model)
+        ctx_win = int(setting.get("context_window") or model_connections.DEFAULT_CONTEXT_WINDOW)
         if rev is not None:
             try:
                 base_u, api_k = model_connections.provider(worker.store, int(rev))
-                return base_u, api_k, proto, m_name
+                return base_u, api_k, proto, m_name, ctx_win
             except Problem:
                 return None
         if not model_obj.base:
             return None
-        return model_obj.base, model_obj.key, proto, m_name
+        return model_obj.base, model_obj.key, proto, m_name, ctx_win
 
     target = await asyncio.to_thread(_resolve_chat_judge)
     if target is None:
         return None
-    base_url, api_key, protocol, model_name = target
-    if protocol != "openai":
-        return None
+    base_url, api_key, protocol, model_name, context_window = target
 
     judge_prompt = (
         "You are an objective evaluation rubric grader. Return ONLY compact JSON "
@@ -1540,47 +1839,36 @@ async def _chat_fallback_rubric_score(
         f"Called tools: {', '.join(called_tools) or 'none'}\n"
         f"Assistant reply:\n{reply_text[:3000]}"
     )
-    url = base_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    routed_tr = model_connections.wrap_model_transport(chat_http._transport)
-    async with httpx.AsyncClient(
-        transport=routed_tr,
-        timeout=httpx.Timeout(8.0),
-        follow_redirects=False,
-        trust_env=False,
-    ) as judge_client:
-        try:
-            resp = await judge_client.post(
-                url,
-                headers=headers,
-                json={
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": judge_prompt}],
-                    "temperature": 0.0,
-                    "max_tokens": 160,
-                },
-            )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            content = str(
-                (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+    try:
+        llm = deep_model._create_protocol_llm(
+            protocol,
+            http=chat_http,
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            model_name=model_name,
+            context_window=context_window,
+            streaming=False,
+        )
+        ai_msg = await asyncio.wait_for(
+            llm.ainvoke([HumanMessage(content=judge_prompt)]),
+            timeout=10.0,
+        )
+        raw_content = getattr(ai_msg, "text", None) or ai_msg.content
+        if isinstance(raw_content, list):
+            content = "\n".join(
+                str(part.get("text") if isinstance(part, Mapping) else part)
+                for part in raw_content
             ).strip()
-            match = re.search(r"\{.*\}", content, flags=re.DOTALL)
-            if not match:
-                return None
-            parsed = json.loads(match.group(0))
-            if not isinstance(parsed, Mapping) or "score" not in parsed:
-                return None
-            sc = min(1.0, max(0.0, float(parsed["score"])))
-            rsn = redact_text(str(parsed.get("reason") or "chat_judge"))[:240]
-            return round(sc, 4), rsn
-        except Exception:  # noqa: BLE001
+        else:
+            content = str(raw_content or "").strip()
+        parsed = _extract_first_json_dict(content)
+        if parsed is None:
             return None
+        sc = min(1.0, max(0.0, float(parsed["score"])))
+        rsn = _scrub_eval_text(str(parsed.get("reason") or "chat_judge"))[:240]
+        return round(sc, 4), rsn
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _heuristic_rubric_fallback(rubric: str, reply_text: str, terminal_status: str) -> tuple[float, str]:
@@ -1603,6 +1891,8 @@ def _heuristic_rubric_fallback(rubric: str, reply_text: str, terminal_status: st
         "every",
         "without",
         "using",
+        "explain",
+        "provide",
     }
     terms = [
         t.lower()
@@ -1613,8 +1903,8 @@ def _heuristic_rubric_fallback(rubric: str, reply_text: str, terminal_status: st
         return 1.0, "non_empty_completed_reply"
     reply_low = reply_text.lower()
     hits = sum(1 for t in terms if t in reply_low)
-    ratio = min(1.0, max(0.0, hits / max(1, min(len(terms), 4))))
-    score = round(max(0.75, ratio) if hits > 0 else 0.5, 4)
+    ratio = min(1.0, max(0.0, hits / max(1, min(len(terms), 5))))
+    score = round(ratio if hits > 0 else 0.0, 4)
     return score, f"heuristic_keyword_coverage ({hits}/{len(terms)})"
 
 
@@ -1740,15 +2030,14 @@ def _create_ephemeral_eval_trial_sync(
     prompt = str(case.get("prompt") or "")
 
     with store.connection(True) as db:
-        owner_row = (
-            db.execute(
+        if created_by:
+            owner_row = db.execute(
                 "SELECT id FROM users WHERE ws = %s AND id = %s",
                 (ws, created_by),
             ).fetchone()
-            if created_by
-            else None
-        )
-        if owner_row is None:
+            if owner_row is None:
+                raise Problem(403, "creator_not_found")
+        else:
             owner_row = one(
                 db,
                 "SELECT id FROM users WHERE ws = %s ORDER BY (id = 'owner') DESC, seq ASC LIMIT 1",
@@ -1972,6 +2261,32 @@ def _collect_trial_artifacts_sync(
                         called_tools.append(inv_tool)
                     tool_failures += 1
 
+        if _table_exists_in_current_schema(db, "thread_checkpoints"):
+            pq_rows = db.execute(
+                """SELECT pending_questions
+                   FROM thread_checkpoints
+                   WHERE task = %s
+                     AND jsonb_typeof(pending_questions) = 'array'""",
+                (task_id,),
+            ).fetchall()
+            for pqr in pq_rows:
+                raw_pqs = pqr["pending_questions"]
+                pq_list = (
+                    json.loads(raw_pqs)
+                    if isinstance(raw_pqs, str)
+                    else (raw_pqs if isinstance(raw_pqs, list) else [])
+                )
+                for pq in pq_list:
+                    if not isinstance(pq, Mapping) or pq.get("kind") != "tool_approval":
+                        continue
+                    for act in pq.get("action_requests") or ():
+                        if not isinstance(act, Mapping):
+                            continue
+                        for k_name in ("name", "wire_name"):
+                            a_tool = str(act.get(k_name) or "").strip()
+                            if a_tool and a_tool not in called_tools:
+                                called_tools.append(a_tool)
+
         export_cnt = 0
         if _table_exists_in_current_schema(db, "thread_files"):
             ex_row = db.execute(
@@ -1998,6 +2313,10 @@ def _collect_trial_artifacts_sync(
     }
 
 
+def _escape_like_literal(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _cleanup_ephemeral_eval_trial_sync(
     store: Store,
     *,
@@ -2005,62 +2324,79 @@ def _cleanup_ephemeral_eval_trial_sync(
     thread_id: str,
 ) -> None:
     """Remove all ephemeral DB rows created for a single `is_eval = TRUE` trial."""
-    with store.connection(True) as db:
-        run_ids = [
-            str(r["id"])
-            for r in db.execute("SELECT id FROM runs WHERE task = %s", (task_id,)).fetchall()
-        ]
-        if _table_exists_in_current_schema(db, "trace_payloads") and _table_exists_in_current_schema(
-            db, "trace_spans"
-        ):
-            db.execute(
-                """DELETE FROM trace_payloads p
-                   USING trace_spans s
-                   WHERE p.created = s.created AND p.span_id = s.span_id AND s.task = %s""",
+
+    def _cleanup_tx() -> None:
+        with store.connection(True) as db:
+            t_row = db.execute(
+                "SELECT id, ws FROM tasks WHERE id = %s AND COALESCE(is_eval, FALSE) FOR UPDATE",
                 (task_id,),
-            )
-            db.execute("DELETE FROM trace_spans WHERE task = %s", (task_id,))
-        if _table_exists_in_current_schema(db, "checkpoints"):
-            like_pat = f"{thread_id}%"
-            if _table_exists_in_current_schema(db, "checkpoint_write_journal"):
+            ).fetchone()
+            ws_id = str(t_row["ws"]) if t_row is not None else "workspace"
+            run_ids = [
+                str(r["id"])
+                for r in db.execute(
+                    "SELECT id FROM runs WHERE task = %s ORDER BY id ASC FOR UPDATE",
+                    (task_id,),
+                ).fetchall()
+            ]
+            if _table_exists_in_current_schema(db, "trace_payloads") and _table_exists_in_current_schema(
+                db, "trace_spans"
+            ):
                 db.execute(
-                    "DELETE FROM checkpoint_write_journal WHERE thread_id LIKE %s",
-                    (like_pat,),
+                    """DELETE FROM trace_payloads p
+                       USING trace_spans s
+                       WHERE p.created = s.created AND p.span_id = s.span_id AND s.task = %s""",
+                    (task_id,),
                 )
-            db.execute("DELETE FROM checkpoint_writes WHERE thread_id LIKE %s", (like_pat,))
-            db.execute("DELETE FROM checkpoint_blobs WHERE thread_id LIKE %s", (like_pat,))
-            db.execute("DELETE FROM checkpoints WHERE thread_id LIKE %s", (like_pat,))
-        if _table_exists_in_current_schema(db, "store"):
-            db.execute("DELETE FROM store WHERE prefix LIKE %s", (f"%{task_id}%",))
-        if _table_exists_in_current_schema(db, "message_search_index"):
-            db.execute("DELETE FROM message_search_index WHERE task = %s", (task_id,))
-        if _table_exists_in_current_schema(db, "thread_files"):
-            db.execute("DELETE FROM thread_files WHERE task = %s", (task_id,))
-        if _table_exists_in_current_schema(db, "pending_tool_writes"):
-            db.execute("DELETE FROM pending_tool_writes WHERE task = %s", (task_id,))
-        if _table_exists_in_current_schema(db, "mcp_waits"):
-            db.execute("DELETE FROM mcp_waits WHERE task = %s", (task_id,))
-        if _table_exists_in_current_schema(db, "pending_routes"):
-            db.execute("DELETE FROM pending_routes WHERE task = %s", (task_id,))
-        if run_ids:
-            if _table_exists_in_current_schema(db, "tool_effects"):
-                db.execute("DELETE FROM tool_effects WHERE run = ANY(%s)", (run_ids,))
-            if _table_exists_in_current_schema(db, "peer_batches"):
-                db.execute("DELETE FROM peer_batches WHERE caller = ANY(%s)", (run_ids,))
-            if _table_exists_in_current_schema(db, "peer_barriers"):
-                db.execute("DELETE FROM peer_barriers WHERE task = %s", (task_id,))
-            db.execute("DELETE FROM run_model_bindings WHERE run = ANY(%s)", (run_ids,))
-            db.execute("DELETE FROM run_model_requests WHERE run = ANY(%s)", (run_ids,))
-            db.execute("DELETE FROM model_calls WHERE run = ANY(%s)", (run_ids,))
-            db.execute("DELETE FROM tool_calls WHERE run = ANY(%s)", (run_ids,))
-            db.execute("DELETE FROM run_events WHERE run = ANY(%s)", (run_ids,))
-        db.execute("DELETE FROM thread_checkpoints WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM task_work_items WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM messages WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM task_agents WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM task_members WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM runs WHERE task = %s", (task_id,))
-        db.execute("DELETE FROM tasks WHERE id = %s AND COALESCE(is_eval, FALSE)", (task_id,))
+                db.execute("DELETE FROM trace_spans WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "checkpoints"):
+                like_pat = f"{_escape_like_literal(thread_id)}%"
+                if _table_exists_in_current_schema(db, "checkpoint_write_journal"):
+                    db.execute(
+                        "DELETE FROM checkpoint_write_journal WHERE thread_id LIKE %s ESCAPE '\\'",
+                        (like_pat,),
+                    )
+                db.execute("DELETE FROM checkpoint_writes WHERE thread_id LIKE %s ESCAPE '\\'", (like_pat,))
+                db.execute("DELETE FROM checkpoint_blobs WHERE thread_id LIKE %s ESCAPE '\\'", (like_pat,))
+                db.execute("DELETE FROM checkpoints WHERE thread_id LIKE %s ESCAPE '\\'", (like_pat,))
+            if _table_exists_in_current_schema(db, "store"):
+                store_pat = f"agentos.{_escape_like_literal(ws_id)}.{_escape_like_literal(task_id)}.%"
+                db.execute("DELETE FROM store WHERE prefix LIKE %s ESCAPE '\\'", (store_pat,))
+            if _table_exists_in_current_schema(db, "sandbox_controls"):
+                db.execute("DELETE FROM sandbox_controls WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "message_search_index"):
+                db.execute("DELETE FROM message_search_index WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "thread_files"):
+                db.execute("DELETE FROM thread_files WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "pending_tool_writes"):
+                db.execute("DELETE FROM pending_tool_writes WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "mcp_waits"):
+                db.execute("DELETE FROM mcp_waits WHERE task = %s", (task_id,))
+            if _table_exists_in_current_schema(db, "pending_routes"):
+                db.execute("DELETE FROM pending_routes WHERE task = %s", (task_id,))
+            if run_ids:
+                if _table_exists_in_current_schema(db, "sandbox_reads"):
+                    db.execute("DELETE FROM sandbox_reads WHERE origin = ANY(%s)", (run_ids,))
+                if _table_exists_in_current_schema(db, "tool_effects"):
+                    db.execute("DELETE FROM tool_effects WHERE run = ANY(%s)", (run_ids,))
+                if _table_exists_in_current_schema(db, "peer_batches"):
+                    db.execute("DELETE FROM peer_batches WHERE caller = ANY(%s)", (run_ids,))
+                if _table_exists_in_current_schema(db, "peer_barriers"):
+                    db.execute("DELETE FROM peer_barriers WHERE task = %s", (task_id,))
+                db.execute("DELETE FROM run_model_bindings WHERE run = ANY(%s)", (run_ids,))
+                db.execute("DELETE FROM run_model_requests WHERE run = ANY(%s)", (run_ids,))
+                db.execute("DELETE FROM model_calls WHERE run = ANY(%s)", (run_ids,))
+                db.execute("DELETE FROM tool_calls WHERE run = ANY(%s)", (run_ids,))
+                db.execute("DELETE FROM run_events WHERE run = ANY(%s)", (run_ids,))
+            db.execute("DELETE FROM thread_checkpoints WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM task_work_items WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM messages WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM task_agents WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM task_members WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM runs WHERE task = %s", (task_id,))
+            db.execute("DELETE FROM tasks WHERE id = %s AND COALESCE(is_eval, FALSE)", (task_id,))
+
+    run_with_db_retry(_cleanup_tx)
 
 
 def compute_eval_summary(
@@ -2078,22 +2414,23 @@ def compute_eval_summary(
         key = (str(r["case_id"]), str(r["variant"]))
         by_cv.setdefault(key, []).append(r)
 
+    suite_denom = max(1, len(cases))
     variant_summaries: dict[str, Any] = {}
     for v_key in variants:
         case_at_k: list[float] = []
         case_pow_k: list[float] = []
+        completed_cases_cnt = 0
         v_rows = [r for r in results if str(r["variant"]) == v_key]
         for c in cases:
             c_trials = by_cv.get((str(c["id"]), v_key), [])
-            if not c_trials:
-                continue
+            if len(c_trials) >= trials_k:
+                completed_cases_cnt += 1
             case_at_k.append(1.0 if any(bool(t["passed"]) for t in c_trials) else 0.0)
             case_pow_k.append(
                 1.0
                 if (len(c_trials) >= trials_k and all(bool(t["passed"]) for t in c_trials))
                 else 0.0
             )
-        denom = max(1, len(case_at_k))
         passed_cnt = sum(1 for r in v_rows if bool(r["passed"]))
         rubric_vals = [
             float(r["rubric_score"])
@@ -2108,9 +2445,11 @@ def compute_eval_summary(
         variant_summaries[v_key] = {
             "trials_completed": len(v_rows),
             "trials_passed": passed_cnt,
+            "completed_cases": completed_cases_cnt,
+            "total_cases": len(cases),
             "trial_pass_rate": round(passed_cnt / len(v_rows), 4) if v_rows else 0.0,
-            "pass_at_k": round(sum(case_at_k) / denom, 4) if case_at_k else 0.0,
-            "pass_pow_k": round(sum(case_pow_k) / denom, 4) if case_pow_k else 0.0,
+            "pass_at_k": round(sum(case_at_k) / suite_denom, 4) if cases else 0.0,
+            "pass_pow_k": round(sum(case_pow_k) / suite_denom, 4) if cases else 0.0,
             "avg_rubric_score": (
                 round(sum(rubric_vals) / len(rubric_vals), 4) if rubric_vals else None
             ),
@@ -2303,7 +2642,7 @@ def _finalize_eval_run_sync(
             (
                 status,
                 jsonb(summary),
-                redact_text(error)[:240] if error else None,
+                _trim_preserving_placeholders(_scrub_eval_text(error), 240) if error else None,
                 now,
                 eval_run_id,
                 lease,
@@ -2318,10 +2657,11 @@ async def execute_claimed_eval_run(
     *,
     worker_identity: tuple[str, str] | None = None,
     process_heartbeat: WorkerHeartbeatDaemon | None = None,
-    **kwargs: Any,
-) -> None:
-    """Execute remaining `(case, variant, trial)` tuples on a Worker, yielding between trials if live user work arrives."""
-    eff_worker_id = worker_identity if worker_identity is not None else kwargs.get("worker")
+) -> bool:
+    """Execute remaining `(case, variant, trial)` tuples on a Worker, yielding between trials if claimable live user work arrives."""
+    from .runtime import database_busy
+
+    eff_worker_id = worker_identity
     store = worker.store
     eval_run_id = str(eval_run["id"])
     lease = str(eval_run["lease"])
@@ -2334,6 +2674,9 @@ async def execute_claimed_eval_run(
     targets_by_variant: dict[str, dict[str, Any]] = {"a": target_a}
     if target_b is not None:
         targets_by_variant["b"] = target_b
+    trials_executed = 0
+    active_trial_task: asyncio.Task[None] | None = None
+    lease_lost = False
 
     def _load_cases_and_completed() -> tuple[list[Row], set[tuple[str, str, int]]]:
         summary_obj = eval_run.get("summary")
@@ -2369,10 +2712,32 @@ async def execute_claimed_eval_run(
         return [_format_case_row(r) for r in c_rows], done_tuples
 
     async def _eval_lease_heartbeat() -> None:
+        nonlocal lease_lost
+        ticks = 0
         while True:
-            await asyncio.sleep(30)
-            ok = await asyncio.to_thread(renew_eval_run_lease, store, eval_run_id, lease)
+            await asyncio.sleep(2.0)
+            ticks += 1
+            try:
+                if ticks % 15 == 0:
+                    ok = await asyncio.to_thread(renew_eval_run_lease, store, eval_run_id, lease)
+                else:
+                    def _check_alive() -> bool:
+                        with store.connection() as db:
+                            r_chk = db.execute(
+                                "SELECT 1 FROM eval_runs WHERE id = %s AND lease = %s AND status = 'running'",
+                                (eval_run_id, lease),
+                            ).fetchone()
+                            return r_chk is not None
+
+                    ok = await asyncio.to_thread(_check_alive)
+            except Exception as exc:
+                if database_busy(exc):
+                    continue
+                raise
             if not ok:
+                lease_lost = True
+                if active_trial_task is not None and not active_trial_task.done():
+                    active_trial_task.cancel()
                 return
 
     hb_task = asyncio.create_task(_eval_lease_heartbeat())
@@ -2396,7 +2761,7 @@ async def execute_claimed_eval_run(
                 variants=variants,
                 error="empty_eval_suite",
             )
-            return
+            return True
 
         yielded_to_live = False
         for case in cases:
@@ -2406,9 +2771,10 @@ async def execute_claimed_eval_run(
             )
             state_seeds: dict[str, str] = {}
             memory_seeds: dict[str, str] = {}
-            for sf in case.get("seed_files") or ():
-                if not isinstance(sf, Mapping):
-                    continue
+            validated_seeds = validate_seed_files(
+                case.get("seed_files") if isinstance(case.get("seed_files"), list) else ()
+            )
+            for sf in validated_seeds:
                 p_str = str(sf.get("path") or "")
                 c_str = str(sf.get("content") or "")
                 if p_str.startswith("/memory/"):
@@ -2420,17 +2786,21 @@ async def execute_claimed_eval_run(
                 for variant_key in variants:
                     if (cid, variant_key, trial_idx) in completed_set:
                         continue
-                    if not await asyncio.to_thread(
+                    if lease_lost or not await asyncio.to_thread(
                         renew_eval_run_lease, store, eval_run_id, lease
                     ):
-                        return
-                    if await asyncio.to_thread(
-                        has_queued_live_user_run, store
-                    ) and await asyncio.to_thread(
-                        release_eval_run_for_yield, store, eval_run_id, lease
+                        return trials_executed > 0
+                    if (
+                        trials_executed >= 1
+                        and await asyncio.to_thread(
+                            has_queued_live_user_run, store, worker=eff_worker_id
+                        )
+                        and await asyncio.to_thread(
+                            release_eval_run_for_yield, store, eval_run_id, lease
+                        )
                     ):
                         yielded_to_live = True
-                        return
+                        return True
 
                     target_cfg = targets_by_variant[variant_key]
                     started_mono = time.monotonic()
@@ -2452,6 +2822,9 @@ async def execute_claimed_eval_run(
                             raise RuntimeError("eval_trial_claim_failed")
                         claimed_trial["is_eval"] = True
                         claimed_trial["eval_tool_mode"] = tool_mode
+                        claimed_trial["eval_expected_status"] = str(
+                            assertions.get("expected_status") or "completed"
+                        )
                         if state_seeds:
                             claimed_trial["eval_state_seed_files"] = dict(state_seeds)
                         if memory_seeds:
@@ -2462,7 +2835,17 @@ async def execute_claimed_eval_run(
                                     case.get("recorded_tools") or ()
                                 )
                             )
-                        await worker._run_claimed(claimed_trial, process_heartbeat=None)
+                        active_trial_task = asyncio.create_task(
+                            worker._run_claimed(claimed_trial, process_heartbeat=None)
+                        )
+                        try:
+                            await active_trial_task
+                        except asyncio.CancelledError:
+                            if lease_lost:
+                                return trials_executed > 0
+                            raise
+                        finally:
+                            active_trial_task = None
                         dur_ms = max(0, round((time.monotonic() - started_mono) * 1000))
                         artifacts = await asyncio.to_thread(
                             _collect_trial_artifacts_sync,
@@ -2485,6 +2868,9 @@ async def execute_claimed_eval_run(
                                 type(cleanup_exc).__name__,
                             )
 
+                    if lease_lost:
+                        return trials_executed > 0
+
                     graded = await score_eval_trial(
                         worker,
                         ws=ws,
@@ -2496,7 +2882,9 @@ async def execute_claimed_eval_run(
                         tool_failures=artifacts["tool_failures"],
                         export_count=artifacts["export_count"],
                     )
-                    excerpt = redact_text(" ".join(artifacts["reply_text"].split()))[:420]
+                    excerpt = _trim_preserving_placeholders(
+                        _scrub_eval_text(" ".join(artifacts["reply_text"].split())), 420
+                    )
                     still_owned = await asyncio.to_thread(
                         _persist_trial_result_and_refresh_summary_sync,
                         store,
@@ -2509,20 +2897,24 @@ async def execute_claimed_eval_run(
                         variants=variants,
                         trial_row={
                             "case_id": cid,
-                            "case_title": redact_text(str(case["title"]))[:240],
+                            "case_title": _trim_preserving_placeholders(
+                                _scrub_eval_text(str(case["title"])), 240
+                            ),
                             "variant": variant_key,
                             "trial_index": trial_idx,
                             "passed": graded["passed"],
                             "hard_passed": graded["hard_passed"],
                             "rubric_score": graded["rubric_score"],
                             "judge_source": graded["judge_source"],
-                            "judge_reason": graded["judge_reason"],
+                            "judge_reason": _trim_preserving_placeholders(
+                                _scrub_eval_text(str(graded["judge_reason"] or "")), 240
+                            ),
                             "status": artifacts["status"],
                             "reply_excerpt": excerpt,
                             "called_tools": [
-                                redact_text(t)[:120] for t in artifacts["called_tools"][:40]
+                                _scrub_eval_text(t)[:120] for t in artifacts["called_tools"][:40]
                             ],
-                            "assertion_details": graded["assertion_details"],
+                            "assertion_details": _scrub_eval_value(graded["assertion_details"]),
                             "duration_ms": dur_ms,
                             "input_tokens": artifacts["input_tokens"],
                             "cached_tokens": artifacts["cached_tokens"],
@@ -2531,7 +2923,8 @@ async def execute_claimed_eval_run(
                         },
                     )
                     if not still_owned:
-                        return
+                        return trials_executed > 0
+                    trials_executed += 1
                     completed_set.add((cid, variant_key, trial_idx))
 
         if not yielded_to_live:
@@ -2547,6 +2940,7 @@ async def execute_claimed_eval_run(
                 tool_mode=tool_mode,
                 variants=variants,
             )
+        return True
     except Exception as exc:  # noqa: BLE001 - finalize eval run status cleanly on unexpected Worker errors
         LOG.warning("Evaluation run %s failed: %s", eval_run_id, type(exc).__name__)
         with suppress(Exception):
@@ -2562,8 +2956,9 @@ async def execute_claimed_eval_run(
                 trials_k=trials_k,
                 tool_mode=tool_mode,
                 variants=variants,
-                error=type(exc).__name__,
+                error=exc.code if isinstance(exc, Problem) else type(exc).__name__,
             )
+        return True
     finally:
         hb_task.cancel()
         with suppress(asyncio.CancelledError, Exception):

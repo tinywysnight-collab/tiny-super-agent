@@ -2107,7 +2107,14 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                 accepted, orig_lease_until = self._lock_and_check_lease(db, run)
                 if not accepted or orig_lease_until is None:
                     return None, None
-                if run.get("sandbox_target") or run.get("sandbox_profile"):
+                locked_task = one(
+                    db,
+                    "SELECT id, thread_id, agent_id, version, human_turn_epoch, COALESCE(is_eval, FALSE) AS is_eval FROM tasks WHERE id = %s",
+                    (run["task"],),
+                )
+                if not bool(locked_task.get("is_eval")) and (
+                    run.get("sandbox_target") or run.get("sandbox_profile")
+                ):
                     from .sandbox_journal import fence_revoked
 
                     member = run.get("initiating_user") or run["author"]
@@ -2122,11 +2129,6 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                         checkpoint_ref = failed_checkpoint_ref = pending_questions = (
                             rubric_summary
                         ) = None
-                locked_task = one(
-                    db,
-                    "SELECT id, thread_id, agent_id, version, human_turn_epoch, COALESCE(is_eval, FALSE) AS is_eval FROM tasks WHERE id = %s",
-                    (run["task"],),
-                )
                 eff_agent_id: str | None = (
                     str(run["agent_id"]) if run.get("agent_id") else None
                 )
@@ -2905,7 +2907,18 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     root_otlp["agent_id"] = eff_agent_id
                     root_otlp["agent_name"] = run.get("agent_name")
                     root_otlp["handle"] = run.get("agent_handle")
+                    has_pending_route = (
+                        db.execute(
+                            "SELECT 1 FROM pending_routes WHERE run = %s LIMIT 1",
+                            (run["id"],),
+                        ).fetchone()
+                        is not None
+                    )
                     root_otlp["is_eval"] = bool(locked_task.get("is_eval"))
+                    root_otlp["is_bound_agent_run"] = (
+                        not has_pending_route
+                        and run.get("mode") not in ("stage_plan", "channel_ingest")
+                    )
                     root_otlp["settled_agent_id"] = eff_agent_id or str(locked_task["agent_id"])
                     root_otlp["settled_version"] = (
                         int(run["version"])
@@ -2962,9 +2975,8 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                         "ts": float(finalized_root["ended_at"]),
                     }
                 )
-                if state in ("completed", "failed") and run.get("mode") not in (
-                    "stage_plan",
-                    "channel_ingest",
+                if state in ("completed", "failed") and bool(
+                    finalized_root.get("is_bound_agent_run")
                 ):
                     with suppress(Exception):
                         self._maybe_auto_rollback_canary(

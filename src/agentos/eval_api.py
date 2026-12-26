@@ -32,9 +32,9 @@ class EvalCaseInput(_Payload):
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
     execution_mode: Literal["act", "plan"] = "act"
     rubric: str = Field(default="", max_length=4000)
-    assertions: dict[str, Any] = Field(default_factory=dict)
-    seed_files: list[SeedFileInput] = Field(default_factory=list, max_length=20)
-    recorded_tools: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+    assertions: dict[str, Any] | None = None
+    seed_files: list[SeedFileInput] | None = Field(default=None, max_length=20)
+    recorded_tools: list[dict[str, Any]] | None = Field(default=None, max_length=64)
 
 
 class EvalHarvestInput(_Payload):
@@ -139,9 +139,13 @@ def mount_eval_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> N
             prompt=body.prompt,
             execution_mode=body.execution_mode,
             rubric=body.rubric,
-            assertions=body.assertions,
-            seed_files=[sf.model_dump() for sf in body.seed_files],
-            recorded_tools=body.recorded_tools,
+            assertions=body.assertions if body.assertions is not None else {},
+            seed_files=(
+                [sf.model_dump() for sf in body.seed_files]
+                if body.seed_files is not None
+                else []
+            ),
+            recorded_tools=body.recorded_tools if body.recorded_tools is not None else [],
         )
 
     @app.put("/api/evals/cases/{case_id}")
@@ -159,7 +163,11 @@ def mount_eval_routes(app: FastAPI, store: Store, auth: Callable[..., Row]) -> N
             execution_mode=body.execution_mode,
             rubric=body.rubric,
             assertions=body.assertions,
-            seed_files=[sf.model_dump() for sf in body.seed_files],
+            seed_files=(
+                [sf.model_dump() for sf in body.seed_files]
+                if body.seed_files is not None
+                else None
+            ),
             recorded_tools=body.recorded_tools,
             case_id=case_id,
         )

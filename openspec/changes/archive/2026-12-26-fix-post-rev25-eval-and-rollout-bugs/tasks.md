@@ -1,0 +1,22 @@
+# Tasks
+
+Manual end-to-end acceptance cases live in [testcases.md](testcases.md).
+
+## 1. Worker Eval Queue, Preemption, Cancellation, & Hermetic Trial Isolation
+
+- [x] 1.1 Fix `has_queued_live_user_run` and `execute_claimed_eval_run` (`src/agentos/evals.py`, `src/agentos/runtime.py`) so Workers only yield between trials (`trials_executed_in_claim >= 1`) when claimable live user runs exist, race `_eval_lease_heartbeat` (`database_busy`-resilient) against active trial execution and rubric scoring for immediate cancellation, reap expired orphaned `tasks(is_eval = TRUE)` rows in `claim_eval_run` and `run_observability_housekeeping` (`src/agentos/store_observability.py`, `src/agentos/db.py`), and suppress child OTLP spans and live-trace `pg_notify` frames for `is_eval` runs (`src/agentos/telemetry.py`, `src/agentos/store_observability.py`); verify with regression tests in `tests/test_post_rev25_bugfixes.py` (`EVFIX-01`).
+- [x] 1.2 Make `tool_mode="recorded"` and `is_eval = TRUE` hermetic across mutating business tools (`src/agentos/deep_execution.py` skipping `complete_write` and enforcing argument-matched single-use replay while preserving recorded failure codes), `sandbox_profile`-enabled Agents (`src/agentos/sandbox_journal.py`, `src/agentos/sandbox_tools.py`, `src/agentos/store_execution.py` avoiding `channel_access_revoked`), `generate_image` (`src/agentos/image_generation.py`), MCP resource tools and personal-OAuth blocks (`src/agentos/mcp_resources.py`, `src/agentos/mcp.py`), `HumanInTheLoopMiddleware` (`src/agentos/deep_graph.py`, `src/agentos/evals.py`), and `/memory/` defense-in-depth write blocks and `sanitize_memory_markdown` (`src/agentos/memory.py`, `src/agentos/evals.py`); verify with regression tests in `tests/test_post_rev25_bugfixes.py` (`EVFIX-02`).
+
+## 2. Privacy / Thread-ACL Propagation, Redaction, Multi-Protocol Judge, & Canary Attribution
+
+- [x] 2.1 Enforce per-case `store._can_access_task_row` filtering and `recorded_tools` stripping for non-admin readers on `GET /api/evals`, `GET /api/evals/suites/{id}`, and `GET /api/evals/runs/{id}`, exclude personal-OAuth MCP calls and private messages when harvesting shared threads, and harden `src/agentos/redaction.py` and `src/agentos/evals.py` to scrub URL query secrets (`?key=`, `?api_key=`, `?token=`, `?secret=`, `?sig=`), composite Bearer tokens (`:` / `|`), `"cookies"` dictionaries, `/memory/user/` paths, and truncated candidate titles; verify with regression tests in `tests/test_post_rev25_bugfixes.py` (`EVFIX-03`).
+- [x] 2.2 Replace the hand-rolled OpenAI-only HTTP judge in `_chat_fallback_rubric_score` (`src/agentos/evals.py`) with non-closing multi-protocol `deep_model._create_protocol_llm` (`openai`, `anthropic`, `gemini`), remove the `0.75` single-keyword floor in `_heuristic_rubric_fallback`, standardize `compute_eval_summary` `pass@k` / `pass^k` across `len(cases)`, exclude unbound Router / `stage_plan` runs from canary rollout counters (`src/agentos/store_auth_agents.py`, `src/agentos/store_execution.py`), isolate live `agents.display_name` on `0%` draft saves while allowing unchanged draft promotion, and align `src/agentos/media_policy.py` and `src/agentos/store_submission.py` across active canaries; verify with regression tests in `tests/test_post_rev25_bugfixes.py` (`EVFIX-04`).
+
+## 3. Bilingual `#evals` and `#edit/{id}` UI Fixes & End-to-End Integration
+
+- [x] 3.1 Preserve `seed_files`, `recorded_tools`, and extra `assertions` when editing evaluation cases in `src/agentos/static/evals.js` (and when omitted on `PUT /api/evals/cases/{id}` in `src/agentos/eval_api.py`), sync `#edit/{id}` release choices and `src/agentos/static/workspace.js` submission logic so unchanged `0%` drafts can be promoted in one click, guard `#evals` WebSocket redraws during `composing || pending`, fence run-tab selection with `loadSeq`, hide inapplicable `#eval-rollout-b-10` actions, add localized EN/`zh-CN` rollout error strings (`src/agentos/static/strings.js`), and verify via Playwright E2E (`EVFIX-05`).
+- [x] 3.2 Run `ruff check`, `mypy --strict src/`, `uv run python scripts/qa.py full`, `openspec validate --all --strict`, and `uv build --wheel --offline` to confirm zero regressions across the full repository (`EVFIX-01` through `EVFIX-05`).
+
+## Workflow follow-up
+
+- Verify all scenarios against the implementation, publish `testcases/fix-post-rev25-eval-and-rollout-bugs.md`, sync delta specs to `openspec/specs/`, archive the change, and deploy to `minikube` `dev`.

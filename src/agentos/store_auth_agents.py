@@ -977,7 +977,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                    WHERE r.ws = %s
                      AND COALESCE(r.agent_id, t.agent_id) = %s
                      AND NOT COALESCE(t.is_eval, FALSE)
-                     AND r.mode != 'channel_ingest'
+                     AND r.mode NOT IN ('channel_ingest', 'stage_plan')
+                     AND (r.agent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM pending_routes pr WHERE pr.run = r.id))
                      AND r.state IN ('completed', 'failed')
                    GROUP BY COALESCE(r.version, t.version)""",
                 (since_ts, since_ts, ws, agent_id),
@@ -1202,6 +1203,16 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     updated_ts,
                 ),
             )
+            if new_stable != cur_stable:
+                ver_name_row = db.execute(
+                    "SELECT name FROM versions WHERE agent = %s AND version = %s",
+                    (agent_id, new_stable),
+                ).fetchone()
+                if ver_name_row is not None and ver_name_row["name"]:
+                    db.execute(
+                        "UPDATE agents SET display_name = %s WHERE id = %s AND ws = %s",
+                        (str(ver_name_row["name"]), agent_id, ws),
+                    )
             agent_catalog_changed(db, ws)
         return self.get_agent_rollout(user, agent_id)
 
@@ -1261,7 +1272,8 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                    WHERE r.ws = %s
                      AND COALESCE(r.agent_id, t.agent_id) = %s
                      AND NOT COALESCE(t.is_eval, FALSE)
-                     AND r.mode != 'channel_ingest'
+                     AND r.mode NOT IN ('channel_ingest', 'stage_plan')
+                     AND (r.agent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM pending_routes pr WHERE pr.run = r.id))
                      AND r.state IN ('completed', 'failed')
                      AND COALESCE(r.queued_at, t.created) >= %s
                      AND COALESCE(r.version, t.version) IN (%s, %s)
@@ -1615,7 +1627,9 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 "tools": chosen_ext_tools,
             }
             if current:
-                if data["name"] != current["name"]:
+                if rollout_mode != "draft" and data["name"] != (
+                    stable_current["name"] if stable_current is not None else current["name"]
+                ):
                     db.execute(
                         "UPDATE agents SET display_name = %s WHERE id = %s",
                         (data["name"], agent_id),
@@ -1641,7 +1655,16 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     cur_ver_num = int(current["version"])
                     stable_ver_num = int(stable_current["version"])
                     rollout_mutated = False
-                    if rollout_explicit and cur_ver_num != stable_ver_num:
+                    name_updated = False
+                    if data["name"] != current["name"]:
+                        db.execute(
+                            "UPDATE versions SET name = %s WHERE agent = %s AND version = %s",
+                            (data["name"], agent_id, cur_ver_num),
+                        )
+                        name_updated = True
+                    if cur_ver_num != stable_ver_num and (
+                        rollout_explicit or rollout_mode == "promote"
+                    ):
                         now_ro = time.time()
                         if rollout_mode == "promote":
                             db.execute(
@@ -1658,6 +1681,10 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                                        last_rollback_at = NULL,
                                        updated = EXCLUDED.updated""",
                                 (user["ws"], agent_id, cur_ver_num, now_ro),
+                            )
+                            db.execute(
+                                "UPDATE agents SET display_name = %s WHERE id = %s",
+                                (data["name"], agent_id),
                             )
                             rollout_mutated = True
                         elif rollout_mode in ("draft", "canary"):
@@ -1678,7 +1705,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                                 (user["ws"], agent_id, stable_ver_num, cur_ver_num, target_bps, now_ro),
                             )
                             rollout_mutated = True
-                    if data["name"] != current["name"] or rollout_mutated:
+                    if name_updated or rollout_mutated:
                         agent_catalog_changed(db, user["ws"])
                     ro_noop = self._load_rollouts_by_agent(db, str(user["ws"])).get(agent_id)
                     return {

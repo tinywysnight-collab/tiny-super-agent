@@ -675,18 +675,18 @@ class Worker:
             )
             if eval_claimed is None:
                 return False
-            await evals.execute_claimed_eval_run(
+            progressed = await evals.execute_claimed_eval_run(
                 self,
                 eval_claimed,
                 worker_identity=worker,
                 process_heartbeat=heartbeat,
             )
+            return bool(progressed)
         except Exception as exc:
             if database_busy(exc):
                 LOG.warning("Workspace database contention; returning to queue polling")
                 return False
             raise
-        return True
 
     async def _run_claimed(
         self,

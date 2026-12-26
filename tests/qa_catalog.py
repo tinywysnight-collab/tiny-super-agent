@@ -109,6 +109,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_watchdog_enforcement.py": ("observability", "integration"),
     "test_watchdog_runtime.py": ("observability", "integration"),
     "test_evals_and_rollouts.py": ("observability", "integration"),
+    "test_post_rev25_bugfixes.py": ("observability", "integration"),
     # 8. k8s & QA runner
     "test_qa_runner.py": ("k8s", "unit"),
     "test_kubernetes.py": ("k8s", "integration"),
@@ -170,6 +171,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Active Watchdog", "testcases/add-watchdog.md"),
         ("Model error diagnostics in traces", "testcases/surface-model-error-diagnostics-in-traces.md"),
         ("Cold-start evaluations & sticky canary rollouts", "testcases/add-eval-framework-and-canary-rollouts.md"),
+        ("Post-Rev25 evaluation & canary rollout hardening", "testcases/fix-post-rev25-eval-and-rollout-bugs.md"),
     ),
     "k8s": (
         ("Kubernetes release", "testcases/deploy-agentos-to-kubernetes.md"),

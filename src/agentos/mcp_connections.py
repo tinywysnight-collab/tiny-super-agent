@@ -1055,6 +1055,8 @@ async def invoke(
     elif srv["auth"] == "workspace_bearer":
         token, revision = shared_token_with_revision(srv)
     else:
+        if bool(run.get("is_eval")):
+            raise Problem(403, "mcp_personal_execution_required", definite=True)
         token, revision = await token_with_revision(store, srv, member, expected=snapshot)
     meta = {"io.superagent/idempotency-key": idempotency_key} if idempotency_key else None
     try:

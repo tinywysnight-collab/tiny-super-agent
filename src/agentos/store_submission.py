@@ -583,14 +583,36 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                             version=t_ver,
                         )
                         if any(kinds):
-                            media_policy.require_destination(
-                                db,
-                                kinds,
-                                tid_target,
-                                t_ver,
-                                t_setting,
-                                agent_name=str(info["name"]),
-                            )
+                            try:
+                                media_policy.require_destination(
+                                    db,
+                                    kinds,
+                                    tid_target,
+                                    t_ver,
+                                    t_setting,
+                                    agent_name=str(info["name"]),
+                                )
+                            except Problem:
+                                st_ver = resolve_rollout_version(db, str(user["ws"]), tid_target)
+                                if st_ver == t_ver:
+                                    raise
+                                st_setting = resolve(
+                                    db,
+                                    user["ws"],
+                                    self.cfg.default_model,
+                                    tid_target,
+                                    version=st_ver,
+                                )
+                                media_policy.require_destination(
+                                    db,
+                                    kinds,
+                                    tid_target,
+                                    st_ver,
+                                    st_setting,
+                                    agent_name=str(info["name"]),
+                                )
+                                t_ver = st_ver
+                                t_setting = st_setting
                         target_infos.append((tid_target, t_ver, str(info["name"]), t_setting))
                     first_id, first_ver, _first_name, first_setting = target_infos[0]
                     task_id = uid()
@@ -679,14 +701,42 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                         version=int(av["version"]),
                     )
                     if not options and any(kinds):
-                        media_policy.require_destination(
-                            db,
-                            kinds,
-                            str(av["id"]),
-                            int(av["version"]),
-                            t_setting,
-                            agent_name=str(av["display_name"]),
-                        )
+                        try:
+                            media_policy.require_destination(
+                                db,
+                                kinds,
+                                str(av["id"]),
+                                int(av["version"]),
+                                t_setting,
+                                agent_name=str(av["display_name"]),
+                            )
+                        except Problem:
+                            st_ver = resolve_rollout_version(db, str(user["ws"]), str(av["id"]))
+                            if st_ver == int(av["version"]):
+                                raise
+                            av = one(
+                                db,
+                                """SELECT a.id, v.version, v.model, a.display_name
+                                   FROM agents a
+                                   JOIN versions v ON a.id = v.agent
+                                   WHERE a.ws = %s AND a.id = %s AND v.version = %s""",
+                                (user["ws"], chosen_agent, st_ver),
+                            )
+                            t_setting = resolve(
+                                db,
+                                user["ws"],
+                                self.cfg.default_model,
+                                str(av["id"]),
+                                version=int(av["version"]),
+                            )
+                            media_policy.require_destination(
+                                db,
+                                kinds,
+                                str(av["id"]),
+                                int(av["version"]),
+                                t_setting,
+                                agent_name=str(av["display_name"]),
+                            )
                     task_id = uid()
                     db.execute(
                         """INSERT INTO tasks (

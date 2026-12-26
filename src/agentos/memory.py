@@ -674,7 +674,8 @@ def is_private_single_user_thread(db: TxConn, task_id: str, user_id: str) -> boo
                       WHERE em2.task = t.id AND em2.member = %s
                   ) AS is_eff_member
            FROM tasks t
-           WHERE t.id = %s""",
+           WHERE t.id = %s
+             AND NOT COALESCE(t.is_eval, FALSE)""",
         (task_id, user_id, user_id, task_id),
     ).fetchone()
     if row is None:
@@ -774,6 +775,8 @@ def commit_memory_batch_in_tx(
     author_user: str | None = None,
 ) -> int:
     """Validate quotas/leases under advisory + row locks and atomically commit `/memory/` writes & deletes in `db`."""
+    if run is not None and bool(run.get("is_eval")):
+        raise PermissionError("Cannot modify /memory/ during an evaluation run.")
     lease_until: float | None = None
     if run is not None and run.get("id") and not already_lease_fenced:
         accepted, lease_until = store._lock_and_check_lease(db, run)
@@ -781,6 +784,13 @@ def commit_memory_batch_in_tx(
             raise PermissionError("Run lease expired or superseded before committing memory mutation.")
 
     eff_task = task_id or (str(run["task"]) if (run is not None and run.get("task")) else "")
+    if eff_task:
+        ev_row = db.execute(
+            "SELECT COALESCE(is_eval, FALSE) AS is_eval FROM tasks WHERE id = %s",
+            (eff_task,),
+        ).fetchone()
+        if ev_row is not None and bool(ev_row["is_eval"]):
+            raise PermissionError("Cannot modify /memory/ during an evaluation run.")
     touches_user_scope = any(w.scope == "user" for w in writes) or any(
         d[0] == "user" for d in deletes
     )
@@ -2501,7 +2511,7 @@ async def consolidate_compacted_memories(
     telemetry: RunTelemetry | None = None,
 ) -> bool:
     """`DM-9`: Score compacted private-thread user statements (`noul >= 0.70`) and apply `ADD | UPDATE | NOOP`."""
-    if not user_id or not human_texts:
+    if (run is not None and bool(run.get("is_eval"))) or not user_id or not human_texts:
         return False
 
     candidates: list[str] = []

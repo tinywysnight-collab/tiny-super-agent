@@ -86,6 +86,8 @@ class Project:
         ).fetchone()
 
     def context(self, paths: set[str] | None = None) -> Row:
+        if bool(self.run.get("is_eval")):
+            return {}
         if not self.run.get("sandbox_target") and not self.run.get("sandbox_profile"):
             return {}
         with self.store.connection(True) as db:

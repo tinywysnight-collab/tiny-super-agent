@@ -745,6 +745,7 @@ class Database:
                JOIN runs r ON r.id = e.run
                JOIN tasks t ON t.id = r.task
                WHERE e.created >= %s AND e.created < %s
+                 AND NOT COALESCE(t.is_eval, FALSE)
                  AND (
                      r.state IN ('queued', 'running', 'awaiting_children')
                      OR t.status NOT IN ('completed', 'failed')

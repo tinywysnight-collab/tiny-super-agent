@@ -267,29 +267,13 @@ def check_selection(
         agent = str(roster[0]["agent_id"]) if roster else str(task["agent_id"])
         version = int(roster[0]["version"]) if roster else int(task["version"])
     elif selection.agent_ids:
-        from .store import resolve_rollout_version
-
         for target_id in selection.agent_ids:
             ag_row = one(
                 db,
                 "SELECT id, display_name FROM agents WHERE ws = %s AND id = %s",
                 (ws, target_id),
             )
-            ro_row = db.execute(
-                "SELECT stable_version, candidate_version, canary_bps FROM agent_rollouts WHERE ws = %s AND agent = %s",
-                (ws, target_id),
-            ).fetchone()
-            eff_v = (
-                int(ro_row["candidate_version"])
-                if (
-                    ro_row is not None
-                    and ro_row["candidate_version"] is not None
-                    and int(ro_row["canary_bps"] or 0) >= 10000
-                )
-                else resolve_rollout_version(db, ws, target_id)
-                if ro_row is None
-                else int(ro_row["stable_version"])
-            )
+            eff_v = _effective_media_check_version(db, ws, target_id)
             require_destination(
                 db,
                 kinds,
@@ -300,27 +284,25 @@ def check_selection(
             )
         return
     elif selection.agent_id:
-        from .store import resolve_rollout_version
-
         agent = selection.agent_id
         one(db, "SELECT id FROM agents WHERE ws = %s AND id = %s", (ws, agent))
-        ro_row = db.execute(
-            "SELECT stable_version, candidate_version, canary_bps FROM agent_rollouts WHERE ws = %s AND agent = %s",
-            (ws, agent),
-        ).fetchone()
-        version = (
-            int(ro_row["candidate_version"])
-            if (
-                ro_row is not None
-                and ro_row["candidate_version"] is not None
-                and int(ro_row["canary_bps"] or 0) >= 10000
-            )
-            else resolve_rollout_version(db, ws, agent)
-            if ro_row is None
-            else int(ro_row["stable_version"])
-        )
+        version = _effective_media_check_version(db, ws, agent)
     else:
-        eligible(db, ws, [dict(row) for row in db.execute(CURRENT_AGENTS, (ws,))], kinds)
+        from .store import AGENT_BY_EXACT_VERSION
+
+        roster_rows: list[Row] = []
+        for raw_row in db.execute(CURRENT_AGENTS, (ws,)).fetchall():
+            r_dict = dict(raw_row)
+            eff_v = _effective_media_check_version(db, ws, str(r_dict["id"]))
+            if eff_v != int(r_dict["version"]):
+                cand_row = db.execute(
+                    AGENT_BY_EXACT_VERSION,
+                    (ws, r_dict["id"], eff_v),
+                ).fetchone()
+                if cand_row is not None:
+                    r_dict = dict(cand_row)
+            roster_rows.append(r_dict)
+        eligible(db, ws, roster_rows, kinds)
         return
     require_destination(
         db,
@@ -329,3 +311,32 @@ def check_selection(
         version,
         resolve(db, ws, store.cfg.default_model, agent, version=version),
     )
+
+
+def _effective_media_check_version(db: TxConn, ws: str, agent_id: str) -> int:
+    from .store import _table_exists_in_current_schema, resolve_rollout_version
+
+    if _table_exists_in_current_schema(db, "agent_rollouts"):
+        ro_row = db.execute(
+            """SELECT r.stable_version, r.candidate_version, r.canary_bps
+               FROM agent_rollouts r
+               WHERE r.ws = %s AND r.agent = %s""",
+            (ws, agent_id),
+        ).fetchone()
+        if ro_row is not None:
+            cand_v = ro_row["candidate_version"]
+            if cand_v is not None and int(ro_row["canary_bps"] or 0) >= 10000:
+                exists = db.execute(
+                    "SELECT 1 FROM versions WHERE agent = %s AND version = %s",
+                    (agent_id, int(cand_v)),
+                ).fetchone()
+                if exists is not None:
+                    return int(cand_v)
+            stable_v = int(ro_row["stable_version"])
+            exists_st = db.execute(
+                "SELECT 1 FROM versions WHERE agent = %s AND version = %s",
+                (agent_id, stable_v),
+            ).fetchone()
+            if exists_st is not None:
+                return stable_v
+    return resolve_rollout_version(db, ws, agent_id)

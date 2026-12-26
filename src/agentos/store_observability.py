@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import Any
+from typing import Any, cast
 
 from .db import (
     TxConn,
@@ -578,6 +578,8 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                 return eff_status
 
         committed_status = run_with_db_retry(_write_span)
+        if bool(run.get("is_eval")):
+            return committed_status != "superseded"
         emit_otlp_span(
             trace_id=trace_id,
             span_id=span_id,
@@ -1183,10 +1185,16 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                 return int(cur.rowcount or 0)
 
         deleted_hb = run_with_db_retry(_prune_heartbeats)
+        reaped_evals = 0
+        with suppress(Exception):
+            from . import evals
+
+            reaped_evals = evals.reap_expired_eval_trials(cast(Any, self), now=ts)
         trace_pruned = self.db.prune_trace_partitions(now=ts)
         ev_pruned = self.db.prune_run_events_partitions(now=ts)
         if (
             deleted_hb > 0
+            or reaped_evals > 0
             or trace_pruned["trace_spans"]
             or trace_pruned["trace_payloads"]
             or ev_pruned
@@ -1197,6 +1205,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
                 body="Observability housekeeping pruned expired state",
                 attributes={
                     "pruned_heartbeats": deleted_hb,
+                    "reaped_eval_trials": reaped_evals,
                     "pruned_trace_spans": len(trace_pruned["trace_spans"]),
                     "pruned_trace_payloads": len(trace_pruned["trace_payloads"]),
                     "pruned_run_events": len(ev_pruned),
@@ -1205,6 +1214,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
             )
         return {
             "pruned_heartbeats": deleted_hb,
+            "reaped_eval_trials": reaped_evals,
             **trace_pruned,
             "run_events": ev_pruned,
         }

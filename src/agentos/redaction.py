@@ -19,6 +19,7 @@ _SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
         "authorization",
         "proxy-authorization",
         "cookie",
+        "cookies",
         "set-cookie",
         "x-api-key",
         "x-goog-api-key",
@@ -77,7 +78,7 @@ _URL_USERINFO_RE = re.compile(
 # 1) Single-token API-key header value: printable ASCII excluding " ' , ; } and whitespace
 _SINGLE_TOKEN_CH = r"""[!#$%&()*+\-./0-9:<=>?@A-Z\[\\\]^_`a-z|~]"""
 # 2) Authorization scheme + space-separated ASCII credential token(s)
-_AUTH_VAL_CH = r"""[A-Za-z0-9._~+/=-]"""
+_AUTH_VAL_CH = r"""[A-Za-z0-9._~+/=:|%@$^-]"""
 # 3) Cookie / Set-Cookie printable ASCII segments (includes ; , =) excluding " ' }
 _COOKIE_SEG_CH = r"""[!#$%&()*+\-./0-9:<=>?@A-Z\[\\\]^_`a-z|~;,]"""
 _CLOSED_QUOTED_SEG = r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')"""
@@ -119,7 +120,7 @@ _STATIC_PATTERNS: tuple[re.Pattern[str], ...] = (
         rf"""(?i)(?<![A-Za-z0-9_-])(?:{_SINGLE_HDR_ALT})[ \t]*[:=][ \t]*{_SINGLE_TOKEN_CH}+"""
     ),
     re.compile(
-        r"""(?i)(?<![A-Za-z0-9_])Bearer[ \t]+(?!(?:tokens?|auth(?:entication)?|connections?|credentials?|schemes?|modes?)(?![A-Za-z0-9_-]))[A-Za-z0-9._~+/=-]+(?![A-Za-z0-9._~+/=-])"""
+        r"""(?i)(?<![A-Za-z0-9_])Bearer[ \t]+(?!(?:tokens?|auth(?:entication)?|connections?|credentials?|schemes?|modes?)(?![A-Za-z0-9_-]))[A-Za-z0-9._~+/=:|%@$^-]+(?![A-Za-z0-9._~+/=:|%@$^-])"""
     ),
     re.compile(r"""(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}(?![A-Za-z0-9])"""),
     re.compile(r"""(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{12,}(?![A-Za-z0-9_])"""),
@@ -135,7 +136,28 @@ _OPEN_GH_PAT_RE = re.compile(r"^github_pat_[A-Za-z0-9_]*$")
 _OPEN_SK_RE = re.compile(r"^sk-[A-Za-z0-9_-]*$")
 _OPEN_AIZA_RE = re.compile(r"^AIza[A-Za-z0-9_-]*$")
 _OPEN_FERNET_RE = re.compile(r"^gAAAAAB[A-Za-z0-9_=-]*$")
-_OPEN_BEARER_RE = re.compile(r"^(?i:bearer)(?:[ \t]*|[ \t]+[A-Za-z0-9._~+/=-]*)$")
+_OPEN_BEARER_RE = re.compile(r"^(?i:bearer)(?:[ \t]*|[ \t]+[A-Za-z0-9._~+/=:|%@$^-]*)$")
+_SENSITIVE_QUERY_KEYS: tuple[str, ...] = (
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "signature",
+    "api_key",
+    "password",
+    "apikey",
+    "passwd",
+    "secret",
+    "token",
+    "key",
+    "sig",
+)
+_SENSITIVE_QUERY_KEYS_ALT: str = "|".join(re.escape(k) for k in _SENSITIVE_QUERY_KEYS)
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    rf"""(?i)(?<=[?&])(?:{_SENSITIVE_QUERY_KEYS_ALT})=[^&\s'"<>)\]}}]+"""
+)
+_OPEN_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    rf"""^(?i:{_SENSITIVE_QUERY_KEYS_ALT})=[^&\s'"<>)\]}}]*$"""
+)
 _URL_SCHEME_PREFIXES: tuple[str, ...] = (
     "postgresql://",
     "postgres://",
@@ -195,7 +217,10 @@ def _is_fernet_char(ch: str) -> bool:
 
 
 def _is_bearer_val_char(ch: str) -> bool:
-    return _is_ascii_alnum(ch) or ch in "._~+/=-"
+    return _is_ascii_alnum(ch) or ch in '._~+/=:|%@$^-_'
+
+def _is_query_secret_val_char(ch: str) -> bool:
+    return "\x21" <= ch <= "\x7e" and ch not in "&'\"<>)]}"
 
 
 def _is_single_hdr_val_char(ch: str) -> bool:
@@ -350,10 +375,11 @@ def runtime_env_secrets() -> tuple[str, ...]:
 
 
 def redact_text(text: str, *, extra_secrets: tuple[str, ...] | None = None) -> str:
-    """Scrub credentials, auth headers, JSON secret fields, and runtime secrets from a string."""
+    """Scrub credentials, auth headers, JSON secret fields, URL query keys, and runtime secrets from a string."""
     if not text:
         return text
     out = _URL_USERINFO_RE.sub(rf"\1{REDACTED}\3", text)
+    out = _SENSITIVE_QUERY_PARAM_RE.sub(REDACTED, out)
     secrets = extra_secrets if extra_secrets is not None else runtime_env_secrets()
     for sec in secrets:
         if sec and sec in out:
@@ -457,6 +483,15 @@ def _candidate_at(
         if pattern.fullmatch(tail):
             q_char = first
             return True, (lambda ch, q=q_char: ch not in (q, "\r", "\n")), q_char
+
+    # Query-string sensitive parameters (`?api_key=...`, `&token=...`)
+    if idx > 0 and buf[idx - 1] in ("?", "&"):
+        for qk in _SENSITIVE_QUERY_KEYS:
+            q_pref = f"{qk}="
+            if tail_len < len(q_pref) and q_pref.startswith(tail_low):
+                return True, _is_query_secret_val_char, None
+        if _OPEN_SENSITIVE_QUERY_PARAM_RE.fullmatch(tail):
+            return True, _is_query_secret_val_char, None
 
     # Candidates requiring non-word (`[A-Za-z0-9_]`) left boundary
     left_non_word = idx == 0 or not _is_ascii_word(buf[idx - 1])

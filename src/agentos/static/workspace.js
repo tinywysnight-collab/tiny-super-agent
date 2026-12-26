@@ -1,12 +1,12 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=f0f46327a980";
-import { copy } from "./strings.js?v=1df5038399f2";
+import { copy } from "./strings.js?v=cecce9bf0346";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=0b31933f3040";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
 import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=675f944465ad";
-import { createEvalsController, renderAgentRolloutPanel, renderEditReleaseModeControl } from "./evals.js?v=e4fcbccc8591";
+import { createEvalsController, renderAgentRolloutPanel, renderEditReleaseModeControl } from "./evals.js?v=4546b2357b31";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -1556,7 +1556,7 @@ function taskRows() {
           '"><strong>' +
           esc(a.title) +
           "</strong><span>" +
-          githubPill(a) + t(a.status) +
+          githubPill(a) + esc(t(a.status)) +
           " · " +
           esc(fmt(a.usage.total)) +
           "</span></a>",
@@ -2996,7 +2996,7 @@ function body() {
       '</strong> · <span data-thread-status="' +
       esc(d.status) +
       '">' +
-      t(d.status) +
+      esc(t(d.status)) +
       '</span>' + githubPill(d) + ' · <button type="button" id="jump-trace" aria-controls="turn-trace-inspector">' +
       t("turnTraceInspector") +
       '</button> · <button type="button" id="jump-log" aria-controls="execution-log">' +
@@ -3049,7 +3049,7 @@ function body() {
               '"><summary>' +
               esc(c.server_name ? c.server_name + " · " + c.remote_name : c.name) +
               " · " +
-              t(c.status) +
+              esc(t(c.status)) +
               "</summary>" +
               (diag ? '<p class="sb-warn" data-receipt-diagnostic="' + esc(c.seq) + '">' + esc(diag) + "</p>" : "") +
               "<pre>" +
@@ -3285,7 +3285,7 @@ function draw() {
     const panel = document.getElementById(id);
     if (panel) panel.scrollTop = top;
   }
-  if (focusedPanel) document.querySelector("#" + focusedPanel + " > summary")?.focus({ preventScroll: true });
+  if (focusedPanel) document.querySelector("#" + CSS.escape(focusedPanel) + " > summary")?.focus({ preventScroll: true });
   const canvas = $(".hero canvas");
   if (canvas) drawArt(canvas);
   const feed = $(".feed");
@@ -5405,15 +5405,18 @@ root.addEventListener("submit", async (e) => {
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
           : field.value !== field.defaultValue);
       const releaseChoice = id ? (f.elements.release_choice?.value || "promote") : "promote";
+      const hasPendingCandidate = Boolean(rawBoundAgent?.rollout?.candidate_version != null);
       if (id) {
-        if (releaseChoice === "draft") {
+        if (releaseChoice === "promote") {
+          definition.rollout_mode = "promote";
+        } else if (releaseChoice === "draft") {
           definition.rollout_mode = "draft";
         } else if (releaseChoice.startsWith("canary:")) {
           definition.rollout_mode = "canary";
           definition.canary_percent = Number(releaseChoice.split(":")[1] || 10);
         }
       }
-      const rolloutChanged = Boolean(id && releaseChoice !== "promote");
+      const rolloutChanged = Boolean(id && (releaseChoice !== "promote" || hasPendingCandidate));
       const nameOnly = id && !configChanged && !rolloutChanged;
       const agent = await api(
         id ? "agents/" + id : "agents",
@@ -5652,6 +5655,10 @@ async function refreshShared() {
         return;
       agents = latestAgents;
       catalog = latestCatalog;
+      if (composing || pending) {
+        needsRefresh = true;
+        return;
+      }
       draw();
       return;
     }

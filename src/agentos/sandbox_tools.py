@@ -188,6 +188,38 @@ def build_execute(
             args = Execution.model_validate(kwargs)
             if any(v is None for v in kwargs.values()):
                 raise ToolProblem("sandbox_invalid_command")
+            if bool(run.get("is_eval")):
+                interceptor = run.get("eval_tool_interceptor")
+                if str(run.get("eval_tool_mode") or "") == "recorded" and callable(interceptor):
+                    rec_ok, rec_payload = interceptor(
+                        "execute", None, args.model_dump(exclude_none=True)
+                    )
+                    if not rec_ok:
+                        err_c = (
+                            "unrecorded_external_write_blocked"
+                            if str(rec_payload) == "unrecorded_tool_call"
+                            else str(rec_payload)
+                        )
+                        raise ToolProblem(err_c)
+                    if not await asyncio.to_thread(
+                        store.tool_call,
+                        run,
+                        "execute",
+                        req_meta,
+                        rec_payload,
+                        "completed",
+                        slot.turn,
+                        slot.call,
+                        framework=True,
+                    ):
+                        raise FatalRunError("superseded")
+                    set_tool_receipt_meta(result=rec_payload, already_receipted=True)
+                    return (
+                        rec_payload
+                        if isinstance(rec_payload, str)
+                        else json.dumps(rec_payload, ensure_ascii=False)
+                    )
+                raise ToolProblem("sandbox_unavailable")
             eng = await for_tool(store, run, checkpoint)
             result = await eng.execute(
                 slot,
