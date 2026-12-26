@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from .store_execution import _StoreExecutionMixin
 from .store_types import (
+    AGENT_BY_EXACT_VERSION,
     BUILTIN_SEARCH_ALIAS,
     CURRENT_AGENTS,
     DEFAULT_MAX_INPUT_TOKENS,
     DEFAULT_MAX_MODEL_CALLS,
     DEFAULT_MAX_RUN_SECONDS,
+    LATEST_EDITOR_AGENTS,
     RESERVED_TOOL_NAMES,
     RETIRED_TOOL_NAMES,
     TOOL_NAMES,
@@ -27,6 +29,7 @@ from .store_types import (
     one,
     parse_verify_directive,
     password_hash,
+    resolve_rollout_version,
     route_state,
     salted_password,
     uid,
@@ -39,11 +42,13 @@ class Store(_StoreExecutionMixin):
 
 
 __all__ = [
+    "AGENT_BY_EXACT_VERSION",
     "BUILTIN_SEARCH_ALIAS",
     "CURRENT_AGENTS",
     "DEFAULT_MAX_INPUT_TOKENS",
     "DEFAULT_MAX_MODEL_CALLS",
     "DEFAULT_MAX_RUN_SECONDS",
+    "LATEST_EDITOR_AGENTS",
     "RESERVED_TOOL_NAMES",
     "RETIRED_TOOL_NAMES",
     "TOOL_NAMES",
@@ -63,6 +68,7 @@ __all__ = [
     "one",
     "parse_verify_directive",
     "password_hash",
+    "resolve_rollout_version",
     "route_state",
     "salted_password",
     "uid",

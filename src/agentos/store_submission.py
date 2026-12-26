@@ -16,11 +16,13 @@ from .db import (
 from .execution_log import record
 from .store_threads import _StoreThreadsMixin
 from .store_types import (
+    AGENT_BY_EXACT_VERSION,
     CURRENT_AGENTS,
     Problem,
     Row,
     one,
     parse_verify_directive,
+    resolve_rollout_version,
     uid,
 )
 from .telemetry import (
@@ -448,7 +450,11 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                         for tid_target in targets:
                             entry = roster_by_id[tid_target]
                             t_setting = resolve(
-                                db, user["ws"], self.cfg.default_model, tid_target
+                                db,
+                                user["ws"],
+                                self.cfg.default_model,
+                                tid_target,
+                                version=int(entry["version"]),
                             )
                             if any(kinds):
                                 media_policy.require_destination(
@@ -515,10 +521,27 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                             run_agent_id = None
                             run_version = None
             else:
-                available_agents = [
+                raw_agents = [
                     dict(row)
                     for row in db.execute(CURRENT_AGENTS, (user["ws"],)).fetchall()
                 ]
+                available_agents: list[Row] = []
+                for ag_row in raw_agents:
+                    rv = resolve_rollout_version(
+                        db,
+                        str(user["ws"]),
+                        str(ag_row["id"]),
+                        user_id=str(user["id"]),
+                        bucket_key=request_id,
+                    )
+                    if rv != int(ag_row["version"]):
+                        cand_ag = db.execute(
+                            AGENT_BY_EXACT_VERSION,
+                            (user["ws"], ag_row["id"], rv),
+                        ).fetchone()
+                        if cand_ag is not None:
+                            ag_row = dict(cand_ag)
+                    available_agents.append(ag_row)
                 by_ws_id = {str(a["id"]): a for a in available_agents}
                 targets = []
                 if req_agent_ids:
@@ -545,8 +568,20 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                     target_infos: list[tuple[str, int, str, Row]] = []
                     for tid_target in targets:
                         info = by_ws_id[tid_target]
-                        t_ver = int(info["version"])
-                        t_setting = resolve(db, user["ws"], self.cfg.default_model, tid_target)
+                        t_ver = resolve_rollout_version(
+                            db,
+                            str(user["ws"]),
+                            tid_target,
+                            user_id=str(user["id"]),
+                            bucket_key=request_id,
+                        )
+                        t_setting = resolve(
+                            db,
+                            user["ws"],
+                            self.cfg.default_model,
+                            tid_target,
+                            version=t_ver,
+                        )
                         if any(kinds):
                             media_policy.require_destination(
                                 db,
@@ -621,19 +656,29 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                             route_scope = "task_assign"
                             options = eligible_ws
                             chosen_agent = "general"
+                    chosen_ver = resolve_rollout_version(
+                        db,
+                        str(user["ws"]),
+                        chosen_agent,
+                        user_id=str(user["id"]),
+                        bucket_key=request_id,
+                    )
                     av = one(
                         db,
                         """SELECT a.id, v.version, v.model, a.display_name
                            FROM agents a
                            JOIN versions v ON a.id = v.agent
-                           WHERE a.ws = %s AND a.id = %s
-                           ORDER BY v.version DESC LIMIT 1""",
-                        (user["ws"], chosen_agent),
+                           WHERE a.ws = %s AND a.id = %s AND v.version = %s""",
+                        (user["ws"], chosen_agent, chosen_ver),
+                    )
+                    t_setting = resolve(
+                        db,
+                        user["ws"],
+                        self.cfg.default_model,
+                        str(av["id"]),
+                        version=int(av["version"]),
                     )
                     if not options and any(kinds):
-                        t_setting = resolve(
-                            db, user["ws"], self.cfg.default_model, str(av["id"])
-                        )
                         media_policy.require_destination(
                             db,
                             kinds,
@@ -655,7 +700,7 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                             user["id"],
                             av["id"],
                             av["version"],
-                            resolve(db, user["ws"], self.cfg.default_model, av["id"])["model"],
+                            t_setting["model"],
                             text[:90],
                             queued_now,
                             rubric,
@@ -837,7 +882,13 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                 setting = (
                     {"revision": ag_snap.get("revision"), "model": str(ag_snap["model"])}
                     if isinstance(ag_snap, Mapping)
-                    else resolve(db, user["ws"], self.cfg.default_model, run_agent_id)
+                    else resolve(
+                        db,
+                        user["ws"],
+                        self.cfg.default_model,
+                        run_agent_id,
+                        version=run_version,
+                    )
                 )
                 if kinds:
                     media_policy.require_destination(
@@ -855,7 +906,13 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
             else:
                 eff_agent = None if options else (run_agent_id or str(task["agent_id"]))
                 eff_version = run_version if run_version is not None else int(task["version"])
-                setting = resolve(db, user["ws"], self.cfg.default_model, eff_agent)
+                setting = resolve(
+                    db,
+                    user["ws"],
+                    self.cfg.default_model,
+                    eff_agent,
+                    version=eff_version if eff_agent is not None else None,
+                )
                 if not options and kinds and eff_agent is not None:
                     media_policy.require_destination(
                         db,
@@ -1024,7 +1081,13 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
             (int(msg_row["seq"]), run_id),
         )
         self._recompute_task_status(db, task_id)
-        setting = resolve(db, ws, self.cfg.default_model, str(task["agent_id"]))
+        setting = resolve(
+            db,
+            ws,
+            self.cfg.default_model,
+            str(task["agent_id"]),
+            version=int(task["version"]),
+        )
         bind(
             db,
             run_id,
@@ -1471,13 +1534,20 @@ class _StoreSubmissionMixin(_StoreThreadsMixin):
                 if target_version is not None
                 else int(task["version"])
             )
-            setting = resolve(db, user["ws"], self.cfg.default_model, eff_agent)
+            setting = resolve(
+                db,
+                user["ws"],
+                self.cfg.default_model,
+                eff_agent,
+                version=eff_ver if eff_agent is not None else None,
+            )
             bind(
                 db,
                 new_run,
                 stage,
                 setting,
                 agent=eff_agent,
+                version=eff_ver if eff_agent is not None else None,
                 image_version=eff_ver if eff_agent is not None else None,
             )
             display_name = (

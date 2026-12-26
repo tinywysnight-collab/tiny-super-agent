@@ -131,7 +131,12 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
             ]
         return detail
 
-    def claim(self, worker: tuple[str, str] | None = None) -> Row | None:
+    def claim(
+        self,
+        worker: tuple[str, str] | None = None,
+        *,
+        specific_run_id: str | None = None,
+    ) -> Row | None:
         from .channels import reconcile_revoked_channel_waits
         from .rollouts import can_claim
 
@@ -147,11 +152,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                         raise RuntimeError("Unsupported schema generation")
                 if not can_claim(db, worker, now):
                     return ("empty", None)
-                reconcile_revoked_channel_waits(self, db=db)
-                self.promote_next_deferred_channel_event(db)
+                if specific_run_id is None:
+                    reconcile_revoked_channel_waits(self, db=db)
+                    self.promote_next_deferred_channel_event(db)
                 row = db.execute(
                     """SELECT r.*,
                               t.thread_id, t.model, t.owner,
+                              COALESCE(t.is_eval, FALSE) AS is_eval,
                               t.agent_id AS task_agent_id, t.version AS task_version,
                               t.human_turn_epoch AS task_human_turn_epoch,
                               t.title_revision, t.attachments_mount_prefix,
@@ -178,7 +185,12 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                           AND v.version = COALESCE(r.version, t.version)
                        LEFT JOIN version_reasoning_policy p
                            ON p.agent = v.agent AND p.version = v.version
-                       WHERE (r.sandbox_target IS NULL OR %s) AND (
+                       WHERE (r.sandbox_target IS NULL OR %s)
+                         AND (
+                             (%s::text IS NULL AND NOT COALESCE(t.is_eval, FALSE))
+                             OR r.id = %s
+                         )
+                         AND (
                            -- Class A: stage_plan anchor Run (queued or expired takeover)
                            (
                                r.mode = 'stage_plan'
@@ -418,7 +430,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                        ORDER BY (r.state = 'running') DESC, r.seq ASC
                        FOR UPDATE OF t, r SKIP LOCKED
                        LIMIT 1""",
-                    (capable_worker(), now, now, now),
+                    (capable_worker(), specific_run_id, specific_run_id, now, now, now),
                 ).fetchone()
                 if row is None:
                     return ("empty", None)
@@ -1226,7 +1238,9 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                             raise Problem(409, "routed_agent_removed")
                 chosen_id = str(active_entry["id"])
                 chosen_ver = int(active_entry["version"])
-                setting = resolve(db, run["ws"], self.cfg.default_model, chosen_id)
+                setting = resolve(
+                    db, run["ws"], self.cfg.default_model, chosen_id, version=chosen_ver
+                )
                 require_destination(
                     db,
                     kinds,
@@ -1488,7 +1502,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     if len(choices) != 1:
                         raise Problem(409, "media_route_changed")
                     agent = choices[0]
-            setting = resolve(db, run["ws"], self.cfg.default_model, agent["id"])
+            setting = resolve(
+                db,
+                run["ws"],
+                self.cfg.default_model,
+                agent["id"],
+                version=int(agent["version"]),
+            )
             require_destination(db, kinds, agent["id"], agent["version"], setting)
             enrolled = self._enroll_task_agent(
                 db,
@@ -1770,7 +1790,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
         if isinstance(snap, Mapping) and isinstance(snap.get("agent"), Mapping):
             self._apply_model_binding_snapshot(db, derived_run, agent_id, version, snap)
         else:
-            setting = resolve(db, ws, self.cfg.default_model, agent_id)
+            setting = resolve(db, ws, self.cfg.default_model, agent_id, version=version)
             bind(db, derived_run, "agent", setting, agent=agent_id, version=version)
         db.execute(
             "UPDATE task_work_items SET run_id = %s, status = 'queued', snapshot_msg_seq = %s WHERE id = %s",
@@ -2104,7 +2124,7 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                         ) = None
                 locked_task = one(
                     db,
-                    "SELECT id, thread_id, agent_id, human_turn_epoch FROM tasks WHERE id = %s",
+                    "SELECT id, thread_id, agent_id, version, human_turn_epoch, COALESCE(is_eval, FALSE) AS is_eval FROM tasks WHERE id = %s",
                     (run["task"],),
                 )
                 eff_agent_id: str | None = (
@@ -2885,6 +2905,13 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
                     root_otlp["agent_id"] = eff_agent_id
                     root_otlp["agent_name"] = run.get("agent_name")
                     root_otlp["handle"] = run.get("agent_handle")
+                    root_otlp["is_eval"] = bool(locked_task.get("is_eval"))
+                    root_otlp["settled_agent_id"] = eff_agent_id or str(locked_task["agent_id"])
+                    root_otlp["settled_version"] = (
+                        int(run["version"])
+                        if run.get("version") is not None
+                        else int(locked_task["version"])
+                    )
                 if time.time() >= orig_lease_until:
                     raise _ExpiredRunLeaseError
                 return obsolete_tid, root_otlp
@@ -2894,45 +2921,57 @@ class _StoreExecutionMixin(_StoreSubmissionMixin):
         if obsolete_branch:
             self.prune_checkpoint_branch(obsolete_branch)
         if finalized_root is not None:
-            emit_otlp_span(
-                trace_id=str(finalized_root["trace_id"]),
-                span_id=str(finalized_root["span_id"]),
-                parent_span_id=None,
-                name=str(finalized_root["name"]),
-                started_at=float(finalized_root["started_at"]),
-                ended_at=float(finalized_root["ended_at"]),
-                status=str(finalized_root["status"]),
-                error_code=finalized_root["error_code"],
-                attributes=finalized_root["attributes"],
-            )
-            emit_otlp_log(
-                event_name=f"agentos.run.{state}",
-                severity="ERROR" if state == "failed" else "INFO",
-                body={"run": str(run["id"]), "state": state, "error": finalized_root["error_code"]},
-                attributes={"gen_ai.operation.name": "invoke_agent", "agentos.task": str(run["task"])},
-                trace_id=str(finalized_root["trace_id"]),
-                span_id=str(finalized_root["span_id"]),
-                timestamp=float(finalized_root["ended_at"]),
-            )
-            self.notify_live_trace(
-                {
-                    "kind": "run_end",
-                    "ws": str(run.get("ws") or "workspace"),
-                    "task": str(run["task"]),
-                    "thread_id": str(finalized_root.get("thread_id") or run.get("thread_id") or ""),
-                    "run": str(run["id"]),
-                    "agent_id": finalized_root.get("agent_id"),
-                    "agent_name": finalized_root.get("agent_name"),
-                    "handle": finalized_root.get("handle"),
-                    "trace_id": str(finalized_root["trace_id"]),
-                    "attempt": max(1, int(run.get("attempts") or 1)),
-                    "lease": str(run.get("lease") or ""),
-                    "span_id": str(finalized_root["span_id"]),
-                    "status": str(finalized_root["status"]),
-                    "state": state,
-                    "ts": float(finalized_root["ended_at"]),
-                }
-            )
+            is_eval_finish = bool(finalized_root.get("is_eval") or run.get("is_eval"))
+            if not is_eval_finish:
+                emit_otlp_span(
+                    trace_id=str(finalized_root["trace_id"]),
+                    span_id=str(finalized_root["span_id"]),
+                    parent_span_id=None,
+                    name=str(finalized_root["name"]),
+                    started_at=float(finalized_root["started_at"]),
+                    ended_at=float(finalized_root["ended_at"]),
+                    status=str(finalized_root["status"]),
+                    error_code=finalized_root["error_code"],
+                    attributes=finalized_root["attributes"],
+                )
+                emit_otlp_log(
+                    event_name=f"agentos.run.{state}",
+                    severity="ERROR" if state == "failed" else "INFO",
+                    body={"run": str(run["id"]), "state": state, "error": finalized_root["error_code"]},
+                    attributes={"gen_ai.operation.name": "invoke_agent", "agentos.task": str(run["task"])},
+                    trace_id=str(finalized_root["trace_id"]),
+                    span_id=str(finalized_root["span_id"]),
+                    timestamp=float(finalized_root["ended_at"]),
+                )
+                self.notify_live_trace(
+                    {
+                        "kind": "run_end",
+                        "ws": str(run.get("ws") or "workspace"),
+                        "task": str(run["task"]),
+                        "thread_id": str(finalized_root.get("thread_id") or run.get("thread_id") or ""),
+                        "run": str(run["id"]),
+                        "agent_id": finalized_root.get("agent_id"),
+                        "agent_name": finalized_root.get("agent_name"),
+                        "handle": finalized_root.get("handle"),
+                        "trace_id": str(finalized_root["trace_id"]),
+                        "attempt": max(1, int(run.get("attempts") or 1)),
+                        "lease": str(run.get("lease") or ""),
+                        "span_id": str(finalized_root["span_id"]),
+                        "status": str(finalized_root["status"]),
+                        "state": state,
+                        "ts": float(finalized_root["ended_at"]),
+                    }
+                )
+                if state in ("completed", "failed") and run.get("mode") not in (
+                    "stage_plan",
+                    "channel_ingest",
+                ):
+                    with suppress(Exception):
+                        self._maybe_auto_rollback_canary(
+                            str(run.get("ws") or "workspace"),
+                            finalized_root.get("settled_agent_id"),
+                            finalized_root.get("settled_version"),
+                        )
 
     @staticmethod
     def _lease_is_referenced(db: TxConn, task_id: str, lease_id: str) -> bool:

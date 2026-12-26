@@ -78,7 +78,7 @@ class _StoreObservabilityMixin(_StoreAuthAgentsMixin):
         with self.connection() as db:
             task = one(
                 db,
-                "SELECT id, thread_id, ws, owner, status FROM tasks WHERE thread_id = %s AND ws = %s",
+                "SELECT id, thread_id, ws, owner, status FROM tasks WHERE thread_id = %s AND ws = %s AND NOT COALESCE(is_eval, FALSE)",
                 (thread_id, user["ws"]),
             )
             if not self._can_access_task_row(

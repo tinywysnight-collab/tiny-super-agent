@@ -1,14 +1,17 @@
-import { createTraceExplorer } from "./trace_explorer.js?v=90530e667d8b";
-import { copy } from "./strings.js?v=e3e652628a95";
+import { createTraceExplorer } from "./trace_explorer.js?v=f0f46327a980";
+import { copy } from "./strings.js?v=1df5038399f2";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=0b31933f3040";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
 import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=675f944465ad";
+import { createEvalsController, renderAgentRolloutPanel, renderEditReleaseModeControl } from "./evals.js?v=e4fcbccc8591";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
+let agentRolloutState = null;
+const rolloutHistoryDrafts = new Map();
 let memoryState = null;
 let memoryActiveScope = "user";
 let memorySelectedAgentId = "";
@@ -1256,7 +1259,37 @@ const usd = (n) =>
         maximumFractionDigits: 6,
         minimumFractionDigits: 2,
       }).format(n);
-const traceExplorer = createTraceExplorer({api, t, esc, fmt, usd, traceRunStatus, githubPill});
+const evalsController = createEvalsController({
+  api,
+  t,
+  esc,
+  icon,
+  fmt,
+  usd,
+  report,
+  onRedraw: () => draw(),
+  onNavigateAgent: (agentId) => {
+    location.hash = "agent/" + encodeURIComponent(agentId);
+  },
+});
+const traceExplorer = createTraceExplorer({
+  api,
+  t,
+  esc,
+  fmt,
+  usd,
+  traceRunStatus,
+  githubPill,
+  isAdmin: () => Boolean(user?.admin),
+  onHarvestTask: async (taskId) => {
+    try {
+      await evalsController.harvestTarget({ task_id: taskId });
+      location.hash = "evals";
+    } catch (err) {
+      report(err);
+    }
+  },
+});
 
 function requestCount(count, complete) {
   return !complete && !count ? "—" : fmt(count);
@@ -2811,6 +2844,8 @@ function body() {
     return routerBody(a);
   }
   if (view === "memory") return memoryPage();
+  if (view === "evals")
+    return evalsController.render({ agents, catalog, admin: Boolean(user.admin) });
   if (view === "observability")
     return observabilityPage({ state: observabilityState, admin: user.admin, t, esc, icon, fmt, errorText, explorer: traceExplorer.render() });
   if (view === "channels") return channelPage({ state: channelState, agents, admin: user.admin, t, esc, icon });
@@ -2850,9 +2885,12 @@ function body() {
       '</div>' + (user.admin ? '<a class="btn" id="new-agent" href="#new">' + icon("plus") + t("newAgent") + '</a>' : "") +
       '</div>' + sandboxProfiles() + '<div class="agent-grid">' + agents.map(agent => {
         const live = tasks.find(task => task.agent_id === agent.id && !task.routing && inFlight(task.status));
+        const canaryTag = agent.rollout?.candidate_version != null && Number(agent.rollout?.canary_percent || 0) > 0
+          ? " · " + t("rolloutCandidateBadge") + " v" + agent.rollout.candidate_version + " (" + agent.rollout.canary_percent + "%)"
+          : "";
         return '<a class="agent-card" data-agent-card="' + esc(agent.id) + '" href="#agent/' + esc(agent.id) +
           '">' + agentAvatar(agent.id, agent.name) + '<div class="agent-card-info"><strong>' + esc(agent.name) +
-          '</strong><small>v' + agent.version + ' · ' + esc(agent.effective_model) + '</small>' +
+          '</strong><small>v' + agent.version + ' · ' + esc(agent.effective_model) + esc(canaryTag) + '</small>' +
           (live ? statusPill(live.status) : '') + '</div>' + icon("chevron") + '</a>';
       }).join("") + '</div>'
     );
@@ -2866,6 +2904,16 @@ function body() {
       : t("noImageModel");
     return (
       title(a.name, "v" + a.version + " · " + a.effective_model) +
+      renderAgentRolloutPanel({
+        agent: a,
+        rollout: agentRolloutState?.agent_id === a.id ? agentRolloutState : null,
+        admin: Boolean(user.admin),
+        selectedHistoryVersion: rolloutHistoryDrafts.get(a.id) || "",
+        t,
+        esc,
+        icon,
+        fmt,
+      }) +
       "<section><h2>" +
       t("instructions") +
       "</h2><p>" +
@@ -2891,29 +2939,32 @@ function body() {
       "</section>"
     );
   }
-  if (user.admin && (view === "new" || (view === "edit" && a)))
+  if (user.admin && (view === "new" || (view === "edit" && a))) {
+    const editA = view === "edit" && a?.editor_definition ? { ...a, ...a.editor_definition, id: a.id } : a;
     return (
       title(t(view === "new" ? "newAgent" : "edit")) +
       '<form id="definition"><label>' +
       t("name") +
       '<input name="name" required maxlength="180" value="' +
-      esc(a?.name) +
+      esc(editA?.name) +
       '"></label><label>' +
       t("instructions") +
       '<textarea required name="instructions">' +
-      esc(a?.instructions) +
+      esc(editA?.instructions) +
       "</textarea></label><label>" +
       t("model") +
-      modelSelector(a, catalog, t, esc) +
-      "</label>" + modelPolicy(a, catalog, t, esc) + approvalPolicyControl(a) + '<fieldset id="tool-choices"><legend>' +
+      modelSelector(editA, catalog, t, esc) +
+      "</label>" + modelPolicy(editA, catalog, t, esc) + approvalPolicyControl(editA) + '<fieldset id="tool-choices"><legend>' +
       t("tools") +
       "</legend>" +
-      toolChoices(a?.tools || [], a || null) +
-      "</fieldset>" + sandboxGrant(a) + skillChoices(skillReleases, a?.skill_ids || [], t, esc) +
+      toolChoices(editA?.tools || [], editA || null) +
+      "</fieldset>" + sandboxGrant(editA) + skillChoices(skillReleases, editA?.skill_ids || [], t, esc) +
+      (view === "edit" ? renderEditReleaseModeControl({ agent: editA, t, esc }) : "") +
       '<button id="save-agent">' +
       icon("check") + t("save") +
       "</button></form>"
     );
+  }
   if (view === "thread" && detail?.thread_id !== id)
     return '<p>' + t("not_found") + '</p><a class="btn" href="#router">' + icon('back') + t("routerBack") + '</a>';
   if (view === "thread") {
@@ -2950,7 +3001,15 @@ function body() {
       t("turnTraceInspector") +
       '</button> · <button type="button" id="jump-log" aria-controls="execution-log">' +
       t("executionLog") +
-      '</button></p>' + stageProgressBanner(d) + '<section id="messages">' +
+      '</button>' +
+      (user.admin
+        ? ' · <button type="button" id="harvest-thread-eval" data-harvest-thread="' +
+          esc(d.thread_id) +
+          '">' +
+          esc(t("evalHarvestBtn")) +
+          "</button>"
+        : "") +
+      '</p>' + stageProgressBanner(d) + '<section id="messages">' +
       d.messages
         .map(m => threadMessage(d, m, failedReasons, question, activePendingQ))
         .join("") +
@@ -3047,10 +3106,10 @@ function draw() {
       : view;
   const navGroups = [
     { key: "workspace", label: "navWorkspace", items: ["router", "tasks", "agents"] },
-    { key: "platform", label: "navPlatform", items: ["observability", "channels", "models", "connections", "skills", "plugins"] },
+    { key: "platform", label: "navPlatform", items: ["observability", "evals", "channels", "models", "connections", "skills", "plugins"] },
     { key: "personal", label: "navPersonal", items: ["memory", "settings"] },
   ];
-  const navIcons = { router: "chat", tasks: "threads", agents: "agent", observability: "activity",
+  const navIcons = { router: "chat", tasks: "threads", agents: "agent", observability: "activity", evals: "review",
     channels: "pull", skills: "file", models: "model", connections: "plug", plugins: "layout", memory: "contract", settings: "settings" };
   const nav = navGroups
     .map(
@@ -3091,6 +3150,15 @@ function draw() {
   const inspector = current === "router" ? renderPanel() : "";
   const sameView = root.dataset.view === path();
   const traceInput = sameView && document.activeElement?.id === "trace-search" ? document.activeElement : null;
+  const evalFocus = sameView && document.activeElement?.closest("#evals-page") && document.activeElement.id
+    ? {
+        id: document.activeElement.id,
+        sel:
+          typeof document.activeElement.selectionStart === "number"
+            ? [document.activeElement.selectionStart, document.activeElement.selectionEnd]
+            : null,
+      }
+    : null;
   const traceScroll = sameView ? $("#trace-explorer")?.closest("main")?.scrollTop : 0;
   const phonePanel = sameView && $(".frame")?.dataset.phonePanel;
   const replyChoicesById = new Map(sameView
@@ -3190,6 +3258,15 @@ function draw() {
   if (traceInput && $("#trace-search")) {
     $("#trace-search").focus({preventScroll:true});
     $("#trace-search").setSelectionRange(traceInput.selectionStart, traceInput.selectionEnd);
+  }
+  if (evalFocus) {
+    const nextEvalEl = document.getElementById(evalFocus.id);
+    if (nextEvalEl) {
+      nextEvalEl.focus({ preventScroll: true });
+      if (evalFocus.sel && typeof nextEvalEl.setSelectionRange === "function") {
+        nextEvalEl.setSelectionRange(...evalFocus.sel);
+      }
+    }
   }
   $("#skill-upload")?.append(notice);
   startProgressClock();
@@ -3506,7 +3583,7 @@ async function load() {
   }
   loading = true;
   try {
-    const [aa, tt, cc, dd, trData, meter, connections, skills, pluginData, channelsData, obsData, memData] = await Promise.all([
+    const [aa, tt, cc, dd, trData, meter, connections, skills, pluginData, channelsData, obsData, memData, rolloutData] = await Promise.all([
       api("agents"),
       api("tasks"),
       api("tools"),
@@ -3519,10 +3596,15 @@ async function load() {
       p === "channels" ? api("channels") : null,
       p === "observability" ? api("observability") : null,
       p === "memory" ? ((memoryLoadSeq += 1), api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""))) : null,
+      p.startsWith("agent/") ? api("agents/" + encodeURIComponent(p.slice(6)) + "/rollout").catch(() => null) : null,
       p === "observability" ? traceExplorer.refresh() : null,
     ]);
     const capturedMemSeq = memoryLoadSeq;
     if (n !== revision || p !== path() || !user) return;
+    if (p === "evals") {
+      await evalsController.refresh({ agents: aa, isAdmin: Boolean(user.admin) });
+      if (n !== revision || p !== path() || !user) return;
+    }
     const currentSandbox = await api("sandbox/profiles");
     if (n !== revision || p !== path() || !user) return;
     sandboxConfig = currentSandbox;
@@ -3531,6 +3613,7 @@ async function load() {
     if (pluginData) releases = pluginData.releases;
     if (channelsData) channelState = channelsData;
     if (obsData) observabilityState = obsData;
+    if (p.startsWith("agent/")) agentRolloutState = rolloutData;
     if (memData && capturedMemSeq === memoryLoadSeq) {
       memoryState = memData;
       if (!memorySelectedAgentId && memData.selected_agent_id) {
@@ -3600,6 +3683,7 @@ root.addEventListener("beforeinput", ({ target }) => {
   }
 });
 root.addEventListener("input", (e) => {
+  if (evalsController.handleInput(e)) return;
   if (e.target.id === "trace-search") traceExplorer.input(e.target.value);
   if (e.target.id === "memory-editor-textarea" && root.dataset.view === "memory") {
     const scopeKey = memoryActiveScope + ":" + currentMemoryScopeId(memoryActiveScope);
@@ -3746,6 +3830,29 @@ for (const type of ["dragover", "dragleave", "drop"]) {
 
 root.addEventListener("change", async (e) => {
   if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
+  if (await evalsController.handleChange(e, { agents, isAdmin: Boolean(user?.admin) })) return;
+  if (e.target.dataset.rolloutHistorySelect) {
+    rolloutHistoryDrafts.set(e.target.dataset.rolloutHistorySelect, e.target.value);
+    return;
+  }
+  if (e.target.dataset.rolloutAutoToggle) {
+    const aid = e.target.dataset.rolloutAutoToggle;
+    const nextVal = Boolean(e.target.checked);
+    e.target.disabled = true;
+    notice.hidden = true;
+    try {
+      agentRolloutState = await api("agents/" + encodeURIComponent(aid) + "/rollout", "PUT", {
+        auto_rollback: nextVal,
+      });
+      await load();
+    } catch (err) {
+      e.target.checked = !nextVal;
+      report(err);
+    } finally {
+      if (e.target.isConnected) e.target.disabled = false;
+    }
+    return;
+  }
   if (e.target.matches("#definition [name=reasoning_enabled]")) {
     e.target.form.elements.reasoning_effort.disabled = !e.target.checked;
     return;
@@ -3928,6 +4035,66 @@ async function switchWorkspaceLocale(next, sourceId = "") {
 }
 root.addEventListener("click", async (e) => {
   if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
+  if (await evalsController.handleClick(e, { agents, isAdmin: Boolean(user?.admin) })) return;
+  const harvestThreadBtn = e.target.closest("[data-harvest-thread]");
+  if (harvestThreadBtn && user?.admin) {
+    harvestThreadBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      await evalsController.harvestTarget({ thread_id: harvestThreadBtn.dataset.harvestThread });
+      location.hash = "evals";
+    } catch (err) {
+      report(err);
+    } finally {
+      if (harvestThreadBtn.isConnected) harvestThreadBtn.disabled = false;
+    }
+    return;
+  }
+  const rolloutSetBtn = e.target.closest("[data-rollout-set]");
+  if (rolloutSetBtn && user?.admin) {
+    const aid = rolloutSetBtn.dataset.agentId;
+    const cmd = rolloutSetBtn.dataset.rolloutSet;
+    rolloutSetBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      const payload =
+        cmd === "pause"
+          ? { action: "pause" }
+          : cmd === "promote"
+            ? { action: "promote" }
+            : { action: "set_canary", canary_percent: Number(cmd.split(":")[1] || 0) };
+      agentRolloutState = await api("agents/" + encodeURIComponent(aid) + "/rollout", "PUT", payload);
+      evalsController.invalidateAgentCache(aid);
+      await load();
+    } catch (err) {
+      report(err);
+    } finally {
+      if (rolloutSetBtn.isConnected) rolloutSetBtn.disabled = false;
+    }
+    return;
+  }
+  const rolloutSwitchBtn = e.target.closest("[data-rollout-switch-stable]");
+  if (rolloutSwitchBtn && user?.admin) {
+    const aid = rolloutSwitchBtn.dataset.rolloutSwitchStable;
+    const selEl = $("#rollout-history-select");
+    const targetVer = Number(selEl?.value || rolloutHistoryDrafts.get(aid) || 0);
+    if (!targetVer) return;
+    rolloutSwitchBtn.disabled = true;
+    notice.hidden = true;
+    try {
+      agentRolloutState = await api("agents/" + encodeURIComponent(aid) + "/rollout", "PUT", {
+        action: "rollback",
+        stable_version: targetVer,
+      });
+      evalsController.invalidateAgentCache(aid);
+      await load();
+    } catch (err) {
+      report(err);
+    } finally {
+      if (rolloutSwitchBtn.isConnected) rolloutSwitchBtn.disabled = false;
+    }
+    return;
+  }
   const memTab = e.target.closest("[data-memory-scope-tab]");
   if (memTab && path() === "memory") {
     memoryActiveScope = memTab.dataset.memoryScopeTab;
@@ -4942,6 +5109,10 @@ root.addEventListener("submit", async (e) => {
   pending = true;
   notice.hidden = true;
   try {
+    if (f.closest("#evals-page") && p === "evals") {
+      await evalsController.handleSubmit(e, { agents, isAdmin: Boolean(user?.admin) });
+      return;
+    }
     if (f.id === "invite-agent-form" && detail && p === "thread/" + detail.thread_id) {
       const aid = String(v.agent_id || "").trim();
       if (!aid) return;
@@ -5135,6 +5306,9 @@ root.addEventListener("submit", async (e) => {
       selectedTaskAgents.clear();
       clearStagedComposerAttachments();
       clearMemoryUiState();
+      evalsController.reset();
+      agentRolloutState = null;
+      rolloutHistoryDrafts.clear();
       restoreSubmissions();
       locale = user.locale;
       localStorage.setItem("workspace-language", locale);
@@ -5162,7 +5336,10 @@ root.addEventListener("submit", async (e) => {
       const id = p.split("/")[1];
       v.skill_ids = Array.from(f.querySelectorAll("[data-skill]:checked"), box => box.closest(".skill-choice").querySelector("select").value);
       const selectedCapGroups = Array.from(f.querySelectorAll('input[name="capability_groups"]:checked'), el => el.value);
-      const boundAgent = agents.find(a => a.id === id);
+      const rawBoundAgent = agents.find(a => a.id === id);
+      const boundAgent = rawBoundAgent?.editor_definition
+        ? { ...rawBoundAgent, ...rawBoundAgent.editor_definition, id: rawBoundAgent.id }
+        : rawBoundAgent;
       const legacyGrants = hasLegacySystemGrants(boundAgent);
       const capChanged = capabilitySelectionChanged(f);
       if (legacyGrants && capChanged && !window.confirm(t("confirmPartialGrants"))) return;
@@ -5227,12 +5404,23 @@ root.addEventListener("submit", async (e) => {
           ? field.checked !== field.defaultChecked
           : field.tagName === "SELECT" ? field.value !== (Array.from(field.options).find(o => o.defaultSelected)?.value || "")
           : field.value !== field.defaultValue);
-      const nameOnly = id && !configChanged;
+      const releaseChoice = id ? (f.elements.release_choice?.value || "promote") : "promote";
+      if (id) {
+        if (releaseChoice === "draft") {
+          definition.rollout_mode = "draft";
+        } else if (releaseChoice.startsWith("canary:")) {
+          definition.rollout_mode = "canary";
+          definition.canary_percent = Number(releaseChoice.split(":")[1] || 10);
+        }
+      }
+      const rolloutChanged = Boolean(id && releaseChoice !== "promote");
+      const nameOnly = id && !configChanged && !rolloutChanged;
       const agent = await api(
         id ? "agents/" + id : "agents",
         nameOnly ? "PATCH" : id ? "PUT" : "POST",
         nameOnly ? { name: v.name } : definition,
       );
+      evalsController.invalidateAgentCache(agent.id);
       location.hash = "agent/" + agent.id;
     }
     if (f.id === "compose") {
@@ -5437,7 +5625,7 @@ async function refreshShared() {
   const p = path(),
     n = revision;
   needsRefresh = false;
-  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit", "channels", "observability"].includes(p.split("/")[0])) return;
+  if (!["thread", "tasks", "router", "new-task", "start", "agents", "agent", "new", "edit", "channels", "observability", "evals"].includes(p.split("/")[0])) return;
   refreshing = true;
   try {
     if ($("#definition")) {
@@ -5446,6 +5634,25 @@ async function refreshShared() {
         agents = latest;
         sandboxConfig = latestSandbox;
       }
+      return;
+    }
+    if (p === "evals") {
+      const [latestAgents, latestCatalog] = await Promise.all([api("agents"), api("tools")]);
+      if (!user || n !== revision || p !== path()) return;
+      const evalsChanged = await evalsController.refresh({
+        agents: latestAgents,
+        isAdmin: Boolean(user.admin),
+      });
+      if (!user || n !== revision || p !== path()) return;
+      if (
+        !evalsChanged &&
+        JSON.stringify(latestAgents) === JSON.stringify(agents) &&
+        JSON.stringify(latestCatalog) === JSON.stringify(catalog)
+      )
+        return;
+      agents = latestAgents;
+      catalog = latestCatalog;
+      draw();
       return;
     }
     if (p === "observability") {
@@ -5487,13 +5694,14 @@ async function refreshShared() {
       draw();
       return;
     }
-    const [latestAgents, rows, threadDetail, latestTraces, meter, latestSandbox] = await Promise.all([
+    const [latestAgents, rows, threadDetail, latestTraces, meter, latestSandbox, latestRollout] = await Promise.all([
       api("agents"),
       api("tasks"),
       readThread(p),
       readThreadTraces(p),
       p === "tasks" ? api("usage") : null,
       api("sandbox/profiles"),
+      p.startsWith("agent/") ? api("agents/" + encodeURIComponent(p.slice(6)) + "/rollout").catch(() => null) : null,
     ]);
     if (!user || n !== revision || p !== path()) return;
     if (composing || pending) {
@@ -5502,9 +5710,11 @@ async function refreshShared() {
     }
     const agentsChanged = JSON.stringify(latestAgents) !== JSON.stringify(agents);
     const sandboxChanged = JSON.stringify(latestSandbox) !== JSON.stringify(sandboxConfig);
+    const rolloutChangedLive = p.startsWith("agent/") && JSON.stringify(latestRollout) !== JSON.stringify(agentRolloutState);
     if (
       !agentsChanged &&
       !sandboxChanged &&
+      !rolloutChangedLive &&
       JSON.stringify(rows) === JSON.stringify(tasks) &&
       JSON.stringify(threadDetail) === JSON.stringify(detail) &&
       JSON.stringify(latestTraces) === JSON.stringify(threadTraces) &&
@@ -5516,6 +5726,7 @@ async function refreshShared() {
     }
     agents = latestAgents;
     sandboxConfig = latestSandbox;
+    if (p.startsWith("agent/")) agentRolloutState = latestRollout;
     if (agentsChanged) refreshStagedFiles(p);
     tasks = rows;
     detail = threadDetail;
@@ -5532,6 +5743,9 @@ async function refreshShared() {
 }
 function endSession() {
   traceExplorer.reset();
+  evalsController.reset();
+  agentRolloutState = null;
+  rolloutHistoryDrafts.clear();
   discovery = {};
   mcpServers = [];
   channelState = { channels: [] };

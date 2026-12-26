@@ -113,7 +113,7 @@ def parse_verify_directive(text: str) -> tuple[str, str | None]:
     return prompt, rubric
 
 
-CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
+_AGENT_SELECT_PREFIX = """SELECT a.id, v.agent, a.display_name AS name,
                            v.version, v.instructions, v.sandbox_profile, v.system_tools, v.tools, v.model,
                            COALESCE(v.approval_policy, 'none') AS approval_policy,
                            (SELECT connection FROM version_model_connections m
@@ -135,8 +135,85 @@ CURRENT_AGENTS = """SELECT a.id, v.agent, a.display_name AS name,
                     FROM agents a
                     JOIN versions v ON v.agent = a.id
                     LEFT JOIN version_reasoning_policy p ON p.agent = v.agent AND p.version = v.version
-                    WHERE a.ws = %s
-                      AND v.version = (SELECT MAX(version) FROM versions WHERE agent = a.id)"""
+                    WHERE a.ws = %s"""
+
+CURRENT_AGENTS = (
+    _AGENT_SELECT_PREFIX
+    + """
+                      AND v.version = COALESCE(
+                          (SELECT ar.stable_version FROM agent_rollouts ar
+                           WHERE ar.ws = a.ws AND ar.agent = a.id),
+                          (SELECT MAX(version) FROM versions WHERE agent = a.id)
+                      )"""
+)
+
+LATEST_EDITOR_AGENTS = (
+    _AGENT_SELECT_PREFIX
+    + """
+                      AND v.version = COALESCE(
+                          (SELECT COALESCE(ar.candidate_version, ar.stable_version)
+                           FROM agent_rollouts ar
+                           WHERE ar.ws = a.ws AND ar.agent = a.id),
+                          (SELECT MAX(version) FROM versions WHERE agent = a.id)
+                      )"""
+)
+
+AGENT_BY_EXACT_VERSION = (
+    _AGENT_SELECT_PREFIX
+    + """
+                      AND a.id = %s
+                      AND v.version = %s"""
+)
+
+
+def resolve_rollout_version(
+    db: TxConn,
+    ws: str,
+    agent_id: str,
+    *,
+    user_id: str | None = None,
+    bucket_key: str | None = None,
+) -> int:
+    """Resolve an Agent's sticky execution version for a new thread or Channel task."""
+    row = None
+    if _table_exists_in_current_schema(db, "agent_rollouts"):
+        row = db.execute(
+            """SELECT ar.stable_version, ar.candidate_version, ar.canary_bps
+               FROM agent_rollouts ar
+               JOIN agents a ON a.id = ar.agent AND a.ws = ar.ws
+               WHERE ar.ws = %s AND ar.agent = %s""",
+            (ws, agent_id),
+        ).fetchone()
+    if row is None:
+        latest = one(
+            db,
+            """SELECT v.version
+               FROM versions v
+               JOIN agents a ON a.id = v.agent
+               WHERE a.ws = %s AND a.id = %s
+               ORDER BY v.version DESC LIMIT 1""",
+            (ws, agent_id),
+        )
+        return int(latest["version"])
+    stable_v = int(row["stable_version"])
+    cand_v = int(row["candidate_version"]) if row["candidate_version"] is not None else None
+    bps = int(row["canary_bps"] or 0)
+    if cand_v is None or bps <= 0 or cand_v == stable_v:
+        return stable_v
+    has_cand = (
+        db.execute(
+            "SELECT 1 FROM versions WHERE agent = %s AND version = %s",
+            (agent_id, cand_v),
+        ).fetchone()
+        is not None
+    )
+    if not has_cand:
+        return stable_v
+    if bps >= 10000:
+        return cand_v
+    seed = f"{ws}:{agent_id}:{user_id or ''}:{bucket_key or ''}"
+    bucket = int.from_bytes(hashlib.sha256(seed.encode("utf-8")).digest()[:4], "big") % 10000
+    return cand_v if bucket < bps else stable_v
 
 
 def agent_catalog_changed(db: TxConn, workspace: str) -> None:

@@ -1407,6 +1407,46 @@ def create_stub_app(stub: ProtocolStub | None = None) -> FastAPI:
             protocol = "anthropic"
             prefix = path[: -len("/v1/messages")] or "/"
             subpath = "/v1/messages"
+        elif path.endswith("/v1beta/decisions"):
+            entry = state.record(
+                prefix=path[: -len("/v1beta/decisions")] or "/",
+                subpath="/v1beta/decisions",
+                request=request,
+                raw_body=raw_body,
+            )
+            dec_body = entry["json"] if isinstance(entry["json"], dict) else {}
+            qs = dec_body.get("questions") if isinstance(dec_body.get("questions"), dict) else {}
+            answers: dict[str, Any] = {}
+            for q_key, q_spec in qs.items():
+                if not isinstance(q_spec, dict):
+                    continue
+                if q_spec.get("type") == "score":
+                    answers[str(q_key)] = {
+                        "type": "score",
+                        "score": 0.94,
+                        "confidence": 0.95,
+                        "probabilities": {"0": 0.06, "1": 0.94},
+                    }
+                elif q_spec.get("type") == "select":
+                    opts = q_spec.get("options") if isinstance(q_spec.get("options"), dict) else {}
+                    first_opt = next(iter(opts.keys()), "")
+                    answers[str(q_key)] = {
+                        "type": "select",
+                        "choice": str(first_opt),
+                        "confidence": 0.95,
+                        "probabilities": {str(first_opt): 0.95} if first_opt else {},
+                    }
+            return JSONResponse(
+                {
+                    "answers": answers,
+                    "usage": {
+                        "total_input_tokens": 110,
+                        "total_cached_tokens": 30,
+                        "total_output_tokens": 0,
+                        "total_tokens": 110,
+                    },
+                }
+            )
         elif "/v1beta/models/" in path and path.endswith(
             (":streamGenerateContent", ":generateContent")
         ):

@@ -665,9 +665,22 @@ class Worker:
     ) -> bool:
         try:
             run = await asyncio.to_thread(self.store.claim, worker=worker)
-            if run is None:
+            if run is not None:
+                await self._run_claimed(run, process_heartbeat=heartbeat)
+                return True
+            from . import evals
+
+            eval_claimed = await asyncio.to_thread(
+                evals.claim_eval_run, self.store, worker=worker
+            )
+            if eval_claimed is None:
                 return False
-            await self._run_claimed(run, process_heartbeat=heartbeat)
+            await evals.execute_claimed_eval_run(
+                self,
+                eval_claimed,
+                worker_identity=worker,
+                process_heartbeat=heartbeat,
+            )
         except Exception as exc:
             if database_busy(exc):
                 LOG.warning("Workspace database contention; returning to queue polling")

@@ -36,7 +36,7 @@ def _collect_core_observability_counts(
     ws_args: tuple[Any, ...] = (ws,) if ws is not None else ()
 
     waiting_row = db.execute(
-        f"SELECT COUNT(*) AS c FROM tasks WHERE {ws_clause}status = 'waiting'",
+        f"SELECT COUNT(*) AS c FROM tasks WHERE {ws_clause}NOT COALESCE(is_eval, FALSE) AND status = 'waiting'",
         ws_args,
     ).fetchone()
     waiting_tasks = int(waiting_row["c"]) if waiting_row is not None else 0
@@ -45,7 +45,8 @@ def _collect_core_observability_counts(
         f"""SELECT COUNT(*) AS c
             FROM tasks t
             JOIN thread_checkpoints tc ON tc.task = t.id
-            WHERE {t_ws_clause}t.status = 'waiting'
+            WHERE {t_ws_clause}NOT COALESCE(t.is_eval, FALSE)
+              AND t.status = 'waiting'
               AND tc.pending_questions IS NOT NULL
               AND EXISTS (
                   SELECT 1
@@ -58,10 +59,12 @@ def _collect_core_observability_counts(
 
     state_counts = {"queued": 0, "running": 0, "awaiting_children": 0}
     for sr in db.execute(
-        f"""SELECT state, COUNT(*) AS c
-            FROM runs
-            WHERE {ws_clause}state IN ('queued', 'running', 'awaiting_children')
-            GROUP BY state""",
+        f"""SELECT r.state, COUNT(*) AS c
+            FROM runs r
+            JOIN tasks t ON t.id = r.task
+            WHERE {r_ws_clause}NOT COALESCE(t.is_eval, FALSE)
+              AND r.state IN ('queued', 'running', 'awaiting_children')
+            GROUP BY r.state""",
         ws_args,
     ).fetchall():
         st_key = str(sr["state"])
@@ -83,7 +86,7 @@ def _collect_core_observability_counts(
                 ) AS max_age
                 FROM runs r
                 JOIN tasks t ON t.id = r.task
-                WHERE {r_ws_clause}r.state = 'queued'""",
+                WHERE {r_ws_clause}NOT COALESCE(t.is_eval, FALSE) AND r.state = 'queued'""",
             (ts, *ws_args),
         ).fetchone()
         if age_row is not None and age_row["max_age"] is not None:
@@ -96,12 +99,15 @@ def _collect_core_observability_counts(
                 """SELECT COUNT(*) AS c
                    FROM pending_tool_writes p
                    JOIN tasks t ON t.id = p.task
-                   WHERE t.ws = %s AND p.state = 'uncertain'""",
+                   WHERE t.ws = %s AND NOT COALESCE(t.is_eval, FALSE) AND p.state = 'uncertain'""",
                 (ws,),
             ).fetchone()
         else:
             uw_row = db.execute(
-                "SELECT COUNT(*) AS c FROM pending_tool_writes WHERE state = 'uncertain'"
+                """SELECT COUNT(*) AS c
+                   FROM pending_tool_writes p
+                   JOIN tasks t ON t.id = p.task
+                   WHERE NOT COALESCE(t.is_eval, FALSE) AND p.state = 'uncertain'"""
             ).fetchone()
         if uw_row is not None:
             uncertain_writes = int(uw_row["c"])
@@ -129,7 +135,9 @@ def _collect_core_observability_counts(
                       AND COALESCE((r.watchdog_summary->>'observed_count')::integer, 0) > 0
                 ) AS observed_c
             FROM runs r
-            WHERE {r_ws_clause}r.mode != 'channel_ingest'
+            JOIN tasks t ON t.id = r.task
+            WHERE {r_ws_clause}NOT COALESCE(t.is_eval, FALSE)
+              AND r.mode != 'channel_ingest'
               AND r.watchdog_summary IS NOT NULL
               AND (r.watchdog_summary->>'last_event_at') IS NOT NULL
               AND (r.watchdog_summary->>'last_event_at')::double precision >= %s""",
@@ -177,7 +185,8 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
                           w.state, w.active_run, w.started_at, w.last_seen,
                           COALESCE(w.watchdog_mode, 'enforce') AS watchdog_mode,
                           r.ws AS run_ws, r.task AS run_task,
-                          t.owner AS task_owner, t.thread_id AS task_thread_id
+                          t.owner AS task_owner, t.thread_id AS task_thread_id,
+                          COALESCE(t.is_eval, FALSE) AS task_is_eval
                    FROM worker_heartbeats w
                    LEFT JOIN runs r ON r.id = w.active_run
                    LEFT JOIN tasks t ON t.id = r.task
@@ -207,6 +216,7 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
                 if (
                     is_admin
                     and raw_active is not None
+                    and not bool(wr["task_is_eval"])
                     and wr["run_ws"] == ws
                     and wr["run_task"] is not None
                     and wr["task_owner"] is not None
@@ -318,10 +328,11 @@ def build_observability_snapshot(store: Store, user: Row, *, now: float | None =
         if _table_exists_in_current_schema(db, "trace_spans"):
             tr_row = db.execute(
                 """SELECT COUNT(*) AS total_c,
-                          COUNT(*) FILTER (WHERE status = 'error') AS err_c,
-                          COUNT(*) FILTER (WHERE attributes->>'agentos.vfs.empty_result' = 'true') AS empty_c
-                   FROM trace_spans
-                   WHERE ws = %s AND created >= %s""",
+                          COUNT(*) FILTER (WHERE s.status = 'error') AS err_c,
+                          COUNT(*) FILTER (WHERE s.attributes->>'agentos.vfs.empty_result' = 'true') AS empty_c
+                   FROM trace_spans s
+                   LEFT JOIN tasks t ON t.id = s.task
+                   WHERE s.ws = %s AND s.created >= %s AND NOT COALESCE(t.is_eval, FALSE)""",
                 (ws, ts - 86400.0),
             ).fetchone()
             if tr_row is not None:

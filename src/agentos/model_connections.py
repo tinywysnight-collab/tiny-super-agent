@@ -276,15 +276,52 @@ def catalog(db: TxConn, ws: str) -> list[Row]:
     ]
 
 
+def _effective_version_for_model_lookup(
+    db: TxConn,
+    ws: str,
+    agent: str | None,
+    version: int | None,
+    *,
+    exact_version: bool = False,
+) -> int | None:
+    if agent is None:
+        return None
+    if exact_version and version is not None:
+        return int(version)
+    from .store_types import _table_exists_in_current_schema
+
+    if _table_exists_in_current_schema(db, "agent_rollouts"):
+        ro = db.execute(
+            """SELECT stable_version, candidate_version
+               FROM agent_rollouts
+               WHERE ws = %s AND agent = %s""",
+            (ws, agent),
+        ).fetchone()
+        if ro is not None:
+            if (
+                version is not None
+                and ro["candidate_version"] is not None
+                and int(version) == int(ro["candidate_version"])
+            ):
+                return int(ro["candidate_version"])
+            return int(ro["stable_version"])
+    return int(version) if (exact_version and version is not None) else None
+
+
 def resolve(
     db: TxConn,
     ws: str,
     default: str,
     agent: str | None = None,
     version: int | None = None,
+    *,
+    exact_version: bool = False,
 ) -> Row:
     from .store import Problem
 
+    eff_ver = _effective_version_for_model_lookup(
+        db, ws, agent, version, exact_version=exact_version
+    )
     choice = (
         db.execute(
             """
@@ -295,7 +332,7 @@ def resolve(
         WHERE v.agent = %s AND a.ws = %s AND (%s::integer IS NULL OR v.version = %s)
         ORDER BY v.version DESC
         LIMIT 1""",
-            (agent, ws, version, version),
+            (agent, ws, eff_ver, eff_ver),
         ).fetchone()
         if agent is not None
         else None
@@ -344,9 +381,18 @@ def resolve_image(
     ws: str,
     agent: str,
     version: int | None = None,
+    *,
+    exact_version: bool = False,
 ) -> Row | None:
     from .store import Problem
 
+    eff_ver = (
+        int(version)
+        if version is not None
+        else _effective_version_for_model_lookup(
+            db, ws, agent, None, exact_version=exact_version
+        )
+    )
     row = db.execute(
         """SELECT p.image_connection,
                   v.revision, v.model, v.name AS connection_name,
@@ -364,7 +410,7 @@ def resolve_image(
            WHERE ver.agent = %s AND a.ws = %s AND (%s::integer IS NULL OR ver.version = %s)
            ORDER BY ver.version DESC
            LIMIT 1""",
-        (agent, ws, version, version),
+        (agent, ws, eff_ver, eff_ver),
     ).fetchone()
     if row is None or not row["image_connection"]:
         return None
@@ -547,6 +593,7 @@ def bind(
     version: int | None = None,
     *,
     image_version: int | None = None,
+    exact_version: bool = False,
 ) -> None:
     from .store import Problem
 
@@ -590,6 +637,29 @@ def bind(
         else None
     )
     if fallback_stage is not None:
+        ctx_row = db.execute(
+            """SELECT t.ws, COALESCE(%s::text, t.agent_id) AS eff_agent
+               FROM runs r
+               JOIN tasks t ON t.id = r.task
+               WHERE r.id = %s""",
+            (agent, run),
+        ).fetchone()
+        eff_fb_agent = (
+            str(ctx_row["eff_agent"])
+            if (ctx_row is not None and ctx_row["eff_agent"] is not None)
+            else None
+        )
+        eff_fb_ver = (
+            _effective_version_for_model_lookup(
+                db,
+                str(ctx_row["ws"]),
+                eff_fb_agent,
+                version,
+                exact_version=exact_version,
+            )
+            if (ctx_row is not None and eff_fb_agent is not None)
+            else None
+        )
         fb_row = db.execute(
             """SELECT p.fallback_connection,
                       v.revision, v.model,
@@ -600,12 +670,14 @@ def bind(
                  ON p.agent = COALESCE(%s::text, t.agent_id)
                 AND p.version = COALESCE(
                     %s::integer,
+                    (SELECT ar.stable_version FROM agent_rollouts ar
+                     WHERE ar.ws = t.ws AND ar.agent = COALESCE(%s::text, t.agent_id)),
                     (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = COALESCE(%s::text, t.agent_id))
                 )
                LEFT JOIN model_connections c ON c.id = p.fallback_connection AND c.ws = t.ws
                LEFT JOIN model_connection_revisions v ON v.revision = c.current_revision
                WHERE r.id = %s""",
-            (agent, version, agent, run),
+            (agent, eff_fb_ver, agent, agent, run),
         ).fetchone()
         if fb_row is not None and fb_row["fallback_connection"] is not None:
             if fb_row["revision"] is None or normalize_kind(fb_row["kind"]) != "chat":
@@ -631,12 +703,14 @@ def bind(
                  ON p.agent = COALESCE(%s::text, t.agent_id)
                 AND p.version = COALESCE(
                     %s::integer,
+                    (SELECT ar.stable_version FROM agent_rollouts ar
+                     WHERE ar.ws = t.ws AND ar.agent = COALESCE(%s::text, t.agent_id)),
                     (SELECT MAX(v2.version) FROM versions v2 WHERE v2.agent = COALESCE(%s::text, t.agent_id))
                 )
                LEFT JOIN model_connections c ON c.id = p.image_connection AND c.ws = t.ws
                LEFT JOIN model_connection_revisions v ON v.revision = c.current_revision
                WHERE r.id = %s""",
-            (agent, eff_image_ver, agent, run),
+            (agent, eff_image_ver, agent, agent, run),
         ).fetchone()
         if img_row is None or img_row["image_connection"] is None:
             db.execute(

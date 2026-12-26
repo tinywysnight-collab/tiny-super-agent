@@ -195,7 +195,12 @@ def measure(
         scope = f"({scope}) AND r.mode <> 'channel_ingest'"
 
     rows = db.execute(
-        f"""WITH scoped_runs AS (SELECT r.id FROM runs r WHERE {scope}),
+        f"""WITH scoped_runs AS (
+            SELECT r.id
+            FROM runs r
+            JOIN tasks _mt ON _mt.id = r.task
+            WHERE NOT COALESCE(_mt.is_eval, FALSE) AND ({scope})
+        ),
         {_OBSERVATIONS}
         SELECT model,
                SUM(receipt) AS calls,
@@ -240,7 +245,9 @@ def measure(
             SELECT r.requests_logged AS logged,
                    COALESCE((SELECT SUM(q.count) FROM run_model_requests q WHERE q.run = r.id), 0) AS attempts,
                    (SELECT COUNT(*) FROM model_calls WHERE run = r.id) AS receipts
-            FROM runs r WHERE {scope}
+            FROM runs r
+            JOIN tasks _mt ON _mt.id = r.task
+            WHERE NOT COALESCE(_mt.is_eval, FALSE) AND ({scope})
         )
         SELECT COUNT(*) FILTER (WHERE NOT logged) AS untracked_runs,
                COUNT(*) FILTER (WHERE attempts > receipts) AS missing_receipt_runs

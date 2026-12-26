@@ -24,6 +24,7 @@ from .store_types import (
     _load_message_attachments_map,
     _table_exists_in_current_schema,
     one,
+    resolve_rollout_version,
     route_state,
     uid,
 )
@@ -157,7 +158,13 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
             norm_sys, norm_ext = normalize_version_tools(
                 parsed_sys, raw_tools, legacy_search_digest=legacy_digest
             )
-            eff = resolve(db, ws, self.cfg.default_model, str(row["agent_id"]))
+            eff = resolve(
+                db,
+                ws,
+                self.cfg.default_model,
+                str(row["agent_id"]),
+                version=int(row["version"]),
+            )
             out.append(
                 dict(row)
                 | {
@@ -212,21 +219,24 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                 is not None
             ):
                 raise Problem(409, "task_routing_pending")
-            latest_ver = one(
+            ag_exists = one(
                 db,
-                """SELECT a.id, v.version
-                   FROM agents a
-                   JOIN versions v ON v.agent = a.id
-                   WHERE a.id = %s AND a.ws = %s
-                   ORDER BY v.version DESC LIMIT 1""",
+                "SELECT id FROM agents WHERE id = %s AND ws = %s",
                 (agent_id, user["ws"]),
+            )
+            chosen_ver = resolve_rollout_version(
+                db,
+                str(user["ws"]),
+                str(ag_exists["id"]),
+                user_id=str(user["id"]),
+                bucket_key=thread_id,
             )
             entry = self._enroll_task_agent(
                 db,
                 task_id=str(task["id"]),
                 ws=str(task["ws"]),
-                agent_id=str(latest_ver["id"]),
-                version=int(latest_ver["version"]),
+                agent_id=str(ag_exists["id"]),
+                version=chosen_ver,
                 added_by=str(user["id"]),
             )
             latest_run = db.execute(
@@ -318,7 +328,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
         from .model_connections import resolve, resolve_image
 
         del task_id
-        setting = resolve(db, ws, self.cfg.default_model, agent_id)
+        setting = resolve(db, ws, self.cfg.default_model, agent_id, version=version)
         snap: dict[str, Any] = {
             "agent": {"revision": setting.get("revision"), "model": setting["model"]},
         }
@@ -1286,7 +1296,13 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                     "UPDATE task_work_items SET run_id = %s, status = 'queued' WHERE id = %s",
                     (run_id, paused_run["work_item_id"]),
                 )
-            setting = resolve(db, user["ws"], self.cfg.default_model, target_agent_id)
+            setting = resolve(
+                db,
+                user["ws"],
+                self.cfg.default_model,
+                target_agent_id,
+                version=target_version,
+            )
             bind(db, run_id, "agent", setting, agent=target_agent_id, version=target_version)
             if not remaining_pending:
                 self._merge_eligible_queued_prefix(
@@ -1589,7 +1605,13 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                     "UPDATE task_work_items SET run_id = %s, status = 'queued' WHERE id = %s",
                     (run_id, paused_run["work_item_id"]),
                 )
-            setting = resolve(db, user["ws"], self.cfg.default_model, target_agent_id)
+            setting = resolve(
+                db,
+                user["ws"],
+                self.cfg.default_model,
+                target_agent_id,
+                version=target_version,
+            )
             bind(db, run_id, "agent", setting, agent=target_agent_id, version=target_version)
             if not remaining_pending:
                 self._merge_eligible_queued_prefix(
@@ -1720,6 +1742,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                         )
                         LEFT JOIN runs reply ON reply.id = latest.run
                         WHERE tasks.ws = %s
+                          AND NOT COALESCE(tasks.is_eval, FALSE)
                           AND NOT EXISTS (SELECT 1 FROM delegated_tasks d WHERE d.child_task = tasks.id)
                           AND (
                               (ct.task IS NULL AND EXISTS (
@@ -1771,7 +1794,7 @@ class _StoreThreadsMixin(_StoreObservabilityMixin):
                    LEFT JOIN tasks parent ON parent.id = b.parent_task
                    LEFT JOIN agents caller ON caller.id = parent.agent_id
                    LEFT JOIN channel_threads ct ON ct.task = COALESCE(b.parent_task, t.id)
-                   WHERE t.thread_id = %s AND t.ws = %s""",
+                   WHERE t.thread_id = %s AND t.ws = %s AND NOT COALESCE(t.is_eval, FALSE)""",
                 (thread_id, user["ws"]),
             )
             if not self._can_access_task_row(

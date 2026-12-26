@@ -151,24 +151,30 @@ def eligible(
     required = [*kinds, *pending]
     if not any(required):
         return candidates
-    # A pending route retains the versions' grants, but a newly assigned turn
-    # uses each Agent's current effective connection, including inheritance.
-    rows = db.execute(
-        """SELECT DISTINCT ON (a.id) a.id, r.input_media
-           FROM agents a JOIN versions v ON v.agent = a.id
-           LEFT JOIN version_model_connections m ON m.agent = a.id AND m.version = v.version
-           LEFT JOIN workspace_model_defaults d ON d.ws = a.ws
-           LEFT JOIN model_connections c ON c.ws = a.ws AND c.id =
-             COALESCE(m.connection, CASE WHEN COALESCE(v.model, '') = '' THEN d.connection END)
-           LEFT JOIN model_connection_revisions r ON r.revision = c.current_revision
-           WHERE a.ws = %s ORDER BY a.id, v.version DESC""",
-        (ws,),
-    ).fetchall()
-    allowed = {row["id"] for row in rows if not missing(required, row["input_media"])}
+    rev_media_cache: dict[int, object] = {}
+    allowed: set[str] = set()
+    for c in candidates:
+        cid = str(c.get("agent_id") or c["id"])
+        cver = int(c["version"]) if c.get("version") is not None else None
+        setting = resolve(db, ws, "", cid, version=cver)
+        rev = setting.get("revision")
+        if rev is not None:
+            rev_int = int(rev)
+            if rev_int not in rev_media_cache:
+                rev_row = db.execute(
+                    "SELECT input_media FROM model_connection_revisions WHERE revision = %s",
+                    (rev_int,),
+                ).fetchone()
+                rev_media_cache[rev_int] = rev_row["input_media"] if rev_row else []
+            flags = rev_media_cache[rev_int]
+        else:
+            flags = []
+        if not missing(required, flags):
+            allowed.add(cid)
     result = [
         c
         for c in candidates
-        if c["id"] in allowed
+        if str(c.get("agent_id") or c["id"]) in allowed
         and (c.get("system_tools") is None or "read_file" in c["system_tools"])
     ]
     if not result:
@@ -250,7 +256,7 @@ def check_selection(
                     kinds,
                     target_id,
                     int(entry["version"]),
-                    resolve(db, ws, store.cfg.default_model, target_id),
+                    resolve(db, ws, store.cfg.default_model, target_id, version=int(entry["version"])),
                     agent_name=str(entry["name"]),
                     handle=str(entry["handle"]),
                 )
@@ -261,33 +267,65 @@ def check_selection(
         agent = str(roster[0]["agent_id"]) if roster else str(task["agent_id"])
         version = int(roster[0]["version"]) if roster else int(task["version"])
     elif selection.agent_ids:
+        from .store import resolve_rollout_version
+
         for target_id in selection.agent_ids:
-            ver = one(
+            ag_row = one(
                 db,
-                """SELECT v.version, a.display_name
-                   FROM versions v JOIN agents a ON v.agent = a.id
-                   WHERE a.ws = %s AND a.id = %s
-                   ORDER BY v.version DESC LIMIT 1""",
+                "SELECT id, display_name FROM agents WHERE ws = %s AND id = %s",
                 (ws, target_id),
+            )
+            ro_row = db.execute(
+                "SELECT stable_version, candidate_version, canary_bps FROM agent_rollouts WHERE ws = %s AND agent = %s",
+                (ws, target_id),
+            ).fetchone()
+            eff_v = (
+                int(ro_row["candidate_version"])
+                if (
+                    ro_row is not None
+                    and ro_row["candidate_version"] is not None
+                    and int(ro_row["canary_bps"] or 0) >= 10000
+                )
+                else resolve_rollout_version(db, ws, target_id)
+                if ro_row is None
+                else int(ro_row["stable_version"])
             )
             require_destination(
                 db,
                 kinds,
                 target_id,
-                int(ver["version"]),
-                resolve(db, ws, store.cfg.default_model, target_id),
-                agent_name=str(ver["display_name"]),
+                eff_v,
+                resolve(db, ws, store.cfg.default_model, target_id, version=eff_v),
+                agent_name=str(ag_row["display_name"]),
             )
         return
     elif selection.agent_id:
+        from .store import resolve_rollout_version
+
         agent = selection.agent_id
-        version = one(
-            db,
-            """SELECT v.version FROM versions v JOIN agents a ON v.agent=a.id
-               WHERE a.ws=%s AND a.id=%s ORDER BY v.version DESC LIMIT 1""",
+        one(db, "SELECT id FROM agents WHERE ws = %s AND id = %s", (ws, agent))
+        ro_row = db.execute(
+            "SELECT stable_version, candidate_version, canary_bps FROM agent_rollouts WHERE ws = %s AND agent = %s",
             (ws, agent),
-        )["version"]
+        ).fetchone()
+        version = (
+            int(ro_row["candidate_version"])
+            if (
+                ro_row is not None
+                and ro_row["candidate_version"] is not None
+                and int(ro_row["canary_bps"] or 0) >= 10000
+            )
+            else resolve_rollout_version(db, ws, agent)
+            if ro_row is None
+            else int(ro_row["stable_version"])
+        )
     else:
         eligible(db, ws, [dict(row) for row in db.execute(CURRENT_AGENTS, (ws,))], kinds)
         return
-    require_destination(db, kinds, agent, version, resolve(db, ws, store.cfg.default_model, agent))
+    require_destination(
+        db,
+        kinds,
+        agent,
+        version,
+        resolve(db, ws, store.cfg.default_model, agent, version=version),
+    )

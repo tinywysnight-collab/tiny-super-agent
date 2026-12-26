@@ -108,6 +108,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_watchdog.py": ("observability", "integration"),
     "test_watchdog_enforcement.py": ("observability", "integration"),
     "test_watchdog_runtime.py": ("observability", "integration"),
+    "test_evals_and_rollouts.py": ("observability", "integration"),
     # 8. k8s & QA runner
     "test_qa_runner.py": ("k8s", "unit"),
     "test_kubernetes.py": ("k8s", "integration"),
@@ -168,6 +169,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Trace Explorer", "testcases/add-trace-explorer.md"),
         ("Active Watchdog", "testcases/add-watchdog.md"),
         ("Model error diagnostics in traces", "testcases/surface-model-error-diagnostics-in-traces.md"),
+        ("Cold-start evaluations & sticky canary rollouts", "testcases/add-eval-framework-and-canary-rollouts.md"),
     ),
     "k8s": (
         ("Kubernetes release", "testcases/deploy-agentos-to-kubernetes.md"),
@@ -180,6 +182,8 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
 # Ordered glob rules mapping repository paths to impacted domains (`"*"` = cross-cutting core).
 SOURCE_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src/agentos/decision_model.py", ("models", "multi_agent", "tools", "mcp_channels", "observability")),
+    ("src/agentos/eval*.py", ("observability", "models", "workspace", "tools")),
+    ("src/agentos/static/evals.js", ("observability", "workspace")),
     ("src/agentos/memory.py", ("tools", "models", "workspace", "observability")),
     ("src/agentos/image_generation.py", ("models",)),
     ("src/agentos/model_*.py", ("models",)),

@@ -1286,6 +1286,117 @@ CREATE INDEX IF NOT EXISTS idx_message_search_index_ws_task
 CREATE INDEX IF NOT EXISTS idx_message_search_index_tsv
     ON message_search_index USING GIN (search_tsv);
 
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS is_eval BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS idx_tasks_ws_non_eval
+    ON tasks (ws, created DESC)
+    WHERE NOT is_eval;
+
+CREATE TABLE IF NOT EXISTS agent_rollouts (
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    stable_version INTEGER NOT NULL,
+    candidate_version INTEGER,
+    canary_bps INTEGER NOT NULL DEFAULT 0 CHECK (canary_bps >= 0 AND canary_bps <= 10000),
+    auto_rollback BOOLEAN NOT NULL DEFAULT TRUE,
+    last_rollback_reason TEXT,
+    last_rollback_version INTEGER,
+    last_rollback_at DOUBLE PRECISION,
+    updated DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (ws, agent),
+    FOREIGN KEY (agent, stable_version) REFERENCES versions(agent, version) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS eval_suites (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    slug TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'custom' CHECK (source IN ('seed', 'custom', 'harvested')),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created DOUBLE PRECISION NOT NULL,
+    updated DOUBLE PRECISION NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_suites_ws_slug
+    ON eval_suites (ws, slug)
+    WHERE slug IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_eval_suites_ws_updated
+    ON eval_suites (ws, updated DESC);
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+    id TEXT PRIMARY KEY,
+    suite_id TEXT NOT NULL REFERENCES eval_suites(id) ON DELETE CASCADE,
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    slug TEXT,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    execution_mode TEXT NOT NULL DEFAULT 'act' CHECK (execution_mode IN ('act', 'plan')),
+    rubric TEXT NOT NULL DEFAULT '',
+    assertions JSONB NOT NULL DEFAULT '{}'::jsonb,
+    seed_files JSONB NOT NULL DEFAULT '[]'::jsonb,
+    recorded_tools JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_task TEXT,
+    source_run TEXT,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created DOUBLE PRECISION NOT NULL,
+    updated DOUBLE PRECISION NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_cases_suite_slug
+    ON eval_cases (suite_id, slug)
+    WHERE slug IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_eval_cases_suite_created
+    ON eval_cases (suite_id, created ASC);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    ws TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    suite_id TEXT REFERENCES eval_suites(id) ON DELETE SET NULL,
+    suite_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    trials_k INTEGER NOT NULL DEFAULT 1 CHECK (trials_k >= 1 AND trials_k <= 5),
+    tool_mode TEXT NOT NULL DEFAULT 'live' CHECK (tool_mode IN ('live', 'recorded')),
+    target_a JSONB NOT NULL,
+    target_b JSONB,
+    summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error TEXT,
+    lease TEXT,
+    lease_until DOUBLE PRECISION,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created DOUBLE PRECISION NOT NULL,
+    completed_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_ws_created
+    ON eval_runs (ws, created DESC);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_queue
+    ON eval_runs (status, lease_until, created ASC);
+
+CREATE TABLE IF NOT EXISTS eval_case_results (
+    id TEXT PRIMARY KEY,
+    eval_run TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
+    case_id TEXT NOT NULL,
+    case_title TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK (variant IN ('a', 'b')),
+    trial_index INTEGER NOT NULL CHECK (trial_index >= 1 AND trial_index <= 5),
+    passed BOOLEAN NOT NULL,
+    hard_passed BOOLEAN NOT NULL,
+    rubric_score DOUBLE PRECISION,
+    judge_source TEXT NOT NULL DEFAULT 'assertions',
+    judge_reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    reply_excerpt TEXT NOT NULL DEFAULT '',
+    called_tools JSONB NOT NULL DEFAULT '[]'::jsonb,
+    assertion_details JSONB NOT NULL DEFAULT '[]'::jsonb,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created DOUBLE PRECISION NOT NULL,
+    UNIQUE (eval_run, case_id, variant, trial_index)
+);
+CREATE INDEX IF NOT EXISTS idx_eval_case_results_run
+    ON eval_case_results (eval_run, created ASC);
+
 CREATE TABLE IF NOT EXISTS agentos_schema_migrations (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ddl_digest TEXT NOT NULL,
@@ -1334,4 +1445,19 @@ CREATE OR REPLACE TRIGGER trg_agentos_rev_plugin_wheels
     FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
 CREATE OR REPLACE TRIGGER trg_agentos_rev_mcp_catalog
     AFTER INSERT OR UPDATE OR DELETE ON mcp_catalog_revision
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_agent_rollouts
+    AFTER INSERT OR UPDATE OR DELETE ON agent_rollouts
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_eval_suites
+    AFTER INSERT OR UPDATE OR DELETE ON eval_suites
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_eval_cases
+    AFTER INSERT OR UPDATE OR DELETE ON eval_cases
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_eval_runs
+    AFTER INSERT OR UPDATE OR DELETE ON eval_runs
+    FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();
+CREATE OR REPLACE TRIGGER trg_agentos_rev_eval_case_results
+    AFTER INSERT OR UPDATE OR DELETE ON eval_case_results
     FOR EACH STATEMENT EXECUTE FUNCTION agentos_notify_workspace_commit();

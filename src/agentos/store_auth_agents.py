@@ -27,11 +27,13 @@ from .general_tools import (
 )
 from .store_bootstrap import _StoreBootstrapMixin
 from .store_types import (
+    AGENT_BY_EXACT_VERSION,
     CURRENT_AGENTS,
     DEFAULT_MAX_IMAGE_CALLS,
     DEFAULT_MAX_INPUT_TOKENS,
     DEFAULT_MAX_MODEL_CALLS,
     DEFAULT_MAX_RUN_SECONDS,
+    LATEST_EDITOR_AGENTS,
     Problem,
     Row,
     _active_password_hash,
@@ -305,9 +307,11 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 ord_row = db.execute(
                     """SELECT COALESCE(MAX(e.seq), 0) AS max_seq
                        FROM effective_task_members m
+                       JOIN tasks _ot ON _ot.id = m.task
                        JOIN runs r ON r.task = m.task
                        JOIN run_events e ON e.run = r.id
                        WHERE m.member = %s AND r.ws = %s
+                         AND NOT COALESCE(_ot.is_eval, FALSE)
                          AND r.task NOT IN (SELECT task FROM channel_threads)
                          AND r.task NOT IN (
                              SELECT l.child_task FROM delegation_links l
@@ -373,6 +377,7 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                            FROM effective_task_members m
                            JOIN tasks t ON t.id = m.task
                            WHERE m.member = %s AND t.ws = %s
+                             AND NOT COALESCE(t.is_eval, FALSE)
                              AND t.id NOT IN (SELECT task FROM channel_threads)
                              AND t.id NOT IN (
                                  SELECT l.child_task FROM delegation_links l
@@ -812,6 +817,65 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
             result["effective_model"] = effective_model
         return result
 
+    @staticmethod
+    def _load_rollouts_by_agent(db: TxConn, ws: str) -> dict[str, Row]:
+        versions_by_agent: dict[str, list[int]] = {}
+        for vr in db.execute(
+            """SELECT a.id AS agent, v.version
+               FROM agents a
+               JOIN versions v ON v.agent = a.id
+               WHERE a.ws = %s
+               ORDER BY a.id ASC, v.version ASC""",
+            (ws,),
+        ).fetchall():
+            versions_by_agent.setdefault(str(vr["agent"]), []).append(int(vr["version"]))
+
+        raw_ro: dict[str, Row] = {}
+        if _table_exists_in_current_schema(db, "agent_rollouts"):
+            for rr in db.execute(
+                """SELECT agent, stable_version, candidate_version, canary_bps,
+                          auto_rollback, last_rollback_reason, last_rollback_version,
+                          last_rollback_at
+                   FROM agent_rollouts
+                   WHERE ws = %s""",
+                (ws,),
+            ).fetchall():
+                raw_ro[str(rr["agent"])] = dict(rr)
+
+        out: dict[str, Row] = {}
+        for aid, v_list in versions_by_agent.items():
+            latest_v = v_list[-1]
+            ro = raw_ro.get(aid)
+            stable_v = int(ro["stable_version"]) if ro is not None else latest_v
+            if stable_v not in v_list:
+                stable_v = latest_v
+            cand_v = (
+                int(ro["candidate_version"])
+                if (ro is not None and ro["candidate_version"] is not None)
+                else None
+            )
+            if cand_v is not None and (cand_v == stable_v or cand_v not in v_list):
+                cand_v = None
+            bps = int(ro["canary_bps"] or 0) if (ro is not None and cand_v is not None) else 0
+            bps = max(0, min(10000, bps))
+            out[aid] = {
+                "stable_version": stable_v,
+                "latest_version": latest_v,
+                "candidate_version": cand_v,
+                "canary_bps": bps,
+                "canary_percent": round(bps / 100),
+                "auto_rollback": bool(ro["auto_rollback"]) if ro is not None else True,
+                "last_rollback_reason": ro["last_rollback_reason"] if ro is not None else None,
+                "last_rollback_version": int(ro["last_rollback_version"])
+                if (ro is not None and ro["last_rollback_version"] is not None)
+                else None,
+                "last_rollback_at": float(ro["last_rollback_at"])
+                if (ro is not None and ro["last_rollback_at"] is not None)
+                else None,
+                "versions": v_list,
+            }
+        return out
+
     def agents(self, user: Row) -> list[Row]:
         from .model_connections import resolve
 
@@ -821,14 +885,413 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                 CURRENT_AGENTS + " ORDER BY a.seq",
                 (user["ws"],),
             ).fetchall()
-            return [
-                self._format_agent(
+            rollouts_map = self._load_rollouts_by_agent(db, str(user["ws"]))
+            out: list[Row] = []
+            for r in rows:
+                aid = str(r["id"])
+                ro_meta = rollouts_map.get(
+                    aid,
+                    {
+                        "stable_version": int(r["version"]),
+                        "latest_version": int(r["version"]),
+                        "candidate_version": None,
+                        "canary_bps": 0,
+                        "canary_percent": 0,
+                        "auto_rollback": True,
+                        "last_rollback_reason": None,
+                        "last_rollback_version": None,
+                        "last_rollback_at": None,
+                        "versions": [int(r["version"])],
+                    },
+                )
+                formatted = self._format_agent(
                     r,
-                    resolve(db, user["ws"], self.cfg.default_model, r["id"])["model"],
+                    resolve(
+                        db,
+                        user["ws"],
+                        self.cfg.default_model,
+                        aid,
+                        version=int(ro_meta["stable_version"]),
+                    )["model"],
                     legacy_search_digest=legacy_digest,
                 )
-                for r in rows
-            ]
+                formatted["rollout"] = ro_meta
+                cand_v = ro_meta.get("candidate_version")
+                if cand_v is not None and int(cand_v) != int(ro_meta["stable_version"]):
+                    cand_row = db.execute(
+                        AGENT_BY_EXACT_VERSION,
+                        (user["ws"], aid, int(cand_v)),
+                    ).fetchone()
+                    if cand_row is not None:
+                        formatted["editor_definition"] = self._format_agent(
+                            cand_row,
+                            resolve(
+                                db,
+                                user["ws"],
+                                self.cfg.default_model,
+                                aid,
+                                version=int(cand_v),
+                            )["model"],
+                            legacy_search_digest=legacy_digest,
+                        )
+                out.append(formatted)
+            return out
+
+    def get_agent_rollout(self, user: Row, agent_id: str) -> Row:
+        from .model_connections import resolve
+
+        ws = str(user["ws"])
+        with self.connection() as db:
+            ag = one(
+                db,
+                "SELECT id, display_name FROM agents WHERE ws = %s AND id = %s",
+                (ws, agent_id),
+            )
+            ro_meta = self._load_rollouts_by_agent(db, ws).get(agent_id)
+            if ro_meta is None:
+                raise Problem(404, "not_found")
+            ro_row = (
+                db.execute(
+                    "SELECT updated FROM agent_rollouts WHERE ws = %s AND agent = %s",
+                    (ws, agent_id),
+                ).fetchone()
+                if _table_exists_in_current_schema(db, "agent_rollouts")
+                else None
+            )
+            since_ts = float(ro_row["updated"]) if ro_row is not None else 0.0
+            stats_by_ver: dict[int, dict[str, int]] = {}
+            for sr in db.execute(
+                """SELECT COALESCE(r.version, t.version) AS ver,
+                          COUNT(*) FILTER (WHERE r.state = 'completed') AS completed_c,
+                          COUNT(*) FILTER (WHERE r.state = 'failed') AS failed_c,
+                          COUNT(*) FILTER (
+                              WHERE r.state = 'completed'
+                                AND COALESCE(r.queued_at, t.created) >= %s
+                          ) AS since_completed_c,
+                          COUNT(*) FILTER (
+                              WHERE r.state = 'failed'
+                                AND COALESCE(r.queued_at, t.created) >= %s
+                          ) AS since_failed_c
+                   FROM runs r
+                   JOIN tasks t ON t.id = r.task AND t.ws = r.ws
+                   WHERE r.ws = %s
+                     AND COALESCE(r.agent_id, t.agent_id) = %s
+                     AND NOT COALESCE(t.is_eval, FALSE)
+                     AND r.mode != 'channel_ingest'
+                     AND r.state IN ('completed', 'failed')
+                   GROUP BY COALESCE(r.version, t.version)""",
+                (since_ts, since_ts, ws, agent_id),
+            ).fetchall():
+                stats_by_ver[int(sr["ver"])] = {
+                    "completed_runs": int(sr["completed_c"] or 0),
+                    "failed_runs": int(sr["failed_c"] or 0),
+                    "since_rollout_completed": int(sr["since_completed_c"] or 0),
+                    "since_rollout_failed": int(sr["since_failed_c"] or 0),
+                }
+
+            ver_rows = db.execute(
+                """SELECT v.version, v.name, v.instructions, v.model,
+                          (SELECT m.connection FROM version_model_connections m
+                           WHERE m.agent = v.agent AND m.version = v.version) AS model_connection
+                   FROM versions v
+                   WHERE v.agent = %s
+                   ORDER BY v.version DESC""",
+                (agent_id,),
+            ).fetchall()
+            version_details: list[Row] = []
+            for vr in ver_rows:
+                v_num = int(vr["version"])
+                v_stats = stats_by_ver.get(
+                    v_num,
+                    {
+                        "completed_runs": 0,
+                        "failed_runs": 0,
+                        "since_rollout_completed": 0,
+                        "since_rollout_failed": 0,
+                    },
+                )
+                eff_m = resolve(
+                    db, ws, self.cfg.default_model, agent_id, version=v_num, exact_version=True
+                )["model"]
+                instr = str(vr["instructions"] or "").strip()
+                version_details.append(
+                    {
+                        "version": v_num,
+                        "name": str(vr["name"]),
+                        "instructions_preview": instr[:140] + ("…" if len(instr) > 140 else ""),
+                        "model": eff_m,
+                        "model_connection": vr["model_connection"],
+                        "is_stable": v_num == int(ro_meta["stable_version"]),
+                        "is_candidate": (
+                            ro_meta["candidate_version"] is not None
+                            and v_num == int(ro_meta["candidate_version"])
+                        ),
+                        **v_stats,
+                    }
+                )
+            return {
+                "agent_id": agent_id,
+                "agent_name": str(ag["display_name"]),
+                **ro_meta,
+                "version_details": version_details,
+            }
+
+    def update_agent_rollout(self, user: Row, agent_id: str, payload: Row) -> Row:
+        ws = str(user["ws"])
+        now = time.time()
+        with self.connection(True) as db:
+            one(
+                db,
+                "SELECT id FROM agents WHERE ws = %s AND id = %s FOR UPDATE",
+                (ws, agent_id),
+            )
+            valid_versions = {
+                int(r["version"])
+                for r in db.execute(
+                    "SELECT version FROM versions WHERE agent = %s",
+                    (agent_id,),
+                ).fetchall()
+            }
+            if not valid_versions:
+                raise Problem(404, "not_found")
+            latest_v = max(valid_versions)
+            cur_ro = db.execute(
+                """SELECT stable_version, candidate_version, canary_bps,
+                          auto_rollback, last_rollback_reason, last_rollback_version,
+                          last_rollback_at, updated
+                   FROM agent_rollouts
+                   WHERE ws = %s AND agent = %s
+                   FOR UPDATE""",
+                (ws, agent_id),
+            ).fetchone()
+            cur_stable = int(cur_ro["stable_version"]) if cur_ro is not None else latest_v
+            cur_cand = (
+                int(cur_ro["candidate_version"])
+                if (cur_ro is not None and cur_ro["candidate_version"] is not None)
+                else None
+            )
+            cur_bps = int(cur_ro["canary_bps"] or 0) if cur_ro is not None else 0
+            cur_auto = bool(cur_ro["auto_rollback"]) if cur_ro is not None else True
+            last_reason = cur_ro["last_rollback_reason"] if cur_ro is not None else None
+            last_ver = (
+                int(cur_ro["last_rollback_version"])
+                if (cur_ro is not None and cur_ro["last_rollback_version"] is not None)
+                else None
+            )
+            last_at = (
+                float(cur_ro["last_rollback_at"])
+                if (cur_ro is not None and cur_ro["last_rollback_at"] is not None)
+                else None
+            )
+            updated_ts = float(cur_ro["updated"]) if cur_ro is not None else now
+
+            action = payload.get("action")
+            req_target = payload.get("target_version")
+            req_stable = (
+                payload.get("stable_version")
+                if payload.get("stable_version") is not None
+                else req_target
+            )
+            req_cand = payload.get("candidate_version")
+            req_pct = payload.get("canary_percent")
+            req_auto = payload.get("auto_rollback")
+
+            new_auto = bool(req_auto) if req_auto is not None else cur_auto
+            new_stable = cur_stable
+            new_cand = cur_cand
+            new_bps = cur_bps
+
+            if action == "promote":
+                target_v = (
+                    int(req_cand)
+                    if req_cand is not None
+                    else (
+                        cur_cand
+                        if cur_cand is not None
+                        else (int(req_stable) if req_stable is not None else latest_v)
+                    )
+                )
+                if target_v not in valid_versions:
+                    raise Problem(422, "invalid_version")
+                new_stable = target_v
+                new_cand = None
+                new_bps = 0
+                last_reason = None
+                last_ver = None
+                last_at = None
+                updated_ts = now
+            elif action == "rollback":
+                if req_stable is not None:
+                    target_v = int(req_stable)
+                else:
+                    older = [v for v in sorted(valid_versions) if v < cur_stable]
+                    target_v = older[-1] if older else cur_stable
+                if target_v not in valid_versions:
+                    raise Problem(422, "invalid_version")
+                prev_active = cur_cand if (cur_cand is not None and cur_bps > 0) else cur_stable
+                new_stable = target_v
+                new_cand = None
+                new_bps = 0
+                last_reason = "manual_rollback"
+                last_ver = prev_active
+                last_at = now
+                updated_ts = now
+            elif action == "pause":
+                new_bps = 0
+                updated_ts = now
+            else:
+                if req_stable is not None:
+                    if int(req_stable) not in valid_versions:
+                        raise Problem(422, "invalid_version")
+                    new_stable = int(req_stable)
+                if "candidate_version" in payload:
+                    if req_cand is None:
+                        new_cand = None
+                        new_bps = 0
+                    else:
+                        if int(req_cand) not in valid_versions:
+                            raise Problem(422, "invalid_version")
+                        new_cand = int(req_cand)
+                if new_cand == new_stable:
+                    if req_pct is not None and int(req_pct) > 0:
+                        raise Problem(422, "invalid_rollout_target")
+                    new_cand = None
+                    new_bps = 0
+                if req_pct is not None:
+                    pct_int = int(req_pct)
+                    if not (0 <= pct_int <= 100):
+                        raise Problem(422, "invalid_canary_percent")
+                    if pct_int > 0 and new_cand is None:
+                        if latest_v != new_stable:
+                            new_cand = latest_v
+                        else:
+                            raise Problem(422, "candidate_version_required")
+                    new_bps = pct_int * 100
+                    if new_bps > 0:
+                        last_reason = None
+                        last_ver = None
+                        last_at = None
+                if (new_stable, new_cand, new_bps) != (cur_stable, cur_cand, cur_bps):
+                    updated_ts = now
+
+            db.execute(
+                """INSERT INTO agent_rollouts (
+                       ws, agent, stable_version, candidate_version, canary_bps,
+                       auto_rollback, last_rollback_reason, last_rollback_version,
+                       last_rollback_at, updated
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (ws, agent) DO UPDATE SET
+                       stable_version = EXCLUDED.stable_version,
+                       candidate_version = EXCLUDED.candidate_version,
+                       canary_bps = EXCLUDED.canary_bps,
+                       auto_rollback = EXCLUDED.auto_rollback,
+                       last_rollback_reason = EXCLUDED.last_rollback_reason,
+                       last_rollback_version = EXCLUDED.last_rollback_version,
+                       last_rollback_at = EXCLUDED.last_rollback_at,
+                       updated = EXCLUDED.updated""",
+                (
+                    ws,
+                    agent_id,
+                    new_stable,
+                    new_cand,
+                    new_bps,
+                    new_auto,
+                    last_reason,
+                    last_ver,
+                    last_at,
+                    updated_ts,
+                ),
+            )
+            agent_catalog_changed(db, ws)
+        return self.get_agent_rollout(user, agent_id)
+
+    def _maybe_auto_rollback_canary(
+        self,
+        ws: str,
+        agent_id: str | None,
+        finished_version: int | None,
+    ) -> bool:
+        if not agent_id or finished_version is None:
+            return False
+        with self.connection() as rdb:
+            if not _table_exists_in_current_schema(rdb, "agent_rollouts"):
+                return False
+            pre = rdb.execute(
+                """SELECT 1 FROM agent_rollouts
+                   WHERE ws = %s AND agent = %s
+                     AND candidate_version = %s
+                     AND canary_bps > 0
+                     AND auto_rollback = TRUE""",
+                (ws, agent_id, int(finished_version)),
+            ).fetchone()
+            if pre is None:
+                return False
+
+        now = time.time()
+        with self.connection(True) as db:
+            db.execute(
+                "SELECT id FROM agents WHERE ws = %s AND id = %s FOR UPDATE",
+                (ws, agent_id),
+            )
+            ro = db.execute(
+                """SELECT stable_version, candidate_version, canary_bps, auto_rollback, updated
+                   FROM agent_rollouts
+                   WHERE ws = %s AND agent = %s
+                   FOR UPDATE""",
+                (ws, agent_id),
+            ).fetchone()
+            if (
+                ro is None
+                or not bool(ro["auto_rollback"])
+                or int(ro["canary_bps"] or 0) <= 0
+                or ro["candidate_version"] is None
+                or int(ro["candidate_version"]) != int(finished_version)
+            ):
+                return False
+            stable_v = int(ro["stable_version"])
+            cand_v = int(ro["candidate_version"])
+            since_ts = float(ro["updated"])
+            counts: dict[int, tuple[int, int]] = {}
+            for sr in db.execute(
+                """SELECT COALESCE(r.version, t.version) AS ver,
+                          COUNT(*) AS total_c,
+                          COUNT(*) FILTER (WHERE r.state = 'failed') AS failed_c
+                   FROM runs r
+                   JOIN tasks t ON t.id = r.task AND t.ws = r.ws
+                   WHERE r.ws = %s
+                     AND COALESCE(r.agent_id, t.agent_id) = %s
+                     AND NOT COALESCE(t.is_eval, FALSE)
+                     AND r.mode != 'channel_ingest'
+                     AND r.state IN ('completed', 'failed')
+                     AND COALESCE(r.queued_at, t.created) >= %s
+                     AND COALESCE(r.version, t.version) IN (%s, %s)
+                   GROUP BY COALESCE(r.version, t.version)""",
+                (ws, agent_id, since_ts, stable_v, cand_v),
+            ).fetchall():
+                counts[int(sr["ver"])] = (int(sr["total_c"] or 0), int(sr["failed_c"] or 0))
+            cand_total, cand_failed = counts.get(cand_v, (0, 0))
+            if cand_total < 3 or cand_failed < 2:
+                return False
+            cand_fail_rate = cand_failed / cand_total
+            if cand_fail_rate < 0.5:
+                return False
+            stable_total, stable_failed = counts.get(stable_v, (0, 0))
+            if stable_total >= 2:
+                stable_fail_rate = stable_failed / stable_total
+                if cand_fail_rate <= stable_fail_rate + 0.2:
+                    return False
+            db.execute(
+                """UPDATE agent_rollouts
+                   SET canary_bps = 0,
+                       last_rollback_reason = 'error_spike',
+                       last_rollback_version = %s,
+                       last_rollback_at = %s,
+                       updated = %s
+                   WHERE ws = %s AND agent = %s""",
+                (cand_v, now, now, ws, agent_id),
+            )
+            agent_catalog_changed(db, ws)
+            return True
 
     def rename_agent(self, user: Row, agent_id: str, name: str) -> Row:
         with self.connection(True) as db:
@@ -842,6 +1305,26 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
         from .model_connections import normalize_kind, normalize_protocol
 
         data = {k: v for k, v in data.items() if k != "api_compatibility"}
+        raw_rollout_mode = data.pop("rollout_mode", None)
+        raw_canary_pct = data.pop("canary_percent", None)
+        rollout_explicit = raw_rollout_mode is not None or raw_canary_pct is not None
+        rollout_mode = str(raw_rollout_mode or "promote").strip()
+        if rollout_mode not in ("promote", "draft", "canary"):
+            raise Problem(422, "invalid_rollout_mode")
+        canary_pct = 0
+        if rollout_mode == "canary":
+            if raw_canary_pct is None:
+                canary_pct = 10
+            else:
+                if isinstance(raw_canary_pct, bool) or not isinstance(raw_canary_pct, int) or not (1 <= raw_canary_pct <= 100):
+                    raise Problem(422, "invalid_canary_percent")
+                canary_pct = int(raw_canary_pct)
+        elif raw_canary_pct is not None:
+            if isinstance(raw_canary_pct, bool) or not isinstance(raw_canary_pct, int) or not (0 <= raw_canary_pct <= 100):
+                raise Problem(422, "invalid_canary_percent")
+            if rollout_mode == "promote" and int(raw_canary_pct) not in (0, 100):
+                raise Problem(422, "invalid_canary_percent")
+
         with self.connection(True) as db:
             if agent_id:
                 one(
@@ -849,8 +1332,13 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     "SELECT id FROM agents WHERE ws = %s AND id = %s FOR UPDATE",
                     (user["ws"], agent_id),
                 )
-            current = (
+            stable_current = (
                 one(db, CURRENT_AGENTS + " AND a.id = %s", (user["ws"], agent_id))
+                if agent_id
+                else None
+            )
+            current = (
+                one(db, LATEST_EDITOR_AGENTS + " AND a.id = %s", (user["ws"], agent_id))
                 if agent_id
                 else None
             )
@@ -1149,17 +1637,65 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     and set(current_norm_ext) == set(chosen_ext_tools)
                     and set(previous_skills) == set(skills)
                 ):
-                    if data["name"] != current["name"]:
+                    assert agent_id is not None and stable_current is not None
+                    cur_ver_num = int(current["version"])
+                    stable_ver_num = int(stable_current["version"])
+                    rollout_mutated = False
+                    if rollout_explicit and cur_ver_num != stable_ver_num:
+                        now_ro = time.time()
+                        if rollout_mode == "promote":
+                            db.execute(
+                                """INSERT INTO agent_rollouts (
+                                       ws, agent, stable_version, candidate_version, canary_bps,
+                                       last_rollback_reason, last_rollback_version, last_rollback_at, updated
+                                   ) VALUES (%s, %s, %s, NULL, 0, NULL, NULL, NULL, %s)
+                                   ON CONFLICT (ws, agent) DO UPDATE SET
+                                       stable_version = EXCLUDED.stable_version,
+                                       candidate_version = NULL,
+                                       canary_bps = 0,
+                                       last_rollback_reason = NULL,
+                                       last_rollback_version = NULL,
+                                       last_rollback_at = NULL,
+                                       updated = EXCLUDED.updated""",
+                                (user["ws"], agent_id, cur_ver_num, now_ro),
+                            )
+                            rollout_mutated = True
+                        elif rollout_mode in ("draft", "canary"):
+                            target_bps = canary_pct * 100 if rollout_mode == "canary" else 0
+                            db.execute(
+                                """INSERT INTO agent_rollouts (
+                                       ws, agent, stable_version, candidate_version, canary_bps,
+                                       last_rollback_reason, updated
+                                   ) VALUES (%s, %s, %s, %s, %s, NULL, %s)
+                                   ON CONFLICT (ws, agent) DO UPDATE SET
+                                       candidate_version = EXCLUDED.candidate_version,
+                                       canary_bps = EXCLUDED.canary_bps,
+                                       last_rollback_reason = CASE
+                                           WHEN EXCLUDED.canary_bps > 0 THEN NULL
+                                           ELSE agent_rollouts.last_rollback_reason
+                                       END,
+                                       updated = EXCLUDED.updated""",
+                                (user["ws"], agent_id, stable_ver_num, cur_ver_num, target_bps, now_ro),
+                            )
+                            rollout_mutated = True
+                    if data["name"] != current["name"] or rollout_mutated:
                         agent_catalog_changed(db, user["ws"])
+                    ro_noop = self._load_rollouts_by_agent(db, str(user["ws"])).get(agent_id)
                     return {
                         **data,
                         "id": agent_id,
-                        "version": current["version"],
+                        "version": cur_ver_num,
                         "capability_groups": capability_groups_for_system_tools(current_norm_sys),
                         "system_tools": current_norm_sys,
                         "tools": current_norm_ext,
+                        **({"rollout": ro_noop} if ro_noop is not None else {}),
                     }
-                version = int(current["version"]) + 1
+                max_v_row = one(
+                    db,
+                    "SELECT COALESCE(MAX(version), 0) AS mv FROM versions WHERE agent = %s",
+                    (agent_id,),
+                )
+                version = int(max_v_row["mv"]) + 1
             else:
                 agent_id = uid()
                 version = 1
@@ -1214,4 +1750,46 @@ class _StoreAuthAgentsMixin(_StoreBootstrapMixin):
                     "INSERT INTO version_skills (agent, version, release) VALUES (%s, %s, %s)",
                     [(agent_id, version, release) for release in sorted(skills)],
                 )
-        return {**data, "id": agent_id, "version": version}
+            if _table_exists_in_current_schema(db, "agent_rollouts"):
+                now_save = time.time()
+                if stable_current is None or rollout_mode == "promote":
+                    db.execute(
+                        """INSERT INTO agent_rollouts (
+                               ws, agent, stable_version, candidate_version, canary_bps,
+                               last_rollback_reason, last_rollback_version, last_rollback_at, updated
+                           ) VALUES (%s, %s, %s, NULL, 0, NULL, NULL, NULL, %s)
+                           ON CONFLICT (ws, agent) DO UPDATE SET
+                               stable_version = EXCLUDED.stable_version,
+                               candidate_version = NULL,
+                               canary_bps = 0,
+                               last_rollback_reason = NULL,
+                               last_rollback_version = NULL,
+                               last_rollback_at = NULL,
+                               updated = EXCLUDED.updated""",
+                        (user["ws"], agent_id, version, now_save),
+                    )
+                else:
+                    prior_stable_v = int(stable_current["version"])
+                    save_bps = canary_pct * 100 if rollout_mode == "canary" else 0
+                    db.execute(
+                        """INSERT INTO agent_rollouts (
+                               ws, agent, stable_version, candidate_version, canary_bps,
+                               last_rollback_reason, last_rollback_version, last_rollback_at, updated
+                           ) VALUES (%s, %s, %s, %s, %s, NULL, NULL, NULL, %s)
+                           ON CONFLICT (ws, agent) DO UPDATE SET
+                               stable_version = EXCLUDED.stable_version,
+                               candidate_version = EXCLUDED.candidate_version,
+                               canary_bps = EXCLUDED.canary_bps,
+                               last_rollback_reason = NULL,
+                               last_rollback_version = NULL,
+                               last_rollback_at = NULL,
+                               updated = EXCLUDED.updated""",
+                        (user["ws"], agent_id, prior_stable_v, version, save_bps, now_save),
+                    )
+            ro_saved = self._load_rollouts_by_agent(db, str(user["ws"])).get(agent_id)
+        return {
+            **data,
+            "id": agent_id,
+            "version": version,
+            **({"rollout": ro_saved} if ro_saved is not None else {}),
+        }

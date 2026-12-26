@@ -484,25 +484,32 @@ def ensure_channel_thread(
         assert ws_owner is not None
         owner_id = str(ws_owner["id"])
 
-    av = db.execute(
-        """SELECT a.id, v.version
-           FROM agents a
-           JOIN versions v ON a.id = v.agent
-           WHERE a.ws = %s AND a.id = %s
-           ORDER BY v.version DESC LIMIT 1""",
+    base_agent = db.execute(
+        "SELECT id FROM agents WHERE ws = %s AND id = %s",
         (ws, agent_id),
     ).fetchone()
-    if av is None:
-        av = one(
+    if base_agent is None:
+        base_agent = one(
             db,
-            """SELECT a.id, v.version
-               FROM agents a
-               JOIN versions v ON a.id = v.agent
-               WHERE a.ws = %s
-               ORDER BY (a.id = 'general') DESC, v.version DESC LIMIT 1""",
+            """SELECT id FROM agents
+               WHERE ws = %s
+               ORDER BY (id = 'general') DESC, seq ASC LIMIT 1""",
             (ws,),
         )
-    model_name = str(resolve(db, ws, store.cfg.default_model, str(av["id"]))["model"])
+    from .store_types import resolve_rollout_version
+
+    chosen_aid = str(base_agent["id"])
+    chosen_ver = resolve_rollout_version(
+        db,
+        ws,
+        chosen_aid,
+        user_id=owner_id,
+        bucket_key=f"github:{repo}:{number}",
+    )
+    av = {"id": chosen_aid, "version": chosen_ver}
+    model_name = str(
+        resolve(db, ws, store.cfg.default_model, chosen_aid, version=chosen_ver)["model"]
+    )
     raw_title = str(item.get("title") or "").strip() or f"#{number}"
     title = f"{repo} #{number}: {raw_title}"[:180]
     task_id = uid()

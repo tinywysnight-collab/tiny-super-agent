@@ -112,7 +112,7 @@ def _runs(
                    END AS eff_agent_id
             FROM runs r
             JOIN tasks t ON t.id = r.task AND t.ws = r.ws
-            WHERE r.ws = %s AND r.mode <> 'channel_ingest'
+            WHERE r.ws = %s AND r.mode <> 'channel_ingest' AND NOT COALESCE(t.is_eval, FALSE)
         ), matched AS MATERIALIZED (
             SELECT r.task, max(r.seq) AS latest, {hits} AS hits,
                    max(ct.github_state) AS github_state, max(ct.provider) AS channel_provider,

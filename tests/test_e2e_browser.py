@@ -1026,3 +1026,143 @@ def test_e2e_long_term_memory_and_embedding_bilingual_governance(
     page.locator("#memory-delete-btn").click()
     expect(page.locator("#memory-editor-textarea")).to_have_value("")
 
+
+@pytest.mark.observability
+def test_e2e_evals_and_canary_rollouts_bilingual_flywheel(
+    browser: Any, stack_env: FullStackEnv, request: pytest.FixtureRequest
+) -> None:
+    page = browser.new_page(base_url=stack_env.base_url)
+    _login(page, "models", "owner")
+
+    # 1. Configure workspace default Gemini Decision model on local protocol_stub (/v1beta/decisions)
+    add_card = page.locator("details.model-card").last
+    if add_card.get_attribute("open") is None:
+        add_card.locator("summary").click()
+    add_form = add_card.locator("form.model-connection")
+    add_form.locator('[name="kind"]').select_option("decision")
+    add_form.locator('[name="name"]').fill("E2E Gemini Decision")
+    add_form.locator('[name="base_url"]').fill(f"{stack_env.stub_url}")
+    add_form.locator('[name="model"]').fill("gemini-2.5-flash")
+    add_form.locator('[name="api_key"]').fill("e2e-decision-key")
+    add_form.locator('[name="default"]').check()
+    add_form.locator("button.primary-action").click()
+    expect(page.locator('details.model-card[data-connection-kind="decision"]')).to_be_visible()
+
+    # 2. Create an Agent v1, then stage v2 as a 0% candidate draft while toggling EN <-> zh-CN with unsaved edits
+    page.locator("#agents-link").click()
+    page.locator("#new-agent").click()
+    page.locator('#definition [name="name"]').fill("Rollout Bench Agent")
+    page.locator('#definition [name="instructions"]').fill("Stable v1 baseline instructions.")
+    page.locator("#save-agent").click()
+    expect(page.locator("[data-agent-rollout-panel]")).to_be_visible()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text("100% Stable v1")
+    agent_id = page.url.split("#agent/", 1)[1]
+
+    page.locator(f'a[href="#edit/{agent_id}"]').click()
+    expect(page.locator("[data-rollout-release-box]")).to_be_visible()
+    page.locator('#definition [name="instructions"]').fill("Candidate v2 improved instructions.")
+    page.locator("#agent-release-choice").select_option("draft")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("[data-rollout-release-box] legend")).to_have_text("版本发布与灰度策略")
+    expect(page.locator('#definition [name="instructions"]')).to_have_value(
+        "Candidate v2 improved instructions."
+    )
+    expect(page.locator("#agent-release-choice")).to_have_value("draft")
+
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
+    expect(page.locator("[data-rollout-release-box] legend")).to_have_text(
+        "Release & Canary Rollout Mode"
+    )
+    expect(page.locator('#definition [name="instructions"]')).to_have_value(
+        "Candidate v2 improved instructions."
+    )
+    expect(page.locator("#agent-release-choice")).to_have_value("draft")
+    page.locator("#save-agent").click()
+
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text(
+        "100% Stable v1 · Candidate v2 staged at 0%"
+    )
+
+    # 3. Run a thread containing a bearer secret and harvest it in 1 click via #harvest-thread-eval
+    page.locator("#start-agent").click()
+    page.locator("#composer").fill(
+        "Audit status with key sk-proj-E2EHARVESTSECRET9876543210123456"
+    )
+    page.locator("#send").click()
+    expect(page.locator('[data-thread-status="completed"]')).to_be_visible(timeout=15000)
+    page.locator("#harvest-thread-eval").click()
+
+    expect(page.locator("[data-evals-page]")).to_be_visible()
+    expect(page.locator("[data-eval-flash]")).to_contain_text(
+        "Saved redacted conversation trace to evaluation suite."
+    )
+    evals_html = page.locator("[data-evals-page]").inner_html()
+    assert "sk-proj-E2EHARVESTSECRET" not in evals_html
+    expect(page.locator(".eval-case-prompt").first).to_contain_text("[REDACTED]")
+
+    # 4. Import cold-start seed packs, author a custom A/B suite & unsaved case, and toggle EN -> zh-CN
+    page.locator("#eval-import-seeds-btn").click()
+    expect(page.locator("[data-eval-select-suite]")).to_have_count(6)
+
+    page.locator("#eval-new-suite-name").fill("E2E Canary Gate Suite")
+    page.locator("#eval-create-suite-btn").click()
+    expect(page.locator('[data-eval-select-suite].is-active')).to_contain_text(
+        "E2E Canary Gate Suite"
+    )
+
+    page.locator("#eval-case-title").fill("Baseline vs Candidate v2 Smoke")
+    page.locator("#eval-case-prompt").fill("Summarize current status cleanly.")
+    page.locator("#eval-case-rubric").fill("Respond accurately without errors.")
+    page.locator("#eval-case-must-contain").fill("Stub OpenAI response")
+
+    page.locator("#eval-run-trials-k").select_option("2")
+    page.locator('[data-eval-runner-field="a_agent_id"]').select_option(agent_id)
+    page.locator('[data-eval-runner-field="a_version"]').select_option("1")
+    page.locator("#eval-enable-target-b").check()
+    page.locator('[data-eval-runner-field="b_agent_id"]').select_option(agent_id)
+    page.locator('[data-eval-runner-field="b_version"]').select_option("2")
+
+    # Switch EN -> zh-CN while case draft and A/B target selections are unsaved
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("#evals-link")).to_have_text("评测与灰度")
+    expect(page.locator("[data-evals-page] h1")).to_have_text("评测与灰度")
+    expect(page.locator("#eval-case-title")).to_have_value("Baseline vs Candidate v2 Smoke")
+    expect(page.locator("#eval-case-prompt")).to_have_value("Summarize current status cleanly.")
+    expect(page.locator("#eval-case-rubric")).to_have_value("Respond accurately without errors.")
+    expect(page.locator('[data-eval-runner-field="a_version"]')).to_have_value("1")
+    expect(page.locator('[data-eval-runner-field="b_version"]')).to_have_value("2")
+
+    # 5. Save case, launch k=2 A/B evaluation run, inspect pass^2 & Gemini Decision badge, and roll out / promote / rollback
+    page.locator("#eval-save-case-btn").click()
+    expect(page.locator(".eval-case-card")).to_have_count(1)
+    page.locator("#eval-start-run-btn").click()
+
+    expect(page.locator('[data-eval-run-status="completed"]')).to_be_visible(timeout=20000)
+    expect(page.locator('[data-eval-pass-pow-k="a"]')).to_have_text("100%")
+    expect(page.locator('[data-eval-pass-pow-k="b"]')).to_have_text("100%")
+    expect(page.locator('[data-judge-source="gemini_decision"]').first).to_contain_text(
+        "Gemini Decision（零输出 token）"
+    )
+    _capture(page, stack_env, request, "e2e_12_evals_and_canary_rollouts_zh")
+
+    # Click 10% canary rollout from #evals report -> jumps to #agent/<id> at 90% v1 / 10% v2
+    page.locator("#eval-rollout-b-10").click()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text(
+        "90% 稳定版 v1 · 10% 灰度版 v2"
+    )
+
+    # Promote Candidate v2 to 100%, then roll back Stable to v1 in 1 click without minting v3!
+    page.locator('[data-rollout-set="promote"]').click()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text("100% 稳定版 v2")
+    expect(page.locator("[data-rollout-version]")).to_have_count(2)
+
+    page.locator("#rollout-history-select").select_option("1")
+    page.locator("#rollout-switch-stable-btn").click()
+    expect(page.locator("[data-rollout-split-summary]")).to_contain_text("100% 稳定版 v1")
+    expect(page.locator("[data-rollout-version]")).to_have_count(2)
+
+

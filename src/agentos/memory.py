@@ -1298,6 +1298,46 @@ async def search_memories_hybrid(
                 for rank_idx, (sim, r) in enumerate(scored_dense[:cand_limit], start=1):
                     dense_ranks[str(r["id"])] = (rank_idx, sim, r)
 
+        overlay_exts: dict[str, str] = (
+            dict(run["eval_memory_seed_files"])
+            if (run is not None and isinstance(run.get("eval_memory_seed_files"), Mapping))
+            else {}
+        )
+        if overlay_exts:
+            allowed_sc_names = {sc: sc_id for sc, sc_id in allowed_scopes}
+            q_terms = [t.lower() for t in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]", trimmed)]
+            ov_rank = 1
+            now_ov = time.time()
+            for sub_p, content_val in sorted(overlay_exts.items()):
+                parts_ov = [p for p in sub_p.strip("/").split("/") if p]
+                if len(parts_ov) != 2 or parts_ov[0] not in allowed_sc_names:
+                    continue
+                sc_ov = parts_ov[0]
+                sc_id_ov = allowed_sc_names[sc_ov]
+                canon_ov = f"/memory/{sc_ov}/{parts_ov[1]}"
+                for ch_idx, (topic_ov, chunk_ov) in enumerate(
+                    chunk_markdown_for_index(canon_ov, str(content_val))
+                ):
+                    low_chunk = f"{topic_ov}\n{chunk_ov}".lower()
+                    matched_terms = sum(1 for qt in q_terms if qt in low_chunk)
+                    if needle_low in low_chunk or matched_terms > 0:
+                        ov_id = f"eval_seed:{canon_ov}:{ch_idx}"
+                        lex_ranks[ov_id] = (
+                            ov_rank,
+                            1.0 + matched_terms,
+                            {
+                                "id": ov_id,
+                                "scope": sc_ov,
+                                "scope_id": sc_id_ov,
+                                "file_path": canon_ov,
+                                "chunk_index": ch_idx,
+                                "topic": topic_ov,
+                                "content": chunk_ov,
+                                "updated": now_ov,
+                            },
+                        )
+                        ov_rank += 1
+
         all_ids = set(lex_ranks) | set(dense_ranks)
         now_s = time.time()
         fused: list[tuple[float, dict[str, Any]]] = []
@@ -1369,6 +1409,7 @@ async def index_thread_messages(
                    JOIN runs r ON r.id = m.run
                    LEFT JOIN message_search_index idx ON idx.task = m.task AND idx.seq = m.seq
                    WHERE m.task = %s AND t.ws = %s
+                     AND NOT COALESCE(t.is_eval, FALSE)
                      AND m.role IN ('user', 'assistant')
                      AND COALESCE(m.kind, 'message') = 'message'
                      AND COALESCE(m.visibility_scope, 'public') = 'public'
@@ -1485,7 +1526,7 @@ def _load_accessible_task_ids_sync(
     with store.connection() as db:
         if current_task_id and _is_channel_or_delegated_channel_task(db, current_task_id):
             t_row = db.execute(
-                "SELECT id FROM tasks WHERE id = %s AND ws = %s",
+                "SELECT id FROM tasks WHERE id = %s AND ws = %s AND NOT COALESCE(is_eval, FALSE)",
                 (current_task_id, ws),
             ).fetchone()
             return [str(t_row["id"])] if t_row is not None else []
@@ -1536,6 +1577,7 @@ def _load_accessible_task_ids_sync(
                       ) AS is_channel
                FROM tasks t
                WHERE t.ws = %s
+                 AND NOT COALESCE(t.is_eval, FALSE)
                  AND (
                      (
                          SELECT COUNT(DISTINCT em.member)
@@ -1882,6 +1924,7 @@ class MemoryMountBackend(BackendProtocol):
         telemetry: RunTelemetry | None = None,
         task_id: str | None = None,
         author_user: str | None = None,
+        overlay_files: Mapping[str, str] | None = None,
     ) -> None:
         self._store = store
         self._http = http
@@ -1901,6 +1944,9 @@ class MemoryMountBackend(BackendProtocol):
         self._run = run
         self._budget = budget
         self._telemetry = telemetry
+        self._overlay_files: dict[str, str] = (
+            {str(k): str(v) for k, v in overlay_files.items()} if overlay_files else {}
+        )
 
     def _is_user_memory_permitted_now_sync(self) -> bool:
         if not self._allow_user_memory or not self._user_id:
@@ -1973,6 +2019,9 @@ class MemoryMountBackend(BackendProtocol):
         return scope, scope_id, fname
 
     def _load_file_data_sync(self, scope: MemoryScope, scope_id: str, fname: str) -> dict[str, Any] | None:
+        ov_key = f"/{scope}/{fname}"
+        if ov_key in self._overlay_files:
+            return dict(create_file_data(self._overlay_files[ov_key]))
         pref = memory_store_prefix(self._ws, scope, scope_id)
         with self._store.connection() as db:
             row = db.execute(
@@ -1985,6 +2034,7 @@ class MemoryMountBackend(BackendProtocol):
 
     def _load_all_visible_files_sync(self) -> dict[str, dict[str, Any]]:
         files: dict[str, dict[str, Any]] = {}
+        vis_scopes = {sc for sc, _ in self._visible_scopes()}
         with self._store.connection() as db:
             for scope, scope_id in self._visible_scopes():
                 pref = memory_store_prefix(self._ws, scope, scope_id)
@@ -1998,6 +2048,10 @@ class MemoryMountBackend(BackendProtocol):
                 for r in rows:
                     if isinstance(r["value"], Mapping):
                         files[f"/{scope}/{r['key']}"] = dict(r["value"])
+        for ov_k, ov_txt in self._overlay_files.items():
+            ov_parts = [p for p in ov_k.strip("/").split("/") if p]
+            if len(ov_parts) == 2 and ov_parts[0] in vis_scopes:
+                files[f"/{ov_parts[0]}/{ov_parts[1]}"] = dict(create_file_data(ov_txt))
         return files
 
     def ls(self, path: str) -> LsResult:
@@ -2021,17 +2075,25 @@ class MemoryMountBackend(BackendProtocol):
                 items = list_memory_scope_files_sync(
                     db, ws=self._ws, scope=target_sc, scope_id=scope_id
                 )
-            return LsResult(
-                entries=[
-                    FileInfo(
-                        path=f"/{target_sc}/{it['file_name']}",
+            by_fname: dict[str, FileInfo] = {
+                str(it["file_name"]): FileInfo(
+                    path=f"/{target_sc}/{it['file_name']}",
+                    is_dir=False,
+                    size=int(it["size_bytes"]),
+                    modified_at=str(it["modified_at"]),
+                )
+                for it in items
+            }
+            for ov_k, ov_txt in self._overlay_files.items():
+                ov_parts = [p for p in ov_k.strip("/").split("/") if p]
+                if len(ov_parts) == 2 and ov_parts[0] == target_sc:
+                    by_fname[ov_parts[1]] = FileInfo(
+                        path=f"/{target_sc}/{ov_parts[1]}",
                         is_dir=False,
-                        size=int(it["size_bytes"]),
-                        modified_at=str(it["modified_at"]),
+                        size=len(ov_txt.encode("utf-8")),
+                        modified_at="",
                     )
-                    for it in items
-                ]
-            )
+            return LsResult(entries=[by_fname[k] for k in sorted(by_fname)])
         return LsResult(entries=[])
 
     async def als(self, path: str) -> LsResult:

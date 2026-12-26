@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from . import deployment, mcp_connections, memory, model_connections
 from .channel_api import mount_channel_routes
+from .eval_api import mount_eval_routes
 from .general_tools import (
     CAPABILITY_GROUP_DEFINITIONS,
     CAPABILITY_GROUP_NAMES,
@@ -239,6 +240,17 @@ class Definition(AgentName):
     model: str = Field(default="", max_length=180)
     skill_ids: list[Id] = Field(default_factory=list)
     delegate_ids: list[object] = Field(default_factory=list)
+    rollout_mode: Literal["promote", "draft", "canary"] | None = None
+    canary_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class AgentRolloutUpdate(Payload):
+    action: Literal["set_canary", "promote", "pause", "rollback"] | None = None
+    stable_version: int | None = Field(default=None, ge=1)
+    candidate_version: int | None = Field(default=None, ge=1)
+    target_version: int | None = Field(default=None, ge=1)
+    canary_percent: int | None = Field(default=None, ge=0, le=100)
+    auto_rollback: bool | None = None
 
 
 class MentionToken(Payload):
@@ -415,6 +427,7 @@ def create_app(store: Store) -> FastAPI:
     mount_observability_routes(app, store, auth, permissions)
     mount_trace_explorer(app, store, auth)
     mount_thread_file_routes(app, store, auth)
+    mount_eval_routes(app, store, auth)
 
     login_limiter = LoginRateLimiter(max_tracked_keys=LOGIN_MAX_TRACKED_KEYS)
 
@@ -552,11 +565,29 @@ def create_app(store: Store) -> FastAPI:
                 "image_model_connection",
                 "max_image_calls",
                 "approval_policy",
+                "rollout_mode",
+                "canary_percent",
             }
             - body.model_fields_set
         ) | {"api_compatibility"}
         payload = body.model_dump(exclude=omitted)
         return store.save_agent(user, payload)
+
+    @app.get("/api/agents/{agent}/rollout")
+    def get_rollout(agent: str, user: Annotated[Row, Depends(auth)]) -> Row:
+        return store.get_agent_rollout(user, agent)
+
+    @app.put("/api/agents/{agent}/rollout")
+    def put_rollout(
+        agent: str,
+        body: AgentRolloutUpdate,
+        user: Annotated[Row, Depends(workspace_admin)],
+    ) -> Row:
+        return store.update_agent_rollout(
+            user,
+            agent,
+            body.model_dump(exclude_unset=True),
+        )
 
     @app.patch("/api/agents/{agent}")
     def rename(agent: str, body: AgentName, user: Annotated[Row, Depends(workspace_admin)]) -> Row:
@@ -582,6 +613,8 @@ def create_app(store: Store) -> FastAPI:
             "reasoning_effort",
             "approval_policy",
             "harness_limits",
+            "rollout_mode",
+            "canary_percent",
         } - body.model_fields_set
         payload = body.model_dump(exclude=omitted | {"api_compatibility"})
         if body.harness_limits is not None and "harness_limits" in body.model_fields_set:

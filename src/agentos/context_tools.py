@@ -759,6 +759,8 @@ def build_search_history_tool(
             task_id_str = str(run["task"])
 
             def _resolve_live_privacy_and_principals() -> tuple[bool, list[str]]:
+                if bool(run.get("is_eval")):
+                    return False, []
                 principals = {u for u in (init_uid, author_uid) if u}
                 if not init_uid or author_uid != init_uid:
                     with store.connection() as db:
@@ -832,7 +834,7 @@ def build_search_history_tool(
                     retrieval_mode = "hybrid"
                 combined_matches.extend(mem_res.get("matches", ()))
 
-            if eff_scope in ("my_threads", "all"):
+            if eff_scope in ("my_threads", "all") and not bool(run.get("is_eval")):
                 thr_res = await agentos_memory.search_accessible_threads_hybrid(
                     store,
                     http,

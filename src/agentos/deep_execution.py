@@ -751,9 +751,19 @@ def graph_input(
                         ]
                     }
                 )
+        seed_files_field: dict[str, Any] = {}
+        raw_eval_files = run.get("eval_state_seed_files")
+        if isinstance(raw_eval_files, Mapping) and raw_eval_files:
+            from deepagents.backends.utils import create_file_data
+
+            seed_files_field["files"] = {
+                str(k): create_file_data(str(v))
+                for k, v in raw_eval_files.items()
+            }
         return {
             "messages": seeded,
             **rubric_field,
+            **seed_files_field,
         }
     resume_map = run.get("resume_payload")
     if isinstance(resume_map, Mapping) and resume_map:
@@ -1043,6 +1053,15 @@ def _build_builtin_web_search_tool(store: Store, run: Row, budget: RunBudget | N
         if missing:
             err = {"error": "missing_required_arguments", "missing": missing}
             raise ToolProblem("missing_required_arguments", payload=err, receipt=err)
+        if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+            run.get("eval_tool_interceptor")
+        ):
+            rec_ok, rec_val = run["eval_tool_interceptor"]("web_search", None, kwargs)
+            if not rec_ok:
+                rec_err = {"error": str(rec_val)}
+                raise ToolProblem(str(rec_val), payload=rec_err, receipt=rec_err)
+            set_tool_receipt_meta(result=rec_val)
+            return json.dumps(rec_val, ensure_ascii=False)
         remaining: float | None = None
         if budget is not None:
             remaining = budget.deadline - time.monotonic()
@@ -1148,6 +1167,15 @@ def _build_web_fetch_tool(store: Store, run: Row, budget: RunBudget) -> BaseTool
     ) -> str | ToolMessage:
         del runtime
         set_tool_receipt_meta(args={"url": url})
+        if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+            run.get("eval_tool_interceptor")
+        ):
+            rec_ok, rec_val = run["eval_tool_interceptor"]("web_fetch", None, {"url": url})
+            if not rec_ok:
+                rec_err = {"error": str(rec_val)}
+                raise ToolProblem(str(rec_val), payload=rec_err, receipt=rec_err)
+            set_tool_receipt_meta(result=rec_val)
+            return json.dumps(rec_val, ensure_ascii=False)
         remaining = budget.deadline - time.monotonic()
         if remaining <= 0:
             raise BusinessToolError("run_deadline")
@@ -1740,7 +1768,29 @@ async def execute_graph(
 
             try:
                 result: object
-                if name in remote:
+                if str(run.get("eval_tool_mode") or "") == "recorded" and callable(
+                    run.get("eval_tool_interceptor")
+                ):
+                    rec_ok, rec_payload = run["eval_tool_interceptor"](
+                        name, remote.get(name), args
+                    )
+                    if not rec_ok:
+                        err_code_rec = (
+                            str(rec_payload)
+                            if read_only
+                            else "unrecorded_external_write_blocked"
+                        )
+                        await _record_business_receipt(
+                            name, args, {"error": err_code_rec}, "failed", model_id, call_id
+                        )
+                        if read_only:
+                            raise RecoverableToolError(
+                                err_code_rec,
+                                f"Recorded tool fixture not found for '{name}'.",
+                            )
+                        raise BusinessToolError(err_code_rec)
+                    result = rec_payload
+                elif name in remote:
                     if run.get("declined_mcp_server") == remote[name]["server"] or remote[name][
                         "server"
                     ] in run.get("declined_mcp_servers", ()):
@@ -2167,6 +2217,28 @@ async def execute_graph(
                 from . import channels
 
                 ws_id = str(run.get("ws") or "workspace")
+                if bool(run.get("is_eval")):
+                    prefixes_ev = [
+                        agentos_memory.memory_store_prefix(ws_id, "workspace", "*"),
+                        agentos_memory.memory_store_prefix(ws_id, "agent", eff_mem_agent),
+                    ]
+                    with store.connection() as db:
+                        has_ev_files = (
+                            db.execute(
+                                """SELECT 1 FROM store
+                                   WHERE prefix = ANY(%s)
+                                     AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
+                                   LIMIT 1""",
+                                (prefixes_ev,),
+                            ).fetchone()
+                            is not None
+                        )
+                    return (
+                        False,
+                        False,
+                        False,
+                        has_ev_files or bool(run.get("eval_memory_seed_files")),
+                    )
                 acting_uids = sorted({u for u in (eff_mem_user, eff_author_user) if u})
                 with store.connection() as db:
                     allow_u = (
@@ -2254,6 +2326,11 @@ async def execute_graph(
                     telemetry=telemetry,
                     task_id=str(run["task"]),
                     author_user=eff_author_user,
+                    overlay_files=(
+                        dict(run["eval_memory_seed_files"])
+                        if isinstance(run.get("eval_memory_seed_files"), Mapping)
+                        else None
+                    ),
                 )
             )
             eff_ctx_win = int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW)
@@ -2764,7 +2841,7 @@ async def execute_graph(
             cancel_checkpoint=cancel_ref,
             staged_handoffs=staged_handoffs if state == "completed" else None,
         )
-        if state == "completed" and run.get("ws") and run.get("task"):
+        if state == "completed" and not bool(run.get("is_eval")) and run.get("ws") and run.get("task"):
             with suppress(Exception):
                 await agentos_memory.index_thread_messages(
                     store,

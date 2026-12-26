@@ -1,5 +1,5 @@
 // Keep the explorer's filters and selections local to one signed-in workspace.
-export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, githubPill }) {
+export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, githubPill, isAdmin, onHarvestTask }) {
   const endpoint = "observability/traces";
   const selected = new Set();
   const expanded = new Map();
@@ -184,7 +184,7 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, git
       <td><button type="button" data-toggle-task="${esc(task.task_id)}" aria-expanded="${open}" title="${esc(task.title)}">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg>
         <span>${esc(task.title)}</span><small>${esc(count)} · ${esc(task.task_id.slice(0,10))}</small>
-      </button></td>
+      </button>${isAdmin?.() ? `<button type="button" class="te-harvest-btn" data-harvest-trace-task="${esc(task.task_id)}" title="${esc(t("evalHarvestBtn"))}">${esc(t("evalHarvestBtn"))}</button>` : ""}</td>
       ${cells(task, task.task_status, task.agent)}</tr>
       ${open ? task.traces.map((run, i) => runRow(task, run, i, highlight && run.matched)).join("") : ""}`;
   }
@@ -249,6 +249,16 @@ export function createTraceExplorer({ api, esc, t, fmt, usd, traceRunStatus, git
         setTimeout(() => { copy.innerHTML = icon; copy.disabled = false; }, 1400);
       } catch {
         window.getSelection()?.selectAllChildren(copy.previousElementSibling);
+      }
+      return;
+    }
+    const harvestBtn = target.closest("[data-harvest-trace-task]");
+    if (harvestBtn && event.type === "click" && onHarvestTask) {
+      harvestBtn.disabled = true;
+      try {
+        await onHarvestTask(harvestBtn.dataset.harvestTraceTask);
+      } finally {
+        if (harvestBtn.isConnected) harvestBtn.disabled = false;
       }
       return;
     }
