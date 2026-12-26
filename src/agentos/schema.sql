@@ -1357,6 +1357,7 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     tool_mode TEXT NOT NULL DEFAULT 'live' CHECK (tool_mode IN ('live', 'recorded')),
     target_a JSONB NOT NULL,
     target_b JSONB,
+    case_snapshots JSONB NOT NULL DEFAULT '[]'::jsonb,
     summary JSONB NOT NULL DEFAULT '{}'::jsonb,
     error TEXT,
     lease TEXT,
@@ -1365,6 +1366,7 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     created DOUBLE PRECISION NOT NULL,
     completed_at DOUBLE PRECISION
 );
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS case_snapshots JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_eval_runs_ws_created
     ON eval_runs (ws, created DESC);
 CREATE INDEX IF NOT EXISTS idx_eval_runs_queue
@@ -1375,6 +1377,7 @@ CREATE TABLE IF NOT EXISTS eval_case_results (
     eval_run TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
     case_id TEXT NOT NULL,
     case_title TEXT NOT NULL,
+    case_digest TEXT NOT NULL DEFAULT '',
     variant TEXT NOT NULL CHECK (variant IN ('a', 'b')),
     trial_index INTEGER NOT NULL CHECK (trial_index >= 1 AND trial_index <= 5),
     passed BOOLEAN NOT NULL,
@@ -1394,6 +1397,7 @@ CREATE TABLE IF NOT EXISTS eval_case_results (
     created DOUBLE PRECISION NOT NULL,
     UNIQUE (eval_run, case_id, variant, trial_index)
 );
+ALTER TABLE eval_case_results ADD COLUMN IF NOT EXISTS case_digest TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_eval_case_results_run
     ON eval_case_results (eval_run, created ASC);
 

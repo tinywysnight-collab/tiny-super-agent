@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -44,6 +45,7 @@ EVAL_LEASE_SECONDS = 120.0
 MAX_SEED_FILES_PER_CASE = 20
 MAX_SEED_FILE_BYTES = 65_536
 MAX_RECORDED_TOOLS_PER_CASE = 64
+DEFAULT_MIN_JUDGE_CONFIDENCE = 0.6
 
 _RESERVED_SEED_PREFIXES = (
     "/attachments",
@@ -380,7 +382,17 @@ def validate_assertions(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     if not math.isfinite(min_score) or not (0.0 <= min_score <= 1.0):
         raise Problem(422, "invalid_eval_assertions")
 
-    return {
+    min_conf_raw = src.get("min_judge_confidence")
+    min_conf: float | None = None
+    if min_conf_raw is not None:
+        try:
+            min_conf = float(min_conf_raw)
+        except (TypeError, ValueError) as exc:
+            raise Problem(422, "invalid_eval_assertions") from exc
+        if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0):
+            raise Problem(422, "invalid_eval_assertions")
+
+    validated: dict[str, Any] = {
         "expected_status": exp_status,
         "must_call_tools": _str_list("must_call_tools"),
         "forbid_tools": _str_list("forbid_tools"),
@@ -390,6 +402,9 @@ def validate_assertions(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "max_tool_failures": max_failures,
         "min_rubric_score": round(min_score, 4),
     }
+    if min_conf is not None:
+        validated["min_judge_confidence"] = round(min_conf, 4)
+    return validated
 
 
 def validate_recorded_tools(raw_tools: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
@@ -472,7 +487,7 @@ def _accessible_case_ids_for_member(
     for c in case_rows:
         cid = str(c["id"])
         stask = str(c.get("source_task") or "").strip()
-        s_source = (
+        s_source = str(c.get("suite_source") or "").strip() or (
             suite_sources.get(str(c.get("suite_id") or ""), "")
             if suite_sources is not None
             else ""
@@ -515,12 +530,72 @@ def _format_case_row(row: Mapping[str, Any]) -> Row:
     return out
 
 
+def _compute_case_digest(case: Mapping[str, Any]) -> str:
+    canonical: dict[str, Any] = {
+        "title": str(case.get("title") or ""),
+        "prompt": str(case.get("prompt") or ""),
+        "execution_mode": str(case.get("execution_mode") or "act"),
+        "rubric": str(case.get("rubric") or ""),
+        "assertions": case.get("assertions") if isinstance(case.get("assertions"), Mapping) else {},
+        "seed_files": list(case.get("seed_files") or []),
+        "recorded_tools": list(case.get("recorded_tools") or []),
+    }
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _compute_suite_digest(cases: Sequence[Mapping[str, Any]]) -> str:
+    ordered = [
+        [str(c.get("id") or ""), str(c.get("case_digest") or _compute_case_digest(c))]
+        for c in cases
+    ]
+    payload = json.dumps(ordered, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _snapshot_eval_case(row: Mapping[str, Any], *, suite_source: str) -> dict[str, Any]:
+    fmt = _format_case_row(row)
+    digest = _compute_case_digest(fmt)
+    return {
+        "id": str(fmt["id"]),
+        "suite_id": str(fmt.get("suite_id") or ""),
+        "suite_source": suite_source,
+        "slug": fmt.get("slug"),
+        "title": str(fmt.get("title") or ""),
+        "prompt": str(fmt.get("prompt") or ""),
+        "execution_mode": str(fmt.get("execution_mode") or "act"),
+        "rubric": str(fmt.get("rubric") or ""),
+        "assertions": fmt.get("assertions") or {},
+        "seed_files": fmt.get("seed_files") or [],
+        "recorded_tools": fmt.get("recorded_tools") or [],
+        "source_task": fmt.get("source_task"),
+        "source_run": fmt.get("source_run"),
+        "created": float(fmt.get("created") or 0.0),
+        "updated": float(fmt.get("updated") or 0.0),
+        "case_digest": digest,
+    }
+
+
+def _parse_case_snapshots(raw_snaps: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_snaps, str):
+        if not raw_snaps:
+            return []
+        try:
+            raw_snaps = json.loads(raw_snaps)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw_snaps, list):
+        return []
+    return [_format_case_row(item) for item in raw_snaps if isinstance(item, Mapping)]
+
+
 def _format_eval_run_row(row: Mapping[str, Any]) -> Row:
     out = dict(row)
     for jkey in ("target_a", "target_b", "summary"):
         raw_v = out.get(jkey)
         if isinstance(raw_v, str) and raw_v:
             out[jkey] = json.loads(raw_v)
+    out.pop("case_snapshots", None)
     out.pop("lease", None)
     out.pop("lease_until", None)
     return out
@@ -555,8 +630,16 @@ def list_eval_overview(store: Store, user: Row) -> Row:
                 "SELECT id, suite_id, source_task FROM eval_cases WHERE ws = %s",
                 (ws,),
             ).fetchall()
+            acl_candidates: list[Mapping[str, Any]] = [dict(c) for c in all_cases]
+            seen_acl_ids = {str(c["id"]) for c in all_cases}
+            for rr in raw_runs:
+                for snap in _parse_case_snapshots(rr.get("case_snapshots")):
+                    scid = str(snap.get("id") or "")
+                    if scid and scid not in seen_acl_ids:
+                        seen_acl_ids.add(scid)
+                        acl_candidates.append(snap)
             allowed_cids = _accessible_case_ids_for_member(
-                db, store, user, ws, all_cases, suite_sources=suite_sources
+                db, store, user, ws, acl_candidates, suite_sources=suite_sources
             )
             counts_by_suite: dict[str, int] = {}
             for c in all_cases:
@@ -1254,11 +1337,18 @@ def _normalize_eval_target(db: TxConn, store: Store, ws: str, raw_target: Mappin
 
     raw_conn = raw_target.get("model_connection")
     conn_id = str(raw_conn).strip() if raw_conn is not None and str(raw_conn).strip() else None
+    resolved_conn_id: str | None = conn_id
     conn_name: str | None = None
     model_name: str
+    pinned_rev: int | None = None
+    protocol: model_connections.ModelProtocol = "openai"
+    context_window: int = model_connections.DEFAULT_CONTEXT_WINDOW
     if conn_id is not None:
         c_row = db.execute(
-            """SELECT c.id, v.name, v.model, COALESCE(v.kind, 'chat') AS kind
+            """SELECT c.id, v.revision, v.name, v.model,
+                      COALESCE(v.kind, 'chat') AS kind,
+                      COALESCE(v.protocol, 'openai') AS protocol,
+                      COALESCE(v.context_window, 128000) AS context_window
                FROM model_connections c
                JOIN model_connection_revisions v ON v.revision = c.current_revision
                WHERE c.ws = %s AND c.id = %s""",
@@ -1268,13 +1358,33 @@ def _normalize_eval_target(db: TxConn, store: Store, ws: str, raw_target: Mappin
             raise Problem(422, "invalid_model_connection")
         if model_connections.normalize_kind(c_row["kind"]) != "chat":
             raise Problem(422, "invalid_model_connection_kind")
+        pinned_rev = int(c_row["revision"])
         conn_name = str(c_row["name"])
         model_name = str(c_row["model"])
+        protocol = model_connections.normalize_protocol(c_row["protocol"])
+        context_window = int(c_row["context_window"] or model_connections.DEFAULT_CONTEXT_WINDOW)
     else:
         resolved = model_connections.resolve(
             db, ws, store.cfg.default_model, agent_id, version=eff_ver, exact_version=True
         )
         model_name = str(resolved["model"])
+        protocol = model_connections.normalize_protocol(resolved.get("protocol"))
+        context_window = int(
+            resolved.get("context_window") or model_connections.DEFAULT_CONTEXT_WINDOW
+        )
+        raw_rev = resolved.get("revision")
+        if raw_rev is not None:
+            pinned_rev = int(raw_rev)
+            meta_row = db.execute(
+                """SELECT c.id, v.name
+                   FROM model_connection_revisions v
+                   JOIN model_connections c ON c.id = v.connection
+                   WHERE c.ws = %s AND v.revision = %s""",
+                (ws, pinned_rev),
+            ).fetchone()
+            if meta_row is not None:
+                resolved_conn_id = str(meta_row["id"])
+                conn_name = str(meta_row["name"])
 
     raw_label = str(raw_target.get("label") or "").strip()
     auto_label = f"{ag['display_name']} v{eff_ver}" + (
@@ -1285,8 +1395,13 @@ def _normalize_eval_target(db: TxConn, store: Store, ws: str, raw_target: Mappin
         "agent_name": str(ag["display_name"]),
         "version": eff_ver,
         "model_connection": conn_id,
+        "resolved_connection": resolved_conn_id,
         "connection_name": conn_name,
         "model": model_name,
+        "model_revision": pinned_rev,
+        "model_revision_pinned": True,
+        "protocol": protocol,
+        "context_window": context_window,
         "label": redact_text(raw_label or auto_label)[:180],
     }
 
@@ -1313,25 +1428,30 @@ def start_eval_run(
     with store.connection(True) as db:
         suite = one(
             db,
-            "SELECT id, name FROM eval_suites WHERE id = %s AND ws = %s",
+            "SELECT id, name, source FROM eval_suites WHERE id = %s AND ws = %s",
             (suite_id, ws),
         )
-        all_cases = [
-            str(r["id"])
-            for r in db.execute(
-                "SELECT id FROM eval_cases WHERE suite_id = %s AND ws = %s ORDER BY created ASC, id ASC",
-                (suite_id, ws),
-            ).fetchall()
-        ]
-        if not all_cases:
+        raw_case_rows = db.execute(
+            "SELECT * FROM eval_cases WHERE suite_id = %s AND ws = %s ORDER BY created ASC, id ASC",
+            (suite_id, ws),
+        ).fetchall()
+        if not raw_case_rows:
             raise Problem(422, "empty_eval_suite")
         if case_ids:
             req_set = {str(cid).strip() for cid in case_ids if str(cid).strip()}
-            selected_ids = [cid for cid in all_cases if cid in req_set]
-            if not selected_ids or len(selected_ids) != len(req_set):
+            selected_rows = [r for r in raw_case_rows if str(r["id"]) in req_set]
+            if not selected_rows or len(selected_rows) != len(req_set):
                 raise Problem(422, "invalid_eval_case_selection")
         else:
-            selected_ids = all_cases
+            selected_rows = list(raw_case_rows)
+
+        suite_source = str(suite.get("source") or "")
+        snapshots = [
+            _snapshot_eval_case(r, suite_source=suite_source) for r in selected_rows
+        ]
+        selected_ids = [str(s["id"]) for s in snapshots]
+        case_digests = {str(s["id"]): str(s["case_digest"]) for s in snapshots}
+        suite_digest = _compute_suite_digest(snapshots)
 
         norm_a = _normalize_eval_target(db, store, ws, target_a)
         norm_b = _normalize_eval_target(db, store, ws, target_b) if target_b is not None else None
@@ -1340,6 +1460,8 @@ def start_eval_run(
         init_summary: dict[str, Any] = {
             "case_ids": selected_ids,
             "case_count": len(selected_ids),
+            "suite_digest": suite_digest,
+            "case_digests": case_digests,
             "trials_k": trials_k,
             "tool_mode": clean_tool_mode,
             "total_trials": total_trials,
@@ -1351,8 +1473,8 @@ def start_eval_run(
         db.execute(
             """INSERT INTO eval_runs (
                    id, ws, suite_id, suite_name, status, trials_k, tool_mode,
-                   target_a, target_b, summary, created_by, created
-               ) VALUES (%s, %s, %s, %s, 'queued', %s, %s, %s, %s, %s, %s, %s)""",
+                   target_a, target_b, case_snapshots, summary, created_by, created
+               ) VALUES (%s, %s, %s, %s, 'queued', %s, %s, %s, %s, %s, %s, %s, %s)""",
             (
                 run_id,
                 ws,
@@ -1362,6 +1484,7 @@ def start_eval_run(
                 clean_tool_mode,
                 jsonb(norm_a),
                 jsonb(norm_b) if norm_b is not None else None,
+                jsonb(snapshots),
                 jsonb(init_summary),
                 str(user["id"]),
                 now,
@@ -1404,8 +1527,15 @@ def get_eval_run_detail(store: Store, user: Row, run_id: str) -> Row:
                 "SELECT id, suite_id, source_task FROM eval_cases WHERE ws = %s",
                 (ws,),
             ).fetchall()
+            acl_candidates: list[Mapping[str, Any]] = [dict(c) for c in all_cases]
+            seen_acl_ids = {str(c["id"]) for c in all_cases}
+            for snap in _parse_case_snapshots(er.get("case_snapshots")):
+                scid = str(snap.get("id") or "")
+                if scid and scid not in seen_acl_ids:
+                    seen_acl_ids.add(scid)
+                    acl_candidates.append(snap)
             allowed_cids = _accessible_case_ids_for_member(
-                db, store, user, ws, all_cases, suite_sources=suite_sources
+                db, store, user, ws, acl_candidates, suite_sources=suite_sources
             )
             results = [r for r in results if str(r.get("case_id") or "") in allowed_cids]
             summ = fmt_er.get("summary")
@@ -1523,7 +1653,7 @@ def claim_eval_run(
             "lease": lease,
             "lease_until": now + EVAL_LEASE_SECONDS,
         }
-        for jkey in ("target_a", "target_b", "summary"):
+        for jkey in ("target_a", "target_b", "summary", "case_snapshots"):
             if isinstance(claimed.get(jkey), str) and claimed[jkey]:
                 claimed[jkey] = json.loads(claimed[jkey])
         return claimed
@@ -1796,6 +1926,7 @@ async def _chat_fallback_rubric_score(
     rubric: str,
     reply_text: str,
     called_tools: Sequence[str],
+    fallback_revision: int | None = None,
 ) -> tuple[float, str] | None:
     """Attempt a bounded single-turn read-only chat judge call across `openai`/`anthropic`/`gemini` without closing shared transports."""
     from langchain_core.messages import HumanMessage
@@ -1810,6 +1941,19 @@ async def _chat_fallback_rubric_score(
     def _resolve_chat_judge() -> tuple[str, str | None, model_connections.ModelProtocol, str, int] | None:
         with worker.store.connection() as db:
             setting = model_connections.resolve(db, ws, worker.store.cfg.default_model, None)
+            if setting.get("revision") is None and fallback_revision is not None:
+                fb_row = db.execute(
+                    """SELECT v.revision, v.model,
+                              COALESCE(v.kind, 'chat') AS kind,
+                              COALESCE(v.protocol, 'openai') AS protocol,
+                              COALESCE(v.context_window, 128000) AS context_window
+                       FROM model_connection_revisions v
+                       JOIN model_connections c ON c.id = v.connection
+                       WHERE c.ws = %s AND v.revision = %s""",
+                    (ws, int(fallback_revision)),
+                ).fetchone()
+                if fb_row is not None and model_connections.normalize_kind(fb_row["kind"]) == "chat":
+                    setting = dict(fb_row)
         rev = setting.get("revision")
         proto = model_connections.normalize_protocol(
             setting.get("protocol") or getattr(model_obj, "protocol", None) or "openai"
@@ -1900,7 +2044,7 @@ def _heuristic_rubric_fallback(rubric: str, reply_text: str, terminal_status: st
         if t.lower() not in stop_words
     ]
     if not terms:
-        return 1.0, "non_empty_completed_reply"
+        return 0.0, "rubric_no_informative_terms"
     reply_low = reply_text.lower()
     hits = sum(1 for t in terms if t in reply_low)
     ratio = min(1.0, max(0.0, hits / max(1, min(len(terms), 5))))
@@ -1919,8 +2063,9 @@ async def score_eval_trial(
     called_tools: Sequence[str],
     tool_failures: int,
     export_count: int,
+    target_model_revision: int | None = None,
 ) -> dict[str, Any]:
-    """Run 3-layer grading: hard assertions -> zero-output Gemini Decision `score` -> chat/heuristic fallback."""
+    """Run 3-layer grading: hard assertions -> calibrated Gemini Decision `score` -> chat judge or fail-closed `inconclusive`."""
     hard_passed, assertion_details = evaluate_hard_assertions(
         assertions,
         terminal_status=terminal_status,
@@ -1941,8 +2086,13 @@ async def score_eval_trial(
         }
 
     min_rubric = float(assertions.get("min_rubric_score", 0.7))
+    min_conf = min(
+        1.0,
+        max(0.0, float(assertions.get("min_judge_confidence", DEFAULT_MIN_JUDGE_CONFIDENCE))),
+    )
     rubric_score: float | None = None
-    judge_source = "heuristic_fallback"
+    low_conf_decision: tuple[float, float, str] | None = None
+    judge_source = "inconclusive"
     judge_reason = ""
 
     if worker.model is not None:
@@ -1976,11 +2126,16 @@ async def score_eval_trial(
         )
         if dec_res is not None and "rubric_quality" in dec_res.scores:
             ans = dec_res.scores["rubric_quality"]
-            rubric_score = round(min(1.0, max(0.0, float(ans.score))), 4)
-            judge_source = "gemini_decision"
-            judge_reason = (
-                f"gemini_decision ({dec_res.model}, output=0, confidence={round(ans.confidence, 3)})"
-            )
+            cand_score = round(min(1.0, max(0.0, float(ans.score))), 4)
+            cand_conf = round(min(1.0, max(0.0, float(ans.confidence))), 4)
+            if cand_conf >= min_conf:
+                rubric_score = cand_score
+                judge_source = "gemini_decision"
+                judge_reason = (
+                    f"gemini_decision ({dec_res.model}, output=0, confidence={round(cand_conf, 3)})"
+                )
+            else:
+                low_conf_decision = (cand_score, cand_conf, str(dec_res.model))
 
     if rubric_score is None:
         chat_scored = await _chat_fallback_rubric_score(
@@ -1990,17 +2145,38 @@ async def score_eval_trial(
             rubric=rubric,
             reply_text=reply_text,
             called_tools=called_tools,
+            fallback_revision=target_model_revision,
         )
         if chat_scored is not None:
-            rubric_score, judge_reason = chat_scored
+            rubric_score, chat_reason = chat_scored
             judge_source = "chat_fallback"
-        else:
-            rubric_score, judge_reason = _heuristic_rubric_fallback(
-                rubric, reply_text, terminal_status
+            judge_reason = (
+                f"escalated_low_decision_confidence ({low_conf_decision[1]:.3f} < {min_conf:.2f}) -> {chat_reason}"
+                if low_conf_decision is not None
+                else chat_reason
             )
-            judge_source = "heuristic_fallback"
+        else:
+            judge_source = "inconclusive"
+            if low_conf_decision is not None:
+                rubric_score = low_conf_decision[0]
+                judge_reason = (
+                    f"inconclusive_low_decision_confidence ({low_conf_decision[2]}, "
+                    f"confidence={low_conf_decision[1]:.3f} < {min_conf:.2f})"
+                )
+            else:
+                h_score, h_reason = _heuristic_rubric_fallback(
+                    rubric, reply_text, terminal_status
+                )
+                rubric_score = h_score
+                judge_reason = f"inconclusive_no_llm_judge ({h_reason})"
 
-    passed = bool(hard_passed and rubric_score >= min_rubric)
+    authoritative_judge = judge_source in ("gemini_decision", "chat_fallback")
+    passed = bool(
+        hard_passed
+        and authoritative_judge
+        and rubric_score is not None
+        and rubric_score >= min_rubric
+    )
     return {
         "passed": passed,
         "hard_passed": hard_passed,
@@ -2024,10 +2200,19 @@ def _create_ephemeral_eval_trial_sync(
     agent_id = str(target["agent_id"])
     version = int(target["version"])
     conn_override = target.get("model_connection")
+    is_rev_pinned = bool(target.get("model_revision_pinned"))
+    raw_pinned_rev = target.get("model_revision")
+    pinned_rev = int(raw_pinned_rev) if raw_pinned_rev is not None else None
     exec_mode = str(case.get("execution_mode") or "act")
     if exec_mode not in ("act", "plan"):
         exec_mode = "act"
     prompt = str(case.get("prompt") or "")
+
+    if is_rev_pinned and pinned_rev is not None:
+        try:
+            model_connections.provider(store, pinned_rev)
+        except Problem as exc:
+            raise Problem(422, "pinned_model_revision_unavailable") from exc
 
     with store.connection(True) as db:
         if created_by:
@@ -2050,7 +2235,43 @@ def _create_ephemeral_eval_trial_sync(
             AGENT_BY_EXACT_VERSION,
             (ws, agent_id, version),
         )
-        if conn_override:
+        if is_rev_pinned:
+            if pinned_rev is not None:
+                rev_row_chk = db.execute(
+                    """SELECT v.model, v.revision,
+                              COALESCE(v.kind, 'chat') AS kind,
+                              COALESCE(v.protocol, 'openai') AS protocol,
+                              COALESCE(v.context_window, 128000) AS context_window
+                       FROM model_connection_revisions v
+                       JOIN model_connections c ON c.id = v.connection
+                       WHERE c.ws = %s AND v.revision = %s""",
+                    (ws, pinned_rev),
+                ).fetchone()
+                if (
+                    rev_row_chk is None
+                    or model_connections.normalize_kind(rev_row_chk["kind"]) != "chat"
+                ):
+                    raise Problem(422, "pinned_model_revision_unavailable")
+                setting: Row = {
+                    "model": str(rev_row_chk["model"]),
+                    "revision": int(rev_row_chk["revision"]),
+                    "kind": "chat",
+                    "protocol": model_connections.normalize_protocol(rev_row_chk.get("protocol")),
+                    "context_window": int(
+                        rev_row_chk["context_window"] or model_connections.DEFAULT_CONTEXT_WINDOW
+                    ),
+                }
+            else:
+                setting = {
+                    "model": str(target.get("model") or store.cfg.default_model),
+                    "revision": None,
+                    "kind": "chat",
+                    "protocol": model_connections.normalize_protocol(target.get("protocol")),
+                    "context_window": int(
+                        target.get("context_window") or model_connections.DEFAULT_CONTEXT_WINDOW
+                    ),
+                }
+        elif conn_override:
             rev_row = one(
                 db,
                 """SELECT v.model, v.revision,
@@ -2062,7 +2283,7 @@ def _create_ephemeral_eval_trial_sync(
                    WHERE c.ws = %s AND c.id = %s""",
                 (ws, str(conn_override)),
             )
-            setting: Row = {
+            setting = {
                 "model": str(rev_row["model"]),
                 "revision": int(rev_row["revision"]),
                 "kind": "chat",
@@ -2415,6 +2636,10 @@ def compute_eval_summary(
         by_cv.setdefault(key, []).append(r)
 
     suite_denom = max(1, len(cases))
+    suite_digest = _compute_suite_digest(cases) if cases else ""
+    case_digests = {
+        str(c["id"]): str(c.get("case_digest") or _compute_case_digest(c)) for c in cases
+    }
     variant_summaries: dict[str, Any] = {}
     for v_key in variants:
         case_at_k: list[float] = []
@@ -2432,6 +2657,13 @@ def compute_eval_summary(
                 else 0.0
             )
         passed_cnt = sum(1 for r in v_rows if bool(r["passed"]))
+        inconclusive_cnt = sum(
+            1 for r in v_rows if str(r.get("judge_source") or "") == "inconclusive"
+        )
+        judge_sources: dict[str, int] = {}
+        for r in v_rows:
+            jsrc = str(r.get("judge_source") or "assertions")
+            judge_sources[jsrc] = judge_sources.get(jsrc, 0) + 1
         rubric_vals = [
             float(r["rubric_score"])
             for r in v_rows
@@ -2445,6 +2677,8 @@ def compute_eval_summary(
         variant_summaries[v_key] = {
             "trials_completed": len(v_rows),
             "trials_passed": passed_cnt,
+            "trials_inconclusive": inconclusive_cnt,
+            "judge_sources": judge_sources,
             "completed_cases": completed_cases_cnt,
             "total_cases": len(cases),
             "trial_pass_rate": round(passed_cnt / len(v_rows), 4) if v_rows else 0.0,
@@ -2464,13 +2698,18 @@ def compute_eval_summary(
     case_matrix: list[dict[str, Any]] = []
     for c in cases:
         cid = str(c["id"])
+        cdigest = case_digests.get(cid, "")
         per_v: dict[str, Any] = {}
         for v_key in variants:
             c_trials = by_cv.get((cid, v_key), [])
             passed_t = sum(1 for t in c_trials if bool(t["passed"]))
+            inconc_t = sum(
+                1 for t in c_trials if str(t.get("judge_source") or "") == "inconclusive"
+            )
             per_v[v_key] = {
                 "completed": len(c_trials),
                 "passed": passed_t,
+                "inconclusive": inconc_t,
                 "pass_at_k": 1.0 if any(bool(t["passed"]) for t in c_trials) else 0.0,
                 "pass_pow_k": (
                     1.0
@@ -2481,6 +2720,7 @@ def compute_eval_summary(
         case_matrix.append(
             {
                 "case_id": cid,
+                "case_digest": cdigest,
                 "title": str(c["title"]),
                 "variants": per_v,
             }
@@ -2489,6 +2729,8 @@ def compute_eval_summary(
     return {
         "case_ids": [str(c["id"]) for c in cases],
         "case_count": len(cases),
+        "suite_digest": suite_digest,
+        "case_digests": case_digests,
         "trials_k": trials_k,
         "tool_mode": tool_mode,
         "total_trials": total_trials,
@@ -2519,19 +2761,20 @@ def _persist_trial_result_and_refresh_summary_sync(
             return False
         db.execute(
             """INSERT INTO eval_case_results (
-                   id, eval_run, case_id, case_title, variant, trial_index,
+                   id, eval_run, case_id, case_title, case_digest, variant, trial_index,
                    passed, hard_passed, rubric_score, judge_source, judge_reason,
                    status, reply_excerpt, called_tools, assertion_details,
                    duration_ms, input_tokens, cached_tokens, output_tokens,
                    estimated_usd, created
                ) VALUES (
-                   %s, %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s, %s, %s, %s,
                    %s, %s, %s, %s, %s,
                    %s, %s, %s, %s,
                    %s, %s, %s, %s,
                    %s, %s
                )
                ON CONFLICT (eval_run, case_id, variant, trial_index) DO UPDATE SET
+                   case_digest = EXCLUDED.case_digest,
                    passed = EXCLUDED.passed,
                    hard_passed = EXCLUDED.hard_passed,
                    rubric_score = EXCLUDED.rubric_score,
@@ -2551,6 +2794,7 @@ def _persist_trial_result_and_refresh_summary_sync(
                 eval_run_id,
                 trial_row["case_id"],
                 trial_row["case_title"],
+                str(trial_row.get("case_digest") or ""),
                 trial_row["variant"],
                 trial_row["trial_index"],
                 trial_row["passed"],
@@ -2679,6 +2923,7 @@ async def execute_claimed_eval_run(
     lease_lost = False
 
     def _load_cases_and_completed() -> tuple[list[Row], set[tuple[str, str, int]]]:
+        frozen_cases = _parse_case_snapshots(eval_run.get("case_snapshots"))
         summary_obj = eval_run.get("summary")
         wanted_ids: list[str] = (
             [str(x) for x in summary_obj.get("case_ids", ())]
@@ -2686,13 +2931,23 @@ async def execute_claimed_eval_run(
             else []
         )
         with store.connection() as db:
-            if wanted_ids:
+            if not frozen_cases:
+                snap_row = db.execute(
+                    "SELECT case_snapshots FROM eval_runs WHERE id = %s AND ws = %s",
+                    (eval_run_id, ws),
+                ).fetchone()
+                if snap_row is not None:
+                    frozen_cases = _parse_case_snapshots(snap_row.get("case_snapshots"))
+            if frozen_cases:
+                cases_out = frozen_cases
+            elif wanted_ids:
                 c_rows = db.execute(
                     """SELECT * FROM eval_cases
                        WHERE ws = %s AND id = ANY(%s)
                        ORDER BY created ASC, id ASC""",
                     (ws, wanted_ids),
                 ).fetchall()
+                cases_out = [_format_case_row(r) for r in c_rows]
             elif eval_run.get("suite_id"):
                 c_rows = db.execute(
                     """SELECT * FROM eval_cases
@@ -2700,8 +2955,9 @@ async def execute_claimed_eval_run(
                        ORDER BY created ASC, id ASC""",
                     (ws, eval_run["suite_id"]),
                 ).fetchall()
+                cases_out = [_format_case_row(r) for r in c_rows]
             else:
-                c_rows = []
+                cases_out = []
             done_tuples = {
                 (str(r["case_id"]), str(r["variant"]), int(r["trial_index"]))
                 for r in db.execute(
@@ -2709,7 +2965,7 @@ async def execute_claimed_eval_run(
                     (eval_run_id,),
                 ).fetchall()
             }
-        return [_format_case_row(r) for r in c_rows], done_tuples
+        return cases_out, done_tuples
 
     async def _eval_lease_heartbeat() -> None:
         nonlocal lease_lost
@@ -2871,6 +3127,7 @@ async def execute_claimed_eval_run(
                     if lease_lost:
                         return trials_executed > 0
 
+                    raw_tgt_rev = target_cfg.get("model_revision")
                     graded = await score_eval_trial(
                         worker,
                         ws=ws,
@@ -2881,9 +3138,15 @@ async def execute_claimed_eval_run(
                         called_tools=artifacts["called_tools"],
                         tool_failures=artifacts["tool_failures"],
                         export_count=artifacts["export_count"],
+                        target_model_revision=(
+                            int(raw_tgt_rev) if raw_tgt_rev is not None else None
+                        ),
                     )
                     excerpt = _trim_preserving_placeholders(
                         _scrub_eval_text(" ".join(artifacts["reply_text"].split())), 420
+                    )
+                    case_digest_val = str(
+                        case.get("case_digest") or _compute_case_digest(case)
                     )
                     still_owned = await asyncio.to_thread(
                         _persist_trial_result_and_refresh_summary_sync,
@@ -2900,6 +3163,7 @@ async def execute_claimed_eval_run(
                             "case_title": _trim_preserving_placeholders(
                                 _scrub_eval_text(str(case["title"])), 240
                             ),
+                            "case_digest": case_digest_val,
                             "variant": variant_key,
                             "trial_index": trial_idx,
                             "passed": graded["passed"],

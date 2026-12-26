@@ -1,12 +1,12 @@
 import { createTraceExplorer } from "./trace_explorer.js?v=f0f46327a980";
-import { copy } from "./strings.js?v=cecce9bf0346";
+import { copy } from "./strings.js?v=995d7fd237ce";
 import "./markdown-it.min.js?v=494ba53db1aa";
 import { modelPage, modelSelector, modelPolicy, PROTOCOL_DEFAULTS, PROTOCOL_HINT_KEYS } from "./models.js?v=0b31933f3040";
 import { connectionPage, personalSettingsPage, threadConnections } from "./mcp.js?v=6c272b198dde";
 import { channelPage } from "./channels.js?v=48bab4a3479f";
 import { skillPage, previewContents, skillChoices } from "./skills.js?v=b47ee46915b8";
 import { observabilityPage, renderLiveTraceBanner, traceInspector, traceRunStatus } from "./observability.js?v=675f944465ad";
-import { createEvalsController, renderAgentRolloutPanel, renderEditReleaseModeControl } from "./evals.js?v=4546b2357b31";
+import { createEvalsController, renderAgentRolloutPanel, renderEditReleaseModeControl } from "./evals.js?v=bd95285381ac";
 let mcpServers = [];
 let channelState = { channels: [] };
 let observabilityState = null;
@@ -1611,8 +1611,29 @@ function approvalPolicyLabelText(policy) {
   if (policy === "sandbox_and_writes") return t("approvalPolicySandboxAndWrites");
   return t("approvalPolicyNone");
 }
+function isExternalWriteToolId(id) {
+  const def = catalog.definitions?.find((tool) => tool.id === id);
+  if (!def) return Boolean(id && !String(id).startsWith("builtin:"));
+  if (def.kind === "mcp_resource") return false;
+  return !Boolean(def.read_only);
+}
+function hasSelectedExternalWriteTool(selectedIds) {
+  return (selectedIds || []).some((id) => isExternalWriteToolId(id));
+}
+function syncApprovalWriteWarning(form) {
+  if (!form) return;
+  const banner = form.querySelector("[data-approval-write-warning]");
+  if (!banner) return;
+  const policy = form.elements.approval_policy?.value || "none";
+  const checkedTools = Array.from(
+    form.querySelectorAll('input[name="tools"]:checked'),
+    (el) => el.value,
+  );
+  banner.hidden = !(policy === "none" && hasSelectedExternalWriteTool(checkedTools));
+}
 function approvalPolicyControl(agent) {
   const cur = agent?.approval_policy || "none";
+  const showWriteWarn = cur === "none" && hasSelectedExternalWriteTool(agent?.tools || []);
   const opt = (val, key) =>
     '<option value="' + val + '"' + (cur === val ? " selected" : "") + ">" + esc(t(key)) + "</option>";
   return '<label class="approval-policy-field"><span>' + esc(t("approvalPolicyLabel")) + "</span>" +
@@ -1620,7 +1641,11 @@ function approvalPolicyControl(agent) {
     opt("none", "approvalPolicyNone") +
     opt("external_writes", "approvalPolicyExternalWrites") +
     opt("sandbox_and_writes", "approvalPolicySandboxAndWrites") +
-    '</select><small class="field-hint">' + esc(t("approvalPolicyHint")) + "</small></label>";
+    '</select><small class="field-hint">' + esc(t("approvalPolicyHint")) + "</small></label>" +
+    '<div class="approval-write-warning" data-approval-write-warning role="status"' +
+    (showWriteWarn ? "" : " hidden") + '><span>' + esc(t("approvalExternalWriteWarning")) +
+    '</span><button type="button" data-apply-external-writes-approval>' +
+    esc(t("approvalSwitchExternalWritesBtn")) + "</button></div>";
 }
 function reasoningPicker(agent) {
   if (!agent?.reasoning_enabled) return "";
@@ -2552,6 +2577,7 @@ function syncCapabilityGroupState(form) {
     skillWarn.hidden = !anySkillChecked || checkedGroups.has("files_read");
   }
   syncSandboxGrantState(form);
+  syncApprovalWriteWarning(form);
 }
 function toolCheckbox(id, checked) {
   const definition = catalog.definitions?.find(tool => tool.id === id);
@@ -4036,6 +4062,15 @@ async function switchWorkspaceLocale(next, sourceId = "") {
 root.addEventListener("click", async (e) => {
   if (e.target.closest("#trace-explorer")) return traceExplorer.handle(e);
   if (await evalsController.handleClick(e, { agents, isAdmin: Boolean(user?.admin) })) return;
+  const applyApprovalBtn = e.target.closest("[data-apply-external-writes-approval]");
+  if (applyApprovalBtn) {
+    const defForm = applyApprovalBtn.closest("form");
+    if (defForm?.elements.approval_policy) {
+      defForm.elements.approval_policy.value = "external_writes";
+      syncApprovalWriteWarning(defForm);
+    }
+    return;
+  }
   const harvestThreadBtn = e.target.closest("[data-harvest-thread]");
   if (harvestThreadBtn && user?.admin) {
     harvestThreadBtn.disabled = true;
@@ -4942,6 +4977,10 @@ root.addEventListener("input", (e) => {
   }
 });
 root.addEventListener("change", (e) => {
+  if (e.target.matches('#definition [name="approval_policy"], #definition input[name="tools"]')) {
+    syncApprovalWriteWarning(e.target.form);
+    return;
+  }
   if (e.target.matches(".model-connection [name=kind]")) {
     syncModelConnectionForm(e.target.form, { prefillUrl: true });
     return;

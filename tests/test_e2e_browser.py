@@ -491,6 +491,26 @@ def test_e2e_mcp_discovery_and_live_tool_call(
 
     tools_resp = page.request.get(f"{stack_env.base_url}/api/tools").json()
     read_pr_tool = next(t for t in tools_resp["definitions"] if t.get("name") == "read_pr")
+    write_pr_tool = next(t for t in tools_resp["definitions"] if t.get("name") == "post_comment")
+
+    # Verify external-write approval advisory in #new (EVR-04): read-only tool stays quiet, write tool warns & 1-click switches
+    page.goto("/#new")
+    expect(page.locator("[data-approval-write-warning]")).to_be_hidden()
+    page.locator('#definition [name="name"]').fill("Draft Write Advisory Check")
+    page.locator('#definition [name="instructions"]').fill("Unsaved advisory check instructions.")
+    page.locator(f'#definition input[name="tools"][value="{read_pr_tool["id"]}"]').check()
+    expect(page.locator("[data-approval-write-warning]")).to_be_hidden()
+    page.locator(f'#definition input[name="tools"][value="{write_pr_tool["id"]}"]').check()
+    expect(page.locator("[data-approval-write-warning]")).to_be_visible()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("zh-CN")
+    expect(page.locator("[data-approval-write-warning]")).to_contain_text("外部写能力")
+    expect(page.locator('#definition [name="name"]')).to_have_value("Draft Write Advisory Check")
+    page.locator("[data-apply-external-writes-approval]").click()
+    expect(page.locator('#definition [name="approval_policy"]')).to_have_value("external_writes")
+    expect(page.locator("[data-approval-write-warning]")).to_be_hidden()
+    page.locator("#account-toggle").click()
+    page.locator("#locale").select_option("en")
 
     pr_agent = page.request.post(
         f"{stack_env.base_url}/api/agents",
@@ -1167,6 +1187,7 @@ def test_e2e_evals_and_canary_rollouts_bilingual_flywheel(
     page.locator("#eval-start-run-btn").click()
 
     expect(page.locator('[data-eval-run-status="completed"]')).to_be_visible(timeout=20000)
+    expect(page.locator("[data-eval-suite-digest]")).to_be_visible()
     expect(page.locator('[data-eval-pass-pow-k="a"]')).to_have_text("100%")
     expect(page.locator('[data-eval-pass-pow-k="b"]')).to_have_text("100%")
     expect(page.locator('[data-judge-source="gemini_decision"]').first).to_contain_text(

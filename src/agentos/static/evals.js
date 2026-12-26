@@ -428,6 +428,9 @@ export function createEvalsController({
     if (Array.isArray(ass.must_not_contain)) extraAss.must_not_contain = [...ass.must_not_contain];
     if (Object.hasOwn(ass, "require_export")) extraAss.require_export = Boolean(ass.require_export);
     if (ass.max_tool_failures != null) extraAss.max_tool_failures = Number(ass.max_tool_failures);
+    if (ass.min_judge_confidence != null) {
+      extraAss.min_judge_confidence = Number(ass.min_judge_confidence);
+    }
     editingCaseId = String(c.id || "");
     caseDraft = {
       title: String(c.title || ""),
@@ -633,13 +636,24 @@ export function createEvalsController({
         .map((vk) => {
           const tgt = vk === "b" ? r.target_b : r.target_a;
           const vs = variants[vk] || {};
+          const inconcCnt = Number(vs.trials_inconclusive || 0);
+          const pinnedRevHtml =
+            tgt?.model_revision != null
+              ? ' <span class="pill" data-eval-pinned-revision="' +
+                esc(tgt.model_revision) +
+                '">' +
+                esc(t("evalPinnedRevBadge").replace("{rev}", String(tgt.model_revision))) +
+                "</span>"
+              : "";
           return (
             '<div class="eval-variant-card" data-eval-variant-summary="' +
             esc(vk) +
             '">' +
             '<div class="eval-variant-title"><strong>' +
             esc((vk === "b" ? "B · " : "A · ") + (tgt?.label || vk.toUpperCase())) +
-            "</strong></div>" +
+            "</strong>" +
+            pinnedRevHtml +
+            "</div>" +
             '<div class="eval-kpi-grid">' +
             '<div class="eval-kpi"><span>' +
             esc(t("evalPassPowK").replace("{k}", String(k))) +
@@ -660,6 +674,15 @@ export function createEvalsController({
             "</span><strong>" +
             esc(fmt(Number(vs.trials_passed || 0)) + " / " + fmt(Number(vs.trials_completed || 0))) +
             "</strong></div>" +
+            (inconcCnt > 0
+              ? '<div class="eval-kpi" data-eval-inconclusive-kpi="' +
+                esc(vk) +
+                '"><span>' +
+                esc(t("evalMetricInconclusive")) +
+                "</span><strong>" +
+                esc(fmt(inconcCnt)) +
+                "</strong></div>"
+              : "") +
             '<div class="eval-kpi"><span>' +
             esc(t("evalMetricRubric")) +
             "</span><strong>" +
@@ -691,8 +714,19 @@ export function createEvalsController({
       ? '<div class="eval-trial-list" data-eval-trial-results>' +
         results
           .map((tr) => {
+            const isInconclusive = tr.judge_source === "inconclusive";
             const jKey = "evalJudge_" + (tr.judge_source || "assertions");
             const jLabel = t(jKey) !== jKey ? t(jKey) : tr.judge_source;
+            const verdictClass = tr.passed
+              ? "is-pass"
+              : isInconclusive
+                ? "is-inconclusive"
+                : "is-fail";
+            const verdictKey = tr.passed
+              ? "evalTrialPassed"
+              : isInconclusive
+                ? "evalTrialInconclusive"
+                : "evalTrialFailed";
             const failedChecks = (Array.isArray(tr.assertion_details) ? tr.assertion_details : [])
               .filter((d) => !d.passed)
               .map((d) => d.check + " (" + d.detail + ")")
@@ -700,12 +734,14 @@ export function createEvalsController({
             return (
               '<article class="eval-trial-row" data-eval-trial-passed="' +
               esc(tr.passed ? "true" : "false") +
-              '">' +
+              '"' +
+              (isInconclusive ? ' data-eval-trial-inconclusive="true"' : "") +
+              ">" +
               '<div class="eval-trial-head">' +
               '<span class="eval-verdict-pill ' +
-              (tr.passed ? "is-pass" : "is-fail") +
+              verdictClass +
               '">' +
-              esc(t(tr.passed ? "evalTrialPassed" : "evalTrialFailed")) +
+              esc(t(verdictKey)) +
               "</span>" +
               "<strong>[" +
               esc(String(tr.variant || "a").toUpperCase()) +
@@ -752,7 +788,15 @@ export function createEvalsController({
       esc(k) +
       " · " +
       esc(fmt(Number(sum.completed_trials || 0)) + "/" + fmt(Number(sum.total_trials || 0))) +
-      "</small></div>" +
+      "</small>" +
+      (sum.suite_digest
+        ? ' · <small data-eval-suite-digest="' +
+          esc(sum.suite_digest) +
+          '">' +
+          esc(t("evalSuiteDigestBadge").replace("{digest}", String(sum.suite_digest).slice(0, 8))) +
+          "</small>"
+        : "") +
+      "</div>" +
       (canManage && ["queued", "running"].includes(r.status)
         ? '<button type="button" data-eval-cancel-run="' +
           esc(r.id) +

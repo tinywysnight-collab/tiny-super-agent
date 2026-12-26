@@ -4161,6 +4161,32 @@ article.progress-note {
   background: #fef3f2;
   color: #b42318;
 }
+.eval-verdict-pill.is-inconclusive {
+  background: #fffaeb;
+  color: #b54708;
+}
+.approval-write-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #fffaeb;
+  border: 1px solid #fedf89;
+  color: #93370d;
+  font-size: 13px;
+}
+.approval-write-warning[hidden] {
+  display: none;
+}
+.approval-write-warning button {
+  width: auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
 .te-harvest-btn {
   width: auto;
   min-height: 24px;
