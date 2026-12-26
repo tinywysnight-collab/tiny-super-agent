@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import time
@@ -127,19 +128,22 @@ class _DecisionSdkTransport(httpx.AsyncBaseTransport):
         self._max_response_bytes = max_response_bytes
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        stripped_headers = {b"accept-encoding"}
         if self._strip_placeholder_auth:
-            clean_headers = [
-                (k, v)
-                for k, v in request.headers.raw
-                if k.lower() not in (b"x-goog-api-key", b"authorization")
-            ]
-            request = httpx.Request(
-                method=request.method,
-                url=request.url,
-                headers=clean_headers,
-                stream=request.stream,
-                extensions=request.extensions,
-            )
+            stripped_headers.update({b"x-goog-api-key", b"authorization"})
+        clean_headers = [
+            (k, v)
+            for k, v in request.headers.raw
+            if k.lower() not in stripped_headers
+        ]
+        clean_headers.append((b"accept-encoding", b"identity"))
+        request = httpx.Request(
+            method=request.method,
+            url=request.url,
+            headers=clean_headers,
+            stream=request.stream,
+            extensions=request.extensions,
+        )
         response = await self._inner.handle_async_request(request)
         if 300 <= response.status_code < 400:
             redir_status = response.status_code
@@ -154,6 +158,12 @@ class _DecisionSdkTransport(httpx.AsyncBaseTransport):
                 request=request,
                 response=closed,
             )
+        raw_ce = response.headers.get("content-encoding")
+        if raw_ce is not None:
+            encodings = [part.strip().lower() for part in raw_ce.split(",") if part.strip()]
+            if any(enc != "identity" for enc in encodings):
+                await response.aclose()
+                raise ValueError("compressed_response_not_permitted")
         raw_cl = response.headers.get("content-length")
         if raw_cl is not None:
             with contextlib.suppress(ValueError):
@@ -292,7 +302,13 @@ async def evaluate_workspace_decisions(
     if blocked is not None:
         return None
 
-    est_input = min(_MAX_INT4, max(1, len(input_text.encode("utf-8")) // 4))
+    questions_bytes = len(
+        json.dumps(questions, ensure_ascii=False, default=str).encode("utf-8")
+    )
+    est_input = min(
+        _MAX_INT4,
+        max(1, (len(input_text.encode("utf-8")) + questions_bytes) // 4),
+    )
     eff_timeout = max(0.5, float(timeout_seconds))
     reserved_est: int | None = None
     if budget is not None and run is not None and run.get("id"):

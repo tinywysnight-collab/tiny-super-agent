@@ -19,7 +19,9 @@ let memoryNewFileInput = "";
 let memorySearchQuery = "";
 let memorySearchScope = "all";
 let memorySearchResults = null;
+let memoryLoadSeq = 0;
 function clearMemoryUiState() {
+  memoryLoadSeq++;
   memoryState = null;
   memoryActiveScope = "user";
   memorySelectedAgentId = "";
@@ -3516,9 +3518,10 @@ async function load() {
       p === "plugins" ? api("plugins") : null,
       p === "channels" ? api("channels") : null,
       p === "observability" ? api("observability") : null,
-      p === "memory" ? api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : "")) : null,
+      p === "memory" ? ((memoryLoadSeq += 1), api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""))) : null,
       p === "observability" ? traceExplorer.refresh() : null,
     ]);
+    const capturedMemSeq = memoryLoadSeq;
     if (n !== revision || p !== path() || !user) return;
     const currentSandbox = await api("sandbox/profiles");
     if (n !== revision || p !== path() || !user) return;
@@ -3528,7 +3531,7 @@ async function load() {
     if (pluginData) releases = pluginData.releases;
     if (channelsData) channelState = channelsData;
     if (obsData) observabilityState = obsData;
-    if (memData) {
+    if (memData && capturedMemSeq === memoryLoadSeq) {
       memoryState = memData;
       if (!memorySelectedAgentId && memData.selected_agent_id) {
         memorySelectedAgentId = memData.selected_agent_id;
@@ -3814,12 +3817,16 @@ root.addEventListener("change", async (e) => {
     return;
   }
   if (e.target.id === "memory-agent-select") {
-    memorySelectedAgentId = e.target.value;
+    const targetAgentId = e.target.value;
+    memorySelectedAgentId = targetAgentId;
+    const reqSeq = ++memoryLoadSeq;
     try {
-      memoryState = await api("memory?agent_id=" + encodeURIComponent(memorySelectedAgentId));
+      const nextState = await api("memory?agent_id=" + encodeURIComponent(targetAgentId));
+      if (reqSeq !== memoryLoadSeq || memorySelectedAgentId !== targetAgentId || path() !== "memory") return;
+      memoryState = nextState;
       draw();
     } catch (err) {
-      report(err);
+      if (reqSeq === memoryLoadSeq) report(err);
     }
     return;
   }
@@ -3936,11 +3943,13 @@ root.addEventListener("click", async (e) => {
   }
   const memDeleteBtn = e.target.closest("[data-memory-delete-file]");
   if (memDeleteBtn && path() === "memory") {
+    if (pending) return;
     const fname = memDeleteBtn.dataset.memoryDeleteFile;
     const scopeId = currentMemoryScopeId(memoryActiveScope);
     const scopeKey = memoryActiveScope + ":" + scopeId;
     const savedFiles = Array.isArray(memoryState?.files?.[memoryActiveScope]) ? memoryState.files[memoryActiveScope] : [];
     const onServer = savedFiles.some((f) => f.file_name === fname);
+    pending = true;
     memDeleteBtn.disabled = true;
     notice.hidden = true;
     try {
@@ -3956,22 +3965,27 @@ root.addEventListener("click", async (e) => {
       memoryCustomFiles.get(scopeKey)?.delete(fname);
       memorySelectedFile.set(scopeKey, "AGENTS.md");
       if (onServer) {
-        memoryState = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+        const reqSeq = ++memoryLoadSeq;
+        const refreshed = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+        if (reqSeq === memoryLoadSeq) memoryState = refreshed;
       }
       draw();
     } catch (err) {
       report(err);
     } finally {
+      pending = false;
       if (memDeleteBtn.isConnected) memDeleteBtn.disabled = false;
     }
     return;
   }
   const memClearBtn = e.target.closest("[data-memory-clear-scope]");
   if (memClearBtn && path() === "memory") {
+    if (pending) return;
     const sc = memClearBtn.dataset.memoryClearScope;
     if (!window.confirm(t("memoryClearConfirm"))) return;
     const scopeId = currentMemoryScopeId(sc);
     const scopeKey = sc + ":" + scopeId;
+    pending = true;
     memClearBtn.disabled = true;
     notice.hidden = true;
     try {
@@ -3985,11 +3999,14 @@ root.addEventListener("click", async (e) => {
       }
       memoryCustomFiles.delete(scopeKey);
       memorySelectedFile.set(scopeKey, "AGENTS.md");
-      memoryState = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+      const reqSeq = ++memoryLoadSeq;
+      const refreshed = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+      if (reqSeq === memoryLoadSeq) memoryState = refreshed;
       draw();
     } catch (err) {
       report(err);
     } finally {
+      pending = false;
       if (memClearBtn.isConnected) memClearBtn.disabled = false;
     }
     return;
@@ -4712,12 +4729,24 @@ function syncModelConnectionForm(form, { prefillUrl = false } = {}) {
     if (isImage) form.elements.default.checked = false;
   }
   const proto = protoSelect?.value || "openai";
-  if (isDecision && prefillUrl && form.elements.model && !form.elements.model.value.trim()) {
-    form.elements.model.value = "gemini-decision-2";
-  } else if (isEmbedding && prefillUrl && form.elements.model) {
+  const autoPrefilledNonChatModels = [
+    "gemini-decision-2",
+    "gemini-embedding-001",
+    "text-embedding-3-small",
+  ];
+  if (prefillUrl && form.elements.model) {
     const curModel = form.elements.model.value.trim();
-    if (!curModel || (!form.dataset.id && ["gemini-decision-2", "gemini-embedding-001", "text-embedding-3-small"].includes(curModel))) {
-      form.elements.model.value = proto === "gemini" ? "gemini-embedding-001" : "text-embedding-3-small";
+    const isUnsavedAuto = !form.dataset.id && autoPrefilledNonChatModels.includes(curModel);
+    if (isDecision) {
+      if (!curModel || isUnsavedAuto) {
+        form.elements.model.value = "gemini-decision-2";
+      }
+    } else if (isEmbedding) {
+      if (!curModel || isUnsavedAuto) {
+        form.elements.model.value = proto === "gemini" ? "gemini-embedding-001" : "text-embedding-3-small";
+      }
+    } else if (isUnsavedAuto) {
+      form.elements.model.value = "";
     }
   }
   const urlInput = form.elements.base_url;
@@ -4952,7 +4981,9 @@ root.addEventListener("submit", async (e) => {
       });
       memoryDrafts.delete(scopeKey + ":" + activeFile);
       memoryCustomFiles.get(scopeKey)?.delete(activeFile);
-      memoryState = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+      const reqSeq = ++memoryLoadSeq;
+      const refreshed = await api("memory" + (memorySelectedAgentId ? "?agent_id=" + encodeURIComponent(memorySelectedAgentId) : ""));
+      if (reqSeq === memoryLoadSeq) memoryState = refreshed;
       draw();
       return;
     }
@@ -4964,7 +4995,9 @@ root.addEventListener("submit", async (e) => {
       memorySearchResults = await api("memory/search", "POST", {
         query: q,
         scope: memorySearchScope,
-        ...(memorySearchScope === "agent" && memorySelectedAgentId ? { agent_id: memorySelectedAgentId } : {}),
+        ...(memorySearchScope === "agent" && memoryActiveScope === "agent" && memorySelectedAgentId
+          ? { agent_id: memorySelectedAgentId }
+          : {}),
         limit: 10,
       });
       draw();

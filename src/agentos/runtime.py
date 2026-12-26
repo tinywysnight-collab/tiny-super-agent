@@ -199,7 +199,7 @@ class ChatModel:
                 store,
                 self.http,
                 ws=str(run["ws"]),
-                input_text=text,
+                input_text=text[:4000],
                 questions={
                     "route": {
                         "type": "choice",
@@ -339,7 +339,7 @@ class ChatModel:
                     {
                         "targets": catalog,
                         "recent_messages": bounded_recent,
-                        "request": text,
+                        "request": text[:4000],
                     },
                     ensure_ascii=False,
                 ),

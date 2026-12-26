@@ -154,7 +154,8 @@ def _load_persisted_turn0_preflight(
                 LIMIT 20""",
             (task_id, eff_agent),
         ).fetchall()
-    merged_wires: set[str] = set()
+    ordered_wires: list[str] = []
+    seen_wires: set[str] = set()
     latest_match: dict[str, Any] | None = None
     for row in rows:
         det = row.get("data")
@@ -163,17 +164,25 @@ def _load_persisted_turn0_preflight(
                 det = json.loads(det)
         if isinstance(det, Mapping):
             saved_btid = det.get("branch_thread_id")
+            if (not saved_btid or str(saved_btid) == branch_tid) and latest_match is None:
+                latest_match = dict(det)
+    if latest_match is None:
+        return None
+    for row in reversed(rows):
+        det = row.get("data")
+        if isinstance(det, str):
+            with suppress(ValueError):
+                det = json.loads(det)
+        if isinstance(det, Mapping):
+            saved_btid = det.get("branch_thread_id")
             if not saved_btid or str(saved_btid) == branch_tid:
-                if latest_match is None:
-                    latest_match = dict(det)
                 raw_w = det.get("pre_unlocked_mcp_wires")
                 if isinstance(raw_w, Sequence) and not isinstance(raw_w, (str, bytes)):
                     for item in raw_w:
-                        if isinstance(item, str) and item:
-                            merged_wires.add(item)
-    if latest_match is None:
-        return None
-    latest_match["pre_unlocked_mcp_wires"] = sorted(merged_wires)
+                        if isinstance(item, str) and item and item not in seen_wires:
+                            seen_wires.add(item)
+                            ordered_wires.append(item)
+    latest_match["pre_unlocked_mcp_wires"] = ordered_wires
     return latest_match
 
 
@@ -204,27 +213,32 @@ async def _run_turn0_decision_preflight(
         agent_id=run.get("agent_id"),
         branch_tid=branch_tid,
     )
+    prior_ordered: list[str] = []
     prior_wires: set[str] = set()
     if persisted is not None:
         raw_wires = persisted.get("pre_unlocked_mcp_wires")
         if isinstance(raw_wires, Sequence) and not isinstance(raw_wires, (str, bytes)):
-            prior_wires = {str(w) for w in raw_wires if isinstance(w, str) and w}
+            for w in raw_wires:
+                if isinstance(w, str) and w and w not in prior_wires:
+                    prior_wires.add(w)
+                    prior_ordered.append(w)
         raw_skills = persisted.get("pre_selected_skills")
-        if isinstance(raw_skills, Sequence) and not isinstance(raw_skills, (str, bytes)):
-            run["pre_selected_skills"] = [
-                str(s) for s in raw_skills if isinstance(s, str) and s
-            ]
         saved_eff = persisted.get("reasoning_effort")
         if is_continuation:
+            if isinstance(raw_skills, Sequence) and not isinstance(raw_skills, (str, bytes)):
+                run["pre_selected_skills"] = [
+                    str(s) for s in raw_skills if isinstance(s, str) and s
+                ]
             if not run.get("reasoning_effort") and saved_eff in ("low", "medium", "high"):
                 run["reasoning_effort"] = str(saved_eff)
-            prior_sorted = sorted(prior_wires)
-            run["pre_unlocked_mcp_wires"] = prior_sorted
-            return frozenset(prior_sorted)
+            run["pre_unlocked_mcp_wires"] = list(prior_ordered)
+            return frozenset(prior_ordered)
 
     if is_continuation:
         run["pre_unlocked_mcp_wires"] = []
         return frozenset()
+
+    run["pre_selected_skills"] = []
 
     questions: dict[str, Mapping[str, Any]] = {}
     tool_key_to_wire: dict[str, str] = {}
@@ -287,10 +301,9 @@ async def _run_turn0_decision_preflight(
             },
         }
 
-    prior_sorted = sorted(prior_wires)
     if not questions:
-        run["pre_unlocked_mcp_wires"] = prior_sorted
-        return frozenset(prior_sorted)
+        run["pre_unlocked_mcp_wires"] = list(prior_ordered)
+        return frozenset(prior_ordered)
 
     input_chunks = [
         str(item.get("text") or "").strip()
@@ -299,8 +312,8 @@ async def _run_turn0_decision_preflight(
     ]
     user_prompt = "\n\n".join(input_chunks) if input_chunks else str(run.get("input") or "").strip()
     if not user_prompt:
-        run["pre_unlocked_mcp_wires"] = prior_sorted
-        return frozenset(prior_sorted)
+        run["pre_unlocked_mcp_wires"] = list(prior_ordered)
+        return frozenset(prior_ordered)
 
     agent_label = str(run.get("agent_name") or run.get("agent_id") or "Agent")
     role_excerpt = str(run.get("instructions") or "").strip()[:600]
@@ -321,8 +334,8 @@ async def _run_turn0_decision_preflight(
         purpose="turn0_preflight",
     )
     if batch is None:
-        run["pre_unlocked_mcp_wires"] = prior_sorted
-        return frozenset(prior_sorted)
+        run["pre_unlocked_mcp_wires"] = list(prior_ordered)
+        return frozenset(prior_ordered)
 
     scored_tools: list[tuple[float, str]] = []
     for q_key, w_name in tool_key_to_wire.items():
@@ -330,7 +343,10 @@ async def _run_turn0_decision_preflight(
         if n_res is not None and n_res.noul >= 0.55:
             scored_tools.append((n_res.noul, w_name))
     scored_tools.sort(key=lambda item: (-item[0], item[1]))
-    promoted_sorted = sorted(prior_wires | {w_name for _score, w_name in scored_tools[:5]})
+    newly_unlocked = sorted(
+        w_name for _score, w_name in scored_tools[:5] if w_name not in prior_wires
+    )
+    promoted_ordered = [*prior_ordered, *newly_unlocked]
 
     scored_skills: list[tuple[float, str]] = []
     for sq_key, sk_path in skill_key_to_path.items():
@@ -359,14 +375,14 @@ async def _run_turn0_decision_preflight(
             "decision_turn0_preflight",
             {
                 "branch_thread_id": branch_tid,
-                "pre_unlocked_mcp_wires": promoted_sorted,
+                "pre_unlocked_mcp_wires": promoted_ordered,
                 "pre_selected_skills": matched_skills,
                 "reasoning_effort": chosen_effort,
                 "model": batch.model,
             },
         )
-    run["pre_unlocked_mcp_wires"] = promoted_sorted
-    return frozenset(promoted_sorted)
+    run["pre_unlocked_mcp_wires"] = promoted_ordered
+    return frozenset(promoted_ordered)
 
 
 def _checkpoint_thread_id(run: Row) -> str:
@@ -2144,27 +2160,55 @@ async def execute_graph(
 
             effective_agent_id = str(run.get("agent_id") or run.get("task_agent_id") or "")
             eff_mem_user = str(run.get("initiating_user") or run.get("author") or "")
+            eff_author_user = str(run.get("author") or eff_mem_user)
             eff_mem_agent = effective_agent_id or "general"
 
             def _resolve_memory_context() -> tuple[bool, bool, bool, bool]:
+                from . import channels
+
                 ws_id = str(run.get("ws") or "workspace")
+                acting_uids = sorted({u for u in (eff_mem_user, eff_author_user) if u})
                 with store.connection() as db:
-                    allow_u = agentos_memory.is_private_single_user_thread(
-                        db, str(run["task"]), eff_mem_user
+                    allow_u = (
+                        bool(eff_mem_user)
+                        and eff_author_user == eff_mem_user
+                        and agentos_memory.is_private_single_user_thread(
+                            db, str(run["task"]), eff_mem_user
+                        )
                     )
-                    owner_r = db.execute(
-                        "SELECT id FROM users WHERE ws = %s ORDER BY seq ASC LIMIT 1",
-                        (ws_id,),
-                    ).fetchone()
-                    is_adm = bool(owner_r and str(owner_r["id"]) == eff_mem_user)
-                    can_w_ag = agentos_memory.can_user_write_memory_scope(
-                        db,
-                        ws=ws_id,
-                        user_id=eff_mem_user,
-                        is_admin=is_adm,
-                        scope="agent",
-                        scope_id=eff_mem_agent,
-                    )
+                    can_w_ws = False
+                    can_w_ag = False
+                    if allow_u and acting_uids:
+                        u_rows = {
+                            str(ur["id"]): ur
+                            for ur in db.execute(
+                                "SELECT id, ws, username FROM users WHERE ws = %s AND id = ANY(%s)",
+                                (ws_id, acting_uids),
+                            ).fetchall()
+                        }
+                        if len(u_rows) == len(acting_uids):
+                            adm_by_uid = {
+                                uid_k: channels.is_workspace_admin(
+                                    {
+                                        "id": uid_k,
+                                        "ws": ws_id,
+                                        "username": str(u_rows[uid_k]["username"]),
+                                    }
+                                )
+                                for uid_k in acting_uids
+                            }
+                            can_w_ws = all(adm_by_uid.values())
+                            can_w_ag = all(
+                                agentos_memory.can_user_write_memory_scope(
+                                    db,
+                                    ws=ws_id,
+                                    user_id=uid_k,
+                                    is_admin=adm_by_uid[uid_k],
+                                    scope="agent",
+                                    scope_id=eff_mem_agent,
+                                )
+                                for uid_k in acting_uids
+                            )
                     prefixes = [
                         agentos_memory.memory_store_prefix(ws_id, "workspace", "*"),
                         agentos_memory.memory_store_prefix(ws_id, "agent", eff_mem_agent),
@@ -2183,7 +2227,7 @@ async def execute_graph(
                         ).fetchone()
                         is not None
                     )
-                return allow_u, can_w_ag, is_adm, has_files
+                return allow_u, can_w_ag, can_w_ws, has_files
 
             allow_user_memory, can_write_agent_mem, can_write_ws_mem, has_existing_mem_files = (
                 await asyncio.to_thread(_resolve_memory_context)
@@ -2208,6 +2252,8 @@ async def execute_graph(
                     run=run,
                     budget=budget,
                     telemetry=telemetry,
+                    task_id=str(run["task"]),
+                    author_user=eff_author_user,
                 )
             )
             eff_ctx_win = int(run.get("context_window") or DEFAULT_CONTEXT_WINDOW)

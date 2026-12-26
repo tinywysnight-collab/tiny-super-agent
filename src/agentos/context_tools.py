@@ -754,15 +754,65 @@ def build_search_history_tool(
                     raise ToolProblem(exc.code, "Invalid or foreign pagination cursor.") from exc
 
             ws_id = str(run.get("ws") or "workspace")
-            eff_user_id = str(run.get("initiating_user") or run.get("author") or "")
-            allow_user_mem = bool(run.get("allow_user_memory"))
+            init_uid = str(run.get("initiating_user") or run.get("author") or "")
+            author_uid = str(run.get("author") or init_uid)
+            task_id_str = str(run["task"])
+
+            def _resolve_live_privacy_and_principals() -> tuple[bool, list[str]]:
+                principals = {u for u in (init_uid, author_uid) if u}
+                if not init_uid or author_uid != init_uid:
+                    with store.connection() as db:
+                        eff_rows = db.execute(
+                            "SELECT DISTINCT member FROM effective_task_members WHERE task = %s",
+                            (task_id_str,),
+                        ).fetchall()
+                        principals |= {str(er["member"]) for er in eff_rows if er["member"]}
+                    return False, sorted(principals)
+                with store.connection() as db:
+                    still_priv = bool(run.get("allow_user_memory")) and (
+                        agentos_memory.is_private_single_user_thread(db, task_id_str, init_uid)
+                    )
+                    eff_rows = db.execute(
+                        "SELECT DISTINCT member FROM effective_task_members WHERE task = %s",
+                        (task_id_str,),
+                    ).fetchall()
+                    principals |= {str(er["member"]) for er in eff_rows if er["member"]}
+                return still_priv, sorted(principals)
+
+            allow_user_mem, required_principals = await asyncio.to_thread(
+                _resolve_live_privacy_and_principals
+            )
+            if not allow_user_mem:
+                run["allow_user_memory"] = False
+            eff_user_id = init_uid
             allowed_mem_scopes: list[tuple[agentos_memory.MemoryScope, str]] = []
             if allow_user_mem and eff_user_id:
                 allowed_mem_scopes.append(("user", eff_user_id))
             allowed_mem_scopes.append(("agent", eff_agent_id or "general"))
             allowed_mem_scopes.append(("workspace", "*"))
 
-            fetch_limit = min(40, offset_h + MAX_SEARCH_PAGE_SIZE + 1)
+            max_win = agentos_memory.MAX_HYBRID_OFFSET_WINDOW
+            if offset_h >= max_win:
+                out_empty: dict[str, Any] = {
+                    "query": trimmed,
+                    "scope": eff_scope,
+                    "retrieval_mode": "lexical",
+                    "match_count": 0,
+                    "has_more": False,
+                    "next_cursor": None,
+                    "matches": [],
+                }
+                set_tool_receipt_meta(
+                    result={
+                        "scope": eff_scope,
+                        "retrieval_mode": "lexical",
+                        "match_count": 0,
+                        "has_more": False,
+                    }
+                )
+                return json.dumps(out_empty, ensure_ascii=False)
+
+            fetch_limit = min(max_win + 1, offset_h + MAX_SEARCH_PAGE_SIZE + 1)
             combined_matches: list[dict[str, Any]] = []
             retrieval_mode = "lexical"
 
@@ -788,10 +838,11 @@ def build_search_history_tool(
                     http,
                     ws=ws_id,
                     user_id=eff_user_id,
-                    current_task_id=str(run["task"]),
+                    current_task_id=task_id_str,
                     current_snapshot_seq=snap_seq,
                     query=trimmed,
                     limit=fetch_limit,
+                    required_user_ids=required_principals,
                     run=run,
                     budget=budget,
                     telemetry=telemetry,
@@ -801,10 +852,17 @@ def build_search_history_tool(
                 combined_matches.extend(thr_res.get("matches", ()))
 
             if eff_scope == "all":
-                combined_matches.sort(key=lambda it: -float(it.get("score") or 0.0))
+                combined_matches.sort(
+                    key=lambda it: (
+                        -float(it.get("score") or 0.0),
+                        -float(it.get("updated") or it.get("created") or 0.0),
+                        str(it.get("reference") or ""),
+                    )
+                )
 
-            page_slice = combined_matches[offset_h : offset_h + MAX_SEARCH_PAGE_SIZE]
-            has_more_h = len(combined_matches) > offset_h + MAX_SEARCH_PAGE_SIZE
+            capped_matches = combined_matches[:max_win]
+            page_slice = capped_matches[offset_h : offset_h + MAX_SEARCH_PAGE_SIZE]
+            has_more_h = len(capped_matches) > offset_h + MAX_SEARCH_PAGE_SIZE
             next_cur_h: str | None = None
             if has_more_h:
                 next_cur_h = encode_cursor(

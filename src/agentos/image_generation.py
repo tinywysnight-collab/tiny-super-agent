@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 from . import model_connections, model_recovery, model_stream
 from .context_tools import current_parent_task_call
-from .db import TxConn, jsonb
+from .db import TxConn, jsonb, run_with_db_retry
 from .deep_model import FatalRunError, RunBudget, wire_tokens
 from .execution_log import record
 from .general_tools import (
@@ -671,36 +671,45 @@ def build_generate_image_tool(
     def _undo_unsent_reservation(req_id: str, *, release_image_slot: bool) -> None:
         """Idempotently undo an unsent physical request (and optional logical slot) keyed by `req_id`."""
         lock_ids = sorted({budget_owner, str(run["id"])})
-        with store.connection(True) as db:
-            db.execute(
-                "SELECT id FROM runs WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
-                (lock_ids,),
-            ).fetchall()
-            deleted = db.execute(
-                """DELETE FROM run_events
-                   WHERE run = %s AND kind = 'model_request' AND data->>'request_id' = %s
-                   RETURNING seq""",
-                (run["id"], req_id),
-            ).fetchone()
-            if deleted is None:
-                return
-            if release_image_slot:
+
+        def _step() -> None:
+            with store.connection(True) as db:
+                if run.get("task"):
+                    db.execute(
+                        "SELECT id FROM tasks WHERE id = %s FOR UPDATE",
+                        (run["task"],),
+                    ).fetchone()
                 db.execute(
-                    """UPDATE runs
-                       SET image_calls_reserved = GREATEST(0, COALESCE(image_calls_reserved, 0) - 1)
-                       WHERE id = %s""",
-                    (budget_owner,),
+                    "SELECT id FROM runs WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+                    (lock_ids,),
+                ).fetchall()
+                deleted = db.execute(
+                    """DELETE FROM run_events
+                       WHERE run = %s AND kind = 'model_request' AND data->>'request_id' = %s
+                       RETURNING seq""",
+                    (run["id"], req_id),
+                ).fetchone()
+                if deleted is None:
+                    return
+                if release_image_slot:
+                    db.execute(
+                        """UPDATE runs
+                           SET image_calls_reserved = GREATEST(0, COALESCE(image_calls_reserved, 0) - 1)
+                           WHERE id = %s""",
+                        (budget_owner,),
+                    )
+                db.execute(
+                    """UPDATE run_model_requests
+                       SET count = GREATEST(0, count - 1)
+                       WHERE run = %s AND model = %s""",
+                    (run["id"], pinned_model),
                 )
-            db.execute(
-                """UPDATE run_model_requests
-                   SET count = GREATEST(0, count - 1)
-                   WHERE run = %s AND model = %s""",
-                (run["id"], pinned_model),
-            )
-            db.execute(
-                "DELETE FROM run_model_requests WHERE run = %s AND model = %s AND count <= 0",
-                (run["id"], pinned_model),
-            )
+                db.execute(
+                    "DELETE FROM run_model_requests WHERE run = %s AND model = %s AND count <= 0",
+                    (run["id"], pinned_model),
+                )
+
+        run_with_db_retry(_step)
 
     def _reserve_slot_and_trace_request(
         req_id: str,
@@ -709,8 +718,14 @@ def build_generate_image_tool(
     ) -> tuple[bool, int]:
         """Atomically fence lease, reserve 1 logical image slot on `budget_owner`, and trace Attempt 1."""
         lock_ids = sorted({budget_owner, str(run["id"])})
-        try:
+
+        def _step() -> tuple[bool, int]:
             with store.connection(True) as db:
+                if run.get("task"):
+                    db.execute(
+                        "SELECT id FROM tasks WHERE id = %s FOR UPDATE",
+                        (run["task"],),
+                    ).fetchone()
                 rows = {
                     str(r["id"]): r
                     for r in db.execute(
@@ -770,8 +785,14 @@ def build_generate_image_tool(
                     raise _ExpiredRunLeaseError
                 if _is_guard_cancelled(cancel_guard):
                     raise _PreSendCancelledError
+                return True, new_used
+
+        try:
+            ok_reserved, new_used = run_with_db_retry(_step)
         except _PreSendCancelledError:
             return False, -1
+        if not ok_reserved:
+            return False, new_used
 
         if cancel_guard is not None:
             g_lock, g_state = cancel_guard

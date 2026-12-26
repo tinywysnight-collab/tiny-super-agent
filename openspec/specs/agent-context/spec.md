@@ -61,7 +61,7 @@ Automatic `context_info` (when any capability group is active) and `conversation
 
 ### Requirement: Recover the plan and published history
 
-`write_todos` SHALL echo the current invocation's updated checklist without `read_todos`, and `conversation`-grouped `search_history` SHALL accept `scope` (`"thread"` default, `"memories"`, `"my_threads"`, or `"all"`). `"thread"` returns `public` excerpts within the Run's `snapshot_msg_seq` in the current thread; `"memories"`, `"my_threads"`, and `"all"` execute hybrid `RRF` retrieval restricted to permitted memory scopes and accessible `public` threads.
+`write_todos` SHALL echo the updated checklist without `read_todos`, and `search_history` SHALL accept `scope` (`"thread"` default, `"memories"`, `"my_threads"`, or `"all"`). `"thread"` searches the current thread within `snapshot_msg_seq`; cross-thread scopes redact message secrets before embedding or indexing, meter Run backfills without lexical starvation, paginate deterministically, and restrict shared threads to common member threads (and Channel threads to the current thread).
 
 #### Scenario: Find an earlier decision after a pause
 
@@ -75,8 +75,8 @@ Automatic `context_info` (when any capability group is active) and `conversation
 
 #### Scenario: Search memories and authorized past threads with hybrid semantic RRF and strict ACL
 
-- **WHEN** `alice` has an earlier private thread discussing `198.18.0.107` and `google_doh` plus a personal `/memory/user/preferences.md` entry, `bob` has a separate private thread containing `bob-secret-77` that `alice` is not a member of, and an Agent running for `alice` invokes `search_history` first with default `scope="thread"` and then with `scope="my_threads"`, `scope="memories"`, and `scope="all"` using a conceptual paraphrase
-- **THEN** default `scope="thread"` searches only the current thread, while `scope="my_threads"`, `scope="memories"`, and `scope="all"` return `alice`'s matching earlier thread (`thread_id`, `thread_title`, `message_seq`, `score`) and authorized memory excerpts via hybrid `RRF` ranking and return zero hits from `bob`'s private thread (or from `alice`'s `/memory/user/` when `alice`'s Run is inside a multi-member shared thread).
+- **WHEN** `alice` has private threads (including messages containing raw API tokens and >64 historical messages across lexical and switched-embedding modes) plus a shared thread with `bob` and a GitHub Channel thread, `bob` has a private thread `bob-secret-77` and also resumes `alice`'s paused Run in their shared thread, and `search_history` runs across `"thread"`, `"my_threads"`, `"memories"`, and `"all"` (including multi-page cursors beyond page 2)
+- **THEN** message indexing scrubs secrets before calling external embedding providers or storing `message_search_index` rows (skipping queued/unconsumed-cancelled Runs), lexical and switched-model backfills index older messages within `RunBudget` without starvation, multi-page cursors paginate deterministically past 40 hits, `alice`'s private Run recalls `alice`'s redacted threads and memories while excluding `bob-secret-77`, and the shared thread with `bob` (even when `bob` resumes `alice`'s paused Run) and the Channel thread never return `alice`'s 1-on-1 private threads or `/memory/user/`.
 
 ### Requirement: Request context compaction within the current budget
 

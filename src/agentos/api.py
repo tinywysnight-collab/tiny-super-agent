@@ -718,7 +718,7 @@ def create_app(store: Store) -> FastAPI:
         try:
             scrubbed = await memory.write_and_index_memory_file(
                 store,
-                None,
+                getattr(app.state, "aux_http", None),
                 ws=str(user["ws"]),
                 scope=body.scope,
                 scope_id=scope_id,
@@ -817,7 +817,7 @@ def create_app(store: Store) -> FastAPI:
         allowed_scopes = await asyncio.to_thread(_build_allowed_scopes)
         return await memory.search_memories_hybrid(
             store,
-            None,
+            getattr(app.state, "aux_http", None),
             ws=ws,
             query=body.query,
             allowed_scopes=allowed_scopes,

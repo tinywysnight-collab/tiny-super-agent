@@ -4223,6 +4223,44 @@ class MediaHydrationMiddleware(AgentMiddleware[Any, Any, Any]):
             )
 
 
+_TRACE_AGENT_MEMORY_BLOCK_RE = re.compile(
+    r"\n*<(agent_memory|memory_guidelines)>[\s\S]*?</\1>\n*",
+    re.IGNORECASE,
+)
+
+
+def _strip_agent_memory_for_trace(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Omit `<agent_memory>` and `<memory_guidelines>` blocks from `SystemMessage` copies persisted in traces."""
+    if not messages:
+        return messages
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") != "system":
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            cleaned = _TRACE_AGENT_MEMORY_BLOCK_RE.sub("\n", content).strip()
+            out.append({**msg, "content": cleaned} if cleaned != content else msg)
+        elif isinstance(content, list):
+            new_blocks: list[Any] = []
+            changed = False
+            for b in content:
+                if isinstance(b, Mapping) and isinstance(b.get("text"), str):
+                    txt = b["text"]
+                    c_txt = _TRACE_AGENT_MEMORY_BLOCK_RE.sub("\n", txt).strip()
+                    if c_txt != txt:
+                        changed = True
+                        if c_txt:
+                            new_blocks.append({**b, "text": c_txt})
+                        continue
+                new_blocks.append(b)
+            out.append({**msg, "content": new_blocks} if changed else msg)
+        else:
+            out.append(msg)
+    return out
+
+
 def _normalize_bound_tools_to_openai(
     raw_bound: Any,
     request_tools: Sequence[Any],
@@ -4405,8 +4443,9 @@ class ModelTelemetryMiddleware(AgentMiddleware[Any, Any, Any]):
         stripped_base_history = _strip_budget_notice(
             history, exact_ephemeral_suffix=exact_ephemeral
         )
+        trace_safe_history = _strip_agent_memory_for_trace(stripped_base_history)
         new_msg_count, in_delta, delta_trunc = compute_input_delta(
-            stripped_base_history, prev_msg_count
+            trace_safe_history, prev_msg_count
         )
 
         turn_state = _TurnExecutionState(

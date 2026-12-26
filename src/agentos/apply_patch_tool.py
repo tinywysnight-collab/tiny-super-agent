@@ -680,15 +680,18 @@ def build_apply_patch_tool(
                         delta[p] = None
                         deleted_cnt += 1
 
+                prepared_mem = None
                 if (memory_writes or memory_deletes) and memory_backend is not None:
-                    for mp, mc in memory_writes:
-                        wres = await memory_backend.awrite(mp, mc)
-                        if wres.error:
-                            raise Problem(422, wres.error)
-                    for dp in memory_deletes:
-                        dres = await memory_backend.adelete(dp)
-                        if dres.error:
-                            raise Problem(422, dres.error)
+                    try:
+                        prepared_mem = await memory_backend.aprepare_batch(
+                            memory_writes, memory_deletes
+                        )
+                    except PermissionError as exc:
+                        if "lease expired" in str(exc).lower() or "superseded" in str(exc).lower():
+                            raise BusinessToolError("superseded") from exc
+                        raise Problem(403, str(exc)) from exc
+                    except ValueError as exc:
+                        raise Problem(422, str(exc)) from exc
 
                 if shared_batch_ops and shared_backend is not None:
                     from .context_tools import current_parent_task_call
@@ -708,6 +711,18 @@ def build_apply_patch_tool(
                         eff_key = f"shared_patch:sub:{parent_pair[0]}:{parent_pair[1]}:{resolved_ord or 1}"
                     else:
                         eff_key = f"shared_patch:{model_id or 'turn'}:{call_id or 'patch'}"
+
+                    def _mem_in_shared_tx(db: TxConn) -> None:
+                        if prepared_mem is not None and memory_backend is not None:
+                            try:
+                                memory_backend.commit_prepared_batch_in_tx(
+                                    db, prepared_mem, already_lease_fenced=True
+                                )
+                            except PermissionError as exc:
+                                raise Problem(403, str(exc)) from exc
+                            except ValueError as exc:
+                                raise Problem(422, str(exc)) from exc
+
                     await asyncio.to_thread(
                         shared_backend.apply_shared_batch,
                         shared_batch_ops,
@@ -715,7 +730,17 @@ def build_apply_patch_tool(
                         model_turn=model_id or None,
                         call_id=call_id or None,
                         active_checkpoint_ref=active_ref,
+                        extra_tx_hook=_mem_in_shared_tx if prepared_mem is not None else None,
                     )
+                elif prepared_mem is not None and memory_backend is not None:
+                    try:
+                        await memory_backend.acommit_prepared_batch(prepared_mem)
+                    except PermissionError as exc:
+                        if "lease expired" in str(exc).lower() or "superseded" in str(exc).lower():
+                            raise BusinessToolError("superseded") from exc
+                        raise Problem(403, str(exc)) from exc
+                    except ValueError as exc:
+                        raise Problem(422, str(exc)) from exc
 
                 summary = {
                     "applied": True,

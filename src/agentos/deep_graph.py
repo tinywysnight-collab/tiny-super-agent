@@ -383,7 +383,15 @@ class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
     """DM-6 pre-finish side-effect claim vs recorded tool receipt guard via Gemini Decisions API."""
 
     _MUTATING_SYSTEM_TOOLS: frozenset[str] = frozenset(
-        {"write_file", "edit_file", "delete", "apply_patch", "generate_image", "execute"}
+        {
+            "write_file",
+            "edit_file",
+            "delete",
+            "apply_patch",
+            "generate_image",
+            "execute",
+            "export_file",
+        }
     )
 
     def __init__(
@@ -473,11 +481,26 @@ class PreFinishReceiptGuardMiddleware(AgentMiddleware[Any, Any, Any]):
         if await asyncio.to_thread(self._has_completed_mutation_sync):
             return None
 
+        latest_user_prompt = next(
+            (
+                m.text.strip()
+                for m in reversed(messages)
+                if _is_authentic_user_human_message(m) and m.text.strip()
+            ),
+            "",
+        )
+        prompt_prefix = (
+            f"Latest user request:\n{latest_user_prompt[:800]}\n\n"
+            if latest_user_prompt
+            else ""
+        )
+
         dec_res = await decision_model.evaluate_workspace_decisions(
             self.store,
             self.http,
             ws=str(self.run["ws"]),
             input_text=(
+                f"{prompt_prefix}"
                 "Recorded completed mutating tool calls in this run: 0 (none).\n"
                 f"Assistant final reply draft:\n{latest_answer[:3000]}"
             ),
@@ -649,18 +672,39 @@ _PATCH_FILE_HEADER_RE = re.compile(
 _AGED_TOOL_RESULT_OFFLOAD_CHARS = 4000
 
 
+def _is_authentic_user_human_message(msg: AnyMessage) -> bool:
+    if not isinstance(msg, HumanMessage):
+        return False
+    mid = str(getattr(msg, "id", "") or "")
+    if mid == "dm6-receipt-guard" or mid.startswith(("watchdog-", "system-", "synthetic-")):
+        return False
+    ak = getattr(msg, "additional_kwargs", None) or {}
+    if (
+        ak.get("_agentos_synthetic")
+        or ak.get("lc_source") == "summarization"
+        or ak.get("speaker_agent")
+    ):
+        return False
+    raw_text = msg.text.strip()
+    return bool(raw_text) and not raw_text.startswith(
+        (
+            "[Preserved Working State]",
+            "Here is a summary",
+            "[System Notice",
+            "[Watchdog",
+            "[Peer handoff",
+            "[Peer mention",
+        )
+    )
+
+
 def _extract_candidate_constraint_sentences(messages: Sequence[AnyMessage]) -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
     for msg in messages:
-        if not isinstance(msg, HumanMessage):
-            continue
-        mid = str(getattr(msg, "id", "") or "")
-        if mid == "dm6-receipt-guard":
+        if not _is_authentic_user_human_message(msg):
             continue
         raw_text = msg.text.strip()
-        if not raw_text or raw_text.startswith(("[Preserved Working State]", "Here is a summary")):
-            continue
         for line in re.split(r"[\n。！？!?]+|(?<=[.;])\s+", raw_text):
             cleaned = " ".join(line.split()).strip()
             if 10 <= len(cleaned) <= 280 and cleaned not in seen:
@@ -745,9 +789,9 @@ def _format_preserved_working_state(
     constraints: list[str] = [
         str(c).strip() for c in anchored_constraints if str(c).strip()
     ]
-    if not constraints:
+    if len(constraints) < 5:
         for sent in _extract_candidate_constraint_sentences(messages):
-            if _CONSTRAINT_HINT_RE.search(sent):
+            if sent not in constraints and _CONSTRAINT_HINT_RE.search(sent):
                 constraints.append(sent)
                 if len(constraints) >= 5:
                     break
@@ -766,17 +810,78 @@ def _format_preserved_working_state(
     return "\n".join(lines)
 
 
+def _tool_call_references_private_user_memory(tc: Mapping[str, Any]) -> bool:
+    tname = str(tc.get("name") or "")
+    args = tc.get("args")
+    if not isinstance(args, Mapping):
+        return False
+    if tname == "search_history":
+        sc = str(args.get("scope") or "thread").strip().lower()
+        return sc in ("memories", "my_threads", "all")
+    raw_json = json.dumps(args, ensure_ascii=False, default=str).lower()
+    return "/memory/user" in raw_json or '"memory/user' in raw_json
+
+
 class _AgentOSMemoryMiddleware(MemoryMiddleware):
-    """Refresh authorized `AGENTS.md` sources at the start of each Run while preserving intra-run prompt cache."""
+    """Refresh authorized `AGENTS.md` sources and mask private `/memory/user/` residue after shared transitions."""
+
+    def __init__(
+        self,
+        *,
+        backend: BackendProtocol,
+        sources: list[str],
+        add_cache_control: bool = False,
+        system_prompt: str | None = None,
+        use_default_prompt: bool = True,
+        store: Store | None = None,
+        run: Row | None = None,
+        task_id: str | None = None,
+        user_id: str | None = None,
+        allow_user_memory: bool = True,
+    ) -> None:
+        from deepagents.middleware.memory import MEMORY_SYSTEM_PROMPT
+
+        eff_prompt = MEMORY_SYSTEM_PROMPT if (use_default_prompt and system_prompt is None) else system_prompt
+        super().__init__(
+            backend=backend,
+            sources=list(sources),
+            add_cache_control=add_cache_control,
+            system_prompt=eff_prompt,
+        )
+        self._agentos_store = store
+        self._agentos_run = run
+        self._task_id = str(task_id or (run.get("task") if run else "") or "")
+        self._user_id = str(user_id or "")
+        self._allow_user_memory = bool(allow_user_memory and self._user_id)
 
     @property
     def name(self) -> str:
         return "MemoryMiddleware"
 
+    def _is_user_memory_permitted_now_sync(self) -> bool:
+        if not self._allow_user_memory or not self._user_id:
+            return False
+        if self._agentos_store is None or not self._task_id:
+            return True
+        with self._agentos_store.connection() as db:
+            still_priv = agentos_memory.is_private_single_user_thread(
+                db, self._task_id, self._user_id
+            )
+        if not still_priv:
+            self._allow_user_memory = False
+            self.sources = [s for s in self.sources if not s.startswith("/memory/user/")]
+            if self._agentos_run is not None:
+                self._agentos_run["allow_user_memory"] = False
+            return False
+        return True
+
     def before_agent(  # type: ignore[override]
         self, state: MemoryState, runtime: Runtime[Any], config: RunnableConfig
     ) -> MemoryStateUpdate | None:
         del state, runtime, config
+        self._is_user_memory_permitted_now_sync()
+        if not self.sources:
+            return MemoryStateUpdate(memory_contents={})
         contents: dict[str, str] = {}
         results = self._backend.download_files(list(self.sources))
         for path, response in zip(self.sources, results, strict=True):
@@ -785,13 +890,18 @@ class _AgentOSMemoryMiddleware(MemoryMiddleware):
                     continue
                 raise ValueError(f"Failed to download {path}: {response.error}")
             if response.content is not None:
-                contents[path] = response.content.decode("utf-8")
+                contents[path] = agentos_memory.sanitize_memory_markdown(
+                    response.content.decode("utf-8")
+                )
         return MemoryStateUpdate(memory_contents=contents)
 
     async def abefore_agent(  # type: ignore[override]
         self, state: MemoryState, runtime: Runtime[Any], config: RunnableConfig
     ) -> MemoryStateUpdate | None:
         del state, runtime, config
+        await asyncio.to_thread(self._is_user_memory_permitted_now_sync)
+        if not self.sources:
+            return MemoryStateUpdate(memory_contents={})
         contents: dict[str, str] = {}
         results = await self._backend.adownload_files(list(self.sources))
         for path, response in zip(self.sources, results, strict=True):
@@ -800,8 +910,74 @@ class _AgentOSMemoryMiddleware(MemoryMiddleware):
                     continue
                 raise ValueError(f"Failed to download {path}: {response.error}")
             if response.content is not None:
-                contents[path] = response.content.decode("utf-8")
+                contents[path] = agentos_memory.sanitize_memory_markdown(
+                    response.content.decode("utf-8")
+                )
         return MemoryStateUpdate(memory_contents=contents)
+
+    def _prepare_isolated_request(
+        self, request: ModelRequest[Any], *, allow_user: bool
+    ) -> ModelRequest[Any]:
+        active_sources = set(self.sources)
+        if not allow_user:
+            active_sources = {s for s in active_sources if not s.startswith("/memory/user/")}
+            if len(active_sources) != len(self.sources):
+                self.sources = [s for s in self.sources if not s.startswith("/memory/user/")]
+
+        req_out = request
+        raw_state = request.state
+        if isinstance(raw_state, Mapping) and "memory_contents" in raw_state:
+            raw_mc = raw_state.get("memory_contents")
+            if isinstance(raw_mc, Mapping):
+                clean_mc = {
+                    str(k): agentos_memory.sanitize_memory_markdown(str(v))
+                    for k, v in raw_mc.items()
+                    if str(k) in active_sources and isinstance(v, str)
+                }
+                if clean_mc != raw_mc:
+                    req_out = req_out.override(
+                        state=cast("Any", {**raw_state, "memory_contents": clean_mc})
+                    )
+
+        if not allow_user and req_out.messages:
+            private_call_ids: set[str] = set()
+            for m in req_out.messages:
+                if isinstance(m, AIMessage) and m.tool_calls:
+                    for tc in m.tool_calls:
+                        cid = str(tc.get("id") or "")
+                        if cid and _tool_call_references_private_user_memory(tc):
+                            private_call_ids.add(cid)
+            if private_call_ids:
+                masked_msgs: list[Any] = []
+                changed_msgs = False
+                for m in req_out.messages:
+                    if isinstance(m, ToolMessage) and str(m.tool_call_id or "") in private_call_ids:
+                        masked_msgs.append(
+                            m.model_copy(
+                                update={
+                                    "content": "[Redacted personal /memory/user/ tool output after thread became shared]"
+                                }
+                            )
+                        )
+                        changed_msgs = True
+                    else:
+                        masked_msgs.append(m)
+                if changed_msgs:
+                    req_out = req_out.override(messages=masked_msgs)
+        return super().modify_request(req_out)
+
+    def modify_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        allow_user = self._is_user_memory_permitted_now_sync()
+        return self._prepare_isolated_request(request, allow_user=allow_user)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        allow_user = await asyncio.to_thread(self._is_user_memory_permitted_now_sync)
+        modified = self._prepare_isolated_request(request, allow_user=allow_user)
+        return await handler(modified)
 
 
 class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
@@ -820,6 +996,8 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
         budget: RunBudget | None = None,
         telemetry: RunTelemetry | None = None,
         read_only_wires: Mapping[str, bool] | None = None,
+        allowed_system_tools: Collection[str] = (),
+        approval_policy: str = "none",
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -829,6 +1007,8 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
         self._agentos_budget = budget
         self._agentos_telemetry = telemetry
         self._read_only_wires: dict[str, bool] = dict(read_only_wires or {})
+        self._agentos_allowed_system_tools: frozenset[str] = frozenset(allowed_system_tools)
+        self._agentos_approval_policy = approval_policy
 
     def _lineage_run_ids_sync(self) -> set[str]:
         if self._agentos_store is None or self._agentos_run is None:
@@ -1038,27 +1218,34 @@ class _AgentOSSummarizationMiddleware(SummarizationMiddleware):
                         anchored_constraints = [s for _sc, s in scored[:5]]
 
                 # DM-9: Non-blocking consolidation of durable personal preferences in single-user private Act threads
-                eff_user_id = str(
+                init_uid = str(
                     self._agentos_run.get("initiating_user")
                     or self._agentos_run.get("author")
                     or ""
                 )
+                author_uid = str(self._agentos_run.get("author") or init_uid)
+                has_file_write_grant = bool(
+                    {"write_file", "edit_file"} & self._agentos_allowed_system_tools
+                )
                 if (
                     bool(self._agentos_run.get("allow_user_memory"))
-                    and eff_user_id
+                    and init_uid
+                    and author_uid == init_uid
+                    and has_file_write_grant
+                    and self._agentos_approval_policy != "sandbox_and_writes"
                     and str(self._agentos_run.get("execution_mode") or "act") != "plan"
                 ):
                     human_texts = [
                         _extract_text_from_message(m)
                         for m in messages_to_summarize
-                        if isinstance(m, HumanMessage)
+                        if _is_authentic_user_human_message(m)
                     ]
                     with suppress(Exception):
                         await agentos_memory.consolidate_compacted_memories(
                             self._agentos_store,
                             self._agentos_http,
                             ws=str(self._agentos_run["ws"]),
-                            user_id=eff_user_id,
+                            user_id=init_uid,
                             human_texts=human_texts,
                             run=self._agentos_run,
                             budget=self._agentos_budget,
@@ -1633,8 +1820,15 @@ class WatchdogMiddleware(AgentMiddleware[WatchdogState, Any, Any]):
                     recent_turns: list[str] = []
                     for m in list(state.get("messages", ()))[-8:]:
                         if isinstance(m, AIMessage) and m.tool_calls:
-                            names = ", ".join(str(tc.get("name") or "tool") for tc in m.tool_calls[:6])
-                            recent_turns.append(f"AI tool_calls: [{names}]")
+                            call_descs: list[str] = []
+                            for tc in m.tool_calls[:6]:
+                                tname = str(tc.get("name") or "tool")
+                                raw_a = json.dumps(
+                                    tc.get("args") or {}, ensure_ascii=False, default=str
+                                )
+                                arg_snip, _ = truncate_redacted_text(raw_a, limit=120)
+                                call_descs.append(f"{tname}({arg_snip or ''})")
+                            recent_turns.append(f"AI tool_calls: [{', '.join(call_descs)}]")
                         elif isinstance(m, ToolMessage):
                             safe_snip, _ = truncate_redacted_text(str(m.content or ""), limit=160)
                             recent_turns.append(
@@ -3345,7 +3539,8 @@ def configure_agent_scope(
     shared_root: str = "/shared",
     main_gen_scope: str = "main",
     effective_agent_id: str | None = None,
-    pre_unlocked_mcp_wires: frozenset[str] = frozenset(),
+    pre_unlocked_mcp_wires: Collection[str] = frozenset(),
+    pre_unlocked_order: Sequence[str] = (),
     execution_mode: str = "act",
 ) -> tuple[
     list[BaseTool],
@@ -3458,7 +3653,8 @@ def configure_agent_scope(
             else:
                 deferred_mcp.append(built_tool)
                 remaining_mcp_defs.append((name, definition))
-        promoted_tools.sort(key=lambda t: t.name)
+        order_rank = {w: idx for idx, w in enumerate(pre_unlocked_order)}
+        promoted_tools.sort(key=lambda t: (order_rank.get(t.name, len(order_rank)), t.name))
         eager_tools.extend(promoted_tools)
         visible_mcp_defs = (
             [(n, d) for n, d in remaining_mcp_defs if bool(d.get("read_only"))]
@@ -3907,6 +4103,8 @@ def build_scope_middleware(cfg: ScopeConfig) -> list[AgentMiddleware[Any, Any, A
             budget=cfg.budget,
             telemetry=cfg.telemetry,
             read_only_wires=cfg.read_only_wires,
+            allowed_system_tools=cfg.allowed_system_tools,
+            approval_policy=cfg.approval_policy,
         )
         summ._lc_helper._summary_model = cast(
             "Any",
@@ -4152,6 +4350,12 @@ def build_graph(
 
     routes: dict[str, BackendProtocol] = dict(extra_routes or {})
     main_base_tools: list[BaseTool] = [ask_user, *extra_system_tools]
+    raw_ordered_pre = (main_run or {}).get("pre_unlocked_mcp_wires")
+    ordered_pre_wires: list[str] = (
+        [str(x) for x in raw_ordered_pre if isinstance(x, str) and x]
+        if isinstance(raw_ordered_pre, Sequence) and not isinstance(raw_ordered_pre, (str, bytes))
+        else []
+    )
     tools, permissions, sources, deferred_mcp, main_legacy_bare, main_batch_events = (
         configure_agent_scope(
             scope="main",
@@ -4171,6 +4375,7 @@ def build_graph(
             main_gen_scope=main_gen_scope,
             effective_agent_id=effective_agent_id,
             pre_unlocked_mcp_wires=pre_unlocked_mcp_wires,
+            pre_unlocked_order=ordered_pre_wires,
             execution_mode=eff_execution_mode,
         )
     )
@@ -4336,12 +4541,27 @@ def build_graph(
     )
 
     eff_memory_sources = list(memory_sources) if memory_sources else None
-    if eff_memory_sources:
+    mem_init_uid = str(
+        (main_run or {}).get("initiating_user") or (main_run or {}).get("author") or ""
+    )
+    mem_author_uid = str((main_run or {}).get("author") or mem_init_uid)
+    mem_allow_user = bool(
+        (main_run or {}).get("allow_user_memory", bool(eff_memory_sources and "/memory/user/AGENTS.md" in eff_memory_sources))
+        and (not main_run or mem_author_uid == mem_init_uid)
+    )
+    if eff_memory_sources or (main_store is not None and main_run is not None):
         middleware.append(
             _AgentOSMemoryMiddleware(
                 backend=backend,
-                sources=eff_memory_sources,
-                add_cache_control=True,
+                sources=eff_memory_sources or [],
+                add_cache_control=bool(eff_memory_sources),
+                use_default_prompt=bool(eff_memory_sources),
+                system_prompt=None,
+                store=main_store,
+                run=main_run,
+                task_id=str(main_run["task"]) if (main_run and main_run.get("task")) else None,
+                user_id=mem_init_uid or None,
+                allow_user_memory=mem_allow_user,
             )
         )
 
@@ -4442,7 +4662,7 @@ def build_graph(
         system_prompt=instructions,
         tools=tools,
         subagents=all_subagents,
-        memory=eff_memory_sources,
+        memory=None,
         permissions=permissions,
         checkpointer=checkpointer,
         backend=backend,

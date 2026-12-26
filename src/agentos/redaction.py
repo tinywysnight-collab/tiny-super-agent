@@ -971,6 +971,7 @@ _ECHOED_DICT_CONTAINER_KEYS: frozenset[str] = frozenset(
         "messages",
         "prompt",
         "contents",
+        "input",
     }
 )
 ENDPOINT_PLACEHOLDER = "[endpoint]"

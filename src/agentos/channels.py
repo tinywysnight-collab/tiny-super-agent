@@ -1113,10 +1113,11 @@ class ChannelPoller:
         ws = str(channel["ws"])
         trigger_handle = str(channel["trigger_handle"])
         events_enabled: set[str] = channel["events"]
-        ignored: set[tuple[str, str]] = set()
-        triaged_count = 0
+        if not ({"issue_mention", "pr_mention"} & events_enabled):
+            return set()
+        candidates: list[tuple[str, str, int, str, str]] = []
         for repo, prefix, comment in comments:
-            if triaged_count >= 8:
+            if len(candidates) >= 8:
                 break
             number = _extract_item_number(comment)
             comment_id = comment.get("id")
@@ -1136,48 +1137,68 @@ class ChannelPoller:
             stripped = _strip_trigger_for_triage(body, trigger_handle)
             if len(stripped) > 280:
                 continue
-            triaged_count += 1
-            cleaned_body = _HTML_COMMENT.sub("", body).strip()[:500]
-            res = await evaluate_workspace_decisions(
-                self.store,
-                self.decision_http,
-                ws=ws,
-                input_text=(
-                    f"GitHub {prefix} on {repo}#{number} by @{author_login}:\n{cleaned_body}"
-                ),
-                questions={
-                    "triage": {
-                        "type": "choice",
-                        "instructions": (
-                            "Classify whether this @mention comment requests an action or "
-                            "answer from the agent, or is purely a non-actionable polite "
-                            "acknowledgement."
-                        ),
-                        "criteria": {
-                            "actionable_request": (
-                                "Asks a question, requests a code review, fix, check, merge, "
-                                "or explanation, reports a problem, or gives an instruction."
+            candidates.append((repo, prefix, number, author_login, eval_key))
+        if not candidates:
+            return set()
+
+        sem = asyncio.Semaphore(4)
+        body_by_key: dict[tuple[str, str], str] = {}
+        for repo, prefix, comment in comments:
+            cid = comment.get("id")
+            if cid is not None:
+                raw_b = str(comment.get("body") or "")
+                ek = f"eval:{prefix}:{cid}:{_body_digest(raw_b)}"
+                if any(c[0] == repo and c[4] == ek for c in candidates):
+                    body_by_key[(repo, ek)] = _HTML_COMMENT.sub("", raw_b).strip()[:500]
+
+        async def _eval_one(
+            repo: str, prefix: str, number: int, author_login: str, eval_key: str
+        ) -> tuple[str, str] | None:
+            cleaned_body = body_by_key.get((repo, eval_key), "")
+            async with sem:
+                res = await evaluate_workspace_decisions(
+                    self.store,
+                    self.decision_http,
+                    ws=ws,
+                    input_text=(
+                        f"GitHub {prefix} on {repo}#{number} by @{author_login}:\n{cleaned_body}"
+                    ),
+                    questions={
+                        "triage": {
+                            "type": "choice",
+                            "instructions": (
+                                "Classify whether this @mention comment requests an action or "
+                                "answer from the agent, or is purely a non-actionable polite "
+                                "acknowledgement."
                             ),
-                            "non_actionable_ack": (
-                                "Purely polite social acknowledgement or sign-off (such as "
-                                "thanks, thank you, LGTM, awesome, looks great) requiring zero "
-                                "agent reply or follow-up work."
-                            ),
-                        },
-                    }
-                },
-                purpose="channel_mention_triage",
-            )
+                            "criteria": {
+                                "actionable_request": (
+                                    "Asks a question, requests a code review, fix, check, merge, "
+                                    "or explanation, reports a problem, or gives an instruction."
+                                ),
+                                "non_actionable_ack": (
+                                    "Purely polite social acknowledgement or sign-off (such as "
+                                    "thanks, thank you, LGTM, awesome, looks great) requiring zero "
+                                    "agent reply or follow-up work."
+                                ),
+                            },
+                        }
+                    },
+                    purpose="channel_mention_triage",
+                )
             if res is None:
-                continue
+                return None
             ans = res.choices.get("triage")
             if (
                 ans is not None
                 and ans.choice == "non_actionable_ack"
                 and ans.confidence >= 0.85
             ):
-                ignored.add((repo, eval_key))
-        return ignored
+                return (repo, eval_key)
+            return None
+
+        results = await asyncio.gather(*(_eval_one(*c) for c in candidates))
+        return {item for item in results if item is not None}
 
     def _housekeeping(self) -> None:
         def _step() -> None:

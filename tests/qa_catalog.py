@@ -94,6 +94,7 @@ MODULE_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "test_runtime_security_hardening.py": ("multi_agent", "integration"),
     "test_rescan_fixes.py": ("multi_agent", "integration"),
     "test_post_rev21_bugfixes.py": ("multi_agent", "integration"),
+    "test_post_rev23_bugfixes.py": ("multi_agent", "integration"),
     # 5. mcp_channels
     "test_mcp_connections.py": ("mcp_channels", "integration"),
     "test_mcp_resources_and_images.py": ("mcp_channels", "integration"),
@@ -149,6 +150,7 @@ DOMAIN_CASEBOOKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Runtime consistency & security hardening", "testcases/harden-runtime-consistency-and-security.md"),
         ("Post-hardening defect fixes & slim wrappers", "testcases/fix-rescan-defects-and-slim-wrappers.md"),
         ("Post-Rev21 runtime, Plan-mode & trace bug fixes", "testcases/fix-post-rev21-runtime-and-trace-bugs.md"),
+        ("Post-Rev23 memory privacy, security & runtime fixes", "testcases/fix-post-rev23-memory-security-and-runtime-bugs.md"),
     ),
     "mcp_channels": (
         ("HTTP MCP connections", "testcases/add-http-mcp-connections.md"),

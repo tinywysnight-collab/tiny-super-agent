@@ -7,7 +7,7 @@ import contextvars
 import json
 import posixpath
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
@@ -195,6 +195,15 @@ def _row_to_item(row: Mapping[str, Any]) -> Item:
     )
 
 
+def _matches_namespace_condition(ns: tuple[str, ...], cond: Any) -> bool:
+    pat = tuple(getattr(cond, "path", ()) or ())
+    mtype = str(getattr(cond, "match_type", "prefix") or "prefix")
+    if len(pat) > len(ns):
+        return False
+    target_slice = ns[: len(pat)] if mtype == "prefix" else ns[len(ns) - len(pat) :] if pat else ()
+    return all(p == "*" or p == seg for p, seg in zip(pat, target_slice, strict=True))
+
+
 def _is_tombstone(value: Mapping[str, Any]) -> bool:
     return bool(value.get("deleted", False))
 
@@ -313,7 +322,7 @@ class AgentOSPostgresBaseStore(BaseStore):
                                FROM store
                                WHERE (prefix = %s OR prefix LIKE %s ESCAPE '\\')
                                  AND NOT COALESCE((value->>'deleted')::boolean, FALSE)
-                               ORDER BY key ASC""",
+                               ORDER BY prefix ASC, key ASC""",
                             (pref, escaped_pref + ".%"),
                         ).fetchall()
                     matched_items: list[SearchItem] = []
@@ -347,7 +356,7 @@ class AgentOSPostgresBaseStore(BaseStore):
                         )
                     if q_norm:
                         matched_items.sort(
-                            key=lambda s: (-(s.score or 0.0), s.key)
+                            key=lambda s: (-(s.score or 0.0), s.namespace, s.key)
                         )
                     off = max(0, int(op.offset))
                     lim = max(1, int(op.limit))
@@ -356,11 +365,25 @@ class AgentOSPostgresBaseStore(BaseStore):
                     rows = db.execute(
                         """SELECT DISTINCT prefix FROM store
                            WHERE NOT COALESCE((value->>'deleted')::boolean, FALSE)
-                           ORDER BY prefix ASC
-                           LIMIT %s OFFSET %s""",
-                        (max(1, int(op.limit)), max(0, int(op.offset))),
+                           ORDER BY prefix ASC"""
                     ).fetchall()
-                    results.append([tuple(str(r["prefix"]).split(".")) for r in rows])
+                    conds = tuple(op.match_conditions or ())
+                    depth_cap = int(op.max_depth) if op.max_depth is not None and int(op.max_depth) > 0 else None
+                    seen_ns: set[tuple[str, ...]] = set()
+                    ordered_ns: list[tuple[str, ...]] = []
+                    for r in rows:
+                        p_str = str(r["prefix"])
+                        ns_tuple = tuple(p_str.split(".")) if p_str else ()
+                        if conds and not all(_matches_namespace_condition(ns_tuple, c) for c in conds):
+                            continue
+                        eff_ns = ns_tuple[:depth_cap] if depth_cap is not None else ns_tuple
+                        if eff_ns not in seen_ns:
+                            seen_ns.add(eff_ns)
+                            ordered_ns.append(eff_ns)
+                    ordered_ns.sort()
+                    off = max(0, int(op.offset))
+                    lim = max(1, int(op.limit))
+                    results.append(ordered_ns[off : off + lim])
                 else:
                     results.append(None)
         return results
@@ -467,6 +490,7 @@ class SharedThreadBackend(StoreBackend):
         args_meta: Mapping[str, Any],
         mutate: Any,
         active_checkpoint_ref: Mapping[str, Any] | None = None,
+        extra_tx_hook: Callable[[TxConn], None] | None = None,
     ) -> dict[str, Any]:
         """Execute a `/shared/` mutation atomically under tasks/runs lease lock + tool_effects dedup."""
         with suppress(_ExpiredRunLeaseError), self._agentos_store.connection(True) as db:
@@ -525,6 +549,9 @@ class SharedThreadBackend(StoreBackend):
                        SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP""",
                     (self._prefix, k, jsonb(updates[k])),
                 )
+
+            if extra_tx_hook is not None:
+                extra_tx_hook(db)
 
             if effect_key is not None:
                 db.execute(
@@ -852,6 +879,7 @@ class SharedThreadBackend(StoreBackend):
         model_turn: str | None = None,
         call_id: str | None = None,
         active_checkpoint_ref: Mapping[str, Any] | None = None,
+        extra_tx_hook: Callable[[TxConn], None] | None = None,
     ) -> dict[str, Any]:
         """Atomically validate and apply a batch of `/shared/` operations in one DB transaction."""
 
@@ -991,4 +1019,5 @@ class SharedThreadBackend(StoreBackend):
             args_meta={"count": len(operations)},
             mutate=_do_batch,
             active_checkpoint_ref=active_checkpoint_ref,
+            extra_tx_hook=extra_tx_hook,
         )

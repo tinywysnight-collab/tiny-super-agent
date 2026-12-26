@@ -70,6 +70,7 @@
 - {name: AGENTOS_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
 - {name: AGENTOS_API_CA_FILE, value: /tls/ca.crt}
 - {name: AGENTOS_PLUGIN_DIR, value: /plugins}
+- {name: AGENTOS_PLUGIN_ADMIN, value: {{ $m.admin | quote }}}
 - {name: AGENTOS_WORKER_ID, value: {{ .id | quote }}}
 {{- $_ := set $secrets "AGENTOS_WORKER_TOKEN" .secret }}
 {{- end }}

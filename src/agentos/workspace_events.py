@@ -14,12 +14,13 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import psycopg
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from . import channels
+from . import channels, model_connections
 from .db import is_transient_db_error, validate_identifier
 from .rollouts import Rollouts
 from .store import Problem, Store
@@ -119,18 +120,26 @@ class WorkspaceEvents:
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
-        del app
+        aux_http = httpx.AsyncClient(trust_env=False)
+        app.state.aux_http = aux_http
         listen_ready = asyncio.Event()
-        async with asyncio.TaskGroup() as group:
-            sampler = group.create_task(self.poll_commits())
-            listener = group.create_task(self.listen_live_traces(listen_ready))
-            try:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(listen_ready.wait(), timeout=2.0)
-                yield
-            finally:
-                sampler.cancel()
-                listener.cancel()
+        try:
+            async with asyncio.TaskGroup() as group:
+                sampler = group.create_task(self.poll_commits())
+                listener = group.create_task(self.listen_live_traces(listen_ready))
+                try:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(listen_ready.wait(), timeout=2.0)
+                    yield
+                finally:
+                    sampler.cancel()
+                    listener.cancel()
+        finally:
+            app.state.aux_http = None
+            routed_tr = model_connections.wrap_model_transport(aux_http._transport)
+            await aux_http.aclose()
+            with suppress(Exception):
+                await routed_tr.aclose()
 
     async def _push_revisions_to_snapshot(self, snapshot: list[ClientSubscription]) -> None:
         if not snapshot:

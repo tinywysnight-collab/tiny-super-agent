@@ -509,6 +509,8 @@ def test_managed_target_and_tokens(monkeypatch, deployment):
         if c["args"] != ["worker"]:
             continue
         assert "https://agentos-api.test-1.svc:5184" in str(c)
+        env_vals = {e["name"]: e.get("value") for e in c["env"] if "value" in e}
+        assert "AGENTOS_PLUGIN_ADMIN" in env_vals
         worker = item["metadata"]["name"].removeprefix("agentos-worker-")
         refs = {
             e["name"]: e["valueFrom"]["secretKeyRef"]["name"]
